@@ -41,9 +41,14 @@ function parseProcessLine(line) {
   const m = /^\s*(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s+(.*\S)\s*$/.exec(line);
   return m ? { started: m[1], command: m[2] } : null;
 }
-export function processInfo(pid) {
+function lookUpProcess(pid) {
   const r = spawnSync("ps", ["-ww", "-p", String(pid), "-o", "lstart=", "-o", "command="], { encoding: "utf8", timeout: 5000 });
-  return r.status === 0 ? parseProcessLine(r.stdout) : null;
+  if (r.status === 0) return { info: parseProcessLine(r.stdout) };
+  if (r.status === 1 && !r.stderr.trim()) return { info: null };
+  return { info: null, failure: r.error?.code ?? r.signal ?? `ps exited ${r.status}: ${r.stderr.trim()}` };
+}
+export function processInfo(pid) {
+  return lookUpProcess(pid).info;
 }
 export function processTable(columns, tries = 3) {
   let r;
@@ -210,11 +215,13 @@ class Instance {
     this.evalQueue = Promise.resolve();
     this.evalSeq = 0;
   }
-  get alive() { return isAlive(this.pid) && this.stillOwned(); }
-  stillOwned() {
-    const info = processInfo(this.pid);
-    return !!info && info.started === this.started && commandIsBinary(info.command, this.binary);
+  get alive() {
+    if (!isAlive(this.pid)) return false;
+    const found = lookUpProcess(this.pid);
+    return Boolean(found.failure) || this.owns(found.info);
   }
+  owns(info) { return !!info && info.started === this.started && commandIsBinary(info.command, this.binary); }
+  stillOwned() { return this.owns(processInfo(this.pid)); }
   get exited() { return !isAlive(this.pid); }
   save(meta) {
     if (meta) this.meta = { ...this.meta, ...meta };
