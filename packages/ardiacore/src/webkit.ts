@@ -90,6 +90,7 @@ export type WebKitCount =
   | "autofillNever"
   | "passwordsLeftToManager"
   | "cookieReplaced"
+  | "cookieSameSiteKept"
   | "workerNotification"
   | "workerShownNotification"
   | "workerClick"

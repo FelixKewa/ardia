@@ -16,6 +16,7 @@ export type WebKitCount =
   | "autofillNever"
   | "passwordsLeftToManager"
   | "cookieReplaced"
+  | "cookieSameSiteKept"
   | "workerNotification"
   | "workerShownNotification"
   | "workerClick"
@@ -89,6 +90,7 @@ export const WEBKIT_COUNTS = {
   autofillNever: "webKitAutofillNevers",
   passwordsLeftToManager: "webKitPasswordsLeftToManager",
   cookieReplaced: "webKitCookiesReplaced",
+  cookieSameSiteKept: "webKitCookiesSameSiteKept",
   workerNotification: "webKitWorkerNotifications",
   workerShownNotification: "webKitWorkerShownNotifications",
   workerClick: "webKitWorkerClicks",
