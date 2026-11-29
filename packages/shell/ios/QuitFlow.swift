@@ -143,8 +143,8 @@ final class QuitFlow {
       phase = .idle
       attempt += 1
       PluginProgramLinks.resumeAfterUpdates()
-      Self.cancelHeldHoverLoss()
       NotificationCenter.default.post(name: ArdiaQuit.changed, object: false)
+      Self.cancelHeldHoverLoss()
       return NSApp.reply(toApplicationShouldTerminate: false)
     }
     guard isSaving else { return }
