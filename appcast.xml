@@ -4,22 +4,22 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Ardia</title>
         <item>
-            <title>0.2.49-nightly.1005</title>
-            <pubDate>Fri, 27 Nov 2026 09:27:31 +0000</pubDate>
+            <title>0.2.49-nightly.1006</title>
+            <pubDate>Sun, 29 Nov 2026 18:05:30 +0000</pubDate>
             <link>https://github.com/FelixKewa/ardia</link>
             <sparkle:channel>nightly</sparkle:channel>
-            <sparkle:version>1005</sparkle:version>
-            <sparkle:shortVersionString>0.2.49-nightly.1005</sparkle:shortVersionString>
+            <sparkle:version>1006</sparkle:version>
+            <sparkle:shortVersionString>0.2.49-nightly.1006</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="plain-text"><![CDATA[Ardia Personal 1005
+            <description sparkle:format="plain-text"><![CDATA[Ardia Personal 1006
 
 Upstream Ardia improvements with the personal WebKit extension support and Kimchi compatibility tooling.
 ]]></description>
-            <enclosure url="https://github.com/FelixKewa/ardia/releases/download/personal-1005/Ardia-Personal-1005-arm64.zip" length="192942590" type="application/octet-stream" sparkle:edSignature="aZ/Rk8d7BI3xxD54dSfThPUpZMmuzn7w5Eq+ZUhgv6BiuilEZpbEVDPNiU66OZNP2b+srC222rdJAYgCThLFDg=="></enclosure>
+            <enclosure url="https://github.com/FelixKewa/ardia/releases/download/personal-1006/Ardia-Personal-1006-arm64.zip" length="193047592" type="application/octet-stream" sparkle:edSignature="ffIRdBEAW3mh7LAILgiRNVSfw8d7iBHKgyuVJx8tpPsA5ITLVzKl08neGZLLuPHxh6alWJ+d8g0hAXjwuF/KAA=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: iGF+NkSBioUsncKZt9KSXJS3kxiy3kLZAO3wYiPD68FeiAw7EWoJP53MkXAKsj1wHySOGGOn+v3bqhgPJ7D3CA==
+edSignature: IAmKf87qv7aBF5kudyi8wzYfcoZEgJjJSL+MkYV7K9pBWMRf7UE7d3K2J77tHFMjw+QdbD4oUcrdC1kT5eMRAQ==
 length: 1487
 -->
