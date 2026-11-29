@@ -112,6 +112,9 @@ try {
   await start(destination);
   assert.equal((await engine("extensions.list", { profile })).extensions.some((item) => item.id === id), false);
   console.log("PASS negative control: changing registration without its MAC removes the synthetic extension");
+} catch (error) {
+  if (instance) console.error(await instance.failureReport());
+  throw error;
 } finally {
   if (instance) await instance.quit();
   console.log(`Synthetic fixture: ${root}`);

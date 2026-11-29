@@ -164,6 +164,7 @@ const check = async (name, body) => {
   } catch (error) {
     failures.push(name);
     console.log(`FAIL ${name}: ${error.message}`);
+    if (instance) console.log(await instance.failureReport());
   }
 };
 
@@ -260,6 +261,9 @@ try {
   await check("the stored approval and installed package are untouched on disk", async () => {
     assert.deepEqual(stored(), storedByOldBuild);
   });
+} catch (error) {
+  if (instance) console.log(await instance.failureReport());
+  throw error;
 } finally {
   if (instance) await instance.quit();
   server.closeAllConnections();

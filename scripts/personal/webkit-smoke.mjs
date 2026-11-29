@@ -182,6 +182,9 @@ try {
   await reload();
   await assertResponse(count);
   console.log("PASS a page covered by another tab when the extension loads still reaches the extension");
+} catch (error) {
+  if (instance) console.error(await instance.failureReport());
+  throw error;
 } finally {
   if (instance) await instance.quit();
   server.closeAllConnections();

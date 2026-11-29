@@ -5,6 +5,7 @@ import { createServer, request as httpRequest } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { crashReportFor } from "./crash-report.mjs";
 import { forBuild, launchVariables, mergeLaunchEnv, scratchInstance } from "./launchEnv.mjs";
 
 import { isAlive } from "./pid.mjs";
@@ -41,9 +42,14 @@ function parseProcessLine(line) {
   const m = /^\s*(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s+(.*\S)\s*$/.exec(line);
   return m ? { started: m[1], command: m[2] } : null;
 }
-export function processInfo(pid) {
+function lookUpProcess(pid) {
   const r = spawnSync("ps", ["-ww", "-p", String(pid), "-o", "lstart=", "-o", "command="], { encoding: "utf8", timeout: 5000 });
-  return r.status === 0 ? parseProcessLine(r.stdout) : null;
+  if (r.status === 0) return { info: parseProcessLine(r.stdout) };
+  if (r.status === 1 && !r.stderr.trim()) return { info: null };
+  return { info: null, failure: r.error?.code ?? r.signal ?? `ps exited ${r.status}: ${r.stderr.trim()}` };
+}
+export function processInfo(pid) {
+  return lookUpProcess(pid).info;
 }
 export function processTable(columns, tries = 3) {
   let r;
@@ -210,10 +216,26 @@ class Instance {
     this.evalQueue = Promise.resolve();
     this.evalSeq = 0;
   }
-  get alive() { return isAlive(this.pid) && this.stillOwned(); }
-  stillOwned() {
-    const info = processInfo(this.pid);
-    return !!info && info.started === this.started && commandIsBinary(info.command, this.binary);
+  get alive() {
+    if (!isAlive(this.pid)) return false;
+    const found = lookUpProcess(this.pid);
+    return Boolean(found.failure) || this.owns(found.info);
+  }
+  owns(info) { return !!info && info.started === this.started && commandIsBinary(info.command, this.binary); }
+  stillOwned() { return this.owns(processInfo(this.pid)); }
+  async failureReport({ wait = 15000, crashReports } = {}) {
+    const running = isAlive(this.pid);
+    const found = lookUpProcess(this.pid);
+    let crash = crashReportFor(this.pid, this.launchedAt, crashReports);
+    for (const end = Date.now() + wait; !crash && !isAlive(this.pid) && Date.now() < end; crash = crashReportFor(this.pid, this.launchedAt, crashReports)) await sleep(250);
+    return [
+      `pid ${this.pid} was ${running ? "still running" : "gone"} when the failure was reported`,
+      `process lookup: ${found.failure ? `failed (${found.failure})` : found.info ? `${found.info.started} ${found.info.command}` : "no such process"}`,
+      `launched as: ${this.started} ${this.binary}`,
+      crash ?? "no crash report for this process",
+      "end of the app log:",
+      this.output().split("\n").slice(-60).join("\n"),
+    ].join("\n");
   }
   get exited() { return !isAlive(this.pid); }
   save(meta) {

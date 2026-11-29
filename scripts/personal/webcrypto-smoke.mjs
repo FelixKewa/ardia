@@ -143,6 +143,7 @@ try {
   console.log("PASS the stored keys stop opening when the app hands WebKit a different key");
 } catch (error) {
   console.log(`FAIL ${error.message}`);
+  if (instance) console.log(await instance.failureReport());
   process.exitCode = 1;
 } finally {
   if (instance) await instance.quit({ graceful: false }).catch(() => {});
