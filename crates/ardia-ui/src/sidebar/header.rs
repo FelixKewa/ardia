@@ -1,5 +1,6 @@
 use crate::scale::px;
-use ardia_state::windows::{Popover, WindowKind};
+use ardia_state::BrowserState;
+use ardia_state::windows::{BrowserWindow, Popover, WindowKind};
 use ardia_theme::layout::{lights, sidebar};
 use gpui::{
     AnyElement, App, Element, ElementId, FontWeight, GlobalElementId, InspectorElementId,
@@ -81,7 +82,7 @@ pub fn indicator_room(sidebar_width: f32, downloads_in_header: bool) -> f32 {
 }
 
 pub fn downloads_in_footer(c: &Chrome) -> bool {
-    c.layout.sidebar_shows_address()
+    c.layout.sidebar_shows_address() || c.layout.header_collapsed
 }
 
 pub fn minimal_parts_hidden(c: &Chrome) -> bool {
@@ -254,14 +255,18 @@ fn indicator_plate(c: &Chrome, id: &'static str, incognito: bool) -> gpui::State
         })
 }
 
-pub fn indicator_wanted(c: &Chrome) -> bool {
-    c.window.kind == WindowKind::Incognito || c.state.profile_order.len() >= 2
+pub fn indicator_wanted(state: &BrowserState, window: &BrowserWindow) -> bool {
+    window.kind == WindowKind::Incognito || state.profile_order.len() >= 2
+}
+
+pub fn indicator_in_header(state: &BrowserState, window: &BrowserWindow) -> bool {
+    !ardia_theme::theme_look::hides("profile") && indicator_wanted(state, window)
 }
 
 pub fn profile_indicator(c: &Chrome, room: f32) -> AnyElement {
     let p = *c.p;
     let incognito = c.window.kind == WindowKind::Incognito;
-    let wanted = indicator_wanted(c);
+    let wanted = indicator_wanted(c.state, c.window);
     let name = if incognito {
         SharedString::new_static("Incognito")
     } else {
@@ -514,16 +519,15 @@ pub fn header(c: &Chrome) -> AnyElement {
     if arc {
         return base.children(header_tools(c)).into_any_element();
     }
-    let profile_shown = !ardia_theme::theme_look::hides("profile");
+    if c.layout.header_collapsed {
+        return base.into_any_element();
+    }
+    let indicator = indicator_in_header(c.state, c.window);
     let buttons_room = indicator_room(c.layout.sidebar_width, downloads_here);
     let fit = crate::sidebar::update_button::fit_for(
         buttons_room,
         crate::sidebar::update_button::slot(c, crate::sidebar::update_button::Fit::Label),
-        if profile_shown && indicator_wanted(c) {
-            INDICATOR_ICON_WIDTH
-        } else {
-            0.0
-        },
+        if indicator { INDICATOR_ICON_WIDTH } else { 0.0 },
     );
     let update = crate::sidebar::update_button::update_button(c, fit);
     let room = buttons_room - crate::sidebar::update_button::slot(c, fit);
@@ -532,7 +536,7 @@ pub fn header(c: &Chrome) -> AnyElement {
         .pt(px(lights_y(c) - INDICATOR_HEIGHT / 2.0))
         .flex()
         .items_start()
-        .when(profile_shown, |this| this.child(profile_indicator(c, room)))
+        .when(indicator, |this| this.child(profile_indicator(c, room)))
         .child(div().flex_1())
         .when_some(update, |this, update| {
             this.child(

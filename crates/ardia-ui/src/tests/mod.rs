@@ -16,6 +16,7 @@ mod download_files;
 mod drag_autohide;
 mod drag_rows;
 mod drop_cases;
+mod full_screen_sidebar;
 mod glass_material;
 mod group_fades;
 mod group_nesting;
