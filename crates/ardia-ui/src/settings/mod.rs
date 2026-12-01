@@ -155,6 +155,18 @@ pub fn request_profile_settings(profile: ardia_state::ProfileId, cx: &mut App) {
     request_pane(Pane::Profiles, cx);
 }
 
+struct KeptProfile(ardia_state::ProfileId);
+
+impl gpui::Global for KeptProfile {}
+
+fn keep_profile(profile: &ardia_state::ProfileId, cx: &mut App) {
+    cx.set_global(KeptProfile(profile.clone()));
+}
+
+fn kept_profile(cx: &App) -> Option<ardia_state::ProfileId> {
+    cx.try_global::<KeptProfile>().map(|kept| kept.0.clone())
+}
+
 fn take_requested_profile(cx: &mut App) -> Option<ardia_state::ProfileId> {
     let profile = cx
         .try_global::<RequestedProfile>()
@@ -333,8 +345,7 @@ impl SettingsWindowView {
                 }
                 if let Some(profile) = take_requested_profile(cx) {
                     ardia_telemetry::counts::count("settings_profile_menu_opens");
-                    this.profile = Some(profile);
-                    cx.notify();
+                    this.show_profile(profile, cx);
                 }
             }),
             cx.observe_global_in::<RequestedDetail>(window, |this, window, cx| {
@@ -345,8 +356,9 @@ impl SettingsWindowView {
         ];
         let requested = take_requested(cx);
         let requested_profile = take_requested_profile(cx);
-        if requested_profile.is_some() {
+        if let Some(profile) = requested_profile.as_ref() {
             ardia_telemetry::counts::count("settings_profile_menu_opens");
+            keep_profile(profile, cx);
         }
         let store = StoreLink::new(
             host.store(),
@@ -387,7 +399,7 @@ impl SettingsWindowView {
             system: rows::System::default(),
             login: None,
             menu: None,
-            profile: requested_profile,
+            profile: requested_profile.or_else(|| kept_profile(cx)),
             selected_result: 0,
             shortcut_search,
             hovered_shortcut: None,
@@ -464,6 +476,12 @@ impl SettingsWindowView {
 
     pub fn select(&mut self, pane: Pane, cx: &mut Context<Self>) {
         self.go_to(pane, cx);
+    }
+
+    fn show_profile(&mut self, profile: ardia_state::ProfileId, cx: &mut Context<Self>) {
+        keep_profile(&profile, cx);
+        self.profile = Some(profile);
+        cx.notify();
     }
 
     fn note_blocker_outage(&mut self) {
@@ -1076,10 +1094,7 @@ impl SettingsWindowView {
         }
         match choice {
             "rename" => self.open_rename(profile, window, cx),
-            "details" => {
-                self.profile = Some(profile);
-                cx.notify();
-            }
+            "details" => self.show_profile(profile, cx),
             "icon" => {
                 let anchor = profiles::anchor_of(&profiles::pill_anchor_key(profile.as_str()));
                 for msg in profiles::icon_picker_msgs(&profile, anchor) {
@@ -1105,7 +1120,7 @@ impl SettingsWindowView {
                 from_sync: false,
             }),
             "delete" => {
-                self.profile = Some(profile);
+                self.show_profile(profile, cx);
                 self.confirm_delete_profile(cx);
             }
             _ => {}
@@ -1739,8 +1754,7 @@ impl SettingsWindowView {
             other if other.starts_with(PROFILE_COMMAND) => {
                 let id = &other[PROFILE_COMMAND.len()..];
                 if self.state.profile(id).is_some() {
-                    self.profile = Some(ardia_state::ProfileId::from(id.to_owned()));
-                    cx.notify();
+                    self.show_profile(ardia_state::ProfileId::from(id.to_owned()), cx);
                 }
             }
             other if other.starts_with(subpages::COMMAND) => {
