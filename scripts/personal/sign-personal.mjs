@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { collectCode, describeFailure, designatedRequirement, entitlementsFor, formatDiagnostic, PolicyFailure, runSigningTool } from './signing-policy.mjs';
 import { writeProofFeeds } from './proof-feeds.mjs';
+import { macApp } from './release-policy.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 let stage = 'policy';
@@ -20,6 +21,8 @@ async function signCandidate() {
   const output = realpathSync(outputArgument);
   app = join(output, 'Ardia.app');
   if (output === '/Applications' || output.startsWith('/Applications/')) refuse('installed-application-path', 'Sign staged candidates only.');
+  const sparkle = process.env.SPARKLE_BIN;
+  if (!sparkle) refuse('sparkle-tools-missing', 'Set SPARKLE_BIN to the verified Sparkle tools.');
   enter('code-scan', app);
   const { binaries, bundles } = collectCode(app);
   enter('signing-material');
@@ -42,6 +45,11 @@ async function signCandidate() {
   const info = JSON.parse(run('plutil', ['-convert', 'json', '-o', '-', plist]));
   enter('policy', plist);
   if (info.CFBundleIdentifier !== config.bundleIdentifier || info.ACPersonalBuild !== true || info.ACPersonalSigningCertificateSHA256 !== config.certificateSHA256 || info.SUFeedURL !== config.feedURL || info.SUPublicEDKey !== config.updatePublicKey || info.SUVerifyUpdateBeforeExtraction !== true || info.SURequireSignedFeed !== true || info.SUSignedFeedFailureExpirationInterval !== 0 || info.SUDefaultsDomain !== 'com.ardia.browser.personal.updates' || info.ACUpdateChannel !== config.channel) refuse('bundle-metadata-mismatch', 'Candidate identity/update configuration does not match the personal release policy.');
+  if (info.ArdiaMacApp !== macApp || info.CFBundleExecutable !== 'Ardia' || info.ArdiaEngineMatch !== 'exact') refuse('bundle-metadata-mismatch', 'Only the GPUI app built on the exact engine can be signed.');
+  for (const [component, kind] of [['Contents/Helpers/ArdiaPluginHost', 'isFile'], ['Contents/PlugIns/ArdiaDockTile.plugin', 'isDirectory']]) {
+    const path = join(app, component);
+    if (!existsSync(path) || !lstatSync(path)[kind]()) refuse('app-component-missing', 'The candidate lacks a part of the GPUI app.');
+  }
   if (!/^[1-9][0-9]{3,}$/.test(info.CFBundleVersion)) refuse('build-number-invalid', 'Invalid candidate build number.');
   enter('keychain-unlock');
   const keychain = join(keys, 'signing.keychain-db');
@@ -79,8 +87,7 @@ async function signCandidate() {
   const archive = join(updates, archiveName);
   run('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', app, archive]);
   enter('appcast-generate');
-  const sparkle = process.env.SPARKLE_BIN ?? join(root, 'apps/browser/macos/Pods/Sparkle/bin');
-  const notes = `Ardia Personal ${info.CFBundleVersion}\n\nUpstream Ardia improvements with the personal WebKit extension support and Kimchi compatibility tooling.\n`;
+  const notes = `Ardia Personal ${info.CFBundleVersion}\n\nThe new Ardia Mac app with upstream improvements, personal WebKit extension support and Kimchi compatibility tooling.\n`;
   writeFileSync(join(updates, archiveName.replace(/\.zip$/, '.txt')), notes);
   run(join(sparkle, 'generate_appcast'), ['--ed-key-file', join(keys, 'sparkle.key'), '--maximum-deltas', '0', '--channel', config.channel,
     '--download-url-prefix', `https://github.com/${config.repository}/releases/download/${tag}/`, '--embed-release-notes', '--link', `https://github.com/${config.repository}`,
@@ -93,7 +100,7 @@ async function signCandidate() {
   const hasher = createHash('sha256');
   for await (const chunk of createReadStream(archive)) hasher.update(chunk);
   const sha256 = hasher.digest('hex');
-  const provenance = { schema: 1, tag, build: info.CFBundleVersion, version: info.CFBundleShortVersionString, archive: archiveName, sha256, bytes: statSync(archive).size,
+  const provenance = { schema: 1, tag, macApp, build: info.CFBundleVersion, version: info.CFBundleShortVersionString, archive: archiveName, sha256, bytes: statSync(archive).size,
     source: readFileSync(join(output, 'source-commit.txt'), 'utf8').trim(), engine: readFileSync(join(output, 'engine.json'), 'utf8').trim(), bundleIdentifier: config.bundleIdentifier, certificateSHA256: config.certificateSHA256, updatePublicKey: config.updatePublicKey, feedURL: config.feedURL };
   writeFileSync(join(output, 'release.json'), JSON.stringify(provenance, null, 2) + '\n');
   enter('proof-feeds');

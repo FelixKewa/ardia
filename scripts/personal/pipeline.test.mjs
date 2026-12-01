@@ -1,20 +1,20 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { copyFileSync, createReadStream, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, createReadStream, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { uploadAsset } from './pipeline.mjs';
-import { assertPublishable, nextBuild, validatePlan, validateRelease, verifySignedFeed } from './release-policy.mjs';
+import { assertPublishable, buildFloor, entitlementsKept, installedKind, nextBuild, runsExactEngine, validatePlan, validateRelease, verifySignedFeed } from './release-policy.mjs';
 
 const config = JSON.parse(readFileSync(new URL('./release-config.json', import.meta.url)));
 const hash = letter => letter.repeat(40);
 const plan = { schema: 1, repository: config.repository, controller: hash('a'), personal: hash('b'), upstream: hash('c'), candidate: hash('d'), feedHead: hash('e'), build: 1002, previous: { build: '1001' }, bundleSHA256: 'f'.repeat(64) };
-const release = { schema: 1, tag: 'personal-1002', build: '1002', version: '0.3.0-nightly.1002', archive: 'Ardia-Personal-1002-arm64.zip', sha256: '1'.repeat(64), bytes: 123, source: plan.candidate, ...Object.fromEntries(['bundleIdentifier', 'certificateSHA256', 'updatePublicKey', 'feedURL'].map(key => [key, config[key]])) };
-const proof = { schema: 1, archiveSHA256: release.sha256, source: release.source, previousBuild: '1001', installedBuild: '1002', installed: true, rejectedBadFeed: true, rejectedBadArchive: true, sameSigner: true, sentinelRetained: true };
+const release = { schema: 1, tag: 'personal-1002', build: '1002', version: '0.3.0-nightly.1002', archive: 'Ardia-Personal-1002-arm64.zip', sha256: '1'.repeat(64), bytes: 123, source: plan.candidate, macApp: 'gpui', ...Object.fromEntries(['bundleIdentifier', 'certificateSHA256', 'updatePublicKey', 'feedURL'].map(key => [key, config[key]])) };
+const proof = { schema: 1, archiveSHA256: release.sha256, source: release.source, previousBuild: '1001', installedBuild: '1002', installed: true, rejectedBadFeed: true, rejectedBadArchive: true, sameSigner: true, sentinelRetained: true, previousKind: 'react-native', installedKind: 'gpui', entitlementsKept: true, engineExact: true };
 const current = { personal: plan.personal, feedHead: plan.feedHead };
 
 test('release numbers are monotonic and malformed provenance is refused', () => {
@@ -24,12 +24,36 @@ test('release numbers are monotonic and malformed provenance is refused', () => 
   for (const patch of [{ archive: '../app.zip' }, { tag: 'v1002' }, { bytes: -1 }, { source: '../HEAD' }, { feedURL: 'https://ardia.dev/appcast.xml' }, { certificateSHA256: '0'.repeat(64) }]) assert.throws(() => validateRelease({ ...release, ...patch }, config));
   assert.throws(() => validatePlan({ ...plan, repository: 'ardia-browser/ardia' }));
   assert.throws(() => validatePlan({ ...plan, build: 1000 }));
+  const { macApp, ...earlier } = release;
+  assert.equal(validateRelease(earlier, config), earlier);
+  assert.throws(() => validateRelease({ ...release, macApp: 'react-native' }, config));
+  assert.deepEqual([buildFloor(undefined), buildFloor(''), buildFloor('1050')], [0, 0, 1050]);
+  for (const value of ['999', '1050 ', '-1050', '1e4', '99999999999999999999']) assert.throws(() => buildFloor(value), /PERSONAL_MIN_BUILD/);
+});
+
+test('the update proof recognises the GPUI app, its entitlements and its exact engine', () => {
+  assert.equal(installedKind({ CFBundleExecutable: 'Ardia' }), 'react-native');
+  assert.equal(installedKind({ ArdiaMacApp: 'gpui', CFBundleExecutable: 'Ardia' }), 'gpui');
+  assert.equal(installedKind({ ArdiaMacApp: 'gpui', CFBundleExecutable: 'ardia' }), 'unknown');
+  const grants = { 'com.apple.security.device.camera': true, 'com.apple.security.cs.allow-jit': true };
+  assert.equal(entitlementsKept(grants, { ...grants, 'com.apple.security.device.usb': true }), true);
+  assert.equal(entitlementsKept(grants, { 'com.apple.security.cs.allow-jit': true }), false);
+  assert.equal(entitlementsKept(grants, { ...grants, 'com.apple.security.device.camera': false }), false);
+  const app = { ArdiaEngineMatch: 'exact', ArdiaEngineKey: hash('9') };
+  const built = { engine: `match=exact key=${hash('9')} release=engine-999999999999` };
+  assert.equal(runsExactEngine(app, built), true);
+  assert.equal(runsExactEngine({ ...app, ArdiaEngineMatch: 'local' }, built), false);
+  assert.equal(runsExactEngine({ ...app, ArdiaEngineKey: hash('8') }, built), false);
+  assert.equal(runsExactEngine(app, {}), false);
+  assert.equal(runsExactEngine({ ArdiaEngineMatch: 'exact' }, { engine: 'match=exact key=undefined' }), false);
 });
 
 test('publication requires the frozen heads and this exact successful update proof', () => {
   assert.doesNotThrow(() => assertPublishable(plan, release, proof, current));
   for (const key of ['personal', 'feedHead']) assert.throws(() => assertPublishable(plan, release, proof, { ...current, [key]: hash('f') }), /branch moved/);
-  for (const key of ['installed', 'rejectedBadFeed', 'rejectedBadArchive', 'sameSigner', 'sentinelRetained']) assert.throws(() => assertPublishable(plan, release, { ...proof, [key]: false }, current), /proof/);
+  for (const key of ['installed', 'rejectedBadFeed', 'rejectedBadArchive', 'sameSigner', 'sentinelRetained', 'entitlementsKept', 'engineExact']) assert.throws(() => assertPublishable(plan, release, { ...proof, [key]: false }, current), /proof/);
+  assert.throws(() => assertPublishable(plan, release, { ...proof, installedKind: 'react-native' }, current), /proof/);
+  assert.throws(() => assertPublishable(plan, { ...release, macApp: undefined }, proof, current), /proof/);
   for (const patch of [{ source: hash('a') }, { archiveSHA256: '0'.repeat(64) }, { installedBuild: '1001' }, { previousBuild: '1000' }]) assert.throws(() => assertPublishable(plan, release, { ...proof, ...patch }, current), /proof/);
 });
 
@@ -49,65 +73,100 @@ test('signed feeds verify exact UTF-8 bytes and reject wrong keys, tampering and
 
 test('workflow keeps signing and publication on separate workers with immutable artifact selection', () => {
   const source = readFileSync(new URL('../../.github/workflows/personal-nightly.yml', import.meta.url), 'utf8');
-  const jobs = Object.fromEntries([...source.matchAll(/^  (plan|build|graph|sign|proof|publish):\n([\s\S]*?)(?=^  [a-z]+:\n|$(?![\s\S]))/gm)].map(match => [match[1], match[2]]));
-  assert.deepEqual(Object.keys(jobs), ['plan', 'build', 'graph', 'sign', 'proof', 'publish']);
+  const jobs = Object.fromEntries([...source.matchAll(/^  (plan|build|gate|sign|proof|publish):\n([\s\S]*?)(?=^  [a-z]+:\n|$(?![\s\S]))/gm)].map(match => [match[1], match[2]]));
+  assert.deepEqual(Object.keys(jobs), ['plan', 'build', 'gate', 'sign', 'proof', 'publish']);
   for (const action of source.matchAll(/uses: ([^\s]+)/g)) assert.match(action[1], /^actions\/[a-z-]+@[a-f0-9]{40}$/);
   assert.match(jobs.plan, /github.repository == 'FelixKewa\/ardia'.*github.ref == 'refs\/heads\/main'/);
   assert.match(jobs.plan, /PERSONAL_NIGHTLY_ENABLED/);
   assert.match(jobs.sign, /environment: personal-signing/);
   assert.equal((jobs.sign.match(/secrets\./g) ?? []).length, 3);
-  for (const name of ['plan', 'build', 'graph', 'proof', 'publish']) assert.doesNotMatch(jobs[name], /secrets\.|environment: personal-signing/);
-  for (const name of ['plan', 'build', 'graph', 'sign', 'proof']) assert.doesNotMatch(jobs[name], /contents: write/);
+  for (const name of ['plan', 'build', 'gate', 'proof', 'publish']) assert.doesNotMatch(jobs[name], /secrets\.|environment: personal-signing/);
+  for (const name of ['plan', 'build', 'gate', 'sign', 'proof']) assert.doesNotMatch(jobs[name], /contents: write/);
   assert.match(jobs.publish, /contents: write/);
   assert.doesNotMatch(jobs.sign + jobs.publish, /materialize|check-candidate|webkit-smoke|npm |pnpm |uses: \.\//);
   assert.match(jobs.sign, /EXPECTED_SHA256/);
   assert.match(jobs.proof, /update-proof\.mjs/);
-  assert.doesNotMatch(source, /pull_request_target|pull_request:|\n  push:|actions\/cache@/);
+  assert.doesNotMatch(source, /pull_request_target|pull_request:|\n  push:/);
+  assert.deepEqual(Object.keys(jobs).filter(name => /actions\/cache/.test(jobs[name])), ['build']);
+  assert.doesNotMatch(source, /~\/\.cargo\/bin\n|\.rustup\n/);
   for (const download of source.split(/- uses: actions\/download-artifact@/).slice(1)) assert.match(download.split(/\n      - /)[0], /artifact-ids:/);
 });
 
-test('the desktop graph tests run in their own job that must pass before signing', () => {
+test('the candidate tests run in their own macOS job that must pass before signing', () => {
   const source = readFileSync(new URL('../../.github/workflows/personal-nightly.yml', import.meta.url), 'utf8');
   const gate = readFileSync(new URL('./check-candidate.sh', import.meta.url), 'utf8');
-  const jobs = Object.fromEntries([...source.matchAll(/^  (plan|build|graph|sign|proof|publish):\n([\s\S]*?)(?=^  [a-z]+:\n|$(?![\s\S]))/gm)].map(match => [match[1], match[2]]));
+  const jobs = Object.fromEntries([...source.split('\njobs:\n')[1].matchAll(/^  ([a-z]+):\n([\s\S]*?)(?=^  [a-z]+:\n|$(?![\s\S]))/gm)].map(match => [match[1], match[2]]));
   const condition = job => /^    if: (.*)$/m.exec(job)?.[1];
-  assert.match(jobs.graph, /^    needs: plan$/m);
-  assert.match(jobs.graph, /^    runs-on: ubuntu-latest$/m);
-  assert.equal(condition(jobs.graph), condition(jobs.build));
-  assert.match(jobs.graph, /run: bash scripts\/personal\/check-candidate\.sh "\$RUNNER_TEMP\/source" graph$/m);
-  assert.doesNotMatch(jobs.graph, /continue-on-error/);
-  assert.match(jobs.sign, /^    needs: \[plan, build, graph\]$/m);
+  assert.match(jobs.gate, /^    needs: plan$/m);
+  assert.match(jobs.gate, /^    runs-on: macos-26$/m);
+  assert.equal(condition(jobs.gate), condition(jobs.build));
+  assert.match(jobs.gate, /run: bash scripts\/personal\/check-candidate\.sh "\$RUNNER_TEMP\/source"$/m);
+  assert.doesNotMatch(jobs.gate, /continue-on-error|\|\| |set \+e/);
+  assert.match(jobs.sign, /^    needs: \[plan, build, gate\]$/m);
   assert.doesNotMatch(condition(jobs.sign), /always|failure|cancelled/);
-  assert.equal(source.match(/PERSONAL_GRAPH_IN_SEPARATE_JOB/g).length, 1);
-  assert.match(jobs.build, /^          PERSONAL_GRAPH_IN_SEPARATE_JOB: '1'$/m);
-  assert.deepEqual(gate.match(/\$\{PERSONAL_\w+[^}]*\}" == \S+/g), ['${PERSONAL_GRAPH_IN_SEPARATE_JOB:-}" == 1']);
-  assert.equal(gate.match(/scripts\/module-graph\.test\.mjs/g).length, 1);
+  assert.deepEqual(gate.split('\n').filter(line => line.startsWith('expect_tests ')), [
+    'expect_tests -p ardia-state webkit_extensions',
+    'expect_tests -p ardia-app --lib webkit::extensions',
+    'expect_tests -p ardia-app --lib personal',
+    'expect_tests -p ardia-app --lib webkit::page::tests',
+    'expect_tests -p ardia-app --lib updater',
+    'expect_tests -p ardia-ui --lib settings_webkit_extensions',
+    'expect_tests -p ardia-app --test webkit_extensions',
+  ]);
+});
+
+test('each candidate test line needs a test that ran and none ignored', { skip: process.platform === 'win32' }, () => {
+  const work = mkdtempSync(join(tmpdir(), 'ardia-personal-gate-fixture-'));
+  try {
+    mkdirSync(join(work, 'bin'));
+    const result = (passed, ignored, status = 0) => {
+      writeFileSync(join(work, 'bin/cargo'), `#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out'\necho 'test result: ok. ${passed} passed; 0 failed; ${ignored} ignored; 0 measured; 9 filtered out'\nexit ${status}\n`, { mode: 0o700 });
+      return spawnSync('bash', [fileURLToPath(new URL('./check-candidate.sh', import.meta.url)), work], { encoding: 'utf8', timeout: 60000, env: { PATH: `${join(work, 'bin')}:${process.env.PATH}` } });
+    };
+    const passed = result(3, 0);
+    assert.equal(passed.status, 0, passed.stdout + passed.stderr);
+    assert.equal(passed.stdout.match(/^check-candidate: cargo test/gm).length, 7);
+    for (const [lines, status] of [[['ok the extension loads', '12 passed, 0 failed'], 0], [['skipped: WebKit extensions need macOS 15.4'], 1], [['0 passed, 0 failed'], 1], [['restore: 2 passed, 0 failed'], 1]]) {
+      writeFileSync(join(work, 'bin/cargo'), `#!/bin/sh\nprintf '%s\\n' ${lines.map(line => `'${line}'`).join(' ')} >&2\n`, { mode: 0o700 });
+      assert.equal(spawnSync('bash', [fileURLToPath(new URL('./check-candidate.sh', import.meta.url)), work], { timeout: 60000, env: { PATH: `${join(work, 'bin')}:${process.env.PATH}` } }).status, status, lines.join(' | '));
+    }
+    for (const [args, message] of [[[0, 0], /run at least one test/], [[3, 1], /ignore none/]]) {
+      const refused = result(...args);
+      assert.equal(refused.status, 1);
+      assert.match(refused.stderr, message);
+    }
+    assert.equal(result(3, 0, 101).status, 101);
+  } finally { rmSync(work, { recursive: true, force: true }); }
 });
 
 test('publication waits for the extension approval to survive the update from the previous release', () => {
   const source = readFileSync(new URL('../../.github/workflows/personal-nightly.yml', import.meta.url), 'utf8');
   const jobs = Object.fromEntries([...source.split('\njobs:\n')[1].matchAll(/^  ([a-z]+):\n([\s\S]*?)(?=^  [a-z]+:\n|$(?![\s\S]))/gm)].map(match => [match[1], match[2]]));
-  const command = 'node "$RUNNER_TEMP/source/scripts/personal/webkit-upgrade-smoke.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/webkit-upgrade.log" 2>&1';
+  const command = 'node "$RUNNER_TEMP/source/scripts/personal/gpui-webkit-upgrade-smoke.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/webkit-upgrade.log" 2>&1';
   const steps = jobs.proof.split(/^      - /m).slice(1);
   const step = steps.findIndex(text => text.split('\n').includes(`          ${command}`));
   assert.ok(step >= 0, 'the proof job runs the upgrade check with exactly these apps');
   assert.match(steps[step], /^run: \|\n/);
   const fetched = steps.findIndex(text => text.includes('pipeline.mjs previous "$RUNNER_TEMP/previous" '));
   assert.ok(fetched >= 0 && fetched < step, 'the previous release is fetched before the upgrade check');
-  const order = ['pipeline.mjs materialize "$RUNNER_TEMP/plan" "$RUNNER_TEMP/source"', 'artifact.py unzip "$RUNNER_TEMP"/signed/updates/Ardia-Personal-*-arm64.zip "$RUNNER_TEMP/runtime"', 'scripts/personal/webkit-smoke.mjs" ', command].map(text => steps[step].indexOf(text));
+  const order = ['pipeline.mjs materialize "$RUNNER_TEMP/plan" "$RUNNER_TEMP/source"', 'artifact.py unzip "$RUNNER_TEMP"/signed/updates/Ardia-Personal-*-arm64.zip "$RUNNER_TEMP/runtime"', 'scripts/personal/gpui-webkit-smoke.mjs" ', command].map(text => steps[step].indexOf(text));
   assert.ok(order.every((position, index) => position > (order[index - 1] ?? -1)), 'the source and the signed app exist before the upgrade check');
   assert.equal(source.match(/webkit-upgrade-smoke\.mjs/g).length, 1);
+  const proved = steps.findIndex(text => text.includes('name: verified-upgrade\n'));
+  assert.ok(proved >= 0 && proved < step, 'the update proof is uploaded before any candidate script runs');
+  assert.ok(steps.findIndex(text => text.includes('update-proof.mjs')) < proved);
   assert.doesNotMatch(jobs.proof, /secrets\.|environment:|GH_TOKEN|github\.token|: write|write-all|continue-on-error|^        if:|^    if:|\|\| |set \+e/m);
   assert.doesNotMatch(source.split('\njobs:\n')[0], /secrets\.|GH_TOKEN|: write|write-all/);
   assert.match(jobs.proof, /path: \$\{\{ runner\.temp \}\}\/proof\/\*\.log/);
   assert.match(jobs.publish, /^    needs: \[plan, sign, proof\]$/m);
-  assert.doesNotMatch(jobs.publish, /^    if:/m);
+  assert.deepEqual(jobs.publish.match(/^    if: .*$/gm), ['    if: inputs.dry_run != true']);
+  assert.match(source.split('\njobs:\n')[0], /\n      dry_run:\n        description: [^\n]+\n        type: boolean\n        default: false\n/);
 });
 
 test('publication waits for WebKit to ask the signed app for its WebCrypto key', () => {
   const source = readFileSync(new URL('../../.github/workflows/personal-nightly.yml', import.meta.url), 'utf8');
   const jobs = Object.fromEntries([...source.split('\njobs:\n')[1].matchAll(/^  ([a-z]+):\n([\s\S]*?)(?=^  [a-z]+:\n|$(?![\s\S]))/gm)].map(match => [match[1], match[2]]));
-  const command = 'node "$RUNNER_TEMP/source/scripts/personal/webcrypto-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/webcrypto.log" 2>&1';
+  const command = 'node "$RUNNER_TEMP/source/scripts/personal/gpui-webcrypto-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/webcrypto.log" 2>&1';
   const steps = jobs.proof.split(/^      - /m).slice(1);
   const step = steps.findIndex(text => text.split('\n').includes(`          ${command}`));
   assert.ok(step >= 0, 'the proof job runs the WebCrypto check against the signed app');
@@ -115,21 +174,130 @@ test('publication waits for WebKit to ask the signed app for its WebCrypto key',
   const order = ['pipeline.mjs materialize "$RUNNER_TEMP/plan" "$RUNNER_TEMP/source"', 'artifact.py unzip "$RUNNER_TEMP"/signed/updates/Ardia-Personal-*-arm64.zip "$RUNNER_TEMP/runtime"', command].map(text => steps[step].indexOf(text));
   assert.ok(order.every((position, index) => position > (order[index - 1] ?? -1)), 'the source and the signed app exist before the WebCrypto check');
   assert.equal(source.match(/webcrypto-smoke\.mjs/g).length, 1);
+  const lines = steps[step].split('\n');
+  for (const proofCommand of [
+    'node "$RUNNER_TEMP/source/scripts/personal/gpui-carryover-smoke.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/carryover.log" 2>&1',
+    'node "$RUNNER_TEMP/source/scripts/personal/gpui-keychain-proof.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" > "$RUNNER_TEMP/proof/keychain.log" 2>&1',
+  ]) assert.ok(lines.includes(`          ${proofCommand}`), proofCommand);
+  for (const name of ['gpui-webkit-smoke', 'gpui-carryover-smoke', 'gpui-keychain-proof']) assert.equal(source.split(`${name}.mjs`).length, 2, name);
 });
 
-test('bundle metadata replaces upstream release notes with the exact personal release', { skip: process.platform !== 'darwin' }, () => {
+test('bundle metadata replaces upstream release notes and update settings with the exact personal release', { skip: process.platform !== 'darwin' }, () => {
   const work = mkdtempSync('/tmp/ardia-personal-bundle-fixture-');
   try {
     const app = join(work, 'Ardia.app');
     mkdirSync(join(app, 'Contents'), { recursive: true });
     const plist = join(app, 'Contents/Info.plist');
-    writeFileSync(plist, JSON.stringify({ CFBundleIdentifier: config.bundleIdentifier, CFBundleVersion: '1001', CFBundleShortVersionString: '0.2.49-nightly.1001', ACReleaseNotesURL: 'https://ardia.dev/release-notes/' }));
-    execFileSync('plutil', ['-convert', 'xml1', plist]);
-    execFileSync(process.execPath, [fileURLToPath(new URL('./configure-bundle.mjs', import.meta.url)), app, '1002']);
+    const upstream = { CFBundleIdentifier: config.bundleIdentifier, CFBundleExecutable: 'Ardia', ArdiaMacApp: 'gpui', CFBundleVersion: '1001', CFBundleShortVersionString: '0.2.49-nightly.1001',
+      ACReleaseNotesURL: 'https://ardia.dev/release-notes/', SUFeedURL: 'https://ardia.dev/appcast.xml', SUPublicEDKey: 'official/Key+fixture=' };
+    const configure = value => {
+      writeFileSync(plist, JSON.stringify(value));
+      execFileSync('plutil', ['-convert', 'xml1', plist]);
+      return spawnSync(process.execPath, [fileURLToPath(new URL('./configure-bundle.mjs', import.meta.url)), app, '1002'], { encoding: 'utf8', timeout: 60000 });
+    };
+    const done = configure(upstream);
+    assert.equal(done.status, 0, done.stderr);
     const actual = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', plist], { encoding: 'utf8' }));
     assert.equal(actual.ACReleaseNotesURL, 'https://github.com/FelixKewa/ardia/releases/tag/personal-1002');
     assert.equal(actual.CFBundleVersion, '1002');
     assert.equal(actual.CFBundleShortVersionString, '0.2.49-nightly.1002');
+    assert.deepEqual([actual.SUFeedURL, actual.SUPublicEDKey, actual.ACPersonalBuild, actual.ACPersonalSigningCertificateSHA256], [config.feedURL, config.updatePublicKey, true, config.certificateSHA256]);
+    for (const patch of [{ ArdiaMacApp: undefined }, { CFBundleExecutable: 'ardia' }]) assert.match(configure({ ...upstream, ...patch }).stderr, /Only the GPUI app/);
+    for (const value of [upstream.SUFeedURL, upstream.SUPublicEDKey]) assert.match(configure({ ...upstream, ACFallbackUpdate: value }).stderr, /official update feed or key survived/);
+  } finally { rmSync(work, { recursive: true, force: true }); }
+});
+
+test('the engine step accepts only a published row committed in the candidate', { skip: process.platform === 'win32' }, () => {
+  const work = mkdtempSync(join(tmpdir(), 'ardia-personal-engine-fixture-'));
+  try {
+    const key = hash('7');
+    const environment = { PATH: process.env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+    const git = (...args) => execFileSync('git', args, { cwd: work, env: environment, stdio: 'pipe' });
+    mkdirSync(join(work, 'engine'));
+    const engineTables = join(work, 'packages', 'ardiacore');
+    mkdirSync(engineTables, { recursive: true });
+    writeFileSync(join(work, 'engine/engine-key.sh'), `[ "$*" = '--platform macos HEAD' ] && echo ${key}\n`);
+    git('init', '--quiet');
+    const table = join(engineTables, 'prebuilt-engines.tsv');
+    const run = (committed, uncommitted) => {
+      writeFileSync(table, committed);
+      git('add', '.');
+      git('commit', '--quiet', '--allow-empty', '-m', 'candidate');
+      if (uncommitted !== undefined) writeFileSync(table, uncommitted);
+      const outputs = join(work, 'outputs');
+      writeFileSync(outputs, '');
+      const result = spawnSync(process.execPath, [fileURLToPath(new URL('./pipeline.mjs', import.meta.url)), 'engine', work], { encoding: 'utf8', timeout: 60000, env: { ...environment, GITHUB_OUTPUT: outputs } });
+      assert.equal(result.status, 0, result.stderr);
+      return [readFileSync(outputs, 'utf8'), result.stdout];
+    };
+    const row = `${key}\tengine-777777777777\t${'a'.repeat(64)}\n`;
+    assert.equal(run(`${hash('1')}\tengine-111111111111\t${'b'.repeat(64)}\n${row}`)[0], 'ready=true\n');
+    for (const [committed, uncommitted] of [['', row], [`${key}\tengine-777777777777\tpending\n`], [`${hash('1')}\tengine-111111111111\t${'b'.repeat(64)}\t${key}\n`]]) {
+      const [outputs, printed] = run(committed, uncommitted);
+      assert.equal(outputs, 'ready=false\n');
+      assert.match(printed, /Waiting for the exact upstream engine/);
+    }
+  } finally { rmSync(work, { recursive: true, force: true }); }
+});
+
+test('only the planned GPUI app on its exact engine reaches signing', { skip: process.platform !== 'darwin' }, () => {
+  const work = mkdtempSync(join(tmpdir(), 'ardia-personal-verify-fixture-'));
+  try {
+    const folder = join(work, 'candidate');
+    mkdirSync(join(folder, 'Ardia.app/Contents'), { recursive: true });
+    writeFileSync(join(work, 'plan.json'), JSON.stringify(plan));
+    const info = { ArdiaMacApp: 'gpui', CFBundleExecutable: 'Ardia', ArdiaEngineMatch: 'exact', ArdiaEngineKey: hash('7'), CFBundleVersion: '1002', ACReleaseNotesURL: `https://github.com/${config.repository}/releases/tag/personal-1002` };
+    const verify = (patch = {}, engine = `match=exact key=${hash('7')} release=engine-777777777777\n`, source = plan.candidate) => {
+      writeFileSync(join(folder, 'Ardia.app/Contents/Info.plist'), JSON.stringify({ ...info, ...patch }));
+      writeFileSync(join(folder, 'engine.json'), engine);
+      writeFileSync(join(folder, 'source-commit.txt'), source);
+      return spawnSync(process.execPath, [fileURLToPath(new URL('./pipeline.mjs', import.meta.url)), 'verify-build', folder, join(work, 'plan.json')], { encoding: 'utf8', timeout: 60000 });
+    };
+    const passed = verify();
+    assert.equal(passed.status, 0, passed.stderr);
+    for (const [args, message] of [
+      [[{ ArdiaMacApp: undefined }], /Only the GPUI/], [[{ CFBundleExecutable: 'ardia' }], /Only the GPUI/],
+      [[{ ArdiaEngineMatch: 'local' }], /exact published engine/], [[{ ArdiaEngineKey: hash('8') }], /exact published engine/],
+      [[{}, `match=local key=${hash('7')}\n`], /exact published engine/], [[{}, `match=exact key=${hash('8')}\n`], /exact published engine/],
+      [[{ CFBundleVersion: '1003' }], /Build number/], [[{}, undefined, hash('a')], /Build source/],
+    ]) assert.match(verify(...args).stderr, message);
+  } finally { rmSync(work, { recursive: true, force: true }); }
+});
+
+test('the personal build packages the candidate on its exact engine and passes signing intake', { skip: process.platform !== 'darwin' }, () => {
+  const work = realpathSync(mkdtempSync(join(tmpdir(), 'ardia-personal-build-fixture-')));
+  try {
+    const key = hash('7'), candidate = join(work, 'source'), output = join(work, 'candidate');
+    const environment = { PATH: process.env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+    const git = (...args) => execFileSync('git', args, { cwd: candidate, env: environment, encoding: 'utf8', stdio: 'pipe' }).trim();
+    const file = (name, text) => {
+      mkdirSync(join(candidate, name, '..'), { recursive: true });
+      writeFileSync(join(candidate, name), text, { mode: 0o755 });
+    };
+    file('engine/engine-key.sh', `#!/bin/sh\n[ "$3" = --paths ] && { echo engine; exit 0; }\necho ${key}\n`);
+    file('scripts/build-gpui-macos.sh', `#!/bin/sh\n[ "$*" = '--release --print-framework' ] || exit 9\nmkdir -p "$ARDIA_ENGINE_CACHE/${key.slice(0, 12)}"\necho '${key} engine-777777777777' > "$ARDIA_ENGINE_CACHE/${key.slice(0, 12)}/.complete"\necho "$ARDIA_ENGINE_CACHE/${key.slice(0, 12)}/Chromium Framework.framework"\n`);
+    file('scripts/release/gpui-archive.sh', `#!/bin/sh\nset -e\n[ "$4 $5 $6 $7" = '0.2.50-nightly.1002 1002 nightly 14.0' ] || exit 9\napp="$1/Ardia.xcarchive/Products/Applications/Ardia.app/Contents"\nmkdir -p "$app"\necho built > "$1/gpui-build.log"\nprintf '{"CFBundleIdentifier":"com.ardia.browser","CFBundleExecutable":"Ardia","ArdiaMacApp":"gpui","CFBundleVersion":"%s","CFBundleShortVersionString":"%s","SUFeedURL":"https://ardia.dev/appcast.xml","SUPublicEDKey":"official"}' "$5" "$4" > "$app/Info.plist"\n`);
+    file('scripts/lib/releases.sh', readFileSync(new URL('../lib/releases.sh', import.meta.url), 'utf8'));
+    file(join('apps', 'browser', 'macos', 'Ardia.xcodeproj', 'project.pbxproj'), '\t\t\t\tMARKETING_VERSION = 0.2.50-nightly.2;\n');
+    file('LICENSE', 'license');
+    file('NOTICE', 'notice');
+    git('init', '--quiet');
+    git('add', '.');
+    git('commit', '--quiet', '-m', 'candidate');
+    const build = folder => spawnSync('bash', [fileURLToPath(new URL('./build-personal.sh', import.meta.url)), folder, '1002'], { encoding: 'utf8', timeout: 120000, env: { ...environment, ARDIA_PERSONAL_SOURCE: candidate } });
+    const built = build(output);
+    assert.equal(built.status, 0, built.stdout + built.stderr);
+    const info = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', join(output, 'Ardia.app/Contents/Info.plist')], { encoding: 'utf8' }));
+    assert.deepEqual([info.ArdiaEngineMatch, info.ArdiaEngineKey, info.ACPersonalBuild, info.SUFeedURL, info.CFBundleShortVersionString], ['exact', key, true, config.feedURL, '0.2.50-nightly.1002']);
+    assert.equal(readFileSync(join(output, 'engine.json'), 'utf8'), `match=exact key=${key} release=engine-777777777777\n`);
+    assert.equal(readFileSync(join(output, 'Ardia.app/Contents/Resources/Licenses/NOTICE'), 'utf8'), 'notice');
+    writeFileSync(join(work, 'plan.json'), JSON.stringify({ ...plan, candidate: git('rev-parse', 'HEAD') }));
+    const verified = spawnSync(process.execPath, [fileURLToPath(new URL('./pipeline.mjs', import.meta.url)), 'verify-build', output, join(work, 'plan.json')], { encoding: 'utf8', timeout: 60000 });
+    assert.equal(verified.status, 0, verified.stderr);
+    writeFileSync(join(candidate, 'engine/patched'), 'changed engine input');
+    const refused = build(join(work, 'dirty'));
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /Engine inputs differ/);
   } finally { rmSync(work, { recursive: true, force: true }); }
 });
 
@@ -292,10 +460,10 @@ globalThis.fetch = (input, options) => {
 };
 `);
     let printed = '';
-    const pipeline = async (...args) => {
+    const runPipeline = extra => async (...args) => {
       const child = spawn(process.execPath, ['--import', join(work, 'local-github-api.mjs'), join(controller, 'scripts/personal/pipeline.mjs'), ...args], {
         cwd: controller, timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'],
-        env: { PATH: `${join(work, 'bin')}:${process.env.PATH}`, HOME: work, GIT_ALLOW_PROTOCOL: 'file:http', GITHUB_REPOSITORY: config.repository, GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: 'schedule', GITHUB_SHA: controllerCommit, GH_TOKEN: token },
+        env: { PATH: `${join(work, 'bin')}:${process.env.PATH}`, HOME: work, GIT_ALLOW_PROTOCOL: 'file:http', GITHUB_REPOSITORY: config.repository, GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: 'schedule', GITHUB_SHA: controllerCommit, GH_TOKEN: token, ...extra },
       });
       let output = '';
       for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
@@ -303,6 +471,7 @@ globalThis.fetch = (input, options) => {
       printed += output;
       assert.equal(status, 0, output);
     };
+    const pipeline = Object.assign(runPipeline({}), { with: runPipeline });
     const planFolder = join(work, 'plan');
     await pipeline('prepare', planFolder);
     const frozen = JSON.parse(readFileSync(join(planFolder, 'plan.json')));
@@ -331,6 +500,9 @@ globalThis.fetch = (input, options) => {
     assert.doesNotMatch(printed + JSON.stringify(logged.map(call => call.args)), secret);
     const written = folder => readdirSync(folder, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name));
     for (const path of [planFolder, signed, join(controller, '.git')].flatMap(written)) assert.doesNotMatch(readFileSync(path, 'latin1'), secret, path);
+    const floored = join(work, 'floored');
+    await pipeline.with({ PERSONAL_FORCE: 'true', PERSONAL_MIN_BUILD: '1050' })('prepare', floored);
+    assert.equal(JSON.parse(readFileSync(join(floored, 'plan.json'))).build, 1050);
   } finally {
     server.closeAllConnections();
     server.close();

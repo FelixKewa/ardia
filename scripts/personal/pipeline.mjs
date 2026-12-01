@@ -2,11 +2,11 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertPublishable, feedBranch, hexCommit, nextBuild, repository, sha256, sourceBranch, validatePlan, validateRelease, verifySignedFeed } from './release-policy.mjs';
+import { assertPublishable, buildFloor, feedBranch, hexCommit, macApp, nextBuild, repository, sha256, sourceBranch, validatePlan, validateRelease, verifySignedFeed } from './release-policy.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const config = JSON.parse(readFileSync(join(root, 'scripts/personal/release-config.json'), 'utf8'));
-if (config.repository !== repository || config.branch !== sourceBranch || config.upstream !== 'ardia-browser/ardia') throw new Error('Unexpected personal pipeline repository configuration.');
+if (config.repository !== repository || config.branch !== sourceBranch || config.macApp !== macApp || config.upstream !== 'ardia-browser/ardia') throw new Error('Unexpected personal pipeline repository configuration.');
 const github = 'https://github.com/';
 const remote = `${github}${repository}.git`;
 const run = (tool, args, options = {}) => execFileSync(tool, args, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024, ...options });
@@ -43,6 +43,7 @@ function controllerGuard() {
 }
 async function prepare(folder) {
   controllerGuard();
+  const floor = buildFloor(process.env.PERSONAL_MIN_BUILD);
   const environment = await api('environments/personal-signing');
   const rules = await api('environments/personal-signing/deployment-branch-policies');
   if (environment.deployment_branch_policy?.protected_branches !== false || environment.deployment_branch_policy?.custom_branch_policies !== true || rules.branch_policies?.length !== 1 || rules.branch_policies[0].name !== 'main' || (rules.branch_policies[0].type && rules.branch_policies[0].type !== 'branch')) throw new Error('personal-signing must allow only the trusted main branch.');
@@ -59,7 +60,7 @@ async function prepare(folder) {
   verifySignedFeed(Buffer.from(run('git', ['show', `${feedHead}:appcast.xml`], { cwd: source, encoding: null })), config.updatePublicKey);
   const tags = githubGit(source, ['ls-remote', '--tags', remote]).split('\n').map(line => line.split('\t')[1]?.replace('refs/tags/', '')).filter(Boolean);
   if (!tags.includes(previous.tag)) throw new Error('The published feed has no corresponding personal release tag.');
-  const build = Math.max(nextBuild(tags), Number(previous.build) + 1);
+  const build = Math.max(nextBuild(tags), Number(previous.build) + 1, floor);
   git(source, ['checkout', '-b', 'personal-candidate', personal]);
   try { git(source, ['merge', '--no-ff', '--no-edit', upstream]); }
   catch (error) {
@@ -86,20 +87,23 @@ async function materialize(folder, target) {
   if (git(target, ['rev-parse', 'HEAD']) !== plan.candidate) throw new Error('Wrong candidate source.');
 }
 async function engine(source) {
-  try {
-    const description = run('bash', [join(source, 'packages/ardiacore/scripts/fetch-engine.sh'), '--describe'], { cwd: source, env: { ...process.env, ARDIACORE_PREBUILT_REPO: config.upstream }, timeout: 180000 });
-    if (!description.startsWith('match=exact ')) throw new Error('Candidate engine is not exact.');
-    output('ready', true);
-  } catch (error) {
-    if (/no prebuilt engine for this checkout/.test(error.stderr?.toString() ?? '')) return skip('Waiting for the exact upstream engine. No source branch, release or feed changed.');
-    throw error;
-  }
+  const key = run('bash', [join(source, 'engine/engine-key.sh'), '--platform', 'macos', 'HEAD'], { cwd: source, timeout: 180000 }).trim();
+  if (!hexCommit(key)) throw new Error('Candidate engine key is invalid.');
+  const table = git(source, ['show', 'HEAD:packages/ardiacore/prebuilt-engines.tsv']);
+  const published = table.split('\n').some(line => {
+    const [row, version, digest] = line.split(/\s+/);
+    return row === key && Boolean(version) && /^[a-f0-9]{64}$/.test(digest ?? '');
+  });
+  if (!published) return skip('Waiting for the exact upstream engine. No source branch, release or feed changed.');
+  output('ready', true);
 }
 async function verifyBuild(folder, planFile) {
   const plan = validatePlan(json(planFile));
   if (readFileSync(join(folder, 'source-commit.txt'), 'utf8').trim() !== plan.candidate) throw new Error('Build source differs from frozen plan.');
   const info = JSON.parse(run('plutil', ['-convert', 'json', '-o', '-', join(folder, 'Ardia.app/Contents/Info.plist')]));
-  if (info.ArdiaEngineMatch !== 'exact' || !readFileSync(join(folder, 'engine.json'), 'utf8').startsWith('match=exact ')) throw new Error('Only the exact published engine can be signed.');
+  if (info.ArdiaMacApp !== macApp || info.CFBundleExecutable !== 'Ardia') throw new Error('Only the GPUI personal app can be signed.');
+  const described = readFileSync(join(folder, 'engine.json'), 'utf8').trim().split(' ');
+  if (info.ArdiaEngineMatch !== 'exact' || !hexCommit(info.ArdiaEngineKey) || described[0] !== 'match=exact' || described[1] !== `key=${info.ArdiaEngineKey}`) throw new Error('Only the exact published engine can be signed.');
   if (info.CFBundleVersion !== String(plan.build)) throw new Error('Build number differs from frozen plan.');
   if (info.ACReleaseNotesURL !== `https://github.com/${repository}/releases/tag/personal-${plan.build}`) throw new Error('Release notes do not point to this personal build.');
 }
