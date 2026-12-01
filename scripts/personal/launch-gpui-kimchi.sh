@@ -3,16 +3,33 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/personal/launch-gpui-kimchi.sh [--skip-build] [--no-open]
+Usage: scripts/personal/launch-gpui-kimchi.sh [options]
 
-Builds the GPUI Ardia with the published engine and opens it as Ardia Kimchi, a
-separate development copy: bundle id dev.ardia.browser.kimchi, its own data folder
-~/ardia-kimchi-dev/data, test credential storage, no update feed and no claim on
-links or files. It never reads or changes the installed browser or its profile.
+Builds the GPUI Ardia and opens it as Ardia Kimchi, a separate development copy:
+bundle id dev.ardia.browser.kimchi, its own data folder ~/ardia-kimchi-dev/data,
+test credential storage, no update feed and no claim on links or files. It never
+reads or changes the installed browser or its profile. A new data folder gets one
+profile that opens Netflix, YouTube, Viki and Kimchi Reader in WebKit.
 
-  --skip-build   Reuse the app already built in ~/ardia-kimchi-dev/app
-  --no-open      Build and sign it without opening it
-  -h, --help     Print this help
+  --framework <path>  Bundle this Chromium Framework.framework instead of the
+                      published engine, which is downloaded if it isn't cached
+  --offline           Download nothing; needs --framework. The build runs with
+                      network connections blocked, calls cargo directly rather
+                      than through the shared build slots, and uses only crates
+                      already on this Mac. uBlock Origin, the WebKit content rules
+                      and the HSTS list are left out unless an earlier build in the
+                      same cargo target folder already fetched them
+  --extension <folder>
+                      Load this unpacked extension into the profile with exactly
+                      the grants below, with the app hidden. The control setting
+                      is on only while this runs
+  --permissions <a,b> Extension APIs to allow
+  --origins <a,b>     Website patterns to allow
+  --fingerprint <sha256>
+                      Load it only if the folder has this fingerprint
+  --skip-build        Reuse the app already built in ~/ardia-kimchi-dev/app
+  --no-open           Build and sign it without opening it
+  -h, --help          Print this help
 EOF
 }
 
@@ -23,8 +40,28 @@ fail() {
 
 skip_build=0
 open_app=1
+offline=0
+framework=""
+extension=""
+grants=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --framework)
+      [[ $# -ge 2 && -n "$2" ]] || fail "--framework needs a path"
+      framework="$2"
+      shift
+      ;;
+    --offline) offline=1 ;;
+    --extension)
+      [[ $# -ge 2 && -n "$2" ]] || fail "--extension needs a folder"
+      extension="$2"
+      shift
+      ;;
+    --permissions | --origins | --fingerprint)
+      [[ $# -ge 2 && -n "$2" ]] || fail "$1 needs a value"
+      grants+=("$1" "$2")
+      shift
+      ;;
     --skip-build) skip_build=1 ;;
     --no-open) open_app=0 ;;
     -h | --help)
@@ -40,6 +77,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || fail "an Apple Silicon Mac is required"
+[[ -n "$extension" || ${#grants[@]} -eq 0 ]] || fail "--permissions, --origins and --fingerprint need --extension"
+[[ -z "$extension" || -f "$extension/manifest.json" ]] || fail "$extension holds no manifest.json"
+command -v node >/dev/null || fail "Node is required to set up the data folder"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 home="$HOME/ardia-kimchi-dev"
 data="$home/data"
@@ -59,7 +99,24 @@ if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]
 fi
 
 if [[ $skip_build -eq 0 ]]; then
-  "$root/scripts/build-gpui-macos.sh" --out "$out"
+  build=("$root/scripts/build-gpui-macos.sh" --out "$out")
+  if [[ -n "$framework" ]]; then
+    [[ -x "$framework/Chromium Framework" ]] || fail "$framework holds no Chromium Framework"
+    build+=(--framework "$framework")
+  fi
+  if [[ $offline -eq 1 ]]; then
+    [[ -n "$framework" ]] || fail "--offline needs --framework <Chromium Framework.framework>"
+    printf 'launch-gpui-kimchi: building with network connections blocked; warnings about lists it could not prepare are expected\n'
+    target="${CARGO_TARGET_DIR:-$root/target}"
+    [[ "$target" == /* ]] || target="$root/$target"
+    blocked=(/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote ip))'
+      env CARGO_TARGET_DIR="$target" CARGO_NET_OFFLINE=true RUSTC_WRAPPER=)
+    "${blocked[@]}" cargo build --locked -p ardia-app --manifest-path "$root/Cargo.toml"
+    "${blocked[@]}" cargo build --locked -p ardia-plugin-host --manifest-path "$root/packages/plugin-broker/Cargo.toml"
+    "${blocked[@]}" "${build[@]}" --skip-build
+  else
+    "${build[@]}"
+  fi
 fi
 [[ -x "$executable" ]] || fail "there is no app at $app; run it without --skip-build"
 
@@ -81,6 +138,12 @@ codesign --verify --deep --strict "$app"
 mkdir -p "$data"
 chmod 700 "$home" "$data"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
+
+prepare=(node "$root/scripts/personal/gpui-kimchi-prepare.mjs" --app "$app" --data "$data")
+if [[ -n "$extension" ]]; then
+  prepare+=(--extension "$extension" ${grants[@]+"${grants[@]}"})
+fi
+"${prepare[@]}"
 
 printf 'launch-gpui-kimchi: %s is ready; its data is in %s\n' "$app" "$data"
 if [[ $open_app -eq 1 ]]; then
