@@ -15,6 +15,7 @@ pub const PERSONAL: &[&str] = &[
     "webkitExtensions.inspect",
     "webkitExtensions.load",
     "webkitExtensions.grant",
+    "personal.state",
 ];
 
 fn old_sources() -> PathBuf {

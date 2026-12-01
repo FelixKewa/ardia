@@ -301,6 +301,9 @@ pub mod mac {
             let web_class = AnyClass::get(c"WKWebView")?;
             let config: *mut AnyObject = msg_send![config_class, new];
             let store: *mut AnyObject = msg_send![store_class, nonPersistentDataStore];
+            if let Some(store) = store.cast::<objc2_web_kit::WKWebsiteDataStore>().as_ref() {
+                crate::webkit::store_keys::attach(store);
+            }
             let _: () = msg_send![config, setWebsiteDataStore: store];
             let _: () = msg_send![config, setMediaTypesRequiringUserActionForPlayback: usize::MAX];
             let controller: *mut AnyObject = msg_send![config, userContentController];

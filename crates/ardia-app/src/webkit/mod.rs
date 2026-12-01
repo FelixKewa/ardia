@@ -26,6 +26,8 @@ pub mod site_data;
 pub mod site_gate;
 pub mod site_settings;
 pub mod site_sync;
+#[cfg(target_os = "macos")]
+pub mod store_keys;
 pub mod swap;
 pub mod tabs;
 pub mod telemetry;

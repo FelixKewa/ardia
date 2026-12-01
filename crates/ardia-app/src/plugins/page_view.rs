@@ -667,7 +667,9 @@ mod mac {
         );
         unsafe {
             let configuration = WKWebViewConfiguration::new(mtm);
-            configuration.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+            let store = WKWebsiteDataStore::nonPersistentDataStore(mtm);
+            crate::webkit::store_keys::attach(&store);
+            configuration.setWebsiteDataStore(&store);
             configuration.setURLSchemeHandler_forURLScheme(
                 Some(ProtocolObject::from_ref(&*scheme)),
                 &NSString::from_str(SCHEME),

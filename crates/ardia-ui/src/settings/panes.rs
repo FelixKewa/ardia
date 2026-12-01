@@ -642,11 +642,7 @@ fn version_details(view: &SettingsWindowView) -> AnyElement {
         .about()
         .and_then(|about| about.chromium_version)
         .unwrap_or_else(|| "…".to_owned());
-    let version = view
-        .host
-        .about()
-        .map(|about| about.app_version)
-        .unwrap_or_default();
+    let source = view.host.about().and_then(|about| about.source_url);
     let link = |id: &'static str, label: &'static str, msg: Msg| {
         div()
             .id(id)
@@ -674,14 +670,11 @@ fn version_details(view: &SettingsWindowView) -> AnyElement {
                 .mt(px(4.))
                 .flex()
                 .gap(px(10.))
-                .child(link(
-                    "version-source",
-                    "Source code",
-                    open_page_owned(
-                        view,
-                        format!("https://github.com/ardia-browser/ardia/tree/v{version}"),
-                    ),
-                ))
+                .children(
+                    source.map(|url| {
+                        link("version-source", "Source code", open_page_owned(view, url))
+                    }),
+                )
                 .child(link(
                     "version-licenses",
                     "Licenses",

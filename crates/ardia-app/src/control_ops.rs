@@ -20,6 +20,7 @@ pub mod old;
 mod parity;
 pub mod peek;
 pub mod perf;
+pub mod personal;
 pub mod pins;
 pub mod presets;
 pub mod profiles;

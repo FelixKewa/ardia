@@ -106,6 +106,8 @@ pub mod page_script;
 pub mod page_swipe;
 pub mod password_app_pairing;
 pub mod peek_links;
+#[cfg(target_os = "macos")]
+pub mod personal;
 pub mod pin_handoff;
 pub mod pip_telemetry;
 pub mod plugins;

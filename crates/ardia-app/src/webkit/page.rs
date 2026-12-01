@@ -1333,6 +1333,11 @@ mod mac {
         standardized.to_string()
     }
 
+    fn profile_store_identifier(profile: &str) -> [u8; 16] {
+        crate::personal::imported_stores::store_for(profile)
+            .unwrap_or_else(|| store_identifier(&scope(), profile))
+    }
+
     fn data_store(
         mtm: MainThreadMarker,
         profile: &str,
@@ -1343,7 +1348,11 @@ mod mac {
             return PRIVATE.with(|p| {
                 p.borrow_mut()
                     .entry(base)
-                    .or_insert_with(|| unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) })
+                    .or_insert_with(|| {
+                        let store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
+                        crate::webkit::store_keys::attach(&store);
+                        store
+                    })
                     .clone()
             });
         }
@@ -1351,7 +1360,7 @@ mod mac {
             s.borrow_mut()
                 .entry(profile.to_owned())
                 .or_insert_with(|| {
-                    let text = uuid_string(&store_identifier(&scope(), profile));
+                    let text = uuid_string(&profile_store_identifier(profile));
                     let store = match NSUUID::initWithUUIDString(
                         NSUUID::alloc(),
                         &NSString::from_str(&text),
@@ -2485,7 +2494,7 @@ mod mac {
     }
 
     pub fn extension_store_id(profile: &str) -> String {
-        uuid_string(&store_identifier(&scope(), profile))
+        uuid_string(&profile_store_identifier(profile))
     }
 
     pub fn store_for(profile: &str, private: bool) -> Option<Retained<WKWebsiteDataStore>> {
