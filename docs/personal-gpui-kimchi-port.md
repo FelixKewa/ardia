@@ -127,9 +127,139 @@ allowed, as are loopback http grants.
   `scripts/telemetry/old-app-fields.mjs` regenerated and the personal counts listed in `port-fields.json`
   `not_yet` until their Rust literals exist.
 
+## Packaged build contract
+
+Frozen between the app and the pipeline. `<data>` is the app's data folder.
+
+### Info.plist
+
+| Key | Value | Read by the app |
+| --- | --- | --- |
+| `CFBundleIdentifier` / `CFBundleExecutable` | `com.ardia.browser` / `Ardia` | yes |
+| `ACPersonalBuild` | boolean `true` | yes: with the pin, marks a personal build |
+| `ACPersonalSigningCertificateSHA256` | 64 lowercase hex digits of the leaf certificate | yes |
+| `ACUpdateChannel` | the release config's channel; a saved choice lives in the default `ACPersonalUpdateChannel` | yes |
+| `ACReleaseNotesURL` | `https://github.com/<owner>/<repo>/releases/tag/personal-<build>` | yes: About links |
+| `SUFeedURL`, `SUPublicEDKey` | the personal https feed and key; the official ones never survive | yes |
+| `SUVerifyUpdateBeforeExtraction`, `SURequireSignedFeed`, `SUEnableAutomaticChecks` | boolean `true` | Sparkle |
+| `SUSignedFeedFailureExpirationInterval` | integer `0` | Sparkle |
+| `SUDefaultsDomain` | `com.ardia.browser.personal.updates` | Sparkle |
+| `CFBundleVersion` / `CFBundleShortVersionString` | `<build>` / `<version>-nightly.<build>`, shown as `<version> Personal <build>` | yes |
+| `ArdiaMacApp` | `gpui` | pipeline |
+| `ArdiaEngineMatch` | `exact` | yes: telemetry |
+| `ArdiaEngineKey` | the 40-digit key `engine/engine-key.sh --platform macos` prints | pipeline |
+
+### Launch
+
+| `launch` | Meaning |
+| --- | --- |
+| `standard` | neither `ACPersonal` key is present |
+| `verified` | both are valid, the running code matches the pin, and `ARDIA_DATA_DIR` is unset |
+| `isolated` | the same with `ARDIA_DATA_DIR` outside every live Ardia support folder |
+
+A personal build that fails these checks, or finds the preview import lock beside its live data, exits with status
+78 before it adopts data or starts the engine. Chromium gets the mock keychain when `ARDIA_DATA_DIR` is set, or
+when the build is neither team signed nor `verified`. `ARDIA_UPDATE_FEED` counts in a personal build only when
+`ARDIA_DATA_DIR` is set; a staged update must be a personal `com.ardia.browser` build, signed like the running app,
+with the same pin, key and feed.
+
+### Test settings
+
+`ARDIA_TEST` entries are honoured only when test hooks are allowed (a scratch data folder, and not a release build
+under `com.ardia.browser`):
+
+- `keychain=file` (mock keychain only) reads the stand-in files below instead of the built-in mock.
+- `keychainFail=decode|denied|interaction|entitlement|io` fails every stand-in read with that status.
+- `importedStores=scratch`, and never under bundle id `com.ardia.browser`, even in a debug build: the instance
+  reads its own `<data>/Chromium/WebKit Imported Stores.json` with the checks 1006 applies to an installed copy's
+  (a regular file the user owns, not a link, 1 byte to 1 MB; version 1; `destination` equal to `<data>/Chromium`;
+  at most 100 entries, no profile or store twice, each with a standardised absolute source folder other than `<data>`
+  and a profile name and store id that match their re-derivation). Its source stores are those of the same bundle id.
+
+### Files in `<data>/Chromium`
+
+| File | Contents |
+| --- | --- |
+| `Test Safe Storage Key` | the stand-in Safe Storage secret, raw bytes; absent means missing, empty means decode failure |
+| `Test WebCrypto Master Key` | the stand-in old WebKit keychain item: base64 of 16 bytes |
+| `Test App Keychain Log` | appended lines `find safe-storage\|webcrypto found\|missing\|failed <status>` and `resolved <source>` |
+| `WebCrypto Master Key` | the sealed key (system keychain or `keychain=file`) |
+| `Mock WebCrypto Master Key` | the sealed key with the built-in mock |
+
+A sealed key is `ArdiaWCK`, byte `0x01`, a 12-byte nonce, 16 bytes of ciphertext and a 16-byte tag (53 bytes):
+AES-256-GCM over the 16-byte key with the 9-byte header as additional data, keyed by HKDF-SHA256 of the Safe Storage
+secret (no salt, info `ardia.webcrypto.master-key.v1`). An unusable file is set aside as
+`<name>.unreadable-<milliseconds>`. The built-in mock's secret is `mock_password`.
+
+Only an installed, foreground instance without the mock keychain reads the system keychain. A scratch instance with
+the mock keychain reads the mock or the stand-in. Every other instance reads nothing.
+
+### `personal.state`
+
+A socket method answered only when test hooks are allowed. Parameter `profile` (a regular profile id; the default
+profile without it).
+
+```json
+{
+  "launch": "isolated",
+  "mockKeychain": true,
+  "webCrypto": { "source": "file", "requested": true },
+  "importedStores": [{ "profile": "preview-import-<32 hex>", "storeId": "<UUID>" }],
+  "storeId": "<UUID>"
+}
+```
+
+- `webCrypto.source` is `null` until resolved, then `file`, `migrated`, `generated`, `regenerated`, `rewrapped`,
+  `legacy` or `unavailable`. `requested` turns `true` once WebKit asks for the key.
+- `importedStores` lists what `<data>/Chromium/WebKit Imported Stores.json` maps. As in the old app, a normal launch
+  reads it only in an installed copy (no `ARDIA_DATA_DIR`, bundle `com.ardia.browser`); a proof copy reads it with
+  `ARDIA_TEST=importedStores=scratch`, and sees `[]` without it even with a file there.
+- `storeId` is the uppercase UUID of the website data store that profile's pages use.
+
+### Launch receipt
+
+`<data>/personal-launch.json`, so a proof can read a `verified` launch, where no test hook answers. `<data>` is
+`~/Library/Application Support/com.ardia.browser` for a verified launch and `ARDIA_DATA_DIR` for an isolated one.
+
+```json
+{
+  "version": 1,
+  "launch": "verified",
+  "mockKeychain": false,
+  "webCrypto": { "source": "file", "requested": false },
+  "safeStorageReads": 1,
+  "build": "1007",
+  "pid": 4242,
+  "startedAt": 1795000000000
+}
+```
+
+- Written only by a `verified` or `isolated` launch, once it holds the data folder's instance lock: after the launch
+  keychain read and before Chromium starts. A refused launch, a second launch handing off to a running app, a prewarm
+  run and a build without `ACPersonal` keys write nothing.
+- Written again when `webCrypto.source` changes, when WebKit first asks for the key, and after any further keychain
+  read. Each write replaces the whole file atomically, mode `0600`. The app never reads it.
+- `safeStorageReads` counts the app's own reads of the `Ardia Safe Storage` item (or its stand-in) in this launch,
+  not Chromium's. `build` is `CFBundleVersion`; `startedAt` is the launch time in milliseconds since 1970. A reader
+  checks that `pid` is the process it started.
+- `webCrypto` is as in `personal.state`.
+- It holds no secret material: only these states, counts, the build, the process id and the time.
+
+## Stage 1 notes
+
+The branch merges upstream only through `0f0e732db`, the newest commit whose Mac engine, `748fc07d82c0`, is
+published. `c1314ced9` moves the engine key to `5f62136af4c9`, which has no row in `prebuilt-engines.tsv` yet, and a
+personal build needs the exact engine. These come in with the next merge once upstream publishes it:
+
+- `c1314ced9` Engine replica: newest cookie of a batch wins, sync writes share Chrome's quota, alarms keep persistence, hosts resolve in any case, clears stop carried storage writes (#5609). This commit changes the engine.
+- `9e936344c` GPUI security: capture auto-accept switches, sign-in tab closes, notification scoping, trusted PiP events (#5586). **Security fix.**
+- `934b9e5eb` AGENTS: a PR waiting on a review round, a real-input check or a decision carries the hold label.
+- `151aeb1b0` Land gate: one required check that is green only when a PR can land (#5627).
+- `35c9ba319` AGENTS: PRs merge only after their author adds the land label.
+- `3767d9ab4` GPUI: native messaging hosts for password-manager apps (#5269).
+
 ## Later, for the packaged personal build
 
-Personal signing and keychain, the WebCrypto master key file (hooked in `page.rs` `data_store()` for every store),
-imported preview stores, adopting the old app's `WebKit Extensions` folder (`ardia-app/src/adopt.rs`; formats and
-store ids match), `contextMenus` items, the embedded popup, sharing across profiles, and switching the nightly to
+Adopting the old app's `WebKit Extensions` folder in place (`<data>/Chromium/WebKit Extensions`; formats and store
+ids match), `contextMenus` items, the embedded popup, sharing across profiles, and switching the nightly to
 `scripts/release/gpui-archive.sh`.
