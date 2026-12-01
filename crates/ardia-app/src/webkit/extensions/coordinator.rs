@@ -25,7 +25,7 @@ impl AppCoordinator {
         #[cfg(target_os = "macos")]
         let opener = self.weak();
         super::init(Environment {
-            data_dir,
+            data_dir: data_dir.join("Chromium"),
             test: crate::cli::test_hooks_allowed(self.config.scratch),
             background: self.config.background,
             spawn: Rc::new(move |task| {
