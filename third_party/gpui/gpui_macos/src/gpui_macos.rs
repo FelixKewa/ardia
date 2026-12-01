@@ -69,7 +69,7 @@ pub fn read_pasteboard_with_name(name: &str) -> Option<gpui::ClipboardItem> {
 
 pub mod hosted_window {
     pub use crate::window::hosted::{
-        key_down, make_first_responder, perform_key_equivalent, send_event,
+        key_down, make_first_responder, on_field_repeat_kept, perform_key_equivalent, send_event,
     };
 }
 

@@ -9,13 +9,15 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod macos {
     use gpui::{
-        BackdropAppearance, BackdropGradient, BackdropGradients, BackdropLayerSpec, Bounds,
-        ContentMask, Context, DispatchEventResult, ExternalWindowHandle, HitboxId, Hsla,
-        IntoElement, LiquidGlassRegion, LiquidGlassStyle, NativeViewId, PaintNativeView, Platform,
-        PlatformInput, PlatformWindow, Render, ScaledPixels, Scene, VisualEffectBlending,
-        VisualEffectLayers, VisualEffectMaterial, VisualEffectRegion, VisualEffectState, Window,
-        WindowBackgroundAppearance, WindowHandle, WindowId, WindowKind, WindowParams, div, point,
-        px, size,
+        AppContext as _, BackdropAppearance, BackdropGradient, BackdropGradients,
+        BackdropLayerSpec, Bounds, ContentMask, Context, DispatchEventResult, ElementInputHandler,
+        EntityInputHandler, ExternalWindowHandle, FocusHandle, Focusable as _, HitboxId, Hsla,
+        InteractiveElement as _, IntoElement, LiquidGlassRegion, LiquidGlassStyle, NativeView,
+        NativeViewId, PaintNativeView, ParentElement as _, Pixels, Platform, PlatformInput,
+        PlatformWindow, Render, ScaledPixels, Scene, Styled as _, UTF16Selection,
+        VisualEffectBlending, VisualEffectLayers, VisualEffectMaterial, VisualEffectRegion,
+        VisualEffectState, Window, WindowBackgroundAppearance, WindowHandle, WindowId, WindowKind,
+        WindowOptions, WindowParams, canvas, div, point, px, size,
     };
     use gpui_macos::MacPlatform;
     use gpui_platform::macos_hosted_window;
@@ -25,13 +27,16 @@ mod macos {
         runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
         sel,
     };
-    use raw_window_handle::RawWindowHandle;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{
         cell::{Cell, RefCell},
         ffi::{CStr, c_char, c_void},
         ptr::{self, NonNull},
         rc::Rc,
-        sync::OnceLock,
+        sync::{
+            OnceLock,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     #[repr(C)]
@@ -75,6 +80,7 @@ mod macos {
 
     thread_local! {
         static PAGE_KEYS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static PAGE_RELEASES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static DRAG_PASTEBOARD: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
         static PAGE_DROPS: Cell<usize> = const { Cell::new(0) };
         static PAGE_GESTURES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
@@ -157,6 +163,7 @@ mod macos {
         own_deep_color_window_draws_half_floats_without_edr();
         unhandled_text_commands_come_back_as_their_key_once();
         a_held_escape_comes_back_from_cancel_operation_still_held();
+        a_key_held_from_a_text_field_never_repeats_into_a_page();
         command_key_equivalents_reach_the_keymap_before_text_commands();
         option_delete_reaches_a_focused_page_as_its_key();
         option_letters_reach_the_input_method_after_the_keymap_declines_them();
@@ -1038,6 +1045,10 @@ mod macos {
                     sel!(keyDown:),
                     page_key_down as extern "C" fn(_, Sel, *mut AnyObject),
                 );
+                builder.add_method(
+                    sel!(keyUp:),
+                    page_key_up as extern "C" fn(_, Sel, *mut AnyObject),
+                );
             }
             builder.register()
         })
@@ -1048,13 +1059,27 @@ mod macos {
     }
 
     extern "C" fn page_key_down(_: &AnyObject, _: Sel, event: *mut AnyObject) {
-        let text = unsafe {
+        let text = event_characters(event);
+        PAGE_KEYS.with_borrow_mut(|keys| keys.push(text));
+    }
+
+    extern "C" fn page_key_up(_: &AnyObject, _: Sel, event: *mut AnyObject) {
+        let text = event_characters(event);
+        PAGE_RELEASES.with_borrow_mut(|keys| keys.push(text));
+    }
+
+    fn event_characters(event: *mut AnyObject) -> String {
+        unsafe {
             let characters: *mut AnyObject = msg_send![event, characters];
             let text: *const c_char = msg_send![characters, UTF8String];
             CStr::from_ptr(text).to_string_lossy().into_owned()
-        };
-        PAGE_KEYS.with_borrow_mut(|keys| keys.push(text));
+        }
     }
+
+    const KEY_DOWN: usize = 10;
+    const KEY_UP: usize = 11;
+    const CONTROL_FLAG: usize = 1 << 18;
+    const COMMAND_FLAG: usize = 1 << 20;
 
     fn key_event(
         window: &AnyObject,
@@ -1062,13 +1087,24 @@ mod macos {
         key_code: u16,
         command: bool,
     ) -> Retained<AnyObject> {
+        let modifiers = if command { COMMAND_FLAG } else { 0 };
+        phased_key_event(window, key, key_code, modifiers, KEY_DOWN, false)
+    }
+
+    fn phased_key_event(
+        window: &AnyObject,
+        key: &CStr,
+        key_code: u16,
+        modifiers: usize,
+        event_type: usize,
+        is_repeat: bool,
+    ) -> Retained<AnyObject> {
         let characters = ns_string(key);
         unsafe {
             let window_number: isize = msg_send![window, windowNumber];
-            let modifiers: usize = if command { 1 << 20 } else { 0 };
             let event: *mut AnyObject = msg_send![
                 class!(NSEvent),
-                keyEventWithType: 10usize,
+                keyEventWithType: event_type,
                 location: Point { x: 0., y: 0. },
                 modifierFlags: modifiers,
                 timestamp: 0f64,
@@ -1076,11 +1112,299 @@ mod macos {
                 context: ptr::null_mut::<AnyObject>(),
                 characters: &*characters,
                 charactersIgnoringModifiers: &*characters,
-                isARepeat: Bool::NO,
+                isARepeat: Bool::new(is_repeat),
                 keyCode: key_code
             ];
             Retained::retain(event).expect("a key event")
         }
+    }
+
+    struct FieldBesidePage {
+        field: FocusHandle,
+        accepts_text: bool,
+        page: NativeView,
+    }
+
+    impl Render for FieldBesidePage {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let view = cx.entity();
+            let field = self.field.clone();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div().track_focus(&self.field).w_full().h(px(40.)).child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, cx| {
+                                window.handle_input(
+                                    &field,
+                                    ElementInputHandler::new(bounds, view),
+                                    cx,
+                                );
+                            },
+                        )
+                        .size_full(),
+                    ),
+                )
+                .child(div().w_full().h(px(400.)).child(self.page.clone()))
+        }
+    }
+
+    impl EntityInputHandler for FieldBesidePage {
+        fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+            self.accepts_text
+        }
+
+        fn text_for_range(
+            &mut self,
+            _: std::ops::Range<usize>,
+            _: &mut Option<std::ops::Range<usize>>,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> Option<String> {
+            None
+        }
+
+        fn selected_text_range(
+            &mut self,
+            _: bool,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> Option<UTF16Selection> {
+            None
+        }
+
+        fn marked_text_range(
+            &self,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> Option<std::ops::Range<usize>> {
+            None
+        }
+
+        fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+        fn replace_text_in_range(
+            &mut self,
+            _: Option<std::ops::Range<usize>>,
+            _: &str,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) {
+        }
+
+        fn replace_and_mark_text_in_range(
+            &mut self,
+            _: Option<std::ops::Range<usize>>,
+            _: &str,
+            _: Option<std::ops::Range<usize>>,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) {
+        }
+
+        fn bounds_for_range(
+            &mut self,
+            _: std::ops::Range<usize>,
+            _: Bounds<Pixels>,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> Option<Bounds<Pixels>> {
+            None
+        }
+
+        fn character_index_for_point(
+            &mut self,
+            _: gpui::Point<Pixels>,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> Option<usize> {
+            None
+        }
+    }
+
+    fn a_key_held_from_a_text_field_never_repeats_into_a_page() {
+        static KEPT: AtomicUsize = AtomicUsize::new(0);
+        macos_hosted_window::on_field_repeat_kept(|| {
+            KEPT.fetch_add(1, Ordering::SeqCst);
+        });
+        let host_window = host_window(forwarding_window_class());
+        let page: Retained<AnyObject> = unsafe { msg_send![page_class(), new] };
+        let app = gpui_platform::attached_macos_application().run_embedded(|_| {});
+        let window = app.update(|cx| {
+            let host = unsafe {
+                ExternalWindowHandle::new(NonNull::from(&*host_window).cast::<c_void>(), None)
+            };
+            let options = WindowOptions {
+                focus: false,
+                show: false,
+                inactive_frame_interval: None,
+                host_window: Some(host),
+                ..Default::default()
+            };
+            cx.open_window(options, |window, cx| {
+                let view = NonNull::from(&*page).cast::<c_void>();
+                let page = unsafe { NativeView::new(view, window, cx) }
+                    .expect("native views attach to hosted windows");
+                cx.new(|cx| FieldBesidePage {
+                    field: cx.focus_handle(),
+                    accepts_text: true,
+                    page,
+                })
+            })
+            .expect("a GPUI window hosted in an existing NSWindow")
+        });
+        let gpui_view = app.update(|cx| {
+            window
+                .update(cx, |_, window, _| {
+                    match HasWindowHandle::window_handle(&*window).map(|handle| handle.as_raw()) {
+                        Ok(RawWindowHandle::AppKit(handle)) => {
+                            handle.ns_view.as_ptr().cast::<AnyObject>()
+                        }
+                        _ => panic!("a hosted window has an AppKit view"),
+                    }
+                })
+                .expect("the hosted window")
+        });
+        let draw = || {
+            run_main_queue(0.05);
+            unsafe {
+                let layer: *mut AnyObject = msg_send![gpui_view, layer];
+                let _: () = msg_send![gpui_view, displayLayer: layer];
+            }
+        };
+        let first_responder =
+            || -> *mut AnyObject { unsafe { msg_send![&*host_window, firstResponder] } };
+        let focus = |on_page: bool| {
+            app.update(|cx| {
+                window
+                    .update(cx, |view, window, cx| {
+                        let handle = if on_page {
+                            view.page.focus_handle(cx)
+                        } else {
+                            view.field.clone()
+                        };
+                        window.focus(&handle, cx);
+                    })
+                    .expect("the hosted window")
+            });
+            draw();
+            let expected: *const AnyObject = if on_page { &*page } else { gpui_view };
+            assert!(
+                ptr::eq(first_responder(), expected),
+                "keyboard input follows GPUI's focus (on the page: {on_page})"
+            );
+        };
+        let send = |key: &CStr, key_code: u16, modifiers: usize, event_type: usize, held: bool| {
+            let event = phased_key_event(&host_window, key, key_code, modifiers, event_type, held);
+            unsafe {
+                let _: () = msg_send![&*host_window, sendEvent: &*event];
+            }
+        };
+        let perform = |key: &CStr, key_code: u16, held: bool| -> bool {
+            let event = phased_key_event(&host_window, key, key_code, COMMAND_FLAG, KEY_DOWN, held);
+            let performed: Bool =
+                unsafe { msg_send![&*host_window, performKeyEquivalent: &*event] };
+            performed.as_bool()
+        };
+        let page_heard = || {
+            (
+                PAGE_KEYS.with_borrow_mut(std::mem::take),
+                PAGE_RELEASES.with_borrow_mut(std::mem::take),
+            )
+        };
+        let nothing = (Vec::<String>::new(), Vec::<String>::new());
+        draw();
+        page_heard();
+
+        focus(false);
+        send(c"\u{7f}", 51, 0, KEY_DOWN, false);
+        focus(true);
+        send(c"\u{7f}", 51, 0, KEY_DOWN, true);
+        send(c"\u{7f}", 51, 0, KEY_DOWN, true);
+        send(c"\u{7f}", 51, 0, KEY_UP, false);
+        assert_eq!(
+            page_heard(),
+            nothing,
+            "a key held from a field reaches no page, nor does its release"
+        );
+        assert_eq!(KEPT.load(Ordering::SeqCst), 1, "a held key is counted once");
+
+        send(c"\u{7f}", 51, 0, KEY_DOWN, false);
+        send(c"\u{7f}", 51, 0, KEY_DOWN, true);
+        send(c"\u{7f}", 51, 0, KEY_UP, false);
+        assert_eq!(
+            page_heard(),
+            (
+                vec!["\u{7f}".to_string(), "\u{7f}".to_string()],
+                vec!["\u{7f}".to_string()]
+            ),
+            "the same key pressed on the page repeats there"
+        );
+
+        focus(false);
+        send(c"\u{1b}", 53, 0, KEY_DOWN, false);
+        focus(true);
+        send(c"\u{1b}", 53, 0, KEY_UP, false);
+        assert_eq!(
+            page_heard(),
+            nothing,
+            "a tap that moves focus to the page leaves its release behind"
+        );
+
+        focus(false);
+        perform(c"[", 33, false);
+        focus(true);
+        assert!(
+            perform(c"[", 33, true),
+            "a held shortcut from a field is used up"
+        );
+        send(c"[", 33, COMMAND_FLAG, KEY_UP, false);
+        assert_eq!(page_heard(), nothing);
+        assert_eq!(KEPT.load(Ordering::SeqCst), 2);
+
+        focus(false);
+        send(c"\t", 48, CONTROL_FLAG, KEY_DOWN, false);
+        focus(true);
+        send(c"\t", 48, CONTROL_FLAG, KEY_DOWN, true);
+        assert_eq!(
+            page_heard().0,
+            ["\t"],
+            "Control-Tab keeps repeating for the tab switcher"
+        );
+        send(c"\t", 48, CONTROL_FLAG, KEY_UP, false);
+        page_heard();
+
+        focus(false);
+        app.update(|cx| {
+            window
+                .update(cx, |view, _, cx| {
+                    view.accepts_text = false;
+                    cx.notify();
+                })
+                .expect("the hosted window")
+        });
+        draw();
+        send(c" ", 49, 0, KEY_DOWN, false);
+        focus(true);
+        send(c" ", 49, 0, KEY_DOWN, true);
+        assert_eq!(
+            page_heard().0,
+            [" "],
+            "a key pressed outside any text field repeats into the page"
+        );
+        send(c" ", 49, 0, KEY_UP, false);
+        assert_eq!(page_heard().1, [" "]);
+        assert_eq!(KEPT.load(Ordering::SeqCst), 2);
+
+        app.update(|cx| {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .expect("the hosted window")
+        });
+        run_main_queue(0.2);
     }
 
     fn mouse_down(window: &AnyObject, x: f64, y: f64) -> Retained<AnyObject> {

@@ -23,6 +23,18 @@ use std::{
     sync::{OnceLock, atomic::Ordering},
 };
 
+static FIELD_REPEAT_KEPT: OnceLock<fn()> = OnceLock::new();
+
+pub fn on_field_repeat_kept(report: fn()) {
+    let _ = FIELD_REPEAT_KEPT.set(report);
+}
+
+pub(super) fn report_field_repeat_kept() {
+    if let Some(report) = FIELD_REPEAT_KEPT.get() {
+        report();
+    }
+}
+
 fn notifications() -> [(&'static str, Sel); 9] {
     [
         ("NSWindowDidResizeNotification", sel!(windowDidResize:)),
