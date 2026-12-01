@@ -867,6 +867,17 @@ mod macos {
             .join("WebKit Extensions")
             .join(page::extension_store_id(&key));
         run.check("the profile has its own saved approvals", folder.is_dir());
+        let twin = h.profile("Twin");
+        h.act(Action::ShareProfileData {
+            profile: twin.clone(),
+            with: work.clone(),
+        });
+        h.act(Action::DeleteProfile { profile: twin });
+        h.rest(1.5);
+        run.check(
+            "deleting a profile that shares data keeps the other's extensions",
+            folder.is_dir() && extensions::rows(&key).iter().any(|row| row.loaded),
+        );
         h.act(Action::DeleteProfile { profile: work });
         run.check(
             "deleting a profile removes its extensions and their folder",
