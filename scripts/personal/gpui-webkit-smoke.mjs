@@ -1,52 +1,53 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
-import { createConnection } from "node:net";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  ALL_WEBSITES, GpuiApp, checks, fixtureServer, forgetCopy, gpuiSession, isolatedBoot, kindOf, readBody, releaseIdentity,
+  scratchRoot, seedGpuiData, shortData, sleep, testCopy, until, usage,
+} from "./gpui-smoke-lib.mjs";
 
-const source = process.argv[2];
-if (!source || source === "--help" || source === "-h") {
-  console.log("Usage: node scripts/personal/gpui-webkit-smoke.mjs <Ardia.app>\n\nCopies the app into a scratch folder under your home folder, signs the copy with\nits own bundle id and drives it hidden through its control socket: WebKit\nextension approval, content scripts, storage, reloads after a grant change,\nthe kept-awake background, refused popups, restart and package updates.");
-  process.exit(source ? 0 : 64);
-}
+const { apps: [source], release } = usage(`Usage: node scripts/personal/gpui-webkit-smoke.mjs <Ardia.app> [--release]
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const scratch = mkdtempSync(join(homedir(), "ak-smoke-"));
-const data = join(scratch, "d");
-const extension = join(scratch, "extension");
-const app = join(scratch, "Ardia.app");
-const executable = join(app, "Contents/MacOS/ardia");
-const info = join(app, "Contents/Info.plist");
-const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
-const bundleId = "dev.ardia.browser.kimchi.smoke";
-const run = (command, args) => execFileSync(command, args, { encoding: "utf8", timeout: 300_000, stdio: ["ignore", "pipe", "pipe"] });
-const sleep = ms => new Promise(done => setTimeout(done, ms));
-assert(Buffer.byteLength(data) <= 82, "the scratch data path is too long for the control socket");
+Copies the GPUI app into a scratch folder, gives the copy its own bundle id without the
+ACPersonal keys, signs it ad hoc and drives it hidden through its control socket: WebKit
+extension approval, content scripts, storage, reloads after a grant change, the kept-awake
+background, refused popups, restart, package updates, all-websites access and private
+windows. With --release the app must be a signed personal release candidate, and an
+unmodified copy of it must boot isolated with the mock keychain and write its receipt.`, 1);
 
-run("cp", ["-c", "-R", resolve(source), app]);
-run("plutil", ["-replace", "CFBundleIdentifier", "-string", bundleId, info]);
-run("plutil", ["-replace", "CFBundleName", "-string", "Ardia Kimchi Smoke", info]);
-run("plutil", ["-replace", "CFBundleDisplayName", "-string", "Ardia Kimchi Smoke", info]);
-run("plutil", ["-replace", "LSEnvironment", "-json", JSON.stringify({ ARDIA_DATA_DIR: data, ARDIA_BACKGROUND: "1" }), info]);
-for (const key of ["CFBundleURLTypes", "CFBundleDocumentTypes", "NSUserActivityTypes", "NSServices", "SUFeedURL"]) {
-  try {
-    run("plutil", ["-extract", key, "raw", info]);
-  } catch {
-    continue;
+const report = checks();
+const scratch = scratchRoot("webkit");
+const root = scratch.dir;
+const data = shortData(join(root, "d"));
+const extension = join(root, "extension");
+const everywhere = join(root, "everywhere");
+let copy;
+let app;
+const fixture = fixtureServer(async (request, response) => {
+  if (request.method === "POST") {
+    const report = JSON.parse(await readBody(request));
+    loads.delete(report.load);
+    loads.set(report.load, report);
+    response.writeHead(204);
+    response.end();
+    return;
   }
-  run("plutil", ["-remove", key, info]);
-}
-run("codesign", ["--force", "--deep", "--sign", "-", app]);
-run("codesign", ["--force", "--sign", "-", "--entitlements", join(root, "crates/ardia-app/resources/Ardia.entitlements"), app]);
-run("codesign", ["--verify", "--deep", "--strict", app]);
-run(lsregister, ["-f", app]);
+  response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+  response.end(page);
+});
+const loads = new Map();
+const page = `<!doctype html><title>WebKit fixture</title><p>Isolated extension test</p>
+<script>
+const load = String(Math.random());
+let last = "";
+setInterval(() => {
+  const set = document.documentElement.dataset;
+  const now = JSON.stringify({ load, path: location.pathname, vendor: navigator.vendor, ready: document.readyState, injected: set.injected ?? null, everywhere: set.everywhere ?? null, scripted: set.scripted ?? null, fixture: set.extensionFixture ? JSON.parse(set.extensionFixture) : null });
+  if (now !== last) { last = now; fetch("/report", { method: "POST", body: now }); }
+}, 100);
+</script>`;
 
-mkdirSync(data, { mode: 0o700 });
-mkdirSync(extension);
 const manifest = {
   manifest_version: 3,
   name: "Ardia isolated extension fixture",
@@ -58,10 +59,12 @@ const manifest = {
   background: { scripts: ["background.js"], persistent: false },
   content_scripts: [{ matches: ["http://127.0.0.1/*"], js: ["한글.js"], run_at: "document_start" }],
 };
-writeFileSync(join(extension, "icon.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP438DwHwAGgAJ/EEwb4QAAAABJRU5ErkJggg==", "base64"));
-writeFileSync(join(extension, "popup.html"), "<!doctype html><title>Fixture popup</title><p>Fixture</p>");
-writeFileSync(join(extension, "manifest.json"), JSON.stringify(manifest));
-writeFileSync(join(extension, "background.js"), `
+const writeFixtures = () => {
+  mkdirSync(extension);
+  writeFileSync(join(extension, "icon.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP438DwHwAGgAJ/EEwb4QAAAABJRU5ErkJggg==", "base64"));
+  writeFileSync(join(extension, "popup.html"), "<!doctype html><title>Fixture popup</title><p>Fixture</p>");
+  writeFileSync(join(extension, "manifest.json"), JSON.stringify(manifest));
+  writeFileSync(join(extension, "background.js"), `
 const started = (async () => {
   const saved = await chrome.storage.local.get("boots");
   await chrome.storage.local.set({ boots: (saved.boots || 0) + 1 });
@@ -85,7 +88,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   return true;
 });
 `);
-writeFileSync(join(extension, "한글.js"), `
+  writeFileSync(join(extension, "한글.js"), `
 document.documentElement.dataset.injected = "yes";
 document.addEventListener("DOMContentLoaded", () => {
   chrome.runtime.sendMessage({ kind: "fixture" }).then(reply => {
@@ -95,121 +98,22 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 }, { once: true });
 `);
-
-const loads = new Map();
-const page = `<!doctype html><title>WebKit fixture</title><p>Isolated extension test</p>
-<script>
-const load = String(Math.random());
-let last = "";
-setInterval(() => {
-  const set = document.documentElement.dataset;
-  const now = JSON.stringify({ load, path: location.pathname, vendor: navigator.vendor, ready: document.readyState, injected: set.injected ?? null, scripted: set.scripted ?? null, fixture: set.extensionFixture ? JSON.parse(set.extensionFixture) : null });
-  if (now !== last) { last = now; fetch("/report", { method: "POST", body: now }); }
-}, 100);
-</script>`;
-const server = createServer((request, response) => {
-  if (request.method === "POST") {
-    let body = "";
-    request.on("data", chunk => { body += chunk; });
-    request.on("end", () => {
-      const report = JSON.parse(body);
-      loads.delete(report.load);
-      loads.set(report.load, report);
-      response.writeHead(204);
-      response.end();
-    });
-    return;
-  }
-  response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-  response.end(page);
-});
-await new Promise((done, fail) => {
-  server.on("error", fail);
-  server.listen(0, "127.0.0.1", done);
-});
-const base = `http://127.0.0.1:${server.address().port}`;
-const cover = `http://localhost:${server.address().port}/cover`;
-
-const now = Date.now();
-const session = JSON.parse(readFileSync(join(root, "scripts/agent/config_matrix/session-template.json"), "utf8"));
-const window = session.windows[0];
-session.profiles.other = { ...session.profiles.default, id: "other", name: "Other", createdAt: now };
-session.profileOrder = ["default", "other"];
-session.tabs = [["fixture", `${base}/fixture`, "webkit"], ["cover", cover, "chromium"]].map(([id, url, engine], index) => ({
-  id, windowId: window.id, profileId: "default", url, title: id, favicon: null, pin: null, muted: false, zoom: 1,
-  customTitle: null, customIcon: null, pinnedUrl: null, page: { kind: "idle" }, openerId: null,
-  createdAt: now - 1000 + index, lastActiveAt: now - 1000 - index, engine,
-}));
-session.groups = [];
-session.splits = [];
-session.closedTabs = [];
-window.tabIds = ["fixture", "cover"];
-window.activeTabIds = { default: "fixture" };
-Object.assign(session.settings, {
-  cliControl: true, restoreSession: true, searchSuggestions: false, engineSwitchCarriesSiteData: false,
-  websiteEngines: { [base]: "webkit", [new URL(cover).origin]: "chromium" },
-  warnBeforeQuitting: false, warnBeforeClosingWindow: false, warnBeforeClosingLastTab: false,
-});
-writeFileSync(join(data, "session.json"), JSON.stringify(session));
-writeFileSync(join(data, "onboarding.json"), JSON.stringify({ startedAt: now, completedAt: now, version: 1 }));
-writeFileSync(join(data, "telemetry.json"), JSON.stringify({ sharing: false, installId: null, decidedAt: now, askDoneAt: now }));
-
-const processes = () => run("ps", ["-axo", "pid=,command="]).split("\n").flatMap(line => {
-  const [pid, ...command] = line.trim().split(" ");
-  const text = command.join(" ");
-  return text === executable || text.startsWith(`${executable} `) ? [Number(pid)] : [];
-});
-const until = async (name, test, timeout = 30_000) => {
-  for (const end = Date.now() + timeout; Date.now() < end; await sleep(150)) {
-    const answer = await test();
-    if (answer) return answer;
-  }
-  throw new Error(`Timed out waiting for ${name}`);
+  mkdirSync(everywhere);
+  writeFileSync(join(everywhere, "manifest.json"), JSON.stringify({
+    manifest_version: 3, name: "Ardia all-websites fixture", version: "1.0.0", permissions: [],
+    host_permissions: ["<all_urls>"],
+    content_scripts: [{ matches: ["<all_urls>"], js: ["everywhere.js"], run_at: "document_start" }],
+  }));
+  writeFileSync(join(everywhere, "everywhere.js"), `document.documentElement.dataset.everywhere = "yes";\n`);
 };
-let serial = 0;
-const call = (method, params = {}, timeout = 100_000) => new Promise((done, fail) => {
-  const id = ++serial;
-  let received = "";
-  const link = createConnection(join(data, "ArdiaControl.sock"));
-  const timer = setTimeout(() => { link.destroy(); fail(new Error(`${method} did not answer`)); }, timeout);
-  link.setEncoding("utf8");
-  link.on("connect", () => link.write(`${JSON.stringify({ id, method, params })}\n`));
-  link.on("error", error => { clearTimeout(timer); fail(error); });
-  link.on("data", chunk => {
-    received += chunk;
-    for (const line of received.split("\n").slice(0, -1)) {
-      const answer = JSON.parse(line);
-      if (answer.id !== id) continue;
-      clearTimeout(timer);
-      link.end();
-      if (answer.error) fail(new Error(answer.error.message));
-      else done(answer.result);
-    }
-    received = received.slice(received.lastIndexOf("\n") + 1);
-  });
-});
-const extensions = (verb, params = {}) => call(`webkitExtensions.${verb}`, params);
-const start = async () => {
-  run("open", ["-g", "-n", "--env", "ARDIA_BACKGROUND=1", "--env", `ARDIA_DATA_DIR=${data}`, "--env", "ARDIA_TEST_INPUT=1",
-    "--stdout", join(scratch, "app.log"), "--stderr", join(scratch, "app.log"), app]);
-  await until("the app", () => processes().length > 0);
-  await until("the control socket", () => existsSync(join(data, "ArdiaControl.sock")) && call("windows", {}, 5000).catch(() => null), 60_000);
-};
-const stop = async () => {
-  await call("quit", {}, 10_000).catch(() => {});
-  try {
-    await until("the app to quit", () => processes().length === 0, 20_000);
-  } catch {
-    for (const pid of processes()) process.kill(pid, "SIGTERM");
-    await until("the app to stop", () => processes().length === 0, 20_000);
-  }
-};
-const latest = path => [...loads.values()].reverse().find(report => report.path === path);
+
+const latest = path => [...loads.values()].reverse().find(found => found.path === path);
+let base;
 let navigation = 0;
 const reload = async () => {
   const path = `/page-${++navigation}`;
   loads.clear();
-  await call("tabs.navigate", { tab: "fixture", url: `${base}${path}` });
+  await app.call("tabs.navigate", { tab: "fixture", url: `${base}${path}` });
   return until(path, () => { const found = latest(path); return found?.ready === "complete" ? found : null; });
 };
 const reloadedBy = async (previous, change) => {
@@ -243,91 +147,192 @@ const icon = row => {
   assert.equal(png.readUInt32BE(16), 64);
   assert.equal(png.readUInt32BE(20), 64);
 };
-const listed = async (profile = "default") => (await extensions("list", { profile })).extensions;
-const keptAwake = async () => (await extensions("state", { profile: "default" })).keptAwake;
+const listed = async (profile = "default") => (await app.extensions("list", { profile })).extensions;
+const keptAwake = async () => (await app.extensions("state", { profile: "default" })).keptAwake;
+const sorted = values => [...values].sort();
+const windowIds = async () => {
+  const answer = await app.call("windows");
+  const rows = Array.isArray(answer) ? answer : answer.windows ?? [];
+  return rows.map(row => row.id);
+};
+const windowCount = async () => (await app.call("status")).windows;
 
-let passed = false;
+const openPrivatePage = async url => {
+  const known = new Set(await windowIds());
+  const main = [...known][0];
+  const marker = await app.call("new_tab", { window: main, url: "about:blank", background: true });
+  const parts = /^tab-(.+)-([0-9a-z]+)$/.exec(marker.tab);
+  assert(parts, `unexpected tab id ${marker.tab}`);
+  const [, launch, counter] = parts;
+  const before = await windowCount();
+  await app.call("input", { window: main, actions: [{ type: "key", key: "cmd-shift-n", native: true }] });
+  await until("a private window to open", async () => await windowCount() > before, 20_000);
+  let found = null;
+  for (let step = parseInt(counter, 36) + 1; step < parseInt(counter, 36) + 200 && !found; step++) {
+    const candidate = `w-${launch}-${step.toString(36)}`;
+    if (known.has(candidate)) continue;
+    const exists = await app.call("input", { window: candidate, actions: [{ type: "move", x: 5, y: 5 }] }).then(() => true, () => false);
+    if (exists && !(await windowIds()).includes(candidate)) found = candidate;
+  }
+  assert(found, "the private window was not found among the window ids opened after it");
+  await sleep(800);
+  await app.call("input", { window: found, actions: [{ type: "key", key: "cmd-l" }] });
+  await sleep(500);
+  await app.call("input", { window: found, actions: [{ type: "text", text: url }, { type: "key", key: "enter" }] });
+  await app.call("close_tab", { tab: marker.tab }).catch(() => {});
+  return found;
+};
+
+let ready = false;
+let id;
+let everywhereId;
+let approval;
+let grants;
+let updated;
+let count = 0;
+let shown;
 try {
-  await start();
-  const first = await until("the WebKit page", () => latest("/fixture"));
-  assert.equal(first.vendor, "Apple Computer, Inc.", "the fixture must be a WebKit page");
-  const inspection = await extensions("inspect", { path: extension });
-  assert.equal(inspection.name, manifest.name);
-  assert.match(inspection.fingerprint, /^[0-9a-f]{64}$/);
-  assert.equal((await extensions("list", { profile: "default" })).available, true);
-  const approval = { profile: "default", path: extension, fingerprint: inspection.fingerprint, permissions: [], origins: [] };
-  await assert.rejects(extensions("load", { ...approval, profile: "incognito:fixture@default" }), /profile|private/i);
-  await assert.rejects(extensions("load", { ...approval, fingerprint: "0".repeat(64) }), /changed|inspect/i);
-  const loaded = (await extensions("load", approval)).row;
-  const id = loaded.id;
-  assert.equal(loaded.loaded, true);
-  icon(loaded);
-  assert.deepEqual(loaded.grantedOrigins, []);
-  assert.deepEqual(await listed("other"), []);
-  let shown = await reload();
-  await notInjected(shown);
-  console.log("PASS load needs inspected bytes; host access starts off; profiles are separate");
+  writeFixtures();
+  const port = await fixture.listen();
+  base = `http://127.0.0.1:${port}`;
+  const cover = `http://localhost:${port}/cover`;
+  if (release) await report.check("the app is a signed personal GPUI release candidate", () => releaseIdentity(source, "gpui"));
+  assert.equal(kindOf(source), "gpui", "this smoke drives the GPUI app (ArdiaMacApp=gpui)");
+  copy = testCopy(source, join(root, "copy"), { kind: "gpui", label: "webkit", data });
+  seedGpuiData(data, gpuiSession({
+    profiles: [{ id: "default", name: "Personal" }, { id: "other", name: "Other" }],
+    tabs: [{ id: "fixture", url: `${base}/fixture`, engine: "webkit" }, { id: "cover", url: cover, engine: "chromium" }],
+    settings: { websiteEngines: { [base]: "webkit", [new URL(cover).origin]: "chromium" } },
+  }));
+  app = new GpuiApp(copy, { log: join(root, "app.log"), env: { ARDIA_TEST_INPUT: "1" } });
+  ready = true;
 
-  const grants = { profile: "default", id, permissions: manifest.permissions, origins: manifest.host_permissions };
-  shown = await reloadedBy(shown, await extensions("grant", grants));
-  let count = await response(shown, 0);
-  console.log("PASS a grant change reloads the page; content script, messaging, tab query, script injection and storage work");
-
-  await until("the background to be kept awake", async () => (await keptAwake()).includes(id));
-  await assert.rejects(extensions("show", { tab: "fixture", id }), /background/i);
-  console.log("PASS the background is kept awake for the open page and a hidden instance refuses its popup");
-
-  const disabled = await extensions("disable", { profile: "default", id });
-  assert.equal(disabled.pagesReloaded, 0, "disabling must not reload pages");
-  assert.equal(disabled.row.enabled, false);
-  await until("the background to be released", async () => !(await keptAwake()).includes(id));
-  shown = await reload();
-  await notInjected(shown);
-  const again = (await extensions("load", { ...approval, permissions: grants.permissions, origins: grants.origins })).row;
-  assert.equal(again.id, id);
-  shown = await reload();
-  count = await response(shown, count);
-  console.log("PASS disable removes injection; enabling again keeps the extension's data");
-
-  await stop();
-  loads.clear();
-  await start();
-  shown = await reload();
-  count = await response(shown, count);
-  icon((await listed())[0]);
-  console.log("PASS grants and extension storage survive a restart");
-
-  manifest.version = "1.0.1";
-  writeFileSync(join(extension, "manifest.json"), JSON.stringify(manifest));
-  await assert.rejects(extensions("load", approval), /changed|inspect/i);
-  const updated = await extensions("inspect", { path: extension });
-  await assert.rejects(extensions("load", { ...approval, fingerprint: updated.fingerprint, origins: ["https://denied.example/*"] }), /host|origin|permission|website/i);
-  shown = await reload();
-  count = await response(shown, count);
-  const replaced = (await extensions("load", { ...approval, fingerprint: updated.fingerprint })).row;
-  assert.equal(replaced.id, id);
-  assert.deepEqual(replaced.grantedOrigins, []);
-  assert.deepEqual(replaced.grantedPermissions, []);
-  await extensions("grant", grants);
-  shown = await reload();
-  count = await response(shown, count);
-  console.log("PASS an inspected update starts without grants and keeps the extension's data");
-
-  await extensions("disable", { profile: "default", id });
-  shown = await reload();
-  await call("input", { actions: [{ type: "key", key: "cmd-2", native: true }] });
-  await until("the Chromium tab in front", async () => (await call("tabs.list")).some(tab => tab.id === "cover" && tab.active));
-  const behind = await extensions("load", { ...approval, fingerprint: updated.fingerprint, permissions: grants.permissions, origins: grants.origins });
-  assert.equal(behind.row.loaded, true);
-  shown = await reload();
-  await response(shown, count);
-  console.log("PASS a page behind another tab when the extension loads still reaches it");
-  passed = true;
+  await report.sequence([
+    ["load needs inspected bytes; host access starts off; profiles are separate", async () => {
+      await app.start();
+      const first = await until("the WebKit page", () => latest("/fixture"), 60_000);
+      assert.equal(first.vendor, "Apple Computer, Inc.", "the fixture must be a WebKit page");
+      const inspection = await app.extensions("inspect", { path: extension });
+      assert.equal(inspection.name, manifest.name);
+      assert.match(inspection.fingerprint, /^[0-9a-f]{64}$/);
+      assert.equal((await app.extensions("list", { profile: "default" })).available, true);
+      approval = { profile: "default", path: extension, fingerprint: inspection.fingerprint, permissions: [], origins: [] };
+      await assert.rejects(app.extensions("load", { ...approval, profile: "incognito:fixture@default" }), /profile|private/i);
+      await assert.rejects(app.extensions("load", { ...approval, fingerprint: "0".repeat(64) }), /changed|inspect/i);
+      const loaded = (await app.extensions("load", approval)).row;
+      id = loaded.id;
+      assert.equal(loaded.loaded, true);
+      icon(loaded);
+      assert.deepEqual(loaded.grantedOrigins, []);
+      assert.deepEqual(await listed("other"), []);
+      shown = await reload();
+      await notInjected(shown);
+    }],
+    ["a grant change reloads the page; content script, messaging, tab query, script injection and storage work", async () => {
+      grants = { profile: "default", id, permissions: manifest.permissions, origins: manifest.host_permissions };
+      shown = await reloadedBy(shown, await app.extensions("grant", grants));
+      count = await response(shown, 0);
+    }],
+    ["the background is kept awake for the open page and a hidden instance refuses its popup", async () => {
+      await until("the background to be kept awake", async () => (await keptAwake()).includes(id));
+      await assert.rejects(app.extensions("show", { tab: "fixture", id }), /background/i);
+    }],
+    ["disable removes injection; enabling again keeps the extension's data", async () => {
+      const disabled = await app.extensions("disable", { profile: "default", id });
+      assert.equal(disabled.pagesReloaded, 0, "disabling must not reload pages");
+      assert.equal(disabled.row.enabled, false);
+      await until("the background to be released", async () => !(await keptAwake()).includes(id));
+      shown = await reload();
+      await notInjected(shown);
+      const again = (await app.extensions("load", { ...approval, permissions: grants.permissions, origins: grants.origins })).row;
+      assert.equal(again.id, id);
+      shown = await reload();
+      count = await response(shown, count);
+    }],
+    ["grants and extension storage survive a restart", async () => {
+      assert.equal((await app.quit()).how, "quit");
+      loads.clear();
+      await app.start();
+      shown = await reload();
+      count = await response(shown, count);
+      icon((await listed())[0]);
+    }],
+    ["an inspected update starts without grants and keeps the extension's data", async () => {
+      manifest.version = "1.0.1";
+      writeFileSync(join(extension, "manifest.json"), JSON.stringify(manifest));
+      await assert.rejects(app.extensions("load", approval), /changed|inspect/i);
+      updated = await app.extensions("inspect", { path: extension });
+      await assert.rejects(app.extensions("load", { ...approval, fingerprint: updated.fingerprint, origins: ["https://denied.example/*"] }), /host|origin|permission|website/i);
+      shown = await reload();
+      count = await response(shown, count);
+      const replaced = (await app.extensions("load", { ...approval, fingerprint: updated.fingerprint })).row;
+      assert.equal(replaced.id, id);
+      assert.deepEqual(replaced.grantedOrigins, []);
+      assert.deepEqual(replaced.grantedPermissions, []);
+      await app.extensions("grant", grants);
+      shown = await reload();
+      count = await response(shown, count);
+    }],
+    ["a page behind another tab when the extension loads still reaches it", async () => {
+      await app.extensions("disable", { profile: "default", id });
+      shown = await reload();
+      await app.call("input", { actions: [{ type: "key", key: "cmd-2", native: true }] });
+      await until("the Chromium tab in front", async () => (await app.call("tabs.list")).some(tab => tab.id === "cover" && tab.active));
+      const behind = await app.extensions("load", { ...approval, fingerprint: updated.fingerprint, permissions: grants.permissions, origins: grants.origins });
+      assert.equal(behind.row.loaded, true);
+      shown = await reload();
+      count = await response(shown, count);
+      await app.call("input", { actions: [{ type: "key", key: "cmd-1", native: true }] });
+      await until("the WebKit tab in front again", async () => (await app.call("tabs.list")).some(tab => tab.id === "fixture" && tab.active));
+    }],
+    ["all-websites access is exactly http://*/* and https://*/*, never <all_urls> or *://*/*", async () => {
+      const inspection = await app.extensions("inspect", { path: everywhere });
+      const ask = { profile: "default", path: everywhere, fingerprint: inspection.fingerprint, permissions: [] };
+      for (const origins of [["<all_urls>"], ["*://*/*"], ["http://*/*", "https://*/*", "<all_urls>"]]) {
+        const tried = await app.extensions("load", { ...ask, origins }).then(answer => answer.row, error => error);
+        if (!(tried instanceof Error)) {
+          assert.deepEqual(tried.grantedOrigins.filter(origin => !ALL_WEBSITES.includes(origin)), [], `${JSON.stringify(origins)} granted ${JSON.stringify(tried.grantedOrigins)}`);
+          await app.extensions("disable", { profile: "default", id: tried.id });
+        }
+      }
+      const loaded = (await app.extensions("load", { ...ask, origins: ALL_WEBSITES })).row;
+      everywhereId = loaded.id;
+      assert.deepEqual(sorted(loaded.grantedOrigins), ALL_WEBSITES);
+      const row = (await listed()).find(found => found.id === everywhereId);
+      assert.deepEqual(sorted(row.grantedOrigins), ALL_WEBSITES);
+      shown = await reload();
+      await until("the all-websites content script", () => latest(shown.path)?.everywhere === "yes");
+      count = await response(shown, count);
+    }],
+    ["a private window has no extension host: neither extension reaches its WebKit page", async () => {
+      loads.clear();
+      const privateWindow = await openPrivatePage(`${base}/private`);
+      const seen = await until("the private page", () => { const found = latest("/private"); return found?.ready === "complete" ? found : null; }, 30_000);
+      assert.equal(seen.vendor, "Apple Computer, Inc.", "the private page must be a WebKit page for this check to mean anything");
+      await sleep(2500);
+      const settled = latest("/private");
+      assert.equal(settled.injected, null, "the content script ran in a private window");
+      assert.equal(settled.everywhere, null, "the all-websites content script ran in a private window");
+      assert.equal(settled.fixture, null);
+      const state = await app.extensions("state", { profile: "default" });
+      assert(!JSON.stringify(state.tabs).includes("/private"), "the extensions see the private tab");
+      return `window ${privateWindow}`;
+    }],
+  ]);
+  await app?.quit();
+  if (release) await isolatedBoot(source, root, report);
+} catch (error) {
+  report.fail(ready ? "the smoke ran to the end" : "the test copy was prepared", error.stack ?? error);
 } finally {
-  await stop();
-  server.closeAllConnections();
-  await new Promise(done => server.close(done));
-  run(lsregister, ["-u", app]);
-  if (passed) rmSync(scratch, { recursive: true, force: true });
-  else console.log(`Test files kept for inspection: ${scratch}`);
+  await app?.quit().catch(() => {});
+  await app?.kill();
+  await fixture.close();
+  forgetCopy(copy);
+}
+if (report.passed) {
+  scratch.remove();
+  console.log("PASS all GPUI WebKit extension checks");
+} else {
+  console.log(`FAIL ${report.failures.length} check(s); test files kept for inspection: ${root}`);
+  process.exitCode = 1;
 }
