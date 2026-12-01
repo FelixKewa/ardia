@@ -23,7 +23,7 @@ const executable = join(app, "Contents/MacOS/ardia");
 const info = join(app, "Contents/Info.plist");
 const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 const bundleId = "dev.ardia.browser.kimchi.smoke";
-const run = (command, args) => execFileSync(command, args, { encoding: "utf8", timeout: 300_000 });
+const run = (command, args) => execFileSync(command, args, { encoding: "utf8", timeout: 300_000, stdio: ["ignore", "pipe", "pipe"] });
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 assert(Buffer.byteLength(data) <= 82, "the scratch data path is too long for the control socket");
 
@@ -103,7 +103,7 @@ const load = String(Math.random());
 let last = "";
 setInterval(() => {
   const set = document.documentElement.dataset;
-  const now = JSON.stringify({ load, path: location.pathname, ready: document.readyState, injected: set.injected ?? null, scripted: set.scripted ?? null, fixture: set.extensionFixture ? JSON.parse(set.extensionFixture) : null });
+  const now = JSON.stringify({ load, path: location.pathname, vendor: navigator.vendor, ready: document.readyState, injected: set.injected ?? null, scripted: set.scripted ?? null, fixture: set.extensionFixture ? JSON.parse(set.extensionFixture) : null });
   if (now !== last) { last = now; fetch("/report", { method: "POST", body: now }); }
 }, 100);
 </script>`;
@@ -249,7 +249,8 @@ const keptAwake = async () => (await extensions("state", { profile: "default" })
 let passed = false;
 try {
   await start();
-  await until("the WebKit page", () => latest("/fixture"));
+  const first = await until("the WebKit page", () => latest("/fixture"));
+  assert.equal(first.vendor, "Apple Computer, Inc.", "the fixture must be a WebKit page");
   const inspection = await extensions("inspect", { path: extension });
   assert.equal(inspection.name, manifest.name);
   assert.match(inspection.fingerprint, /^[0-9a-f]{64}$/);
@@ -315,7 +316,7 @@ try {
   await extensions("disable", { profile: "default", id });
   shown = await reload();
   await call("input", { actions: [{ type: "key", key: "cmd-2", native: true }] });
-  await sleep(2000);
+  await until("the Chromium tab in front", async () => (await call("tabs.list")).some(tab => tab.id === "cover" && tab.active));
   const behind = await extensions("load", { ...approval, fingerprint: updated.fingerprint, permissions: grants.permissions, origins: grants.origins });
   assert.equal(behind.row.loaded, true);
   shown = await reload();
