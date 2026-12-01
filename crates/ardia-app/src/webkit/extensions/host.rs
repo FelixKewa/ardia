@@ -75,7 +75,7 @@ pub struct Host {
     book: RefCell<Book>,
     popup: RefCell<Option<Popup>>,
     popups: Cell<u64>,
-    pending: RefCell<Vec<PendingTab>>,
+    pending: RefCell<Vec<crate::counted::Counted<PendingTab>>>,
     keep_alive: RefCell<KeepAlive>,
     refreshing: Cell<bool>,
     delegate: OnceCell<Retained<ControllerDelegate>>,
@@ -128,7 +128,9 @@ pub async fn resource(
 ) -> Result<Retained<WKWebExtension>, String> {
     let (answer, reply) = oneshot::channel();
     let answer = Cell::new(Some(answer));
+    let carried = crate::counted::carried();
     let block = RcBlock::new(move |found: *mut WKWebExtension, error: *mut NSError| {
+        let _counting = carried.enter();
         let result = unsafe { Retained::retain(found) }.ok_or_else(|| error_text(error));
         if let Some(answer) = answer.take() {
             let _ = answer.send(result);
@@ -332,7 +334,7 @@ impl Host {
         self.popups.get()
     }
 
-    pub fn pending(&self) -> &RefCell<Vec<PendingTab>> {
+    pub fn pending(&self) -> &RefCell<Vec<crate::counted::Counted<PendingTab>>> {
         &self.pending
     }
 
@@ -1001,7 +1003,9 @@ impl Host {
         let types = stored_data_types();
         let (answer, found) = oneshot::channel();
         let answer = Cell::new(Some(answer));
+        let carried = crate::counted::carried();
         let fetched = RcBlock::new(move |records: NonNull<NSArray<WKWebExtensionDataRecord>>| {
+            let _counting = carried.enter();
             let records = unsafe { Retained::retain(records.as_ptr()) };
             if let Some(answer) = answer.take() {
                 let _ = answer.send(records);
@@ -1016,7 +1020,9 @@ impl Host {
         };
         let (answer, removed) = oneshot::channel();
         let answer = Cell::new(Some(answer));
+        let carried = crate::counted::carried();
         let done = RcBlock::new(move || {
+            let _counting = carried.enter();
             if let Some(answer) = answer.take() {
                 let _ = answer.send(());
             }
