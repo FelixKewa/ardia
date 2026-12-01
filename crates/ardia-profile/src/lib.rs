@@ -632,6 +632,7 @@ pub(crate) mod tests {
                 .is_empty()
         );
         let crossing = span(Span::SessionSave);
+        std::thread::sleep(Duration::from_millis(2));
         let changed = started + TELEMETRY_INTERVAL;
         assert!(
             telemetry
