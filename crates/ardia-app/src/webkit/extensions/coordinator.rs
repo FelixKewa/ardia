@@ -1,9 +1,16 @@
 use std::rc::Rc;
 
-use ardia_state::{ProfileId, TabId};
+use ardia_state::{BrowserState, ProfileId, TabId};
 
 use super::{Environment, NO_SUCH_PROFILE, UNSUPPORTED_SYSTEM};
 use crate::coordinator::AppCoordinator;
+
+fn data_unused(state: &BrowserState, key: &str) -> bool {
+    state
+        .profiles
+        .values()
+        .all(|profile| profile.engine_profile() != key)
+}
 
 impl AppCoordinator {
     pub(crate) fn prepare_webkit_extensions(&self) -> bool {
@@ -48,8 +55,14 @@ impl AppCoordinator {
         Ok(state.engine_profile(profile))
     }
 
+    pub(crate) fn forget_orphaned_webkit_extensions(&self) {
+        for key in &self.store().snapshot().persisted.orphaned_profile_data {
+            self.forget_webkit_extensions(key);
+        }
+    }
+
     pub(crate) fn forget_webkit_extensions(&self, key: &str) {
-        if !self.prepare_webkit_extensions() {
+        if !data_unused(&self.store().snapshot(), key) || !self.prepare_webkit_extensions() {
             return;
         }
         super::forget_profile(
@@ -111,5 +124,57 @@ impl AppCoordinator {
             web,
             discard: Box::new(move || crate::webkit::page::drop_held(&held)),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ardia_state::persistence::session::{LoadOptions, SessionData};
+    use ardia_state::{Action, BrowserStore, IdGen};
+
+    use super::*;
+
+    fn profile(store: &BrowserStore, name: &str) -> ProfileId {
+        store
+            .dispatch(Action::CreateProfile {
+                name: name.into(),
+                color: None,
+                icon: None,
+            })
+            .expect("a profile");
+        store
+            .snapshot()
+            .profile_order
+            .last()
+            .cloned()
+            .expect("an id")
+    }
+
+    #[test]
+    fn data_another_profile_still_uses_is_never_forgotten() {
+        let store = BrowserStore::in_memory(
+            BrowserState::from_session(
+                SessionData::fresh(LoadOptions::default()),
+                1_795_000_000_000,
+            ),
+            IdGen::with_launch("wkxf"),
+        );
+        let work = profile(&store, "Work");
+        let twin = profile(&store, "Twin");
+        store
+            .dispatch(Action::ShareProfileData {
+                profile: twin.clone(),
+                with: work.clone(),
+            })
+            .expect("shared");
+        let key = store.snapshot().engine_profile(&work);
+        assert_eq!(store.snapshot().engine_profile(&twin), key);
+        for (deleted, unused) in [(work, false), (twin, true)] {
+            store
+                .dispatch(Action::DeleteProfile { profile: deleted })
+                .expect("deleted");
+            assert_eq!(data_unused(&store.snapshot(), &key), unused);
+        }
+        assert!(!data_unused(&store.snapshot(), ""));
     }
 }
