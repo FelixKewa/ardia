@@ -30,7 +30,9 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
     sel,
 };
-use objc2_app_kit::{NSColor, NSEventType, NSView, NSWindow, NSWindowOrderingMode, NSWorkspace};
+use objc2_app_kit::{
+    NSColor, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowOrderingMode, NSWorkspace,
+};
 use objc2_core_graphics::{CGMutablePath, CGPath};
 use objc2_foundation::{NSComparisonResult, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use parking_lot::Mutex;
@@ -44,6 +46,8 @@ use std::{
 };
 
 type HitTestCallback = Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>;
+
+const TAB_KEY_CODE: u16 = 48;
 
 #[derive(Default)]
 pub(super) struct NativeViews {
@@ -67,6 +71,7 @@ pub(super) struct NativeViews {
     /// Their releases are GPUI's too, and not the view's, which never saw them
     /// pressed.
     keys_taken_before_view: Vec<u16>,
+    keys_pressed_in_a_field: Vec<FieldPress>,
     /// Whether the pointer is over a native view, which then sets the cursor.
     pointer_over_view: bool,
     /// Whether a scene has been drawn since the pointer was last looked for.
@@ -88,6 +93,11 @@ pub(super) struct NativeViews {
     pub(super) hit_test_callback: Option<HitTestCallback>,
     pub(super) focused_callback: Option<Box<dyn FnMut(NativeViewId)>>,
     pub(super) key_down_before_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
+}
+
+struct FieldPress {
+    key_code: u16,
+    repeats_kept: bool,
 }
 
 struct AttachedView {
@@ -1620,10 +1630,15 @@ pub(super) unsafe fn route_send_event(
         let Some(window_state) = window_state else {
             return call_super();
         };
+        note_where_key_press_began(&window_state, this, event);
         if let Some(key_down) = key_down_for_native_view(&window_state, this, event) {
             let key_code: u16 = msg_send![event, keyCode];
+            let is_held = key_down.is_held;
             if offer_key_down_before_native_view(&window_state, key_down) {
                 note_key_taken_before_view(&window_state, key_code, true);
+                return;
+            }
+            if is_held && keep_field_repeat(&window_state, key_code) {
                 return;
             }
             note_key_taken_before_view(&window_state, key_code, false);
@@ -1636,13 +1651,17 @@ pub(super) unsafe fn route_send_event(
         let event_type: NSEventType = msg_send![event, type];
         if event_type == NSEventType::KeyUp {
             let key_code: u16 = msg_send![event, keyCode];
+            let began_in_a_field = forget_field_press(&window_state, key_code);
             let was_taken = window_state.try_lock().is_some_and(|mut lock| {
                 let taken = &mut lock.native_views.keys_taken_before_view;
                 let count = taken.len();
                 taken.retain(|taken| *taken != key_code);
                 taken.len() != count
             });
-            if was_taken {
+            if was_taken
+                || (began_in_a_field
+                    && native_view_with_keyboard_input(&window_state, this).is_some())
+            {
                 if let Some(key_up) = platform_input_from_native(event, None) {
                     pass_input_to_gpui(&window_state, key_up);
                 }
@@ -1942,6 +1961,92 @@ unsafe fn key_down_for_native_view(
     }
 }
 
+unsafe fn note_where_key_press_began(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    window: &AnyObject,
+    event: *mut AnyObject,
+) {
+    unsafe {
+        let event_type: NSEventType = msg_send![event, type];
+        if event_type != NSEventType::KeyDown {
+            return;
+        }
+        let is_repeat: Bool = msg_send![event, isARepeat];
+        if is_repeat.as_bool() {
+            return;
+        }
+        let key_code: u16 = msg_send![event, keyCode];
+        let modifiers: NSEventModifierFlags = msg_send![event, modifierFlags];
+        let switches_tabs =
+            key_code == TAB_KEY_CODE && modifiers.contains(NSEventModifierFlags::Control);
+        let in_a_field = !switches_tabs && field_has_keyboard_input(window_state, window);
+        let Some(mut lock) = window_state.try_lock() else {
+            return;
+        };
+        let presses = &mut lock.native_views.keys_pressed_in_a_field;
+        presses.retain(|press| press.key_code != key_code);
+        if in_a_field {
+            presses.push(FieldPress {
+                key_code,
+                repeats_kept: false,
+            });
+        }
+    }
+}
+
+unsafe fn field_has_keyboard_input(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    window: &AnyObject,
+) -> bool {
+    let Some(mut lock) = window_state.try_lock() else {
+        return false;
+    };
+    let first_responder: *mut AnyObject = unsafe { msg_send![window, firstResponder] };
+    if !ptr::eq(first_responder, lock.native_view.as_ptr()) {
+        return false;
+    }
+    let Some(mut input_handler) = lock.input_handler.take() else {
+        return false;
+    };
+    drop(lock);
+    let accepts_text = input_handler.query_accepts_focused_text_input();
+    window_state
+        .lock()
+        .input_handler
+        .get_or_insert(input_handler);
+    accepts_text
+}
+
+fn keep_field_repeat(window_state: &Rc<Mutex<MacWindowState>>, key_code: u16) -> bool {
+    let Some(mut lock) = window_state.try_lock() else {
+        return false;
+    };
+    let Some(press) = lock
+        .native_views
+        .keys_pressed_in_a_field
+        .iter_mut()
+        .find(|press| press.key_code == key_code)
+    else {
+        return false;
+    };
+    let first_kept = !std::mem::replace(&mut press.repeats_kept, true);
+    drop(lock);
+    if first_kept {
+        super::hosted::report_field_repeat_kept();
+    }
+    true
+}
+
+fn forget_field_press(window_state: &Rc<Mutex<MacWindowState>>, key_code: u16) -> bool {
+    let Some(mut lock) = window_state.try_lock() else {
+        return false;
+    };
+    let presses = &mut lock.native_views.keys_pressed_in_a_field;
+    let count = presses.len();
+    presses.retain(|press| press.key_code != key_code);
+    presses.len() != count
+}
+
 /// Records whether GPUI took the press of a key ahead of the native view,
 /// which decides where the key's release goes.
 fn note_key_taken_before_view(
@@ -2060,6 +2165,7 @@ pub(super) unsafe fn route_perform_key_equivalent(
         let Some(window_state) = window_state else {
             return call_super();
         };
+        note_where_key_press_began(&window_state, this, event);
         let Some(key_down) = key_down_for_native_view(&window_state, this, event) else {
             return call_super();
         };
@@ -2070,6 +2176,12 @@ pub(super) unsafe fn route_perform_key_equivalent(
             let key_code: u16 = msg_send![event, keyCode];
             note_key_taken_before_view(&window_state, key_code, true);
             return Bool::YES;
+        }
+        if !delivering_key_down && key_down.is_held {
+            let key_code: u16 = msg_send![event, keyCode];
+            if keep_field_repeat(&window_state, key_code) {
+                return Bool::YES;
+            }
         }
 
         let view = native_view_with_keyboard_input(&window_state, this);

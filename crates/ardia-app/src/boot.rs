@@ -808,6 +808,9 @@ mod chromium {
         ardia_ui::primitives::haptics::install_performer(crate::profile_sync::haptic_alignment);
         crate::window_frames::use_defaults_dir(config.scratch.then_some(config.data_dir.as_path()));
         let hooks = install_hosted_window_hooks(GpuiInputRoutes)?;
+        gpui_platform::macos_hosted_window::on_field_repeat_kept(|| {
+            ardia_telemetry::counts::count("held_keys_kept_from_pages")
+        });
         platform::install_app_events(true, true)?;
         crate::adopt::wait_for_test_gate(&config);
         let acquired = std::rc::Rc::new(RefCell::new(Acquired::Waiting));
