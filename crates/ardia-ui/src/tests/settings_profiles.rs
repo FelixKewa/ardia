@@ -9,6 +9,7 @@ use gpui::{
     WindowHandle, point, px,
 };
 
+use crate::keybindings::RunCommand;
 use crate::mock::MockUiHost;
 use crate::settings::SettingsWindowView;
 use crate::tests::support::Browser;
@@ -257,4 +258,104 @@ fn profile_settings_from_a_profile_menu_shows_that_profile(cx: &mut TestAppConte
     });
     cx.run_until_parked();
     assert_eq!(shown(cx), Some(work), "Settings showed another profile");
+}
+
+fn close(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>) {
+    VisualTestContext::from_window(handle.into(), cx).dispatch_action(RunCommand::new("closeTab"));
+    cx.run_until_parked();
+    assert!(
+        handle.update(cx, |_, _, _| ()).is_err(),
+        "the Close command closes Settings"
+    );
+}
+
+fn reopen(cx: &mut TestAppContext, host: &Arc<MockUiHost>) -> WindowHandle<SettingsWindowView> {
+    let shared: Arc<dyn UiHost> = host.clone();
+    let handle = cx
+        .update(|cx| open_settings_window(shared, cx))
+        .expect("settings reopen")
+        .downcast::<SettingsWindowView>()
+        .expect("a settings window");
+    cx.run_until_parked();
+    handle
+}
+
+fn click_in(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>, key: &'static str) {
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    let target = visual.debug_bounds(key).expect("it is shown");
+    visual.simulate_click(target.center(), Modifiers::none());
+    visual.run_until_parked();
+}
+
+fn shown(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>) -> Option<ProfileId> {
+    handle
+        .read_with(cx, |view, _| crate::settings::panes::selected_profile(view))
+        .expect("open")
+}
+
+#[gpui::test]
+fn the_picked_profile_is_kept_after_settings_closes(cx: &mut TestAppContext) {
+    let (host, handle) = settings(cx, |host| add_profiles(host, &["Work"]));
+    let ids = host.store().snapshot().profile_order.clone();
+    click_in(cx, handle, pill(&ids[1]));
+    click_in(cx, handle, "settings-pane:General");
+    close(cx, handle);
+
+    let from_another_pane = reopen(cx, &host);
+    click_in(cx, from_another_pane, "settings-pane:Profiles");
+    assert_eq!(shown(cx, from_another_pane), Some(ids[1].clone()));
+    close(cx, from_another_pane);
+
+    let from_profiles = reopen(cx, &host);
+    click_in(cx, from_profiles, "settings-pane:Profiles");
+    assert_eq!(shown(cx, from_profiles), Some(ids[1].clone()));
+}
+
+#[gpui::test]
+fn settings_without_a_pick_reopens_on_the_windows_profile(cx: &mut TestAppContext) {
+    let (host, handle) = settings(cx, |host| add_profiles(host, &["Work"]));
+    let ids = host.store().snapshot().profile_order.clone();
+    let windows = shown(cx, handle);
+    close(cx, handle);
+
+    let again = reopen(cx, &host);
+    assert_eq!(
+        again
+            .read_with(cx, |view, _| view.profile.clone())
+            .expect("open"),
+        None
+    );
+    assert_eq!(shown(cx, again), windows);
+    assert_eq!(windows, Some(ids[0].clone()));
+}
+
+#[gpui::test]
+fn a_profile_opened_by_name_is_kept_and_a_deleted_one_is_not(cx: &mut TestAppContext) {
+    let (host, handle) = settings(cx, |host| add_profiles(host, &["Work", "Side"]));
+    let ids = host.store().snapshot().profile_order.clone();
+    click_in(cx, handle, pill(&ids[1]));
+    cx.update(|cx| crate::settings::request_profile_settings(ids[2].clone(), cx));
+    cx.run_until_parked();
+    close(cx, handle);
+
+    let again = reopen(cx, &host);
+    assert_eq!(shown(cx, again), Some(ids[2].clone()));
+    close(cx, again);
+
+    cx.update(|cx| crate::settings::request_profile_settings(ids[1].clone(), cx));
+    let named = reopen(cx, &host);
+    assert_eq!(shown(cx, named), Some(ids[1].clone()));
+    close(cx, named);
+
+    let kept = reopen(cx, &host);
+    assert_eq!(shown(cx, kept), Some(ids[1].clone()));
+    close(cx, kept);
+
+    host.dispatch(Action::DeleteProfile {
+        profile: ids[1].clone(),
+    });
+    cx.run_until_parked();
+    let after_deleting = reopen(cx, &host);
+    assert_eq!(shown(cx, after_deleting), Some(ids[0].clone()));
 }
