@@ -9,7 +9,9 @@ Builds the GPUI Ardia and opens it as Ardia Kimchi, a separate development copy:
 bundle id dev.ardia.browser.kimchi, its own data folder ~/ardia-kimchi-dev/data,
 test credential storage, no update feed and no claim on links or files. It never
 reads or changes the installed browser or its profile. A new data folder gets one
-profile that opens Netflix, YouTube, Viki and Kimchi Reader in WebKit.
+profile that opens Netflix, YouTube, Viki and Kimchi Reader in WebKit. After a
+build, extension records kept in the data folder by an earlier build move into its
+Chromium folder, where the app reads them.
 
   --framework <path>  Bundle this Chromium Framework.framework instead of the
                       published engine, which is downloaded if it isn't cached
@@ -137,6 +139,14 @@ codesign --verify --deep --strict "$app"
 
 mkdir -p "$data"
 chmod 700 "$home" "$data"
+earlier_records="$data/WebKit Extensions"
+records="$data/Chromium/WebKit Extensions"
+if [[ $skip_build -eq 0 && -d "$earlier_records" && ! -L "$earlier_records" ]]; then
+  [[ ! -e "$records" ]] || fail "extension records are in both $earlier_records and $records; keep the one to use and move the other away"
+  mkdir -p "$data/Chromium"
+  mv "$earlier_records" "$records"
+  printf 'launch-gpui-kimchi: moved the extension records into %s\n' "$records"
+fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
 
 prepare=(node "$root/scripts/personal/gpui-kimchi-prepare.mjs" --app "$app" --data "$data")
