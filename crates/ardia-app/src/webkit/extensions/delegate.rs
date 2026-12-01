@@ -21,6 +21,7 @@ use objc2_web_kit::{
 use super::host::Host;
 use super::tabs::ExtensionTab;
 use super::{TabRequest, popup};
+use crate::counted::Counted;
 
 pub const ADOPTION_WAIT: Duration = Duration::from_secs(10);
 const NEEDS_POPUP: &str =
@@ -320,12 +321,12 @@ impl Host {
             return refuse(answer, NOT_ADOPTED);
         };
         let web = opened.web.clone();
-        self.pending().borrow_mut().push(PendingTab {
+        self.pending().borrow_mut().push(Counted::new(PendingTab {
             context: context.retain(),
             web: opened.web,
             answer: answer.copy(),
             discard: opened.discard,
-        });
+        }));
         let host = Rc::downgrade(self);
         self.spawn(async move {
             let _ = crate::control_ops::targets::timer(ADOPTION_WAIT).await;
@@ -335,19 +336,21 @@ impl Host {
         });
     }
 
-    fn take_pending(&self, matches: impl Fn(&PendingTab) -> bool) -> Vec<PendingTab> {
+    fn take_pending(&self, matches: impl Fn(&PendingTab) -> bool) -> Vec<Counted<PendingTab>> {
         let mut pending = self.pending().borrow_mut();
         let (taken, kept) = std::mem::take(&mut *pending)
             .into_iter()
-            .partition(|pending| matches(pending));
+            .partition(|pending| matches(pending.get()));
         *pending = kept;
         taken
     }
 
     fn give_up_on(&self, matches: impl Fn(&PendingTab) -> bool, reason: &str) {
         for pending in self.take_pending(matches) {
-            (pending.discard)();
-            refuse(&pending.answer, reason);
+            pending.run(|pending| {
+                (pending.discard)();
+                refuse(&pending.answer, reason);
+            });
         }
     }
 
@@ -363,20 +366,23 @@ impl Host {
             return;
         };
         for pending in self.take_pending(|pending| std::ptr::eq(&*pending.web, &*web)) {
-            if self.owns(&pending.context) {
-                let tab: &ProtocolObject<dyn WKWebExtensionTab> = ProtocolObject::from_ref(&**tab);
-                pending
-                    .answer
-                    .call((std::ptr::from_ref(tab).cast_mut(), std::ptr::null_mut()));
-            } else {
-                refuse(&pending.answer, GONE_BEFORE_READY);
-            }
+            pending.run(|pending| {
+                if self.owns(&pending.context) {
+                    let tab: &ProtocolObject<dyn WKWebExtensionTab> =
+                        ProtocolObject::from_ref(&**tab);
+                    pending
+                        .answer
+                        .call((std::ptr::from_ref(tab).cast_mut(), std::ptr::null_mut()));
+                } else {
+                    refuse(&pending.answer, GONE_BEFORE_READY);
+                }
+            });
         }
     }
 
     pub fn page_gone(&self, web: &objc2_web_kit::WKWebView) {
         for pending in self.take_pending(|pending| std::ptr::eq(&*pending.web, web)) {
-            refuse(&pending.answer, CLOSED_BEFORE_READY);
+            pending.run(|pending| refuse(&pending.answer, CLOSED_BEFORE_READY));
         }
     }
 
