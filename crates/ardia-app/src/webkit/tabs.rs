@@ -332,6 +332,8 @@ impl AppCoordinator {
             }
             if page::open(spec).is_some() {
                 log::debug!("{tab} opens in WebKit");
+                self.sync_webkit_extensions();
+                self.refresh_snapshots();
                 self.mark_dirty();
             }
         }
@@ -341,6 +343,8 @@ impl AppCoordinator {
     pub(crate) fn close_webkit_page(&self, tab: &TabId) {
         self.forget_webkit_page(tab);
         page::close(tab);
+        self.sync_webkit_extensions();
+        self.refresh_snapshots();
         if let Some(listed) = self.store().snapshot().tab(tab.as_str()) {
             self.touch(listed.window_id.clone());
         }
@@ -387,6 +391,7 @@ impl AppCoordinator {
         }
         let first = !std::mem::replace(&mut self.bridge.lock().webkit.policies_loaded, true);
         if first {
+            self.prepare_webkit_extensions();
             self.load_webkit_policies();
             super::telemetry::set_allowed(ardia_ui::UiHost::sharing(self));
         }
@@ -475,6 +480,7 @@ impl AppCoordinator {
                     .insert(tab.clone(), silenced);
             }
         }
+        self.sync_webkit_extensions();
     }
 
     fn webkit_store_changed(&self, state: &BrowserState, listed: &ardia_state::tabs::Tab) -> bool {
@@ -682,6 +688,7 @@ impl AppCoordinator {
                 );
                 self.note_plugin_webkit_navigation(&tab, &nav.committed_url);
                 self.note_webkit_page_settled(&tab, &nav.url, &nav.committed_url, nav.loading);
+                self.webkit_extension_page_changed(&tab);
                 if moved && !blank {
                     self.note_site_visit(&tab, PageEngine::Webkit, &nav.url);
                     self.note_webkit_site(&tab, &nav.url);
@@ -877,6 +884,7 @@ impl AppCoordinator {
             }
             None => page::drop_held(held),
         }
+        self.sync_webkit_extensions();
         self.mark_dirty();
     }
 

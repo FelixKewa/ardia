@@ -7,6 +7,16 @@ pub const NOT_ON_MAC: &[(&str, &str)] = &[];
 
 pub const STILL_TO_PORT: &[&str] = &[];
 
+pub const PERSONAL: &[&str] = &[
+    "webkitExtensions.list",
+    "webkitExtensions.disable",
+    "webkitExtensions.show",
+    "webkitExtensions.state",
+    "webkitExtensions.inspect",
+    "webkitExtensions.load",
+    "webkitExtensions.grant",
+];
+
 fn old_sources() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps/browser/src/state/automation")
 }
@@ -103,6 +113,14 @@ mod tests {
     }
 
     #[test]
+    fn every_personal_method_is_in_the_table() {
+        let port = port_methods();
+        for name in PERSONAL {
+            assert!(port.contains(*name), "{name} isn't answered");
+        }
+    }
+
+    #[test]
     fn every_table_method_is_an_old_socket_method() {
         let dir = old_sources();
         let mut sources = String::new();
@@ -112,7 +130,7 @@ mod tests {
                 sources.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
             }
         }
-        for method in super::super::table::methods() {
+        for method in super::super::table::methods().filter(|m| !PERSONAL.contains(&m.name)) {
             assert!(
                 sources.contains(&format!("\"{}\"", method.name)),
                 "{} isn't an old socket method",

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use ardia_state::ProfileId;
-use ardia_state::webkit_extensions::WebKitExtensionList;
+use ardia_state::webkit_extensions::{WebKitChange, WebKitChoice, WebKitExtensionList};
 use ardia_ui::host_data::HostTopics;
 use ardia_ui::settings::data::{CallReply, SettingsCall, SettingsQuery};
 use futures::channel::oneshot;
@@ -173,13 +173,8 @@ impl AppCoordinator {
             self.fetch_hidden_elements(profile.clone());
             return;
         }
-        if let SettingsQuery::WebKitExtensions(_) = &query {
-            self.bridge
-                .lock()
-                .settings_services
-                .values
-                .insert(query, json!(WebKitExtensionList::default()));
-            self.signal.emit(HostTopics::SYNC);
+        if let SettingsQuery::WebKitExtensions(profile) = &query {
+            self.fetch_webkit_extensions(profile.clone());
             return;
         }
         let me = self.weak();
@@ -443,6 +438,79 @@ impl AppCoordinator {
         }
     }
 
+    fn fetch_webkit_extensions(&self, profile: ProfileId) {
+        let query = SettingsQuery::WebKitExtensions(profile.clone());
+        let me = self.weak();
+        let store: crate::webkit::extensions::Listed = Box::new(move |list| {
+            let Some(me) = me.upgrade() else {
+                return;
+            };
+            me.bridge
+                .lock()
+                .settings_services
+                .values
+                .insert(query, json!(list));
+            me.signal.emit(HostTopics::SYNC);
+        });
+        match self.webkit_extension_profile(&profile) {
+            Ok(key) => crate::webkit::extensions::list(&key, store),
+            Err(_) => store(WebKitExtensionList::default()),
+        }
+    }
+
+    fn choose_webkit_extension(&self, profile: &ProfileId) -> CallReply {
+        if let Err(problem) = self.webkit_extension_profile(profile) {
+            return refused(&problem);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use ardia_engine::macos::dialogs::FilePanel;
+            let chosen = FilePanel::open_folder(None, None).show(None);
+            let (answer, reply) = oneshot::channel();
+            self.spawn(async move {
+                let folder = chosen.await.ok().and_then(|paths| paths.into_iter().next());
+                let choice = WebKitChoice {
+                    path: folder.map(|folder| folder.to_string_lossy().into_owned()),
+                };
+                let _ = answer.send(Ok(json!(choice)));
+            });
+            reply
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            refused(crate::webkit::extensions::UNSUPPORTED_SYSTEM)
+        }
+    }
+
+    fn inspect_webkit_extension(&self, profile: &ProfileId, path: String) -> CallReply {
+        if let Err(problem) = self.webkit_extension_profile(profile) {
+            return refused(&problem);
+        }
+        let (answer, reply) = oneshot::channel();
+        crate::webkit::extensions::inspect(
+            path,
+            Box::new(move |found| {
+                let _ = answer.send(found.map(|found| json!(found)));
+            }),
+        );
+        reply
+    }
+
+    fn webkit_extension_answer(
+        &self,
+        stale: Vec<SettingsQuery>,
+    ) -> (crate::webkit::extensions::Changed, CallReply) {
+        let (answer, reply) = oneshot::channel();
+        let me = self.weak();
+        let done = Box::new(move |change: Result<WebKitChange, String>| {
+            if let Some(me) = me.upgrade() {
+                me.refresh_settings_values(stale);
+            }
+            let _ = answer.send(change.map(|change| json!(change)));
+        });
+        (done, reply)
+    }
+
     fn fetch_control_approvals(&self) {
         let Some(dir) = self.config.data_dir.clone() else {
             self.bridge.lock().settings_services.values.insert(
@@ -550,11 +618,38 @@ impl AppCoordinator {
             SettingsCall::ChooseUnpackedExtension(_) => {
                 return self.choose_unpacked_extension();
             }
-            SettingsCall::ChooseWebKitExtension(_)
-            | SettingsCall::InspectWebKitExtension { .. }
-            | SettingsCall::LoadWebKitExtension { .. }
-            | SettingsCall::DisableWebKitExtension { .. } => {
-                return refused("WebKit extensions aren't available yet");
+            SettingsCall::ChooseWebKitExtension(profile) => {
+                return self.choose_webkit_extension(profile);
+            }
+            SettingsCall::InspectWebKitExtension { profile, path } => {
+                return self.inspect_webkit_extension(profile, path.clone());
+            }
+            SettingsCall::LoadWebKitExtension {
+                profile,
+                path,
+                fingerprint,
+                grants,
+            } => {
+                let (done, reply) = self.webkit_extension_answer(call.stale());
+                match self.webkit_extension_profile(profile) {
+                    Ok(key) => crate::webkit::extensions::load(
+                        &key,
+                        path.clone(),
+                        fingerprint.clone(),
+                        grants.clone(),
+                        done,
+                    ),
+                    Err(problem) => done(Err(problem)),
+                }
+                return reply;
+            }
+            SettingsCall::DisableWebKitExtension { profile, id } => {
+                let (done, reply) = self.webkit_extension_answer(call.stale());
+                match self.webkit_extension_profile(profile) {
+                    Ok(key) => crate::webkit::extensions::disable(&key, id, done),
+                    Err(problem) => done(Err(problem)),
+                }
+                return reply;
             }
             SettingsCall::ViewMyData => {
                 let Some(dir) = self.config.data_dir.clone() else {

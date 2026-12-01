@@ -39,6 +39,7 @@ pub mod tab_engine;
 pub mod table;
 pub mod targets;
 pub mod trace;
+pub mod webkit_extensions;
 pub mod windows;
 
 use serde_json::{Map, Value, json};

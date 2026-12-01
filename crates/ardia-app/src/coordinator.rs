@@ -469,6 +469,7 @@ impl AppCoordinator {
     }
 
     pub fn hold_for_quit(&self) {
+        crate::webkit::extensions::set_quitting(true);
         crate::window_frames::flush_all();
         if !self.shutting_down.swap(true, Ordering::AcqRel) {
             crate::control_events::emit_quitting();
@@ -950,8 +951,11 @@ impl AppCoordinator {
                     self.duplicate_in_engine(&source, &copy);
                 }
             }
-            Intent::DeleteProfile(Some(profile)) => {
-                if let Some(engine) = self.engine() {
+            Intent::DeleteProfile(engine_profile, key) => {
+                self.forget_webkit_extensions(&key);
+                if let Some(profile) = engine_profile
+                    && let Some(engine) = self.engine()
+                {
                     let reply = engine.delete_profile(profile);
                     let consent = crate::counted::token();
                     self.spawn(async move {
@@ -972,7 +976,6 @@ impl AppCoordinator {
                     });
                 }
             }
-            Intent::DeleteProfile(None) => {}
         }
     }
 
@@ -1897,9 +1900,14 @@ impl AppCoordinator {
                     terminate_answered: false,
                     handed_to_engine: false,
                 });
+                crate::webkit::extensions::set_quitting(true);
                 Some(id)
             }
         }
+    }
+
+    fn resume_after_cancelled_quit(&self) {
+        crate::webkit::extensions::set_quitting(self.is_shutting_down());
     }
 
     pub(crate) fn quit_attempt_is(&self, id: u64) -> bool {
@@ -1972,15 +1980,20 @@ impl AppCoordinator {
             log::info!("an answer for a quit that already ended changed nothing");
             return;
         };
+        self.resume_after_cancelled_quit();
         if ended.from_system {
             self.answer_terminate(false);
         }
     }
 
     pub(crate) fn quit_cancelled_by_engine(&self) {
-        let mut attempt = self.quit_attempt.lock();
-        if attempt.is_some_and(|attempt| attempt.handed_to_engine) {
-            attempt.take();
+        let cancelled = self
+            .quit_attempt
+            .lock()
+            .take_if(|attempt| attempt.handed_to_engine)
+            .is_some();
+        if cancelled {
+            self.resume_after_cancelled_quit();
         }
     }
 
@@ -2161,7 +2174,7 @@ enum Intent {
     Navigate(TabId),
     NavigateIfMoved,
     Duplicate(TabId),
-    DeleteProfile(Option<EngineProfileId>),
+    DeleteProfile(Option<EngineProfileId>, String),
 }
 
 impl Intent {
@@ -2170,9 +2183,10 @@ impl Intent {
             Action::Navigate { tab, .. } => Intent::Navigate(tab.clone()),
             Action::SetPinnedUrl { url: Some(_), .. } => Intent::NavigateIfMoved,
             Action::DuplicateTab { tab } => Intent::Duplicate(tab.clone()),
-            Action::DeleteProfile { profile } => {
-                Intent::DeleteProfile(coordinator.engine_profile(profile))
-            }
+            Action::DeleteProfile { profile } => Intent::DeleteProfile(
+                coordinator.engine_profile(profile),
+                coordinator.store().snapshot().engine_profile(profile),
+            ),
             _ => Intent::None,
         }
     }
