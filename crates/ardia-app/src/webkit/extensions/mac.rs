@@ -3,17 +3,20 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
+use ardia_state::TabId;
 use ardia_state::webkit_extensions::{WebKitExtensionList, WebKitGrants, WebKitInspection};
 use ardia_telemetry::Consent;
 use futures::future::select;
 use objc2::MainThreadMarker;
 use objc2::runtime::AnyClass;
-use objc2_web_kit::WKWebViewConfiguration;
+use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
 
 use super::host::{Host, describe, resource};
+use super::layout::ProfileLayout;
+use super::tabs::Webs;
 use super::{
-    Changed, Environment, Inspected, Listed, NO_SUCH_PROFILE, NOT_READY, UNSUPPORTED_SYSTEM, files,
-    package, takes_extensions,
+    Changed, Environment, Inspected, Listed, NO_SUCH_PROFILE, NOT_READY, Shown, Snapshot,
+    UNSUPPORTED_SYSTEM, files, observe_sleep, package, takes_extensions,
 };
 use crate::webkit::telemetry::note_webkit_count_for;
 
@@ -31,9 +34,22 @@ pub fn available() -> bool {
 }
 
 pub fn init(environment: Environment) {
+    if available() {
+        observe_sleep();
+    }
     ENVIRONMENT.with(|slot| {
         slot.borrow_mut().get_or_insert(environment);
     });
+}
+
+fn hosts() -> Vec<(String, Rc<Host>)> {
+    HOSTS.with(|hosts| {
+        hosts
+            .borrow()
+            .iter()
+            .map(|(profile, host)| (profile.clone(), host.clone()))
+            .collect()
+    })
 }
 
 fn environment() -> Result<(MainThreadMarker, Environment), String> {
@@ -63,14 +79,7 @@ fn host(profile: &str) -> Result<Rc<Host>, String> {
         return Ok(host);
     }
     let (mtm, environment) = environment()?;
-    let host = Host::new(
-        mtm,
-        profile,
-        &environment.data_dir,
-        environment.test,
-        environment.spawn,
-    )
-    .ok_or(NOT_READY)?;
+    let host = Host::new(mtm, profile, environment).ok_or(NOT_READY)?;
     HOSTS.with(|hosts| hosts.borrow_mut().insert(profile.to_owned(), host.clone()));
     host.restore();
     Ok(host)
@@ -192,15 +201,7 @@ pub fn forget_profile(profile: &str, done: Box<dyn FnOnce(bool)>) {
                 .join(crate::webkit::page::extension_store_id(profile));
             stored
                 .exists()
-                .then(|| {
-                    Host::new(
-                        mtm,
-                        profile,
-                        &environment.data_dir,
-                        environment.test,
-                        environment.spawn,
-                    )
-                })
+                .then(|| Host::new(mtm, profile, environment))
                 .flatten()
         }),
     };
@@ -240,4 +241,80 @@ pub fn configure(configuration: &WKWebViewConfiguration, profile: &str) {
     if let Ok(host) = host(profile) {
         unsafe { configuration.setWebExtensionController(Some(&host.controller)) };
     }
+}
+
+pub fn accepts(configuration: &WKWebViewConfiguration, profile: &str, private: bool) -> bool {
+    if !available() {
+        return true;
+    }
+    let attached = unsafe { configuration.webExtensionController() };
+    if private {
+        return attached.is_none();
+    }
+    match host(profile) {
+        Ok(host) => attached.is_some_and(|attached| std::ptr::eq(&*attached, &*host.controller)),
+        Err(_) => attached.is_none(),
+    }
+}
+
+pub fn show(profile: &str, id: &str, tab: &TabId, done: Shown) {
+    let consent = crate::counted::token();
+    let done: Shown = Box::new(move |result| {
+        let name = match &result {
+            Ok(_) => "extensionAction",
+            Err(_) => "extensionActionFailure",
+        };
+        note_webkit_count_for(consent.as_ref(), name);
+        done(result)
+    });
+    match host(profile) {
+        Ok(host) => host.show(id, tab, done),
+        Err(problem) => done(Err(problem)),
+    }
+}
+
+pub fn has_hosts() -> bool {
+    HOSTS.with(|hosts| !hosts.borrow().is_empty())
+}
+
+pub fn sync(shown: impl Fn(&str) -> (ProfileLayout, Webs)) {
+    for (profile, host) in hosts() {
+        let (layout, webs) = shown(&profile);
+        host.sync(layout, webs);
+    }
+}
+
+pub fn changed(tab: &TabId) {
+    for (_, host) in hosts() {
+        host.changed(tab);
+    }
+}
+
+pub fn closed(web: &WKWebView) {
+    for (_, host) in hosts() {
+        host.page_gone(web);
+        host.closed(web);
+    }
+}
+
+pub fn wake_kept() {
+    for (_, host) in hosts() {
+        host.wake_kept();
+    }
+}
+
+pub fn snapshot(profile: &str) -> Result<Snapshot, String> {
+    let host = host(profile)?;
+    Ok(Snapshot {
+        kept_awake: host.kept_awake(),
+        tabs: host
+            .open_windows()
+            .iter()
+            .flat_map(|window| host.tabs_of(window.window_id()))
+            .map(|tab| tab.tab().clone())
+            .collect(),
+        focused_window: host
+            .focused_window()
+            .map(|window| window.window_id().clone()),
+    })
 }

@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use ardia_state::ProfileId;
+use ardia_state::{ProfileId, TabId};
 
 use super::{Environment, NO_SUCH_PROFILE, UNSUPPORTED_SYSTEM};
 use crate::coordinator::AppCoordinator;
@@ -14,14 +14,19 @@ impl AppCoordinator {
             return false;
         };
         let me = self.weak();
+        #[cfg(target_os = "macos")]
+        let opener = self.weak();
         super::init(Environment {
             data_dir,
             test: crate::cli::test_hooks_allowed(self.config.scratch),
+            background: self.config.background,
             spawn: Rc::new(move |task| {
                 if let Some(me) = me.upgrade() {
                     me.spawn(task);
                 }
             }),
+            #[cfg(target_os = "macos")]
+            open_tab: Rc::new(move |request| opener.upgrade()?.open_extension_tab(request)),
         });
         true
     }
@@ -49,5 +54,56 @@ impl AppCoordinator {
                 }
             }),
         );
+    }
+
+    pub(crate) fn sync_webkit_extensions(&self) {
+        if !super::has_hosts() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let state = self.store().snapshot();
+            super::sync(|profile| {
+                let layout = super::layout::profile_layout(&state, profile, &|tab| {
+                    crate::webkit::page::has(tab)
+                });
+                let webs = layout
+                    .tabs()
+                    .filter_map(|tab| {
+                        crate::webkit::page::web_of(tab).map(|web| (tab.clone(), web))
+                    })
+                    .collect();
+                (layout, webs)
+            });
+        }
+    }
+
+    pub(crate) fn webkit_extension_page_changed(&self, tab: &TabId) {
+        super::changed(tab);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_extension_tab(&self, request: super::TabRequest) -> Option<super::OpenedTab> {
+        let state = self.store().snapshot();
+        let opener = state.tab(request.opener.as_str()).filter(|opener| {
+            !opener.is_incognito() && state.engine_profile(&opener.profile_id) == request.profile
+        })?;
+        let (window, profile) = (opener.window_id.clone(), opener.profile_id.clone());
+        let (held, web) = crate::webkit::page::hold_worker_window(&request.profile, &request.url)?;
+        let offered = held.clone();
+        self.post(move |c| {
+            c.adopt_held_tab(
+                window,
+                profile,
+                Some(request.opener),
+                &offered,
+                request.url,
+                request.background,
+            );
+        });
+        Some(super::OpenedTab {
+            web,
+            discard: Box::new(move || crate::webkit::page::drop_held(&held)),
+        })
     }
 }

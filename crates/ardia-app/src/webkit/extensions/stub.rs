@@ -1,6 +1,7 @@
+use ardia_state::TabId;
 use ardia_state::webkit_extensions::{WebKitExtensionList, WebKitGrants};
 
-use super::{Changed, Environment, Inspected, Listed, UNSUPPORTED_SYSTEM};
+use super::{Changed, Environment, Inspected, Listed, Shown, Snapshot, UNSUPPORTED_SYSTEM};
 
 pub fn available() -> bool {
     false
@@ -35,3 +36,19 @@ pub fn forget_profile(_: &str, done: Box<dyn FnOnce(bool)>) {
 pub fn when_ready(_: &str, done: Box<dyn FnOnce()>) {
     done();
 }
+
+pub fn show(_: &str, _: &str, _: &TabId, done: Shown) {
+    done(Err(UNSUPPORTED_SYSTEM.to_owned()));
+}
+
+pub fn has_hosts() -> bool {
+    false
+}
+
+pub fn changed(_: &TabId) {}
+
+pub fn snapshot(_: &str) -> Result<Snapshot, String> {
+    Err(UNSUPPORTED_SYSTEM.to_owned())
+}
+
+pub fn set_quitting(_: bool) {}

@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::table::{Done, Run, SocketMethod};
-use super::targets::profile_arg;
+use super::targets::{profile_arg, tab_of};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 use crate::webkit::extensions;
@@ -116,6 +116,42 @@ fn grant(c: &AppCoordinator, _connection: u64, params: Value, done: Done) {
     }
 }
 
+fn show(c: &AppCoordinator, _connection: u64, params: Value, done: Done) {
+    let state = c.store().snapshot();
+    let found = tab_of(&state, params.get("tab")).and_then(|tab| {
+        let listed = state
+            .tab(tab.as_str())
+            .ok_or_else(|| ControlError::new("failed", extensions::NO_SUCH_PROFILE))?;
+        c.webkit_extension_profile(&listed.profile_id)
+            .map(|profile| (profile, tab))
+            .map_err(|problem| ControlError::new("failed", problem))
+    });
+    match found {
+        Ok((profile, tab)) => extensions::show(
+            &profile,
+            &text(&params, "id"),
+            &tab,
+            Box::new(move |shown| done(answer(shown.map(|shown| json!({ "shown": shown }))))),
+        ),
+        Err(problem) => done(Err(problem)),
+    }
+}
+
+fn state(c: &AppCoordinator, _connection: u64, params: Value, done: Done) {
+    let found = test_only(c)
+        .and_then(|()| profile_key(c, &params))
+        .and_then(|profile| {
+            answer(extensions::snapshot(&profile).map(|found| {
+                json!({
+                    "keptAwake": found.kept_awake,
+                    "tabs": found.tabs,
+                    "focusedWindow": found.focused_window,
+                })
+            }))
+        });
+    done(found);
+}
+
 fn profile_param() -> Value {
     json!({ "type": "string", "description": "A regular profile id; the default profile without it" })
 }
@@ -145,6 +181,24 @@ pub const METHODS: &[SocketMethod] = &[
         params: || json!({ "type": "object", "properties": { "profile": profile_param(), "id": id_param() }, "required": ["id"], "additionalProperties": false }),
         result: "{row, pagesReloaded}",
         run: Run::Later(disable),
+        wait: Some(QUICK),
+    },
+    SocketMethod {
+        name: "webkitExtensions.show",
+        mutates: true,
+        description: "Press an extension's toolbar button for the selected WebKit page in a tab",
+        params: || json!({ "type": "object", "properties": { "tab": { "type": "string", "description": "The selected tab's id" }, "id": id_param() }, "required": ["tab", "id"], "additionalProperties": false }),
+        result: "{shown}",
+        run: Run::Later(show),
+        wait: Some(QUICK),
+    },
+    SocketMethod {
+        name: "webkitExtensions.state",
+        mutates: false,
+        description: "Test instances only: the tabs a profile's extensions see and the backgrounds kept awake",
+        params: || json!({ "type": "object", "properties": { "profile": profile_param() }, "additionalProperties": false }),
+        result: "{keptAwake, tabs, focusedWindow}",
+        run: Run::Later(state),
         wait: Some(QUICK),
     },
     SocketMethod {

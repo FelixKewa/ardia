@@ -10,6 +10,8 @@ pub const STILL_TO_PORT: &[&str] = &[];
 pub const PERSONAL: &[&str] = &[
     "webkitExtensions.list",
     "webkitExtensions.disable",
+    "webkitExtensions.show",
+    "webkitExtensions.state",
     "webkitExtensions.inspect",
     "webkitExtensions.load",
     "webkitExtensions.grant",

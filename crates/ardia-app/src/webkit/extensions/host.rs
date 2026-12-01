@@ -1,18 +1,18 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use ardia_state::webkit_extensions::{
     SUPPORTED_PERMISSIONS, WebKitChange, WebKitExtensionRow, WebKitGrants, WebKitInspection,
-    grantable,
+    allows, grantable,
 };
 use base64::Engine;
 use block2::RcBlock;
 use futures::channel::oneshot;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
 use objc2_foundation::{
@@ -24,9 +24,14 @@ use objc2_web_kit::{
     WKWebViewConfiguration,
 };
 
+use super::delegate::{ControllerDelegate, PendingTab};
 use super::files::{self, Discard};
+use super::keep_alive::KeepAlive;
+use super::popup::Popup;
 use super::records::{Record, Records, Store};
-use super::{Spawner, package};
+use super::tabs::{Book, ExtensionTab, current_url};
+use super::{Environment, OpenedTab, TabRequest, package};
+use crate::webkit::telemetry::note_webkit_count_for;
 
 pub const LOADING: &str = "Still loading. Open this page again in a moment.";
 const BUSY: &str = "Extensions are still loading. Try again shortly.";
@@ -57,13 +62,21 @@ struct State {
 }
 
 pub struct Host {
-    test: bool,
-    mtm: MainThreadMarker,
-    spawner: Spawner,
+    me: Weak<Host>,
+    profile: String,
+    environment: Environment,
+    pub(super) mtm: MainThreadMarker,
     pub controller: Retained<WKWebExtensionController>,
     files: RefCell<Store>,
     state: RefCell<State>,
     next_operation: Cell<u64>,
+    book: RefCell<Book>,
+    popup: RefCell<Option<Popup>>,
+    popups: Cell<u64>,
+    pending: RefCell<Vec<PendingTab>>,
+    keep_alive: RefCell<KeepAlive>,
+    refreshing: Cell<bool>,
+    delegate: OnceCell<Retained<ControllerDelegate>>,
 }
 
 struct Operation<'a> {
@@ -233,13 +246,7 @@ fn bounded_png(png: &[u8]) -> Option<String> {
 }
 
 impl Host {
-    pub fn new(
-        mtm: MainThreadMarker,
-        profile: &str,
-        data_dir: &Path,
-        test: bool,
-        spawn: Spawner,
-    ) -> Option<Rc<Host>> {
+    pub fn new(mtm: MainThreadMarker, profile: &str, environment: Environment) -> Option<Rc<Host>> {
         let store = crate::webkit::page::store_for(profile, false)?;
         let identifier = crate::webkit::page::extension_store_id(profile);
         let uuid = NSUUID::initWithUUIDString(NSUUID::alloc(), &NSString::from_str(&identifier))?;
@@ -255,12 +262,13 @@ impl Host {
                 &configuration,
             )
         };
-        let (files, records) = Store::open(data_dir, &identifier);
+        let (files, records) = Store::open(&environment.data_dir, &identifier);
         files.sweep_staging();
-        Some(Rc::new(Host {
-            test,
+        let host = Rc::new_cyclic(|me| Host {
+            me: me.clone(),
+            profile: profile.to_owned(),
+            environment,
             mtm,
-            spawner: spawn,
             controller,
             files: RefCell::new(files),
             state: RefCell::new(State {
@@ -269,11 +277,178 @@ impl Host {
                 ..State::default()
             }),
             next_operation: Cell::new(0),
-        }))
+            book: RefCell::default(),
+            popup: RefCell::default(),
+            popups: Cell::new(0),
+            pending: RefCell::default(),
+            keep_alive: RefCell::default(),
+            refreshing: Cell::new(false),
+            delegate: OnceCell::new(),
+        });
+        let delegate = ControllerDelegate::make(mtm, &host);
+        unsafe {
+            host.controller
+                .setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        }
+        let _ = host.delegate.set(delegate);
+        Some(host)
     }
 
-    fn spawn(&self, task: impl Future<Output = ()> + 'static) {
-        (self.spawner)(Box::pin(task));
+    pub fn spawn(&self, task: impl Future<Output = ()> + 'static) {
+        (self.environment.spawn)(Box::pin(task));
+    }
+
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    pub fn test(&self) -> bool {
+        self.environment.test
+    }
+
+    pub fn background(&self) -> bool {
+        self.environment.background
+    }
+
+    pub fn gone(&self) -> bool {
+        self.state.borrow().gone
+    }
+
+    pub fn book(&self) -> &RefCell<Book> {
+        &self.book
+    }
+
+    pub fn popup(&self) -> &RefCell<Option<Popup>> {
+        &self.popup
+    }
+
+    pub fn next_popup(&self) -> u64 {
+        self.popups.set(self.popups.get() + 1);
+        self.popups.get()
+    }
+
+    pub fn pending(&self) -> &RefCell<Vec<PendingTab>> {
+        &self.pending
+    }
+
+    pub fn open_requested(&self, request: TabRequest) -> Option<OpenedTab> {
+        (self.environment.open_tab)(request)
+    }
+
+    pub fn context(&self, id: &str) -> Option<Retained<WKWebExtensionContext>> {
+        self.state.borrow().contexts.get(id).cloned()
+    }
+
+    pub fn contexts(&self) -> Vec<Retained<WKWebExtensionContext>> {
+        self.state.borrow().contexts.values().cloned().collect()
+    }
+
+    pub fn owns(&self, context: &WKWebExtensionContext) -> bool {
+        let id = unsafe { context.uniqueIdentifier() }.to_string();
+        self.context(&id)
+            .is_some_and(|held| std::ptr::eq(&*held, context))
+            && !self.gone()
+            && unsafe { context.webExtensionController() }
+                .is_some_and(|controller| std::ptr::eq(&*controller, &*self.controller))
+    }
+
+    pub fn record_of(&self, context: &WKWebExtensionContext) -> Option<Record> {
+        if !self.owns(context) {
+            return None;
+        }
+        let id = unsafe { context.uniqueIdentifier() }.to_string();
+        self.state.borrow().records.get(&id).cloned()
+    }
+
+    pub fn tab_left(&self, tab: &ExtensionTab) {
+        if self.popup_open_on(tab) {
+            self.dismiss_popup();
+        }
+    }
+
+    pub fn tab_navigated(&self, tab: &ExtensionTab) {
+        if self.popup_open_on(tab) {
+            self.dismiss_popup();
+        }
+    }
+
+    pub fn pages_moved(&self) {
+        if self.state.borrow().contexts.is_empty() || self.refreshing.replace(true) {
+            return;
+        }
+        let me = self.me.clone();
+        self.spawn(async move {
+            if let Some(host) = me.upgrade() {
+                host.refreshing.set(false);
+                host.refresh_keep_alive();
+            }
+        });
+    }
+
+    fn refresh_keep_alive(&self) {
+        let wanted = self
+            .contexts()
+            .into_iter()
+            .filter(|context| self.owns(context) && self.needs_background_awake(context))
+            .map(|context| {
+                let id = unsafe { context.uniqueIdentifier() }.to_string();
+                (id, context)
+            })
+            .collect();
+        let started = self.keep_alive.borrow_mut().keep(wanted);
+        for _ in 0..started {
+            note_webkit_count_for(crate::counted::token().as_ref(), "extensionKeepAlive");
+        }
+    }
+
+    fn needs_background_awake(&self, context: &WKWebExtensionContext) -> bool {
+        let resource = unsafe { context.webExtension() };
+        let sleeps = unsafe {
+            resource.hasBackgroundContent() && !resource.hasPersistentBackgroundContent()
+        };
+        if !sleeps {
+            return false;
+        }
+        let origins = self.granted_origins(context);
+        self.adapters()
+            .iter()
+            .any(|tab| self.runs_content_scripts(context, tab, &origins))
+    }
+
+    fn runs_content_scripts(
+        &self,
+        context: &WKWebExtensionContext,
+        tab: &ExtensionTab,
+        origins: &[String],
+    ) -> bool {
+        let Some(web) = tab.web().filter(|_| tab.is_live()) else {
+            return false;
+        };
+        let (Some(url), Some(text)) = (unsafe { web.URL() }, current_url(&web)) else {
+            return false;
+        };
+        let injected = unsafe { context.hasInjectedContentForURL(&url) };
+        injected && allows(&text, origins, self.test())
+    }
+
+    pub fn wake_kept(&self) {
+        self.keep_alive.borrow().wake_all();
+    }
+
+    pub fn kept_awake(&self) -> Vec<String> {
+        self.keep_alive.borrow().ids()
+    }
+
+    fn quiet(&self, context: Option<&WKWebExtensionContext>) {
+        self.dismiss_popup();
+        self.cancel_pending(context);
+        let mut keep_alive = self.keep_alive.borrow_mut();
+        match context {
+            Some(context) => {
+                keep_alive.stop(&unsafe { context.uniqueIdentifier() }.to_string());
+            }
+            None => keep_alive.stop_all(),
+        }
     }
 
     pub fn restore(self: &Rc<Self>) {
@@ -447,7 +622,7 @@ impl Host {
     }
 
     fn permits(&self, origin: &str, resource: &WKWebExtension) -> bool {
-        if !grantable(origin, &requested_origins(resource), self.test) {
+        if !grantable(origin, &requested_origins(resource), self.test()) {
             return false;
         }
         let Some(asked) = (unsafe {
@@ -528,7 +703,7 @@ impl Host {
             context.setUniqueIdentifier(&NSString::from_str(&record.id));
             context.setBaseURL(&base);
             context.setHasAccessToPrivateData(false);
-            context.setInspectable(self.test);
+            context.setInspectable(self.test());
             context
         };
         self.apply_grants(record, &context);
@@ -541,6 +716,7 @@ impl Host {
             return Err(error.localizedDescription().to_string());
         }
         self.state.borrow_mut().ran.insert(record.id.clone());
+        self.pages_moved();
         Ok(())
     }
 
@@ -572,6 +748,7 @@ impl Host {
             );
             self.state.borrow_mut().contexts.remove(id);
         }
+        self.pages_moved();
     }
 
     pub async fn load(
@@ -653,6 +830,7 @@ impl Host {
             )
         };
         if let Some(prior) = &prior {
+            self.quiet(Some(prior));
             self.unload(prior)?;
         }
         let mut updated = self.state.borrow().records.clone();
@@ -706,6 +884,10 @@ impl Host {
         };
         let mut updated = self.state.borrow().records.clone();
         updated.insert(id.to_owned(), record.clone());
+        self.quiet(Some(&context));
+        for tab in self.adapters() {
+            unsafe { context.clearUserGestureInTab(ProtocolObject::from_ref(&*tab)) };
+        }
         self.unload(&context)?;
         self.state.borrow_mut().contexts.remove(id);
         if let Err(problem) = self
@@ -731,6 +913,7 @@ impl Host {
             (record, state.contexts.get(id).cloned())
         };
         if let Some(context) = context {
+            self.quiet(Some(&context));
             self.unload(&context)?;
             self.state.borrow_mut().contexts.remove(id);
         }
@@ -755,11 +938,27 @@ impl Host {
         })
     }
 
-    fn reload_pages(&self, _id: &str, _origins: &[String]) -> u32 {
-        0
+    fn reload_pages(&self, id: &str, origins: &[String]) -> u32 {
+        let Some(context) = self.context(id) else {
+            return 0;
+        };
+        let stale: Vec<_> = self
+            .adapters()
+            .into_iter()
+            .filter(|tab| self.runs_content_scripts(&context, tab, origins))
+            .collect();
+        for tab in &stale {
+            if crate::webkit::page::has(tab.tab()) {
+                crate::webkit::page::reload(tab.tab(), false);
+            } else if let Some(web) = tab.web() {
+                unsafe { web.reload() };
+            }
+        }
+        u32::try_from(stale.len()).unwrap_or(u32::MAX)
     }
 
     pub async fn forget(self: Rc<Self>) -> bool {
+        self.quiet(None);
         let contexts = {
             let mut state = self.state.borrow_mut();
             state.gone = true;
@@ -772,6 +971,8 @@ impl Host {
                 log::warn!("a forgotten profile's extension stayed loaded: {problem}");
             }
         }
+        *self.book.borrow_mut() = Book::default();
+        unsafe { self.controller.setDelegate(None) };
         self.finish_restore();
         let cleared = self.clear_data().await;
         let directory = self.files.borrow().directory().to_path_buf();

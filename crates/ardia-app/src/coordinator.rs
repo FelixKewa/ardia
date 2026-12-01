@@ -469,6 +469,7 @@ impl AppCoordinator {
     }
 
     pub fn hold_for_quit(&self) {
+        crate::webkit::extensions::set_quitting(true);
         crate::window_frames::flush_all();
         if !self.shutting_down.swap(true, Ordering::AcqRel) {
             crate::control_events::emit_quitting();
@@ -1899,9 +1900,14 @@ impl AppCoordinator {
                     terminate_answered: false,
                     handed_to_engine: false,
                 });
+                crate::webkit::extensions::set_quitting(true);
                 Some(id)
             }
         }
+    }
+
+    fn resume_after_cancelled_quit(&self) {
+        crate::webkit::extensions::set_quitting(self.is_shutting_down());
     }
 
     pub(crate) fn quit_attempt_is(&self, id: u64) -> bool {
@@ -1974,15 +1980,20 @@ impl AppCoordinator {
             log::info!("an answer for a quit that already ended changed nothing");
             return;
         };
+        self.resume_after_cancelled_quit();
         if ended.from_system {
             self.answer_terminate(false);
         }
     }
 
     pub(crate) fn quit_cancelled_by_engine(&self) {
-        let mut attempt = self.quit_attempt.lock();
-        if attempt.is_some_and(|attempt| attempt.handed_to_engine) {
-            attempt.take();
+        let cancelled = self
+            .quit_attempt
+            .lock()
+            .take_if(|attempt| attempt.handed_to_engine)
+            .is_some();
+        if cancelled {
+            self.resume_after_cancelled_quit();
         }
     }
 

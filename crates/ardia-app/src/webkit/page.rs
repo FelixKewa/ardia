@@ -1441,6 +1441,9 @@ mod mac {
             config
                 .defaultWebpagePreferences()
                 .setPreferredContentMode(WKContentMode::Desktop);
+            if !private {
+                crate::webkit::extensions::configure(&config, profile);
+            }
             config
         }
     }
@@ -1720,35 +1723,53 @@ mod mac {
             store_zoom(&spec.profile, &host, spec.zoom);
             unsafe { web.setPageZoom(spec.zoom) };
         }
-        let restored = restore_history(&web, &delegate, &spec);
         let handle = handle_of(&web);
         let first = Weak::from_retained(&web);
+        let navigating = delegate.clone();
         PAGES.with(|pages| {
             pages
                 .borrow_mut()
                 .insert(spec.tab.clone(), Page { web, delegate })
         });
-        if !restored {
-            let url = spec.url.clone();
-            let tab = spec.tab;
-            crate::webkit::content_rules::when_ready(
-                1.0,
-                Box::new(move || {
-                    if let Some(first) = first.load()
-                        && still_idle(&first)
-                    {
-                        if owns_view(&tab, &first) {
-                            start_loading(&first, &url);
-                        } else {
-                            ardia_telemetry::counts::count(
-                                "webkit_first_loads_dropped_after_close",
-                            );
-                        }
-                    }
-                }),
-            );
-        }
+        let profile = spec.profile.clone();
+        crate::webkit::extensions::when_ready(
+            &profile,
+            Box::new(move || {
+                if let Some(first) = first.load() {
+                    load_first_page(&first, &navigating, spec);
+                }
+            }),
+        );
         Some(handle)
+    }
+
+    fn load_first_page(web: &Retained<WKWebView>, delegate: &PageDelegate, spec: PageSpec) {
+        if !still_idle(web) {
+            return;
+        }
+        if !owns_view(&spec.tab, web) {
+            ardia_telemetry::counts::count("webkit_first_loads_dropped_after_close");
+            return;
+        }
+        if restore_history(web, delegate, &spec) {
+            return;
+        }
+        let first = Weak::from_retained(web);
+        let PageSpec { tab, url, .. } = spec;
+        crate::webkit::content_rules::when_ready(
+            1.0,
+            Box::new(move || {
+                if let Some(first) = first.load()
+                    && still_idle(&first)
+                {
+                    if owns_view(&tab, &first) {
+                        start_loading(&first, &url);
+                    } else {
+                        ardia_telemetry::counts::count("webkit_first_loads_dropped_after_close");
+                    }
+                }
+            }),
+        );
     }
 
     fn owns_view(tab: &TabId, web: &WKWebView) -> bool {
@@ -1799,9 +1820,11 @@ mod mac {
         let Some(web) = HELD.with(|h| h.borrow().get(held).map(|page| page.web.clone())) else {
             return false;
         };
-        let actual = unsafe { web.configuration().websiteDataStore() };
+        let configuration = unsafe { web.configuration() };
+        let actual = unsafe { configuration.websiteDataStore() };
         let wanted = data_store(mtm, profile, private);
         Retained::as_ptr(&actual) == Retained::as_ptr(&wanted)
+            && crate::webkit::extensions::accepts(&configuration, profile, private)
     }
 
     pub fn generation(tab: &TabId) -> Option<u64> {
@@ -1841,6 +1864,7 @@ mod mac {
     }
 
     fn retire(page: Page) {
+        crate::webkit::extensions::closed(&page.web);
         for decision in page.delegate.ivars().held_decisions.take() {
             decision.cancel();
         }
@@ -1984,6 +2008,7 @@ mod mac {
 
     pub fn hold_retiring(tab: &TabId) -> Option<NativeViewHandle> {
         let page = PAGES.with(|pages| pages.borrow_mut().remove(tab))?;
+        crate::webkit::extensions::closed(&page.web);
         *page.delegate.ivars().sink.borrow_mut() = None;
         let handle = handle_of(&page.web);
         if let Some(old) = RETIRING.with(|r| r.borrow_mut().insert(tab.clone(), page)) {
