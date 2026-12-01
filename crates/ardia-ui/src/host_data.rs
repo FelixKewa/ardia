@@ -210,6 +210,7 @@ pub struct ExtensionItem {
     pub options_url: Option<String>,
     pub from_web_store: bool,
     pub side_panel: bool,
+    pub webkit: bool,
 }
 
 impl ExtensionItem {

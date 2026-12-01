@@ -57,6 +57,7 @@ pub mod text_fragment;
 pub mod tidy;
 pub mod unread;
 pub mod updates;
+pub mod webkit_extensions;
 pub mod windows;
 
 pub use actions::{

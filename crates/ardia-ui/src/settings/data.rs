@@ -1,4 +1,5 @@
 use ardia_state::ProfileId;
+use ardia_state::webkit_extensions::WebKitGrants;
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -13,6 +14,7 @@ pub enum SettingsQuery {
     Zooms(ProfileId),
     Extensions(ProfileId),
     HiddenElements(ProfileId),
+    WebKitExtensions(ProfileId),
     SavedInstallId,
     ControlApprovals,
 }
@@ -29,7 +31,8 @@ impl SettingsQuery {
             | SettingsQuery::Site(p, _)
             | SettingsQuery::Zooms(p)
             | SettingsQuery::Extensions(p)
-            | SettingsQuery::HiddenElements(p) => p,
+            | SettingsQuery::HiddenElements(p)
+            | SettingsQuery::WebKitExtensions(p) => p,
             SettingsQuery::SavedInstallId | SettingsQuery::ControlApprovals => return None,
         })
     }
@@ -139,6 +142,21 @@ pub enum SettingsCall {
         profile: ProfileId,
         filters: Vec<String>,
     },
+    ChooseWebKitExtension(ProfileId),
+    InspectWebKitExtension {
+        profile: ProfileId,
+        path: String,
+    },
+    LoadWebKitExtension {
+        profile: ProfileId,
+        path: String,
+        fingerprint: String,
+        grants: WebKitGrants,
+    },
+    DisableWebKitExtension {
+        profile: ProfileId,
+        id: String,
+    },
 }
 
 impl SettingsCall {
@@ -149,7 +167,8 @@ impl SettingsCall {
             | SettingsCall::ExportPasswords(p)
             | SettingsCall::ExportBookmarks(p)
             | SettingsCall::AddExtensionFromLink(p)
-            | SettingsCall::ChooseUnpackedExtension(p) => p,
+            | SettingsCall::ChooseUnpackedExtension(p)
+            | SettingsCall::ChooseWebKitExtension(p) => p,
             SettingsCall::RevealPassword { profile, .. }
             | SettingsCall::UpdatePassword { profile, .. }
             | SettingsCall::RemovePassword { profile, .. }
@@ -167,7 +186,10 @@ impl SettingsCall {
             | SettingsCall::ReloadExtension { profile, .. }
             | SettingsCall::UninstallExtension { profile, .. }
             | SettingsCall::InstallUnpackedExtension { profile, .. }
-            | SettingsCall::RestoreHiddenElements { profile, .. } => profile,
+            | SettingsCall::RestoreHiddenElements { profile, .. }
+            | SettingsCall::InspectWebKitExtension { profile, .. }
+            | SettingsCall::LoadWebKitExtension { profile, .. }
+            | SettingsCall::DisableWebKitExtension { profile, .. } => profile,
             SettingsCall::ResetAnonymousId
             | SettingsCall::StopWatch
             | SettingsCall::ViewMyData
@@ -214,6 +236,10 @@ impl SettingsCall {
             | SettingsCall::UninstallExtension { .. }
             | SettingsCall::InstallUnpackedExtension { .. } => vec![SettingsQuery::Extensions(p)],
             SettingsCall::RestoreHiddenElements { .. } => vec![SettingsQuery::HiddenElements(p)],
+            SettingsCall::LoadWebKitExtension { .. }
+            | SettingsCall::DisableWebKitExtension { .. } => {
+                vec![SettingsQuery::WebKitExtensions(p)]
+            }
             SettingsCall::RevealPassword { .. }
             | SettingsCall::ExportPasswords(_)
             | SettingsCall::CardNumber { .. }
@@ -221,6 +247,8 @@ impl SettingsCall {
             | SettingsCall::ExportBookmarks(_)
             | SettingsCall::AddExtensionFromLink(_)
             | SettingsCall::ChooseUnpackedExtension(_)
+            | SettingsCall::ChooseWebKitExtension(_)
+            | SettingsCall::InspectWebKitExtension { .. }
             | SettingsCall::ResetAnonymousId
             | SettingsCall::StopWatch
             | SettingsCall::ViewMyData
@@ -1196,6 +1224,38 @@ mod tests {
         );
         let open = control_approvals_of(&json!({"approvals": [], "doorbell": false}));
         assert!(allowed_programs_note(&open).is_some_and(|n| n.ends_with("without asking.")));
+    }
+
+    #[test]
+    fn only_a_load_or_disable_makes_the_webkit_list_stale() {
+        let p = ProfileId::from("p".to_owned());
+        let listed = vec![SettingsQuery::WebKitExtensions(p.clone())];
+        for call in [
+            SettingsCall::LoadWebKitExtension {
+                profile: p.clone(),
+                path: "/fixtures/kimchi".into(),
+                fingerprint: "a".repeat(64),
+                grants: WebKitGrants::default(),
+            },
+            SettingsCall::DisableWebKitExtension {
+                profile: p.clone(),
+                id: "kimchi".into(),
+            },
+        ] {
+            assert_eq!(call.profile(), Some(&p));
+            assert_eq!(call.stale(), listed);
+        }
+        for call in [
+            SettingsCall::ChooseWebKitExtension(p.clone()),
+            SettingsCall::InspectWebKitExtension {
+                profile: p.clone(),
+                path: "/fixtures/kimchi".into(),
+            },
+        ] {
+            assert_eq!(call.profile(), Some(&p));
+            assert_eq!(call.stale(), Vec::new());
+        }
+        assert_eq!(listed[0].profile(), Some(&p));
     }
 
     #[test]

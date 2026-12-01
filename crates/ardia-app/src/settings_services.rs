@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use ardia_state::ProfileId;
+use ardia_state::webkit_extensions::WebKitExtensionList;
 use ardia_ui::host_data::HostTopics;
 use ardia_ui::settings::data::{CallReply, SettingsCall, SettingsQuery};
 use futures::channel::oneshot;
@@ -172,6 +173,15 @@ impl AppCoordinator {
             self.fetch_hidden_elements(profile.clone());
             return;
         }
+        if let SettingsQuery::WebKitExtensions(_) = &query {
+            self.bridge
+                .lock()
+                .settings_services
+                .values
+                .insert(query, json!(WebKitExtensionList::default()));
+            self.signal.emit(HostTopics::SYNC);
+            return;
+        }
         let me = self.weak();
         let asked = std::time::Instant::now();
         self.spawn(async move {
@@ -200,7 +210,8 @@ impl AppCoordinator {
                 SettingsQuery::PasswordsUnlocked(_)
                 | SettingsQuery::SavedInstallId
                 | SettingsQuery::ControlApprovals
-                | SettingsQuery::HiddenElements(_) => return,
+                | SettingsQuery::HiddenElements(_)
+                | SettingsQuery::WebKitExtensions(_) => return,
             };
             ardia_profile::record_since(ardia_profile::Span::SettingsQuery, asked);
             {
@@ -539,6 +550,12 @@ impl AppCoordinator {
             SettingsCall::ChooseUnpackedExtension(_) => {
                 return self.choose_unpacked_extension();
             }
+            SettingsCall::ChooseWebKitExtension(_)
+            | SettingsCall::InspectWebKitExtension { .. }
+            | SettingsCall::LoadWebKitExtension { .. }
+            | SettingsCall::DisableWebKitExtension { .. } => {
+                return refused("WebKit extensions aren't available yet");
+            }
             SettingsCall::ViewMyData => {
                 let Some(dir) = self.config.data_dir.clone() else {
                     return refused("no data folder");
@@ -725,7 +742,11 @@ impl AppCoordinator {
                 | SettingsCall::RevokeApproval(_)
                 | SettingsCall::RestoreHiddenElements { .. }
                 | SettingsCall::AddExtensionFromLink(_)
-                | SettingsCall::ChooseUnpackedExtension(_) => Err("unreachable".to_owned()),
+                | SettingsCall::ChooseUnpackedExtension(_)
+                | SettingsCall::ChooseWebKitExtension(_)
+                | SettingsCall::InspectWebKitExtension { .. }
+                | SettingsCall::LoadWebKitExtension { .. }
+                | SettingsCall::DisableWebKitExtension { .. } => Err("unreachable".to_owned()),
             };
             if let Some(me) = me.upgrade() {
                 if result.is_ok() && !stale.is_empty() {

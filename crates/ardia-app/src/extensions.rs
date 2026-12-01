@@ -427,6 +427,7 @@ pub fn parse_list(reply: &Value, private: bool) -> Vec<ExtensionItem> {
                 options_url: Some(text(row, "optionsUrl")).filter(|url| !url.is_empty()),
                 from_web_store: flag(row, "fromWebStore"),
                 side_panel: !text(row, "sidePanel").is_empty(),
+                webkit: false,
             })
         })
         .collect()
