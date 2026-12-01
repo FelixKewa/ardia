@@ -103,6 +103,14 @@ pub const WEBKIT_COUNTS: &[(&str, &str)] = &[
         "webkit_fullscreen_pages_reclaimed",
     ),
     ("mouseNavigation", "webkit_mouse_navigations"),
+    ("extensionLoad", "webkit_extension_loads"),
+    ("extensionLoadFailure", "webkit_extension_load_failures"),
+    ("extensionGrant", "webkit_extension_grants"),
+    ("extensionAction", "webkit_extension_actions"),
+    ("extensionActionFailure", "webkit_extension_action_failures"),
+    ("extensionPageReload", "webkit_extension_page_reloads"),
+    ("extensionKeepAlive", "webkit_extension_keep_alives"),
+    ("extensionUnload", "webkit_extension_unloads"),
 ];
 
 pub const WEBKIT_AUTOFILL_COUNTS: &[(&str, &str)] = &[

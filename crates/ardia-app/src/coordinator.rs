@@ -950,8 +950,11 @@ impl AppCoordinator {
                     self.duplicate_in_engine(&source, &copy);
                 }
             }
-            Intent::DeleteProfile(Some(profile)) => {
-                if let Some(engine) = self.engine() {
+            Intent::DeleteProfile(engine_profile, key) => {
+                self.forget_webkit_extensions(&key);
+                if let Some(profile) = engine_profile
+                    && let Some(engine) = self.engine()
+                {
                     let reply = engine.delete_profile(profile);
                     let consent = crate::counted::token();
                     self.spawn(async move {
@@ -972,7 +975,6 @@ impl AppCoordinator {
                     });
                 }
             }
-            Intent::DeleteProfile(None) => {}
         }
     }
 
@@ -2161,7 +2163,7 @@ enum Intent {
     Navigate(TabId),
     NavigateIfMoved,
     Duplicate(TabId),
-    DeleteProfile(Option<EngineProfileId>),
+    DeleteProfile(Option<EngineProfileId>, String),
 }
 
 impl Intent {
@@ -2170,9 +2172,10 @@ impl Intent {
             Action::Navigate { tab, .. } => Intent::Navigate(tab.clone()),
             Action::SetPinnedUrl { url: Some(_), .. } => Intent::NavigateIfMoved,
             Action::DuplicateTab { tab } => Intent::Duplicate(tab.clone()),
-            Action::DeleteProfile { profile } => {
-                Intent::DeleteProfile(coordinator.engine_profile(profile))
-            }
+            Action::DeleteProfile { profile } => Intent::DeleteProfile(
+                coordinator.engine_profile(profile),
+                coordinator.store().snapshot().engine_profile(profile),
+            ),
             _ => Intent::None,
         }
     }

@@ -2435,6 +2435,10 @@ mod mac {
         settle_clear_part(&join, true);
     }
 
+    pub fn extension_store_id(profile: &str) -> String {
+        uuid_string(&store_identifier(&scope(), profile))
+    }
+
     pub fn store_for(profile: &str, private: bool) -> Option<Retained<WKWebsiteDataStore>> {
         MainThreadMarker::new().map(|mtm| data_store(mtm, profile, private))
     }
@@ -2475,8 +2479,9 @@ pub use mac::{
 };
 #[cfg(target_os = "macos")]
 pub use mac::{
-    any_web, closed_before_adoption, generation, held_in_store, hold_worker_window, holds,
-    live_tab_for, owner_of, popup_decisions_waiting, profile_of, set_host_zoom, store_for, web_of,
+    any_web, closed_before_adoption, extension_store_id, generation, held_in_store,
+    hold_worker_window, holds, live_tab_for, owner_of, popup_decisions_waiting, profile_of,
+    set_host_zoom, store_for, web_of,
 };
 #[cfg(target_os = "macos")]
 pub use mac::{clear_browsing_data, hold_retiring, release_retiring, retiring_view};
