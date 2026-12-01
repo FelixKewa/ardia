@@ -38,6 +38,8 @@ use objc2_web_kit::WKWebView;
 pub use keep_alive::{observe_sleep, set_asleep, set_quitting};
 #[cfg(target_os = "macos")]
 pub use mac::*;
+#[cfg(target_os = "macos")]
+pub use popup::ShownPopup;
 #[cfg(not(target_os = "macos"))]
 pub use stub::*;
 

@@ -279,6 +279,10 @@ pub fn rows(profile: &str) -> Vec<WebKitExtensionRow> {
     host(profile).map(|host| host.rows()).unwrap_or_default()
 }
 
+pub fn shown_popup(profile: &str) -> Option<super::ShownPopup> {
+    host(profile).ok()?.shown_popup()
+}
+
 pub fn has_hosts() -> bool {
     HOSTS.with(|hosts| !hosts.borrow().is_empty())
 }

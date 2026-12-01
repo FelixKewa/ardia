@@ -6,13 +6,14 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{NSPopover, NSPopoverBehavior, NSPopoverDelegate};
 use objc2_foundation::{NSPoint, NSRect, NSRectEdge, NSSize};
-use objc2_web_kit::{WKWebExtensionAction, WKWebExtensionContext};
+use objc2_web_kit::{WKWebExtensionAction, WKWebExtensionContext, WKWebView};
 
 use super::host::Host;
 use super::tabs::ExtensionTab;
 use super::{POPUP_CLOSED, Shown};
 
 pub const READY_WAIT: Duration = Duration::from_secs(15);
+pub type ShownPopup = (Retained<NSPopover>, Retained<WKWebView>);
 const NEEDS_TAB: &str =
     "Select an approved WebKit page in this profile before opening the extension.";
 pub const OPEN_FROM_TAB: &str = "Open this extension from its selected, approved WebKit tab.";
@@ -106,6 +107,14 @@ impl Host {
         if ours {
             self.close_popup(POPUP_CLOSED);
         }
+    }
+
+    pub fn shown_popup(&self) -> Option<ShownPopup> {
+        let popup = self.popup().borrow();
+        let popup = popup.as_ref()?;
+        let popover = popup.popover.clone()?;
+        let web = unsafe { popup.action.popupWebView() }?;
+        Some((popover, web))
     }
 
     pub fn popup_target(&self, context: &WKWebExtensionContext) -> Option<Retained<ExtensionTab>> {

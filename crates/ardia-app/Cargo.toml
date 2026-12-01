@@ -72,7 +72,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-media", "objc2-core-video", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVPixelBuffer", "CVPixelBufferPool", "CVBuffer", "CVImageBuffer", "CVReturn", "CVPixelFormatDescription"] }
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMTime", "CMBase"] }
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFString", "CFCGTypes"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFString", "CFCGTypes", "CFError"] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKWebView", "WKWebViewConfiguration", "WKURLSchemeHandler", "WKURLSchemeTask", "WKUserContentController", "WKUserScript", "WKScriptMessage", "WKScriptMessageHandler", "WKWebsiteDataStore", "WKNavigationDelegate", "WKNavigationAction", "WKFrameInfo", "WKSecurityOrigin", "WKPreferences", "WKNavigation", "WKWebpagePreferences", "WKContentRuleList", "WKContentRuleListStore", "WKUIDelegate", "WKWindowFeatures", "WKBackForwardList", "WKBackForwardListItem", "WKFindConfiguration", "WKFindResult", "WKContentWorld", "WKNavigationResponse", "WKSnapshotConfiguration", "WKWebsiteDataRecord", "WKHTTPCookieStore", "WKPDFConfiguration", "WKScriptMessageHandlerWithReply", "WKWebExtension", "WKWebExtensionAction", "WKWebExtensionContext", "WKWebExtensionController", "WKWebExtensionControllerConfiguration", "WKWebExtensionControllerDelegate", "WKWebExtensionTab", "WKWebExtensionTabConfiguration", "WKWebExtensionWindow", "WKWebExtensionDataRecord", "WKWebExtensionDataType", "WKWebExtensionMatchPattern", "WKWebExtensionPermission", "objc2-core-foundation"] }
 
 [features]
@@ -105,6 +105,11 @@ harness = false
 [[test]]
 name = "plugin_page_files"
 path = "tests/plugin_page_files.rs"
+harness = false
+
+[[test]]
+name = "webkit_extensions"
+path = "tests/webkit_extensions.rs"
 harness = false
 
 [[test]]

@@ -15,13 +15,14 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
+use objc2_core_foundation::CFError;
 use objc2_foundation::{
     NSArray, NSDate, NSDictionary, NSError, NSSet, NSSize, NSString, NSURL, NSUUID,
 };
 use objc2_web_kit::{
     WKWebExtension, WKWebExtensionContext, WKWebExtensionController,
-    WKWebExtensionControllerConfiguration, WKWebExtensionDataRecord, WKWebExtensionMatchPattern,
-    WKWebViewConfiguration,
+    WKWebExtensionControllerConfiguration, WKWebExtensionDataRecord, WKWebExtensionDataTypeLocal,
+    WKWebExtensionDataTypeSynchronized, WKWebExtensionMatchPattern, WKWebViewConfiguration,
 };
 
 use super::delegate::{ControllerDelegate, PendingTab};
@@ -34,6 +35,7 @@ use super::{Environment, OpenedTab, TabRequest, package};
 use crate::webkit::telemetry::note_webkit_count_for;
 
 pub const LOADING: &str = "Still loading. Open this page again in a moment.";
+const UNREADABLE: &str = "The extension couldn't be read.";
 const BUSY: &str = "Extensions are still loading. Try again shortly.";
 const CLOSED: &str = "The profile or extension was closed while loading.";
 const CHANGED: &str = "The extension changed after inspection. Inspect it again before loading.";
@@ -103,10 +105,15 @@ impl Drop for Operation<'_> {
     }
 }
 
+fn description_of(error: &NSError) -> String {
+    let bridged = unsafe { &*std::ptr::from_ref(error).cast::<CFError>() };
+    bridged
+        .description()
+        .map_or_else(|| UNREADABLE.to_owned(), |text| text.to_string())
+}
+
 fn error_text(error: *mut NSError) -> String {
-    unsafe { error.as_ref() }
-        .map(|error| error.localizedDescription().to_string())
-        .unwrap_or_else(|| "The extension couldn't be read.".to_owned())
+    unsafe { error.as_ref() }.map_or_else(|| UNREADABLE.to_owned(), description_of)
 }
 
 fn text_of(path: &Path) -> Result<String, String> {
@@ -129,9 +136,7 @@ pub async fn resource(
     });
     let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&text_of(folder)?), true);
     unsafe { WKWebExtension::extensionWithResourceBaseURL_completionHandler(&url, &block, mtm) };
-    reply
-        .await
-        .unwrap_or_else(|_| Err("The extension couldn't be read.".to_owned()))
+    reply.await.unwrap_or_else(|_| Err(UNREADABLE.to_owned()))
 }
 
 fn manifest_strings(resource: &WKWebExtension, key: &str) -> Vec<String> {
@@ -185,7 +190,7 @@ pub fn describe(resource: &WKWebExtension) -> WebKitInspection {
     let requested = requested_permissions(resource);
     let mut errors: Vec<String> = unsafe { resource.errors() }
         .iter()
-        .map(|error| error.localizedDescription().to_string())
+        .map(|error| description_of(&error))
         .collect();
     let unsupported: Vec<&str> = requested
         .iter()
@@ -556,7 +561,7 @@ impl Host {
             Some(context) => errors.extend(
                 unsafe { context.errors() }
                     .iter()
-                    .map(|error| error.localizedDescription().to_string()),
+                    .map(|error| description_of(&error)),
             ),
             None if restoring && record.enabled && errors.is_empty() => {
                 errors.push(LOADING.to_owned());
@@ -714,7 +719,7 @@ impl Host {
             .insert(record.id.clone(), context.clone());
         if let Err(error) = unsafe { self.controller.loadExtensionContext_error(&context) } {
             self.state.borrow_mut().contexts.remove(&record.id);
-            return Err(error.localizedDescription().to_string());
+            return Err(description_of(&error));
         }
         self.state.borrow_mut().ran.insert(record.id.clone());
         self.pages_moved();
@@ -724,7 +729,7 @@ impl Host {
 
     fn unload(&self, context: &WKWebExtensionContext) -> Result<(), String> {
         unsafe { self.controller.unloadExtensionContext_error(context) }
-            .map_err(|error| error.localizedDescription().to_string())?;
+            .map_err(|error| description_of(&error))?;
         self.forget_icon(context);
         (self.environment.listed)();
         Ok(())
@@ -747,7 +752,7 @@ impl Host {
         if let Err(error) = unsafe { self.controller.loadExtensionContext_error(&prior) } {
             log::warn!(
                 "the previous extension couldn't be restored: {}",
-                error.localizedDescription()
+                description_of(&error)
             );
             self.state.borrow_mut().contexts.remove(id);
         }
@@ -993,8 +998,7 @@ impl Host {
     }
 
     async fn clear_data(&self) -> bool {
-        let types: Retained<NSSet<NSString>> =
-            unsafe { WKWebExtensionController::allExtensionDataTypes(self.mtm) };
+        let types = stored_data_types();
         let (answer, found) = oneshot::channel();
         let answer = Cell::new(Some(answer));
         let fetched = RcBlock::new(move |records: NonNull<NSArray<WKWebExtensionDataRecord>>| {
@@ -1021,11 +1025,38 @@ impl Host {
             self.controller
                 .removeDataOfTypes_fromDataRecords_completionHandler(&types, &records, &done);
         }
-        removed.await.is_ok()
-            && records
-                .iter()
-                .all(|record| unsafe { record.errors() }.is_empty())
+        let removed = removed.await.is_ok();
+        let problems: Vec<String> = records
+            .iter()
+            .flat_map(|record| {
+                let problems = unsafe { record.errors() };
+                problems
+                    .iter()
+                    .map(|problem| description_of(&problem))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if !problems.is_empty() {
+            log::warn!(
+                "extension data wasn't fully removed: {}",
+                problems.join("; ")
+            );
+        }
+        removed && problems.is_empty()
     }
+}
+
+fn stored_data_types() -> Retained<NSSet<NSString>> {
+    let stored: Vec<&NSString> = unsafe {
+        [
+            WKWebExtensionDataTypeLocal,
+            WKWebExtensionDataTypeSynchronized,
+        ]
+    }
+    .into_iter()
+    .flatten()
+    .collect();
+    NSSet::from_slice(&stored)
 }
 
 fn approved_copy(
