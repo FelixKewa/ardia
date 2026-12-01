@@ -155,6 +155,7 @@ pub enum Custom {
     MemorySaver,
     BatterySaver,
     InstalledExtensions,
+    WebKitExtensions,
     ExportBookmarks,
     BlockCategory,
     AllowedPrograms,
@@ -725,6 +726,10 @@ pub const ROWS: &[Row] = &[
     row("profiles.webStore", Profiles, "Extensions", "Get extensions", Button("Open Web Store", Act::Url("https://chromewebstore.google.com")))
         .says("Add to Ardia installs into this profile.")
         .keys("install extension chrome web store"),
+    row("profiles.webKitExtensions", Profiles, "WebKit Extensions", "Load WebKit extension", Control::Custom(C::WebKitExtensions))
+        .says("Choose a trusted extension folder for this profile, then review its permissions and exact HTTPS hosts before loading.")
+        .keys("webkit extensions load folder unpacked extension permissions host access disable extension kimchi")
+        .when(When::WebKitOffered, ""),
     row("profiles.exportBookmarks", Profiles, "Data", "Export bookmarks", Control::Custom(C::ExportBookmarks))
         .says("As an HTML file any browser can import.")
         .keys("backup html netscape bookmarks.html save bookmarks transfer"),

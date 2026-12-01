@@ -92,7 +92,7 @@ pub const WEBKIT_LIMITS: [LimitGroup; 3] = [
         title: "WebKit Extensions",
         limits: &[Limit {
             label: "Extensions",
-            detail: "Not supported",
+            detail: "Only folders you load in Settings › Profiles",
         }],
         only_while_blocking: false,
     },

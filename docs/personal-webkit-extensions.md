@@ -189,3 +189,35 @@ personal identity, separate secret/configuration namespaces, a suitable signing 
 update feed pointing at the fork. App replacement can preserve profile data when those identifiers remain
 stable. Upstream source updates must first be merged and tested on the personal branch; an upstream release
 must not overwrite this fork's WebKit support.
+
+## GPUI app
+
+Upstream's Mac app is now the GPUI app in `crates/`. `docs/personal-gpui-kimchi-port.md` describes the port; the
+sections above describe the older React Native preview.
+
+In the GPUI app the section is at Settings › Profiles › WebKit Extensions, shown where Ardia offers WebKit. Load
+Folder inspects the folder and shows its requested APIs and websites with every grant off. Choose the APIs and sites,
+add exact HTTPS hosts a broad rule covers, then confirm Trust and Load. When the manifest asks for every host of a
+scheme, the review also offers All websites over HTTPS or HTTP as `https://*/*` and `http://*/*`; `<all_urls>` is
+never granted. Review Access starts from the saved grants the folder still requests. Leaving the pane or switching
+profiles drops a review; a load you already approved still finishes. Disable keeps the extension's stored data.
+
+A WebKit tab's toolbar shows its extensions with their own icons. Right-clicking one, or opening the puzzle menu,
+lists them with Manage WebKit Extensions…. Private windows show none.
+
+For a development copy of your own:
+
+```bash
+scripts/personal/launch-gpui-kimchi.sh
+```
+
+It builds with the published engine and opens Ardia Kimchi (`dev.ardia.browser.kimchi`) with its data in
+`~/ardia-kimchi-dev/data`. It uses test credential storage, has no update feed and claims no links or files, so it
+does not replace or change your installed browser.
+
+`node scripts/personal/gpui-webkit-smoke.mjs <Ardia.app>` runs a hidden copy of a Debug build over its control
+socket with a synthetic extension. Settings tests live in `crates/ardia-ui/src/tests/settings_webkit_extensions.rs`.
+
+Not yet in the GPUI app: personal signing and keychain, the WebCrypto master key file, importing preview stores or
+the old app's extension folder, `contextMenus` items, the popup inside Ardia's own card, and sharing an extension
+across profiles.

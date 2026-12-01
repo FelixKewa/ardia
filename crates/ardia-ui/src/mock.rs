@@ -303,6 +303,8 @@ struct Recorded {
     settings_revisions: HashMap<crate::settings::data::SettingsQuery, u64>,
     settings_revision: u64,
     settings_replies: Vec<(String, serde_json::Value)>,
+    settings_holds: Vec<(String, crate::settings::data::CallReply)>,
+    confirm_holds: std::collections::VecDeque<futures::channel::oneshot::Receiver<bool>>,
     menu_pick: Option<Option<String>>,
     prompt_answer: Option<Option<String>>,
     arc_themes: Vec<crate::host::ArcThemeChoice>,
@@ -390,6 +392,28 @@ impl MockUiHost {
             .lock()
             .settings_replies
             .push((variant.to_owned(), value));
+    }
+
+    pub fn hold_settings(
+        &self,
+        variant: &str,
+    ) -> futures::channel::oneshot::Sender<Result<serde_json::Value, String>> {
+        let (answer, receiver) = futures::channel::oneshot::channel();
+        self.recorded
+            .lock()
+            .settings_holds
+            .push((variant.to_owned(), receiver));
+        answer
+    }
+
+    pub fn refuse_settings(&self, variant: &str, problem: &str) {
+        let _ = self.hold_settings(variant).send(Err(problem.to_owned()));
+    }
+
+    pub fn hold_confirm(&self) -> futures::channel::oneshot::Sender<bool> {
+        let (answer, receiver) = futures::channel::oneshot::channel();
+        self.recorded.lock().confirm_holds.push_back(receiver);
+        answer
     }
 
     pub fn settings_calls(&self) -> Vec<crate::settings::data::SettingsCall> {
@@ -1685,6 +1709,17 @@ impl UiHost for MockUiHost {
             .unwrap_or_default()
             .to_owned();
         self.record(HostCall::Settings(call));
+        let held = {
+            let mut recorded = self.recorded.lock();
+            let at = recorded
+                .settings_holds
+                .iter()
+                .position(|(name, _)| *name == variant);
+            at.map(|at| recorded.settings_holds.remove(at).1)
+        };
+        if let Some(held) = held {
+            return held;
+        }
         let reply = {
             let mut recorded = self.recorded.lock();
             let at = recorded
@@ -1707,6 +1742,10 @@ impl UiHost for MockUiHost {
             window: window_id,
             question,
         });
+        let held = self.recorded.lock().confirm_holds.pop_front();
+        if let Some(held) = held {
+            return held;
+        }
         let (answer, reply) = futures::channel::oneshot::channel();
         let _ = answer.send(self.recorded.lock().confirm_answer);
         reply

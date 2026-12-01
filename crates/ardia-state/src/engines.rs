@@ -405,7 +405,7 @@ pub fn engine_mode_footer(
     }
     match mode {
         EngineMode::Chromium => "Opens every page in Chromium (no FairPlay video).".into(),
-        EngineMode::Webkit => "Opens pages in WebKit (no extensions).".into(),
+        EngineMode::Webkit => "Opens pages in WebKit (Chromium extensions don't run there).".into(),
         EngineMode::Automatic => {
             let opens = format!("Most pages open in {}.", engine_name(default_engine));
             if streaming_in_webkit && default_engine == PageEngine::Chromium {
@@ -570,7 +570,7 @@ mod tests {
         );
         assert_eq!(
             engine_mode_footer(EngineMode::Webkit, false, PageEngine::Webkit, true),
-            "Opens pages in WebKit (no extensions)."
+            "Opens pages in WebKit (Chromium extensions don't run there)."
         );
         assert_eq!(
             engine_mode_footer(EngineMode::Webkit, true, PageEngine::Webkit, true),

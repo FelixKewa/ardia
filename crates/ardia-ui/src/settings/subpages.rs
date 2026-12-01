@@ -148,6 +148,7 @@ pub struct SubState {
     pub detail: Option<Detail>,
     pub sheet: Option<Sheet>,
     pub fields: Vec<Entity<TextInput>>,
+    pub webkit: crate::settings::webkit_extensions::State,
     pub search: Option<Entity<TextInput>>,
     pub query: String,
     pub import_status: Option<String>,
@@ -2179,6 +2180,10 @@ pub fn run(
     let Some(rest) = id.strip_prefix(COMMAND) else {
         return;
     };
+    if let Some(rest) = rest.strip_prefix(crate::settings::webkit_extensions::PREFIX) {
+        crate::settings::webkit_extensions::run(view, rest, window, cx);
+        return;
+    }
     if let Some(key) = rest.strip_prefix("open:") {
         if let Some(detail) = Detail::parse(key) {
             open_detail(view, Some(detail), window, cx);

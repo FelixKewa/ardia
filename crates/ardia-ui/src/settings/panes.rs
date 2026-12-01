@@ -513,6 +513,9 @@ fn address_bar_menu_note(view: &SettingsWindowView) -> AnyElement {
 pub fn description(view: &SettingsWindowView, row: &Row) -> Option<SharedString> {
     let settings = &view.state.settings;
     let dynamic: Option<String> = match row.id {
+        crate::settings::webkit_extensions::ROW_ID => {
+            return Some(crate::settings::webkit_extensions::section_description(view).into());
+        }
         "profiles.passwordManager" => {
             let profile = selected_profile(view).unwrap_or_else(|| default_profile(view));
             return crate::settings::extras::password_manager_description(view, &profile)
@@ -2944,7 +2947,8 @@ fn custom_control(view: &SettingsWindowView, row: &'static Row, which: Custom) -
         | Custom::AppIcon
         | Custom::AllowedPrograms
         | Custom::SearchControlled
-        | Custom::InstalledExtensions => div().into_any_element(),
+        | Custom::InstalledExtensions
+        | Custom::WebKitExtensions => div().into_any_element(),
         Custom::ExportBookmarks => crate::settings::subpages::export_bookmarks_control(view),
         Custom::BlockCategory => {
             crate::settings::general_subpages::content_blocking_control(view, id)
@@ -3328,6 +3332,19 @@ fn inline_row(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
                 .child(shell)
                 .children(selected_profile(view).map(|profile| {
                     crate::settings::subpages::installed_extensions_list(view, &profile)
+                }))
+                .into_any_element()
+        }
+        Control::Custom(Custom::WebKitExtensions) => {
+            use crate::settings::webkit_extensions;
+            let load = webkit_extensions::load_button(view);
+            let shell = row_shell(view, row, Some(load), None, None);
+            div()
+                .child(shell)
+                .children(webkit_extensions::parts(view).into_iter().map(|part| {
+                    div()
+                        .child(crate::primitives::list::divider(p, true, 12.))
+                        .child(part)
                 }))
                 .into_any_element()
         }

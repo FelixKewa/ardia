@@ -478,6 +478,18 @@ pub const PHRASES: &[(&str, &[&str])] = &[
         &["install extension", "chrome web store"],
     ),
     (
+        "profiles.webKitExtensions",
+        &[
+            "webkit extensions",
+            "load folder",
+            "unpacked",
+            "extension permissions",
+            "host access",
+            "disable extension",
+            "kimchi",
+        ],
+    ),
+    (
         "profiles.exportBookmarks",
         &[
             "backup",

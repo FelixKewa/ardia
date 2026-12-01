@@ -16,6 +16,7 @@ pub mod subpages;
 pub mod sync_sheets;
 pub mod theme_section;
 pub mod updates;
+pub mod webkit_extensions;
 
 const RESULTS_LIST: &str = "settings:results";
 
