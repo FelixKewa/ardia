@@ -376,6 +376,10 @@ impl SettingsWindowView {
             }),
         ];
         let requested = destination::take_requested(cx);
+        let asked_profile = requested.as_ref().and_then(|d| d.profile.clone());
+        if let Some(profile) = &asked_profile {
+            destination::keep_profile(profile, cx);
+        }
         let store = StoreLink::new(
             host.store(),
             Interest::Topics(
@@ -424,7 +428,7 @@ impl SettingsWindowView {
             app_icons: std::cell::OnceCell::new(),
             login: None,
             menu: None,
-            profile: requested.as_ref().and_then(|d| d.profile.clone()),
+            profile: asked_profile.or_else(|| destination::kept_profile(cx)),
             selected_result: 0,
             shortcut_search,
             hovered_shortcut: None,
@@ -542,7 +546,7 @@ impl SettingsWindowView {
                 self.scroll.offset(),
             );
             if let Some(profile) = destination.profile {
-                self.profile = Some(profile);
+                self.pick_profile(profile, cx);
             }
             self.pane = destination.pane;
             self.menu = None;
@@ -551,7 +555,7 @@ impl SettingsWindowView {
             self.sub.detail = destination.detail;
         } else {
             if let Some(profile) = destination.profile {
-                self.profile = Some(profile);
+                self.pick_profile(profile, cx);
             }
             self.sub.sheet = None;
             self.menu = None;
@@ -612,6 +616,11 @@ impl SettingsWindowView {
 
     pub fn select(&mut self, pane: Pane, cx: &mut Context<Self>) {
         self.go_to(pane, cx);
+    }
+
+    fn pick_profile(&mut self, profile: ardia_state::ProfileId, cx: &mut Context<Self>) {
+        destination::keep_profile(&profile, cx);
+        self.profile = Some(profile);
     }
 
     fn note_blocker_outage(&mut self) {
@@ -718,7 +727,7 @@ impl SettingsWindowView {
             }
             self.pane = pane;
             if let Some(profile) = profile.filter(|id| self.state.profile(id.as_str()).is_some()) {
-                self.profile = Some(profile);
+                self.pick_profile(profile, cx);
             }
             if pane == Pane::Automations {
                 crate::settings::automations::live_folders::check_github_session(self);
@@ -1340,7 +1349,7 @@ impl SettingsWindowView {
         match choice {
             "rename" => self.open_rename(profile, window, cx),
             "details" => {
-                self.profile = Some(profile);
+                self.pick_profile(profile, cx);
                 cx.notify();
             }
             "icon" => {
@@ -1368,7 +1377,7 @@ impl SettingsWindowView {
                 from_sync: false,
             }),
             "delete" => {
-                self.profile = Some(profile);
+                self.pick_profile(profile, cx);
                 self.confirm_delete_profile(window, cx);
             }
             _ => {}
@@ -2050,7 +2059,7 @@ impl SettingsWindowView {
             other if other.starts_with(PROFILE_COMMAND) => {
                 let id = &other[PROFILE_COMMAND.len()..];
                 if self.state.profile(id).is_some() {
-                    self.profile = Some(ardia_state::ProfileId::from(id.to_owned()));
+                    self.pick_profile(ardia_state::ProfileId::from(id.to_owned()), cx);
                     cx.notify();
                 }
             }

@@ -248,6 +248,18 @@ pub(crate) fn take_requested(cx: &mut App) -> Option<SettingsDestination> {
     Some(destination)
 }
 
+struct KeptProfile(ProfileId);
+
+impl gpui::Global for KeptProfile {}
+
+pub(crate) fn keep_profile(profile: &ProfileId, cx: &mut App) {
+    cx.set_global(KeptProfile(profile.clone()));
+}
+
+pub(crate) fn kept_profile(cx: &App) -> Option<ProfileId> {
+    cx.try_global::<KeptProfile>().map(|kept| kept.0.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
