@@ -6,6 +6,7 @@ pub const ARC_FIELD_GAP: f32 = 6.0;
 pub const PEEK_OVERRUN: f32 = 12.0;
 pub const RESIZE_HANDLE: f32 = 8.0;
 pub const WINDOW_CORNER_RADIUS: f32 = 17.5;
+pub const COLLAPSED_HEADER_MIN: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -48,6 +49,7 @@ pub struct LayoutInput {
     pub page_full_screen: bool,
     pub has_sidebar: bool,
     pub field_hidden: bool,
+    pub profile_indicator: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +63,7 @@ pub struct ChromeLayout {
     pub trailing: bool,
     pub sidebar_field: bool,
     pub header: f32,
+    pub header_collapsed: bool,
     pub first_row_top: f32,
     pub card: Rect,
     pub toolbar: f32,
@@ -135,7 +138,14 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
     let arc = input.layout == EffectiveLayout::ArcSidebar;
     let sidebar_field = arc && !input.field_hidden;
     let lights_y = lights::center(inset, input.compact)[1];
-    let header = if arc {
+    let header_collapsed = input.full_screen
+        && input.has_sidebar
+        && input.layout == EffectiveLayout::Sidebar
+        && !input.trailing
+        && !input.profile_indicator;
+    let header = if header_collapsed {
+        inset.max(COLLAPSED_HEADER_MIN)
+    } else if arc {
         sidebar::HEADER
     } else {
         sidebar::header_of(false, lights_y)
@@ -146,7 +156,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
     } else if arc {
         sidebar::first_row_top(true, lights_y)
     } else {
-        sidebar::first_row_top(false, lights_y)
+        header + (sidebar::PINNED_TOP - sidebar::HEADER)
     };
     if input.layout == EffectiveLayout::TopStrip || !input.has_sidebar {
         let top = if input.layout == EffectiveLayout::TopStrip && input.has_sidebar {
@@ -167,6 +177,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
             trailing: false,
             sidebar_field,
             header,
+            header_collapsed,
             first_row_top,
             card,
             toolbar: row.height,
@@ -245,6 +256,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
         trailing: input.trailing,
         sidebar_field,
         header,
+        header_collapsed,
         first_row_top,
         card,
         toolbar: if arc { 0.0 } else { row.height },
@@ -288,6 +300,7 @@ mod tests {
             page_full_screen: false,
             has_sidebar: true,
             field_hidden: false,
+            profile_indicator: false,
         }
     }
 
@@ -467,6 +480,105 @@ mod tests {
         let mut full = input(EffectiveLayout::Sidebar, 9.0);
         full.full_screen = true;
         assert_eq!(chrome_layout(full).lights, None);
+    }
+
+    #[test]
+    fn a_full_screen_sidebar_gives_up_a_header_that_holds_nothing() {
+        for (inset, compact, header, first_row_top) in [
+            (9.0, false, 9.0, 17.0),
+            (9.0, true, 9.0, 17.0),
+            (0.0, false, 6.0, 14.0),
+            (12.0, false, 12.0, 20.0),
+        ] {
+            let mut full = input(EffectiveLayout::Sidebar, inset);
+            full.compact = compact;
+            full.full_screen = true;
+            let out = chrome_layout(full);
+            assert!(out.header_collapsed, "{inset} {compact}");
+            assert_eq!(
+                (out.header, out.first_row_top),
+                (header, first_row_top),
+                "{inset} {compact}"
+            );
+            full.full_screen = false;
+            let windowed = chrome_layout(full);
+            assert!(!windowed.header_collapsed);
+            assert!(windowed.first_row_top > out.first_row_top);
+        }
+    }
+
+    #[test]
+    fn a_full_screen_sidebar_keeps_a_header_that_is_in_use() {
+        let full = LayoutInput {
+            full_screen: true,
+            ..input(EffectiveLayout::Sidebar, 9.0)
+        };
+        for (label, kept) in [
+            (
+                "the profile indicator",
+                LayoutInput {
+                    profile_indicator: true,
+                    ..full
+                },
+            ),
+            (
+                "a right sidebar",
+                LayoutInput {
+                    trailing: true,
+                    ..full
+                },
+            ),
+            (
+                "the address bar in the sidebar",
+                LayoutInput {
+                    layout: EffectiveLayout::ArcSidebar,
+                    ..full
+                },
+            ),
+            (
+                "tabs on top",
+                LayoutInput {
+                    layout: EffectiveLayout::TopStrip,
+                    ..full
+                },
+            ),
+            (
+                "no sidebar",
+                LayoutInput {
+                    has_sidebar: false,
+                    ..full
+                },
+            ),
+        ] {
+            let out = chrome_layout(kept);
+            let windowed = chrome_layout(LayoutInput {
+                full_screen: false,
+                ..kept
+            });
+            assert!(!out.header_collapsed, "{label}");
+            assert_eq!(
+                (out.header, out.first_row_top),
+                (windowed.header, windowed.first_row_top),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_peeking_full_screen_sidebar_gives_up_its_empty_header_too() {
+        let mut full = input(EffectiveLayout::Sidebar, 9.0);
+        full.full_screen = true;
+        full.dock = 0.0;
+        full.peek = 1.0;
+        let peeking = chrome_layout(full);
+        assert!(peeking.peek.is_some() && peeking.header_collapsed);
+        assert_eq!((peeking.header, peeking.first_row_top), (9.0, 17.0));
+        full.page_full_screen = true;
+        let over_a_page = chrome_layout(full);
+        assert_eq!(
+            (over_a_page.header, over_a_page.first_row_top),
+            (COLLAPSED_HEADER_MIN, 14.0)
+        );
     }
 
     #[test]
