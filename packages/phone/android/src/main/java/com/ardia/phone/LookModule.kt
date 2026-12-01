@@ -34,6 +34,10 @@ class LookModule : Module() {
             true
         }
 
+        Function("hasDeckPark") {
+            true
+        }
+
         Function("glassRender") {
             readGlassLaunch()
             val context = appContext.reactContext
@@ -134,6 +138,8 @@ class LookModule : Module() {
                 "strips" to counts.strips,
                 "retints" to LookActivity.retints,
                 "restingLayerHolds" to LookActivity.restingLayerHolds,
+                "deckParks" to LookActivity.deckParks,
+                "parkedDraws" to LookActivity.parkedDraws,
                 "restingLayered" to LookActivity.restingLayered,
             )
         }
@@ -245,6 +251,10 @@ class LookModule : Module() {
             Name("GlassBackdrop")
         }
 
+        View(DeckParkView::class) {
+            Name("DeckPark")
+        }
+
         View(FrameMarkView::class) {
             Name("FrameMark")
             Prop("mark") { view: FrameMarkView, value: String? -> view.mark(value) }
@@ -287,6 +297,8 @@ class LookModule : Module() {
             Prop("reduceTransparency") { view: GlassView, value: Boolean? -> view.reduceTransparency = value == true }
             Prop("shape") { view: GlassView, value: String? -> view.shape = value }
             Prop("tint") { view: GlassView, value: android.graphics.Color? -> view.tint = value?.toArgb() }
+            Prop("clarity") { view: GlassView, value: Float? -> view.clarity = GlassClarity.of(value) }
+            Prop("privately") { view: GlassView, value: Boolean? -> view.privately = value == true }
             Prop("interactive") { view: GlassView, value: Boolean? -> view.interactive = value ?: true }
             Prop("surface") { view: GlassView, value: String? -> view.surface = value }
             Prop("tinted") { view: GlassView, value: Boolean? -> view.tinted = value == true }

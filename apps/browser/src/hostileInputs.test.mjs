@@ -36,6 +36,7 @@ const { cleanUrl } = await import("@ardia/core");
 const { drainPassages } = await import("./state/site/translateDrain.ts");
 const { translatePack } = await import("./state/site/translate.ts");
 const { FakeElement, FakeText, fakePage: fakeTranslatorPage } = await import("./state/site/fixtures/translatorPage.mjs");
+const { MAX_REDIRECT_TITLE_CHARS, MAX_REDIRECT_URL_BYTES, parseTypedRedirects } = await import("./state/omnibox/typedRedirectsStore.ts");
 
 const S = () => useBrowser.getState();
 const show = (value) => {
@@ -55,7 +56,7 @@ const nativeRule = (source, name) => {
 const blockerSource = readFileSync(new URL("../../../packages/ardiacore/ios/ArdiaContentBlocker.mm", import.meta.url), "utf8");
 const MAC_WRITE_RULE = nativeRule(blockerSource, "savedHidingRule");
 const linuxBridge = readFileSync(new URL("../../../engine/ardiacore-linux/content-blocker/ardia-linux-bridge.js", import.meta.url), "utf8");
-const LINUX_WRITE_RULE = new RegExp(/const hidingRule = \/(.+?)\/;/.exec(linuxBridge)[1]);
+const LINUX_WRITE_RULE = new RegExp(/const savedHidingRule = \/(.+?)\/;/.exec(linuxBridge)?.[1] ?? "(?!)");
 const LINUX_NATIVE_REFUSES = /[\n\r\0]/;
 
 const HOST = "ardia-fixture.test";
@@ -92,6 +93,13 @@ test("the shared rule, the Mac write guard and the listing agree on every hostil
       const raw = `${HOST}##${selector}`;
       assert.equal(parseHidingFilter(raw) !== null, MAC_WRITE_RULE.test(raw), show(raw));
     }
+});
+
+test("the Linux bridge's write guard is the Mac's, and both agree on every hostile filter", () => {
+  assert.equal(LINUX_WRITE_RULE.source, MAC_WRITE_RULE.source);
+  for (const s of strings)
+    for (const raw of [`${HOST}##${s}`, `${HOST}##div${s}`, ...selectorShapes(s).map((selector) => `${HOST}##${selector}`)])
+      assert.equal(LINUX_WRITE_RULE.test(raw), MAC_WRITE_RULE.test(raw), show(raw));
 });
 
 test("a hiding host is only a plain lowercase hostname, whatever the page's URL holds", () => {
@@ -280,6 +288,31 @@ test("an operation named after an Object prototype key is a bad request, not a c
       assert.equal(Array.isArray(parsed), false, key);
       assert.equal(parsed.code, "bad_request", key);
     }
+});
+
+test("a typed redirect row read back from its document holds only bounded web addresses, whatever a page or the file gave it", () => {
+  const good = { url: "https://gmail.com/", targetUrl: "https://mail.google.com/" };
+  const profiles = Object.fromEntries(PROTOTYPE_KEYS.map((key) => [key, [good]]));
+  profiles[""] = [];
+  for (const { value } of HOSTILE_VALUES) {
+    profiles[""].push({ url: value, targetUrl: good.targetUrl }, { url: good.url, targetUrl: value }, { ...good, url: `https://h${profiles[""].length}.test/`, title: value, favicon: value, visits: value, lastVisit: value });
+  }
+  const list = parseTypedRedirects(JSON.stringify({ profiles }));
+  assert.equal(Object.getPrototypeOf({}), Object.prototype);
+  for (const key of PROTOTYPE_KEYS) assert.equal(list.get(key)?.length, 1, key);
+  for (const rows of list.values())
+    for (const row of rows) {
+      for (const url of [row.url, row.targetUrl]) {
+        assert.match(url, /^https?:\/\/[^/?#]+/i, show(url));
+        assert.ok(url.length <= MAX_REDIRECT_URL_BYTES, show(url));
+      }
+      assert.equal(typeof row.title, "string");
+      assert.ok(Array.from(row.title).length <= MAX_REDIRECT_TITLE_CHARS);
+      assert.ok(row.favicon === null || (typeof row.favicon === "string" && row.favicon.length <= MAX_REDIRECT_URL_BYTES));
+      assert.ok(Number.isSafeInteger(row.visits) && row.visits >= 1);
+      assert.ok(Number.isSafeInteger(row.lastVisit) && row.lastVisit >= 0);
+    }
+  for (const { value } of HOSTILE_VALUES) if (typeof value === "string") assert.equal(parseTypedRedirects(value).size, 0);
 });
 
 const freshSettings = () => {

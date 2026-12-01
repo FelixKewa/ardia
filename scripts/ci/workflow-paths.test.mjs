@@ -116,35 +116,44 @@ function relativeImports(entries) {
 test("Checks starts on the paths its jobs read, the same on pull requests and on main", () => {
   const text = workflow("checks.yml");
   const filters = changeFilters(text);
-  assert.deepEqual(Object.keys(filters).sort(), ["browser", "code", "repo"]);
+  assert.deepEqual(Object.keys(filters).sort(), ["browser", "code", "phone", "repo"]);
   assertTriggersMatchFilters(triggerPaths(text, "pull_request"), filters, ".github/workflows/checks.yml");
   assert.match(text, /^  push:\n    branches: \[main\]\n    paths: \*inputs$/m);
 });
 
 test("every Checks job runs when its filter matches, when the filter can't tell and when the changes job fails", () => {
   const text = workflow("checks.yml");
-  for (const name of ["code", "browser", "repo"]) {
+  for (const name of ["code", "browser", "repo", "phone"]) {
     const fallback = `      ${name}: \${{ steps.filter.outcome != 'success' || steps.filter.outputs.${name} == 'true' }}`;
     assert.ok(text.includes(fallback), `${name} falls back to running`);
   }
   const jobs = text.split(/\n  (?=[a-z0-9-]+:\n)/).slice(1);
   const downstream = jobs.filter((job) => /\n    needs: changes\n/.test(job));
-  assert.equal(downstream.length, 3, "three jobs wait on the changes job");
+  assert.equal(downstream.length, 4, "four jobs wait on the changes job");
   for (const job of downstream) {
     const name = job.match(/^[a-z0-9-]+/)[0];
     assert.match(
       job,
-      /\n    if: \$\{\{ !cancelled\(\) && \(needs\.changes\.result != 'success' \|\| needs\.changes\.outputs\.(code|browser|repo) == 'true'\) \}\}\n/,
+      /\n    if: \$\{\{ !cancelled\(\) && \(needs\.changes\.result != 'success' \|\| needs\.changes\.outputs\.(code|browser|repo|phone) == 'true'\) \}\}\n/,
       `${name} runs when the changes job failed or timed out`,
     );
     assert.match(
       job,
-      /\n    concurrency:\n      group: checks-(code|browser-\$\{\{ matrix\.shard \}\}|repo)-\$\{\{ github\.ref \}\}\n      cancel-in-progress: true\n/,
+      /\n    concurrency:\n      group: checks-(code|browser-\$\{\{ matrix\.shard \}\}|repo|phone)-\$\{\{ github\.ref \}\}\n      cancel-in-progress: true\n/,
       `${name} cancels only superseded runs of the same job on main`,
     );
   }
   assert.match(text, /\nconcurrency:\n  group: checks-\$\{\{ github\.event_name == 'pull_request' && github\.ref \|\| github\.run_id \}\}\n  cancel-in-progress: true\n/);
   assert.match(text, /- id: filter\n        if: github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.changed_files < 3000\n        continue-on-error: true\n/);
+});
+
+test("Checks runs every phone test script: the typecheck and the node tests", () => {
+  const scripts = JSON.parse(readFileSync(join(REPO, "apps/phone/package.json"), "utf8")).scripts;
+  assert.match(scripts.test, /^node --no-warnings --test /, "the phone's test script is its node tests");
+  const text = workflow("checks.yml");
+  const job = (name) => text.split(/\n  (?=[a-z0-9-]+:\n)/).find((block) => block.startsWith(`${name}:\n`));
+  assert.match(job("phone"), /\n        run: pnpm run typecheck\n/);
+  assert.match(job("phone"), /\n        run: pnpm test\n/);
 });
 
 test("Checks' code filter covers every site file the meadow check builds from", () => {

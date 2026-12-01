@@ -7,7 +7,7 @@ on:
       - "apps/browser/**"
       - "apps/desktop/**"
       - "apps/site/**"
-      - "apps/phone/scripts/**"
+      - "apps/phone/**"
       - "apps/ios/**"
       - "apps/cli/**"
       - "packages/**"
@@ -59,6 +59,7 @@ jobs:
       code: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.code == 'true' }}
       browser: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.browser == 'true' }}
       repo: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.repo == 'true' }}
+      phone: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.phone == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: github.event_name == 'push'
@@ -135,6 +136,7 @@ jobs:
               - "apps/browser/scripts/consentReach.mjs"
               - "apps/browser/scripts/perf/**"
               - "apps/phone/scripts/**"
+              - "apps/phone/package.json"
               - "apps/browser/official-plugins.json"
               - "apps/browser/official-plugins-history.json"
               - "apps/browser/macos/Ardia.xcodeproj/project.pbxproj"
@@ -150,6 +152,10 @@ jobs:
               - "packages/ardiacore/prebuilt-engines-linux.tsv"
               - "packages/ardiacore/scripts/**"
               - "packages/shaders/scripts/meadow.mjs"
+              - "packages/shaders/ios/Meadow/**"
+              - "apps/browser/src/conventions-baseline.json"
+              - "apps/browser/scripts/conventions/**"
+              - "packages/ardiacore/src/engine/generated/manifest.json"
               - "apps/browser/assets/offline-game/**"
               - "apps/browser/assets/offline-game-pipeline/**"
               - "apps/browser/windows/Ardia/EngineApi.h"
@@ -167,6 +173,11 @@ jobs:
               - "**/*Tests.swift"
               - "**/test_*.py"
               - "**/*Test.kt"
+            phone:
+              - "apps/phone/**"
+              - "packages/phone/**"
+              - "packages/core/**"
+              - ".github/workflows/checks.yml"
 
   check:
     name: typecheck, tests and Mac bundle
@@ -273,11 +284,43 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       - name: Repository tests
         run: node --run test:root
       - name: Vouch and stale tests
         if: ${{ !cancelled() }}
         run: node --test .github/vouch/vouch.test.cjs .github/vouch/engine.test.cjs .github/stale/stale.test.cjs .github/cla/cla.test.cjs
+
+  phone:
+    name: phone typecheck and node tests
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.phone == 'true') }}
+    concurrency:
+      group: checks-phone-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/phone
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/phone/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm run typecheck
+      - name: Node tests
+        if: ${{ !cancelled() }}
+        run: pnpm test
