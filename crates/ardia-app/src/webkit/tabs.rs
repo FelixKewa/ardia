@@ -333,6 +333,7 @@ impl AppCoordinator {
             if page::open(spec).is_some() {
                 log::debug!("{tab} opens in WebKit");
                 self.sync_webkit_extensions();
+                self.refresh_snapshots();
                 self.mark_dirty();
             }
         }
@@ -343,6 +344,7 @@ impl AppCoordinator {
         self.forget_webkit_page(tab);
         page::close(tab);
         self.sync_webkit_extensions();
+        self.refresh_snapshots();
         if let Some(listed) = self.store().snapshot().tab(tab.as_str()) {
             self.touch(listed.window_id.clone());
         }

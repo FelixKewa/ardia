@@ -514,6 +514,7 @@ impl Host {
         for waiter in waiting {
             let _ = waiter.send(());
         }
+        (self.environment.listed)();
     }
 
     pub fn restoring(&self) -> bool {
@@ -717,6 +718,7 @@ impl Host {
         }
         self.state.borrow_mut().ran.insert(record.id.clone());
         self.pages_moved();
+        (self.environment.listed)();
         Ok(())
     }
 
@@ -724,6 +726,7 @@ impl Host {
         unsafe { self.controller.unloadExtensionContext_error(context) }
             .map_err(|error| error.localizedDescription().to_string())?;
         self.forget_icon(context);
+        (self.environment.listed)();
         Ok(())
     }
 

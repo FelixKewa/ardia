@@ -41,7 +41,7 @@ pub fn profile_layout(
     let mut windows: Vec<WindowLayout> = state
         .windows
         .values()
-        .filter(|window| window.kind == WindowKind::Main)
+        .filter(|window| window.kind.has_tabs() && window.kind != WindowKind::Incognito)
         .filter_map(|window| {
             let tabs: Vec<TabId> = window
                 .tab_ids
@@ -217,8 +217,8 @@ mod tests {
             let layout = profile_layout(&store.snapshot(), "", &everything);
             assert_eq!(layout.windows[0].id, *focused);
             assert_eq!(layout.focused.as_ref(), Some(focused));
-            assert_eq!(layout.windows.len(), 2, "{:?}", layout.windows);
-            assert!(layout.window(&little).is_none() && layout.window(&private).is_none());
+            assert_eq!(layout.windows.len(), 3, "{:?}", layout.windows);
+            assert!(layout.window(&little).is_some() && layout.window(&private).is_none());
         }
         store
             .dispatch(Action::FocusWindow {

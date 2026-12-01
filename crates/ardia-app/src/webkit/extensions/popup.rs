@@ -8,15 +8,14 @@ use objc2_app_kit::{NSPopover, NSPopoverBehavior, NSPopoverDelegate};
 use objc2_foundation::{NSPoint, NSRect, NSRectEdge, NSSize};
 use objc2_web_kit::{WKWebExtensionAction, WKWebExtensionContext};
 
-use super::Shown;
 use super::host::Host;
 use super::tabs::ExtensionTab;
+use super::{POPUP_CLOSED, Shown};
 
 pub const READY_WAIT: Duration = Duration::from_secs(15);
 const NEEDS_TAB: &str =
     "Select an approved WebKit page in this profile before opening the extension.";
 pub const OPEN_FROM_TAB: &str = "Open this extension from its selected, approved WebKit tab.";
-const CLOSED: &str = "The extension popup was closed.";
 const NOT_READY: &str = "The extension popup did not become ready.";
 const HIDDEN: &str = "Extension popups are not presented by background test instances.";
 
@@ -43,7 +42,7 @@ impl Host {
         let Some((context, adapter)) = found else {
             return done(Err(NEEDS_TAB.to_owned()));
         };
-        self.close_popup(CLOSED);
+        self.close_popup(POPUP_CLOSED);
         let proto = ProtocolObject::from_ref(&*adapter);
         let Some(action) = (unsafe { context.actionForTab(Some(proto)) }) else {
             return done(Err(NEEDS_TAB.to_owned()));
@@ -93,7 +92,7 @@ impl Host {
     }
 
     pub fn dismiss_popup(&self) {
-        self.close_popup(CLOSED);
+        self.close_popup(POPUP_CLOSED);
     }
 
     pub fn popover_closed(&self, closed: Option<&AnyObject>) {
@@ -105,7 +104,7 @@ impl Host {
                 .is_some_and(|(popover, closed)| same(&**popover, closed))
         });
         if ours {
-            self.close_popup(CLOSED);
+            self.close_popup(POPUP_CLOSED);
         }
     }
 
@@ -181,7 +180,7 @@ impl Host {
         let reply = {
             let mut popup = self.popup().borrow_mut();
             let Some(popup) = popup.as_mut() else {
-                return Err(CLOSED.to_owned());
+                return Err(POPUP_CLOSED.to_owned());
             };
             popup.popover = Some(popover.clone());
             popup.reply.take()

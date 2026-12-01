@@ -4,7 +4,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use ardia_state::TabId;
-use ardia_state::webkit_extensions::{WebKitExtensionList, WebKitGrants, WebKitInspection};
+use ardia_state::webkit_extensions::{
+    WebKitExtensionList, WebKitExtensionRow, WebKitGrants, WebKitInspection,
+};
 use ardia_telemetry::Consent;
 use futures::future::select;
 use objc2::MainThreadMarker;
@@ -271,6 +273,10 @@ pub fn show(profile: &str, id: &str, tab: &TabId, done: Shown) {
         Ok(host) => host.show(id, tab, done),
         Err(problem) => done(Err(problem)),
     }
+}
+
+pub fn rows(profile: &str) -> Vec<WebKitExtensionRow> {
+    host(profile).map(|host| host.rows()).unwrap_or_default()
 }
 
 pub fn has_hosts() -> bool {

@@ -381,7 +381,7 @@ fn flag(value: &Value, key: &str) -> bool {
     value.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn image_of(url: &str) -> Option<Arc<gpui::Image>> {
+pub(crate) fn image_of(url: &str) -> Option<Arc<gpui::Image>> {
     url.starts_with("data:")
         .then(|| decode_data_uri(url))
         .flatten()
@@ -513,7 +513,7 @@ impl AppCoordinator {
         self.post(move |coordinator| coordinator.rebuild_snapshot(&window));
     }
 
-    fn refresh_snapshots(&self) {
+    pub(crate) fn refresh_snapshots(&self) {
         let windows: Vec<WindowId> = self
             .bridge
             .lock()
@@ -553,6 +553,9 @@ impl AppCoordinator {
     }
 
     fn build_extension_list(&self, window: &WindowId, shown: Option<&TabId>) -> ExtensionList {
+        if let Some(list) = self.webkit_toolbar(window, shown) {
+            return list;
+        }
         let Some((profile, private)) = self.extension_profile(window) else {
             return ExtensionList::default();
         };
@@ -719,6 +722,9 @@ impl AppCoordinator {
     }
 
     pub(crate) fn pin_extension(&self, window: &WindowId, extension_id: &str, pinned: bool) {
+        if self.is_webkit_toolbar_item(window, extension_id) {
+            return;
+        }
         let Some((profile, _)) = self.extension_profile(window) else {
             return;
         };
@@ -769,7 +775,7 @@ impl AppCoordinator {
             .get(&window)
             .is_some_and(|popup| popup.extension_id == extension_id);
         self.close_popup(&window);
-        if same {
+        if same || self.run_webkit_extension_action(tab, extension_id) {
             return;
         }
         let (Some(engine_tab), Some(engine)) = (self.engine_tab(tab), self.engine()) else {
@@ -901,6 +907,9 @@ impl AppCoordinator {
     }
 
     pub(crate) fn uninstall_extension(&self, window: &WindowId, extension_id: &str) {
+        if self.is_webkit_toolbar_item(window, extension_id) {
+            return;
+        }
         let Some((profile, _)) = self.extension_profile(window) else {
             return;
         };
@@ -948,11 +957,12 @@ impl AppCoordinator {
     }
 
     pub(crate) fn reorder_extension(&self, window: &WindowId, extension_id: &str, to: usize) {
-        if self
-            .store
-            .snapshot()
-            .window(window.as_str())
-            .is_none_or(|w| w.profile_id.is_incognito())
+        if self.is_webkit_toolbar_item(window, extension_id)
+            || self
+                .store
+                .snapshot()
+                .window(window.as_str())
+                .is_none_or(|w| w.profile_id.is_incognito())
         {
             return;
         }

@@ -20,6 +20,7 @@ pub mod records;
 mod stub;
 #[cfg(target_os = "macos")]
 mod tabs;
+mod toolbar;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -51,6 +52,7 @@ pub const UNSUPPORTED_SYSTEM: &str = "WebKit extensions require macOS 15.4 or la
 pub const NO_SUCH_PROFILE: &str =
     "WebKit extensions are available only in an existing regular profile.";
 pub const NOT_READY: &str = "WebKit extensions aren't ready yet.";
+pub const POPUP_CLOSED: &str = "The extension popup was closed.";
 
 #[derive(Clone)]
 pub struct Environment {
@@ -58,6 +60,7 @@ pub struct Environment {
     pub test: bool,
     pub background: bool,
     pub spawn: Spawner,
+    pub listed: Rc<dyn Fn()>,
     #[cfg(target_os = "macos")]
     pub open_tab: TabOpener,
 }

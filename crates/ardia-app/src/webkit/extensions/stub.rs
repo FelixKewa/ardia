@@ -1,5 +1,5 @@
 use ardia_state::TabId;
-use ardia_state::webkit_extensions::{WebKitExtensionList, WebKitGrants};
+use ardia_state::webkit_extensions::{WebKitExtensionList, WebKitExtensionRow, WebKitGrants};
 
 use super::{Changed, Environment, Inspected, Listed, Shown, Snapshot, UNSUPPORTED_SYSTEM};
 
@@ -39,6 +39,10 @@ pub fn when_ready(_: &str, done: Box<dyn FnOnce()>) {
 
 pub fn show(_: &str, _: &str, _: &TabId, done: Shown) {
     done(Err(UNSUPPORTED_SYSTEM.to_owned()));
+}
+
+pub fn rows(_: &str) -> Vec<WebKitExtensionRow> {
+    Vec::new()
 }
 
 pub fn has_hosts() -> bool {

@@ -14,6 +14,7 @@ impl AppCoordinator {
             return false;
         };
         let me = self.weak();
+        let listed = self.weak();
         #[cfg(target_os = "macos")]
         let opener = self.weak();
         super::init(Environment {
@@ -23,6 +24,11 @@ impl AppCoordinator {
             spawn: Rc::new(move |task| {
                 if let Some(me) = me.upgrade() {
                     me.spawn(task);
+                }
+            }),
+            listed: Rc::new(move || {
+                if let Some(me) = listed.upgrade() {
+                    me.refresh_snapshots();
                 }
             }),
             #[cfg(target_os = "macos")]
