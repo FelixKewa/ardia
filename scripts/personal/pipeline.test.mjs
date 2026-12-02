@@ -147,7 +147,7 @@ test('each candidate test line needs a test that ran and none ignored', { skip: 
 test('publication waits for the extension approval to survive the update from the previous release', () => {
   const source = readFileSync(new URL('../../.github/workflows/personal-nightly.yml', import.meta.url), 'utf8');
   const jobs = Object.fromEntries([...source.split('\njobs:\n')[1].matchAll(/^  ([a-z]+):\n([\s\S]*?)(?=^  [a-z]+:\n|$(?![\s\S]))/gm)].map(match => [match[1], match[2]]));
-  const command = 'node "$RUNNER_TEMP/source/scripts/personal/gpui-webkit-upgrade-smoke.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/webkit-upgrade.log" 2>&1';
+  const command = 'proof webkit-upgrade node "$RUNNER_TEMP/source/scripts/personal/gpui-webkit-upgrade-smoke.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" --release';
   const steps = jobs.proof.split(/^      - /m).slice(1);
   const step = steps.findIndex(text => text.split('\n').includes(`          ${command}`));
   assert.ok(step >= 0, 'the proof job runs the upgrade check with exactly these apps');
@@ -173,7 +173,7 @@ test('publication waits for the extension approval to survive the update from th
 test('publication waits for WebKit to ask the signed app for its WebCrypto key', () => {
   const source = readFileSync(new URL('../../.github/workflows/personal-nightly.yml', import.meta.url), 'utf8');
   const jobs = Object.fromEntries([...source.split('\njobs:\n')[1].matchAll(/^  ([a-z]+):\n([\s\S]*?)(?=^  [a-z]+:\n|$(?![\s\S]))/gm)].map(match => [match[1], match[2]]));
-  const command = 'node "$RUNNER_TEMP/source/scripts/personal/gpui-webcrypto-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/webcrypto.log" 2>&1';
+  const command = 'proof webcrypto node "$RUNNER_TEMP/source/scripts/personal/gpui-webcrypto-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release';
   const steps = jobs.proof.split(/^      - /m).slice(1);
   const step = steps.findIndex(text => text.split('\n').includes(`          ${command}`));
   assert.ok(step >= 0, 'the proof job runs the WebCrypto check against the signed app');
@@ -183,11 +183,39 @@ test('publication waits for WebKit to ask the signed app for its WebCrypto key',
   assert.equal(source.match(/webcrypto-smoke\.mjs/g).length, 1);
   const lines = steps[step].split('\n');
   for (const proofCommand of [
-    'node "$RUNNER_TEMP/source/scripts/personal/gpui-carryover-smoke.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/carryover.log" 2>&1',
-    'node "$RUNNER_TEMP/source/scripts/personal/gpui-keychain-proof.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" > "$RUNNER_TEMP/proof/keychain.log" 2>&1',
-    'node "$RUNNER_TEMP/source/scripts/personal/gpui-launch-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/launch.log" 2>&1',
+    'proof carryover node "$RUNNER_TEMP/source/scripts/personal/gpui-carryover-smoke.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" --release',
+    'proof keychain node "$RUNNER_TEMP/source/scripts/personal/gpui-keychain-proof.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app"',
+    'proof launch node "$RUNNER_TEMP/source/scripts/personal/gpui-launch-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release',
   ]) assert.ok(lines.includes(`          ${proofCommand}`), proofCommand);
   for (const name of ['gpui-webkit-smoke', 'gpui-carryover-smoke', 'gpui-keychain-proof', 'gpui-launch-smoke']) assert.equal(source.split(`${name}.mjs`).length, 2, name);
+});
+
+test('the proof step runs every proof, shows the tail of each failing log and then fails', { skip: process.platform === 'win32' }, () => {
+  const source = readFileSync(new URL('../../.github/workflows/personal-nightly.yml', import.meta.url), 'utf8');
+  const jobs = Object.fromEntries([...source.split('\njobs:\n')[1].matchAll(/^  ([a-z]+):\n([\s\S]*?)(?=^  [a-z]+:\n|$(?![\s\S]))/gm)].map(match => [match[1], match[2]]));
+  const step = jobs.proof.split(/^      - /m).slice(1).find(text => text.includes('proof() {'));
+  assert.ok(step, 'the proof job has the step with the proof function');
+  const script = step.replace(/^run: \|\n/, '').split('\n').map(line => line.replace(/^ {10}/, '')).filter(line => !/^(node scripts|python3 -I scripts)/.test(line)).join('\n');
+  const work = mkdtempSync(join(tmpdir(), 'ardia-proof-step-fixture-'));
+  try {
+    mkdirSync(join(work, 'bin'));
+    mkdirSync(join(work, 'proof'));
+    writeFileSync(join(work, 'bin/node'), '#!/bin/bash\nname="$(basename "$1" .mjs)"\nif [[ ",$FAILING," == *",$name,"* ]]; then\n  for n in $(seq 1 120); do echo "$name line $n"; done\n  exit 1\nfi\necho "PASS $name"\n', { mode: 0o700 });
+    const run = failing => spawnSync('bash', ['-e', '-c', script], { encoding: 'utf8', timeout: 60000, env: { PATH: `${join(work, 'bin')}:${process.env.PATH}`, RUNNER_TEMP: work, FAILING: failing } });
+    const passing = run('');
+    assert.equal(passing.status, 0, passing.stdout + passing.stderr);
+    assert.doesNotMatch(passing.stdout, /::error/);
+    assert.equal(readdirSync(join(work, 'proof')).filter(name => name.endsWith('.log')).length, 6);
+    for (const name of ['keychain', 'launch', 'webkit', 'webkit-upgrade', 'webcrypto', 'carryover']) assert.match(passing.stdout, new RegExp(`The ${name} proof passed\\.`));
+    const failed = run('gpui-keychain-proof,gpui-carryover-smoke');
+    assert.equal(failed.status, 1);
+    assert.equal((failed.stdout.match(/::error title=The (keychain|carryover) proof failed::/g) ?? []).length, 2);
+    assert.match(failed.stdout, /gpui-keychain-proof line 120/);
+    assert.match(failed.stdout, /gpui-keychain-proof line 41\n/);
+    assert.doesNotMatch(failed.stdout, /gpui-keychain-proof line 40\n/);
+    assert.match(failed.stdout, /The webkit proof passed\./, 'a failure does not stop the other proofs');
+    assert.match(failed.stdout, /The webcrypto proof passed\./);
+  } finally { rmSync(work, { recursive: true, force: true }); }
 });
 
 test('bundle metadata replaces upstream release notes and update settings with the exact personal release', { skip: process.platform !== 'darwin' }, () => {
