@@ -5,7 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { session } from '../lib/instance.mjs';
 import { collectCode, designatedRequirement, entitlementsFor } from './signing-policy.mjs';
@@ -13,6 +13,30 @@ import { collectCode, designatedRequirement, entitlementsFor } from './signing-p
 const bundleIdentifier = 'com.ardia.browser';
 const safeStorage = ['-s', 'Ardia Safe Storage', '-a', 'Ardia'];
 const lsregister = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
+
+const OPENSSL = '/usr/bin/openssl';
+
+export function runTool(tool, args, options = {}) {
+  try {
+    return execFileSync(tool, args, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 300000, ...options });
+  } catch (failure) {
+    const said = String(failure.stderr ?? '').split('\n').map(line => line.trim()).filter(Boolean).slice(0, 6).join(' | ').slice(0, 700);
+    throw new Error(`${basename(tool)} ${args[0]} failed (${failure.status !== null && failure.status !== undefined ? `status ${failure.status}` : failure.signal ?? failure.code ?? 'no status'})${said ? `: ${said}` : ''}`);
+  }
+}
+
+export function createIdentity({ openssl = OPENSSL, directory, password }) {
+  const key = join(directory, 'identity.pem');
+  const certificate = join(directory, 'certificate.pem');
+  const bundle = join(directory, 'identity.p12');
+  const environment = { PATH: '/usr/bin:/bin', HOME: process.env.HOME ?? directory, PROOF_PASSWORD: password };
+  runTool(openssl, ['req', '-new', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-days', '1', '-subj', '/CN=Ardia Keychain Proof/', '-addext', 'basicConstraints=critical,CA:FALSE',
+    '-addext', 'keyUsage=critical,digitalSignature', '-addext', 'extendedKeyUsage=codeSigning', '-keyout', key, '-out', certificate], { env: environment });
+  runTool(openssl, ['pkcs12', '-export', '-passout', 'env:PROOF_PASSWORD', '-inkey', key, '-in', certificate,
+    '-keypbe', 'PBE-SHA1-3DES', '-certpbe', 'PBE-SHA1-3DES', '-macalg', 'sha1', '-out', bundle], { env: environment });
+  const der = execFileSync(openssl, ['x509', '-in', certificate, '-outform', 'DER'], { env: environment });
+  return { bundle, leaf: createHash('sha1').update(der).digest('hex'), pin: createHash('sha256').update(der).digest('hex') };
+}
 
 export function refusal({ platform, environment, home, exists, running }) {
   if (platform !== 'darwin' || environment.GITHUB_ACTIONS !== 'true' || environment.RUNNER_ENVIRONMENT !== 'github-hosted') {
@@ -28,8 +52,10 @@ async function prove(previousArgument, candidateArgument) {
   const home = homedir();
   const reason = refusal({ platform: process.platform, environment: process.env, home, exists: existsSync, running: spawnSync('pgrep', ['-x', 'Ardia']).status !== 1 });
   if (reason) throw new Error(`The keychain proof stopped before changing anything: ${reason}.`);
+  console.log('STEP the runner is clean: hosted, no browser data, no Ardia process');
   const data = join(home, 'Library/Application Support/com.ardia.browser');
-  const run = (tool, args, options = {}) => execFileSync(tool, args, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 300000, ...options });
+  const run = runTool;
+  const step = name => console.log(`STEP ${name}`);
   const quoted = text => text.split('\n').map(line => line.trim().replace(/^"|"$/g, '')).filter(Boolean);
   const info = app => JSON.parse(run('plutil', ['-convert', 'json', '-o', '-', join(app, 'Contents/Info.plist')]));
   const sleep = ms => new Promise(done => setTimeout(done, ms));
@@ -98,23 +124,27 @@ async function prove(previousArgument, candidateArgument) {
     await until('the app to quit', () => processes(app).length === 0, 60000);
   };
 
+  const diagnose = () => {
+    try {
+      for (const name of readdirSync(work).filter(entry => entry.endsWith('.log')).sort()) {
+        console.log(`--- ${name}, last 20 lines`);
+        console.log(readFileSync(join(work, name), 'utf8').split('\n').slice(-20).join('\n'));
+      }
+      console.log(`--- requests the fixture saw: ${requests.map(entry => `${entry.phase} ${entry.path}${entry.cookie ? ' (cookie)' : ''}`).join(', ') || 'none'}`);
+    } catch {}
+  };
+
   try {
-    const certificate = join(work, 'certificate.pem');
-    const environment = { ...process.env, PROOF_PASSWORD: password };
-    run('openssl', ['req', '-new', '-x509', '-newkey', 'rsa:2048', '-sha256', '-days', '1', '-subj', '/CN=Ardia Keychain Proof/', '-addext', 'basicConstraints=critical,CA:FALSE',
-      '-addext', 'keyUsage=critical,digitalSignature', '-addext', 'extendedKeyUsage=codeSigning', '-passout', 'env:PROOF_PASSWORD', '-keyout', join(work, 'identity.pem'), '-out', certificate], { env: environment });
-    run('openssl', ['pkcs12', '-export', '-passin', 'env:PROOF_PASSWORD', '-passout', 'env:PROOF_PASSWORD', '-inkey', join(work, 'identity.pem'), '-in', certificate,
-      '-keypbe', 'PBE-SHA1-3DES', '-certpbe', 'PBE-SHA1-3DES', '-macalg', 'sha1', '-out', join(work, 'identity.p12')], { env: environment });
-    const der = execFileSync('openssl', ['x509', '-in', certificate, '-outform', 'DER']);
-    const leaf = createHash('sha1').update(der).digest('hex');
-    const pin = createHash('sha256').update(der).digest('hex');
+    const { bundle, leaf, pin } = createIdentity({ directory: work, password });
+    step(`the throwaway identity is made with ${run(OPENSSL, ['version']).trim()}`);
     run('security', ['create-keychain', '-p', password, keychain]);
     run('security', ['set-keychain-settings', '-lut', '3600', keychain]);
     run('security', ['unlock-keychain', '-p', password, keychain]);
-    run('security', ['import', join(work, 'identity.p12'), '-k', keychain, '-P', password, '-T', '/usr/bin/codesign']);
+    run('security', ['import', bundle, '-k', keychain, '-P', password, '-T', '/usr/bin/codesign']);
     run('security', ['set-key-partition-list', '-S', 'apple-tool:,apple:,codesign:', '-s', '-k', password, keychain]);
     run('security', ['list-keychains', '-d', 'user', '-s', keychain, ...search]);
     run('security', ['default-keychain', '-d', 'user', '-s', keychain]);
+    step('the throwaway keychain holds the identity and is the default');
 
     const resign = (source, folder) => {
       const app = join(work, folder, 'Ardia.app');
@@ -142,7 +172,9 @@ async function prove(previousArgument, candidateArgument) {
       return { app, hash };
     };
     const previous = resign(previousArgument, 'previous');
+    step(`the previous app is re-signed (${previous.hash.slice(0, 12)})`);
     const candidate = resign(candidateArgument, 'candidate');
+    step(`the candidate is re-signed (${candidate.hash.slice(0, 12)})`);
     assert.notEqual(previous.hash, candidate.hash, 'the update changes the code the keychain knows');
     assert.equal(info(candidate.app).ArdiaMacApp, 'gpui', 'the candidate is the GPUI app');
 
@@ -210,6 +242,9 @@ async function prove(previousArgument, candidateArgument) {
     assert.equal(sealedKey(), sealedBefore, 'the WebCrypto key file is read, not replaced');
     await quit(candidate.app);
     console.log('PASS after one partition-list approval the GPUI app is verified, reads Ardia Safe Storage once and uses the sealed WebCrypto key');
+  } catch (error) {
+    diagnose();
+    throw error;
   } finally {
     for (const app of copies) {
       for (const { pid } of processes(app)) try { process.kill(pid, 'SIGKILL'); } catch {}
@@ -225,7 +260,7 @@ async function prove(previousArgument, candidateArgument) {
   }
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const [previous, candidate, ...rest] = process.argv.slice(2);
   if (!previous || !candidate || rest.length) {
     console.error('Usage: node scripts/personal/gpui-keychain-proof.mjs <previous Ardia.app> <candidate Ardia.app>\n\nRuns only on a hosted GitHub macOS runner.');
