@@ -166,14 +166,11 @@ mod mac {
         })
     }
 
-    fn static_code_matches(code: &Owned, identifier: &str, pin: &str) -> bool {
-        let Some(pinned) = pinned_requirement(code, identifier, pin) else {
-            return false;
-        };
+    fn static_code_matches(code: &Owned, pinned: &Owned) -> bool {
         let valid = |requirement: &Owned| unsafe {
             SecStaticCodeCheckValidity(code.0, WHOLE_BUNDLE, requirement.0) == 0
         };
-        valid(&pinned) && designated(code).is_some_and(|requirement| valid(&requirement))
+        valid(pinned) && designated(code).is_some_and(|requirement| valid(&requirement))
     }
 
     pub fn running_code_matches(pin: &str) -> bool {
@@ -186,13 +183,16 @@ mod mac {
         let Some(pinned) = pinned_requirement(&code, BUNDLE_ID, pin) else {
             return false;
         };
-        static_code_matches(&code, BUNDLE_ID, pin)
+        static_code_matches(&code, &pinned)
             && unsafe { SecCodeCheckValidity(running.0, DEFAULT_FLAGS, pinned.0) == 0 }
     }
 
     #[cfg(test)]
     pub fn bundle_matches(bundle: &Path, identifier: &str, pin: &str) -> bool {
-        code_at(bundle).is_some_and(|code| static_code_matches(&code, identifier, pin))
+        code_at(bundle).is_some_and(|code| {
+            pinned_requirement(&code, identifier, pin)
+                .is_some_and(|pinned| static_code_matches(&code, &pinned))
+        })
     }
 
     #[cfg(test)]

@@ -8,6 +8,7 @@ mod receipt;
 mod scratch;
 
 use std::collections::BTreeMap;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -38,6 +39,16 @@ const READ_KEYS: [&str; 9] = [
     "SUPublicEDKey",
 ];
 
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFGetTypeID(object: *const std::ffi::c_void) -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+}
+
+fn is_boolean(object: &AnyObject) -> bool {
+    unsafe { CFGetTypeID(std::ptr::from_ref(object).cast()) == CFBooleanGetTypeID() }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Info(BTreeMap<String, Value>);
 
@@ -61,10 +72,12 @@ impl Info {
     fn of_this_app() -> Info {
         let bundle: Option<Retained<AnyObject>> =
             unsafe { msg_send![class!(NSBundle), mainBundle] };
-        let Some(bundle) = bundle else {
+        let dictionary: Option<Retained<AnyObject>> =
+            bundle.and_then(|bundle| unsafe { msg_send![&*bundle, infoDictionary] });
+        let Some(dictionary) = dictionary else {
             return Info::default();
         };
-        Info::read_with(|key| unsafe { msg_send![&*bundle, objectForInfoDictionaryKey: key] })
+        Info::read_with(|key| unsafe { msg_send![&*dictionary, objectForKey: key] })
     }
 
     pub fn from_plist(bytes: &[u8]) -> Option<Info> {
@@ -89,7 +102,11 @@ impl Info {
             let value = if let Some(text) = found.downcast_ref::<NSString>() {
                 Value::from(text.to_string())
             } else if let Some(number) = found.downcast_ref::<NSNumber>() {
-                Value::from(number.as_i64())
+                if is_boolean(&found) {
+                    Value::Bool(number.as_bool())
+                } else {
+                    Value::from(number.as_i64())
+                }
             } else {
                 Value::Null
             };
@@ -107,9 +124,7 @@ impl Info {
     }
 
     pub fn marked(&self) -> bool {
-        self.0
-            .get(MARKER_KEY)
-            .is_some_and(|value| *value == Value::Bool(true) || value.as_i64() == Some(1))
+        self.0.get(MARKER_KEY) == Some(&Value::Bool(true))
     }
 
     pub fn pin(&self) -> Option<&str> {
@@ -157,11 +172,56 @@ impl Launch {
     }
 }
 
+pub struct Homes<'a> {
+    pub account: &'a Path,
+    pub environment: Option<&'a Path>,
+}
+
+impl<'a> Homes<'a> {
+    pub fn agreeing(home: &'a Path) -> Self {
+        Self {
+            account: home,
+            environment: Some(home),
+        }
+    }
+
+    fn agree(&self) -> bool {
+        self.environment
+            .is_some_and(|environment| crate::cli::same_folder(environment, self.account))
+    }
+}
+
+pub fn account_home() -> Option<PathBuf> {
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let mut buffer = vec![0u8; 16 * 1024];
+    let status = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut entry,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if status != 0 || found.is_null() || entry.pw_dir.is_null() {
+        return None;
+    }
+    let home = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+    let home = PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes()));
+    home.is_absolute().then_some(home)
+}
+
+pub fn home() -> Option<&'static Path> {
+    static HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    HOME.get_or_init(account_home).as_deref()
+}
+
 pub fn launch_for(
     info: &Info,
     bundle_id: Option<&str>,
     data_dir: Option<&Path>,
-    home: &Path,
+    homes: Homes<'_>,
     verify: &dyn Fn(&str) -> bool,
 ) -> Launch {
     if !info.is_personal() {
@@ -173,6 +233,10 @@ pub fn launch_for(
     else {
         return Launch::Refused;
     };
+    if !homes.agree() {
+        return Launch::Refused;
+    }
+    let home = homes.account;
     if data_dir.is_some_and(|dir| !safe_scratch(dir, home)) || !verify(pin) {
         return Launch::Refused;
     }
@@ -185,28 +249,26 @@ pub fn launch_for(
     }
 }
 
-static LAUNCH: OnceLock<(Launch, bool)> = OnceLock::new();
+static LAUNCH: OnceLock<Launch> = OnceLock::new();
 
 pub fn authorize(data_dir: Option<&Path>) -> Launch {
-    LAUNCH
-        .get_or_init(|| {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/"));
-            let launch = launch_for(
-                Info::main(),
-                crate::cli::main_bundle_id().as_deref(),
-                data_dir,
-                &home,
-                &signing::running_code_matches,
-            );
-            (launch, data_dir.is_some())
-        })
-        .0
+    *LAUNCH.get_or_init(|| {
+        let environment = std::env::var_os("HOME").map(PathBuf::from);
+        launch_for(
+            Info::main(),
+            crate::cli::main_bundle_id().as_deref(),
+            data_dir,
+            Homes {
+                account: home().unwrap_or(Path::new("")),
+                environment: environment.as_deref(),
+            },
+            &signing::running_code_matches,
+        )
+    })
 }
 
 pub fn current() -> Launch {
-    LAUNCH.get().map(|found| found.0).unwrap_or_else(|| {
+    LAUNCH.get().copied().unwrap_or_else(|| {
         if Info::main().is_personal() {
             Launch::Refused
         } else {
@@ -215,17 +277,21 @@ pub fn current() -> Launch {
     })
 }
 
-fn data_dir_named() -> bool {
-    LAUNCH.get().map_or_else(
-        || std::env::var_os(crate::cli::DATA_DIR_ENV).is_some_and(|dir| !dir.is_empty()),
-        |found| found.1,
-    )
+fn process_name() -> String {
+    let info: Retained<AnyObject> = unsafe { msg_send![class!(NSProcessInfo), processInfo] };
+    let name: Retained<NSString> = unsafe { msg_send![&*info, processName] };
+    name.to_string()
+}
+
+fn webkit_bundle_name(bundle: Option<String>, process: impl FnOnce() -> String) -> String {
+    bundle.filter(|id| !id.is_empty()).unwrap_or_else(process)
 }
 
 pub fn prepare_launch(config: &crate::cli::LaunchConfig) {
     let folder = config.chromium_data_dir();
     let mock = config.launch_options().mock_keychain;
     let bundle = crate::cli::main_bundle_id();
+    let webkit_bundle = webkit_bundle_name(bundle.clone(), process_name);
     let requested = crate::cli::test_hooks_allowed(config.scratch)
         .then(|| std::env::var(crate::control_peer::TEST_ENV).ok())
         .flatten();
@@ -237,18 +303,18 @@ pub fn prepare_launch(config: &crate::cli::LaunchConfig) {
     update(|status| status.mock_keychain = mock);
     imported_stores::configure(imported_stores::Setup {
         destination: folder.clone(),
-        data_dir_named: data_dir_named(),
-        bundle: bundle.clone(),
+        data_dir_named: config.data_dir_named,
+        bundle,
         scratch_requested: config.scratch && test("importedStores").as_deref() == Some("scratch"),
     });
     if webcrypto::webkit_asks_for_keys() {
         webcrypto::start(keychain::plan(
             keychain::Circumstances {
                 folder: &folder,
-                scratch: config.scratch,
+                named: config.data_dir_named,
                 background: config.background,
                 mock,
-                bundle: bundle.unwrap_or_default(),
+                bundle: webkit_bundle,
             },
             &test,
         ));
@@ -282,8 +348,15 @@ mod tests {
     fn only_a_marked_pinned_and_verified_release_bundle_launches_as_personal() {
         let home = home();
         let accept = |pin: &str| pin == PIN;
-        let decide =
-            |info: &Info, bundle: &str| launch_for(info, Some(bundle), None, home.path(), &accept);
+        let decide = |info: &Info, bundle: &str| {
+            launch_for(
+                info,
+                Some(bundle),
+                None,
+                Homes::agreeing(home.path()),
+                &accept,
+            )
+        };
         assert_eq!(decide(&Info::default(), BUNDLE_ID), Launch::Standard);
         assert_eq!(decide(&personal(), BUNDLE_ID), Launch::Verified);
         assert_eq!(decide(&personal(), "com.example.copy"), Launch::Refused);
@@ -292,6 +365,7 @@ mod tests {
             Info::from([(PIN_KEY, json!(PIN))]),
             Info::from([(MARKER_KEY, json!(false)), (PIN_KEY, json!(PIN))]),
             Info::from([(MARKER_KEY, json!("YES")), (PIN_KEY, json!(PIN))]),
+            Info::from([(MARKER_KEY, json!(1)), (PIN_KEY, json!(PIN))]),
             Info::from([
                 (MARKER_KEY, json!(true)),
                 (PIN_KEY, json!(PIN.to_uppercase())),
@@ -301,7 +375,13 @@ mod tests {
             assert_eq!(decide(&broken, BUNDLE_ID), Launch::Refused, "{broken:?}");
         }
         assert_eq!(
-            launch_for(&personal(), Some(BUNDLE_ID), None, home.path(), &|_| false),
+            launch_for(
+                &personal(),
+                Some(BUNDLE_ID),
+                None,
+                Homes::agreeing(home.path()),
+                &|_| false
+            ),
             Launch::Refused
         );
     }
@@ -312,10 +392,110 @@ mod tests {
         let scratch = tempfile::tempdir().expect("scratch");
         std::fs::write(home.path().join(MIGRATION_LOCK), "{}").expect("lock");
         let decide = |data: Option<&Path>| {
-            launch_for(&personal(), Some(BUNDLE_ID), data, home.path(), &|_| true)
+            launch_for(
+                &personal(),
+                Some(BUNDLE_ID),
+                data,
+                Homes::agreeing(home.path()),
+                &|_| true,
+            )
         };
         assert_eq!(decide(None), Launch::MigrationPending);
         assert_eq!(decide(Some(scratch.path())), Launch::Isolated);
+    }
+
+    #[test]
+    fn a_home_that_is_unset_or_not_the_account_home_refuses_a_personal_launch() {
+        let account = home();
+        let elsewhere = tempfile::tempdir().expect("elsewhere");
+        let live = account
+            .path()
+            .join("Library/Application Support/com.ardia.browser");
+        std::fs::create_dir_all(&live).expect("live");
+        let verified = std::cell::Cell::new(false);
+        let decide = |environment: Option<&Path>, data: Option<&Path>| {
+            launch_for(
+                &personal(),
+                Some(BUNDLE_ID),
+                data,
+                Homes {
+                    account: account.path(),
+                    environment,
+                },
+                &|_| {
+                    verified.set(true);
+                    true
+                },
+            )
+        };
+        assert_eq!(
+            decide(Some(elsewhere.path()), Some(&live)),
+            Launch::Refused,
+            "HOME pointing elsewhere while the live folder is named"
+        );
+        assert_eq!(decide(None, Some(&live)), Launch::Refused);
+        assert_eq!(decide(None, None), Launch::Refused);
+        assert_eq!(decide(Some(elsewhere.path()), None), Launch::Refused);
+        assert!(
+            !verified.get(),
+            "the signature is read only after the home agrees"
+        );
+        let alias = elsewhere.path().join("alias");
+        std::os::unix::fs::symlink(account.path(), &alias).expect("alias");
+        assert_eq!(decide(Some(&alias), None), Launch::Verified);
+        assert_eq!(
+            launch_for(
+                &Info::default(),
+                None,
+                None,
+                Homes {
+                    account: Path::new(""),
+                    environment: None
+                },
+                &|_| false
+            ),
+            Launch::Standard,
+            "a standard build never looks at HOME"
+        );
+    }
+
+    #[test]
+    fn the_account_home_comes_from_the_user_database() {
+        let home = account_home().expect("an account home");
+        assert!(home.is_absolute() && home.is_dir(), "{home:?}");
+    }
+
+    #[test]
+    fn a_missing_bundle_id_falls_back_to_the_process_name_as_webkit_does() {
+        let process = || "ardia".to_owned();
+        assert_eq!(
+            webkit_bundle_name(Some("com.ardia.browser".into()), process),
+            "com.ardia.browser"
+        );
+        assert_eq!(webkit_bundle_name(Some(String::new()), process), "ardia");
+        assert_eq!(webkit_bundle_name(None, process), "ardia");
+        assert!(!self::process_name().is_empty());
+    }
+
+    #[test]
+    fn only_a_real_boolean_true_marks_a_personal_build() {
+        let marker = |value: &str| {
+            let plist = format!(
+                "<plist version=\"1.0\"><dict><key>ACPersonalBuild</key>{value}</dict></plist>"
+            );
+            Info::from_plist(plist.as_bytes()).expect("plist")
+        };
+        assert!(marker("<true/>").marked());
+        for other in [
+            "<false/>",
+            "<integer>1</integer>",
+            "<real>1</real>",
+            "<string>true</string>",
+            "<string>1</string>",
+        ] {
+            let info = marker(other);
+            assert!(info.is_personal() && !info.marked(), "{other}");
+        }
     }
 
     #[test]
@@ -343,7 +523,7 @@ mod tests {
             &personal(),
             Some(BUNDLE_ID),
             Some(&live.join("nested")),
-            home.path(),
+            Homes::agreeing(home.path()),
             &|_| {
                 verified.set(true);
                 true

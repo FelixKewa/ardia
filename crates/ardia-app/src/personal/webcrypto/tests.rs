@@ -65,6 +65,10 @@ impl Script {
 struct Scripted(Arc<Script>);
 
 impl AppKeychain for Scripted {
+    fn kind(&self) -> &'static str {
+        "scripted"
+    }
+
     fn safe_storage_secret(&self) -> KeychainRead {
         self.0.secret_reads.fetch_add(1, Ordering::SeqCst);
         let mut secrets = self.0.secrets.lock();
@@ -738,4 +742,36 @@ fn a_launch_without_a_secret_leaves_no_folder_behind() {
     let keychain = Script::new(KeychainRead::Missing, KeychainRead::Missing);
     assert!(answer(&launch(&keychain, &engine, &Seen::default())).is_empty());
     assert!(!engine.exists());
+}
+
+#[test]
+fn a_key_never_reaches_a_debug_line() {
+    let key = Zeroizing::new(vec![0x7e; KEY_LENGTH]);
+    let shown = format!(
+        "{:?} {:?} {:?}",
+        Resolution::new(key.clone(), Source::File),
+        SetAside::Opened(key),
+        found(b"synthetic-secret"),
+    );
+    assert!(
+        !shown.contains("126") && !shown.contains("synthetic"),
+        "{shown}"
+    );
+    assert!(shown.contains("16 bytes withheld"), "{shown}");
+}
+
+#[test]
+fn the_safe_storage_secret_is_dropped_once_an_answer_is_settled() {
+    let folder = folder();
+    let keychain = Script::new(found(SECRET), old_item(&ORIGINAL));
+    let master = launch(&keychain, folder.path(), &Seen::default());
+    assert!(matches!(*master.safe_storage.lock(), SafeStorage::Absent));
+    assert_eq!(answer(&master), ORIGINAL);
+    assert_eq!(keychain.secret_reads(), 1);
+
+    let waiting = Script::new(KeychainRead::Missing, KeychainRead::Missing);
+    let master = launch(&waiting, folder.path(), &Seen::default());
+    waiting.then(&[found(SECRET)]);
+    assert_eq!(answer(&master), ORIGINAL);
+    assert!(matches!(*master.safe_storage.lock(), SafeStorage::Absent));
 }

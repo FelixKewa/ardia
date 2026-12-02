@@ -54,10 +54,21 @@ impl Source {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Resolution {
     pub key: Key,
     pub source: Source,
+}
+
+impl std::fmt::Debug for Resolution {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "Resolution {{ key: <{} bytes withheld>, source: {:?} }}",
+            self.key.len(),
+            self.source
+        )
+    }
 }
 
 impl Resolution {
@@ -79,6 +90,7 @@ struct Attempt {
 struct Settled {
     key: Key,
     replies: Vec<Reply>,
+    cached: bool,
 }
 
 impl Settled {
@@ -166,6 +178,7 @@ impl MasterKey {
         }
         let attempt = self.resolve(&safe_storage);
         let settled = self.settle(attempt);
+        self.forget_secret_once_answered(&mut safe_storage, &settled);
         drop(safe_storage);
         settled.reply();
     }
@@ -189,8 +202,15 @@ impl MasterKey {
         }
         let attempt = self.resolve(&safe_storage);
         let settled = self.settle(attempt);
+        self.forget_secret_once_answered(&mut safe_storage, &settled);
         drop(safe_storage);
         settled.reply();
+    }
+
+    fn forget_secret_once_answered(&self, safe_storage: &mut SafeStorage, settled: &Settled) {
+        if settled.cached {
+            *safe_storage = SafeStorage::Absent;
+        }
     }
 
     fn settle(&self, attempt: Attempt) -> Settled {
@@ -199,12 +219,17 @@ impl MasterKey {
         log::info!("[webcrypto] master key: {}", source.name());
         self.observer.resolved(source);
         let key = attempt.outcome.key.clone();
+        let cached = !attempt.may_change;
         let replies = {
             let mut answers = self.answers.lock();
-            answers.resolution = (!attempt.may_change).then_some(attempt.outcome);
+            answers.resolution = cached.then_some(attempt.outcome);
             std::mem::take(&mut answers.waiting)
         };
-        Settled { key, replies }
+        Settled {
+            key,
+            replies,
+            cached,
+        }
     }
 
     fn read_safe_storage(&self, safe_storage: &mut SafeStorage) {
@@ -273,8 +298,15 @@ impl MasterKey {
     fn old_key(&self) -> OldKey {
         match self.keychain.webcrypto_item() {
             KeychainRead::Found(value) => match STANDARD.decode(value.as_slice()) {
-                Ok(key) if key.len() == KEY_LENGTH => OldKey::Usable(Zeroizing::new(key)),
-                _ => OldKey::Unusable,
+                Ok(key) => {
+                    let key = Zeroizing::new(key);
+                    if key.len() == KEY_LENGTH {
+                        OldKey::Usable(key)
+                    } else {
+                        OldKey::Unusable
+                    }
+                }
+                Err(_) => OldKey::Unusable,
             },
             KeychainRead::Missing => OldKey::Missing,
             KeychainRead::Failed(_) => OldKey::Unusable,
@@ -329,6 +361,7 @@ pub fn shared() -> Option<&'static Arc<MasterKey>> {
 }
 
 pub fn start(plan: Plan) {
+    log::info!("[webcrypto] keychain: {}", plan.keychain.kind());
     let master = SHARED.get_or_init(|| {
         Arc::new(MasterKey::new(
             plan.keychain,

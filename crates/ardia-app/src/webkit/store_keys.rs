@@ -1,6 +1,6 @@
 use std::cell::OnceCell;
 use std::ffi::CString;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use block2::{DynBlock, RcBlock};
@@ -10,7 +10,7 @@ use objc2::{AnyThread, MainThreadMarker, define_class, msg_send, sel};
 use objc2_foundation::NSData;
 use objc2_web_kit::WKWebsiteDataStore;
 
-use crate::personal::webcrypto::{self, Key};
+use crate::personal::webcrypto::{self, Key, MasterKey};
 
 pub type KeyCompletion = DynBlock<dyn Fn(*mut NSData)>;
 
@@ -53,13 +53,24 @@ pub fn answer(completion: &KeyCompletion) {
     if !master.answer(Box::new(move |key| waiting.deliver(key))) {
         return;
     }
-    let started =
-        crate::counted::thread_under("webcrypto-key", crate::counted::token(), move || {
-            master.resolve_waiting()
-        });
-    if let Err(problem) = started {
-        log::warn!("the master key is read on the main thread: {problem}");
-        master.resolve_waiting();
+    resolve_away_from_the_call(
+        master,
+        |job| crate::counted::thread_under("webcrypto-key", crate::counted::token(), job),
+        |job| crate::counted::main_queue::later_under(crate::counted::token(), Duration::ZERO, job),
+    );
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+fn resolve_away_from_the_call(
+    master: &'static Arc<MasterKey>,
+    start_thread: impl FnOnce(Job) -> std::io::Result<()>,
+    later_on_main: impl FnOnce(Job),
+) {
+    let job = move || -> Job { Box::new(move || master.resolve_waiting()) };
+    if let Err(problem) = start_thread(job()) {
+        log::warn!("the master key is read on the main thread, after this call: {problem}");
+        later_on_main(job());
     }
 }
 
@@ -114,6 +125,10 @@ pub fn attach(store: &WKWebsiteDataStore) {
 mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
+    use std::sync::Arc;
+
+    use super::{Job, resolve_away_from_the_call};
+    use crate::personal::webcrypto::{Key, MasterKey};
 
     fn website_data_stores(
         folder: &Path,
@@ -166,6 +181,54 @@ mod tests {
             found, expected,
             "a website data store was added or removed: give it the key delegate, then update this list"
         );
+    }
+
+    #[test]
+    fn a_resolver_thread_that_cannot_start_answers_after_the_call_returns() {
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+
+        use crate::personal::keychain::MockKeychain;
+        use crate::personal::webcrypto::Observer;
+
+        struct Quiet;
+        impl Observer for Quiet {
+            fn safe_storage_read(&self) {}
+            fn resolved(&self, _: crate::personal::webcrypto::Source) {}
+        }
+
+        let folder = tempfile::tempdir().expect("folder");
+        let master: &'static Arc<MasterKey> = Box::leak(Box::new(Arc::new(MasterKey::new(
+            Box::new(MockKeychain),
+            folder.path().join("key"),
+            Box::new(|| Some(Key::new(vec![9; 16]))),
+            Box::new(Quiet),
+        ))));
+        let (answered, replies) = mpsc::channel();
+        assert!(master.answer(Box::new(move |key| {
+            let _ = answered.send(key.to_vec());
+        })));
+        let queued = RefCell::new(Vec::<Job>::new());
+        resolve_away_from_the_call(
+            master,
+            |_| Err(std::io::Error::other("no more threads")),
+            |job| queued.borrow_mut().push(job),
+        );
+        assert!(replies.try_recv().is_err(), "not answered inside the call");
+        let job = queued.borrow_mut().pop().expect("a job for the main queue");
+        job();
+        assert_eq!(replies.try_recv().expect("answered"), vec![9; 16]);
+
+        let started = RefCell::new(0);
+        resolve_away_from_the_call(
+            master,
+            |_| {
+                *started.borrow_mut() += 1;
+                Ok(())
+            },
+            |_| panic!("a started thread needs no fallback"),
+        );
+        assert_eq!(*started.borrow(), 1);
     }
 
     #[test]

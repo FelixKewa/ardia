@@ -115,7 +115,6 @@ mod tests {
         "link_sources.rs SENDERS",
         "meadow.rs EVENTS",
         "personal/imported_stores.rs MAPPED",
-        "personal/receipt.rs BOOK",
         "plugins/official.rs VERIFIED_STAMPS",
         "plugins/service.rs PAGE_BARS_COUNTED",
         "telemetry_events.rs TOOLBAR_SHOWN",

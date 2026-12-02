@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -46,57 +47,96 @@ struct Target {
     started_at: i64,
 }
 
+#[derive(Default)]
 struct Book {
     status: Status,
     target: Option<Target>,
 }
 
-static BOOK: Mutex<Book> = Mutex::new(Book {
-    status: Status {
-        mock_keychain: false,
-        web_crypto: WebCryptoStatus {
-            source: None,
-            requested: false,
-        },
-        safe_storage_reads: 0,
-    },
-    target: None,
-});
+type Writer = dyn Fn(&Target, Status) -> std::io::Result<()> + Send + Sync;
+
+struct Receipt {
+    book: Mutex<Book>,
+    writing: Mutex<()>,
+    writer: Box<Writer>,
+}
+
+impl Receipt {
+    fn new(writer: Box<Writer>) -> Arc<Self> {
+        Arc::new(Self {
+            book: Mutex::default(),
+            writing: Mutex::new(()),
+            writer,
+        })
+    }
+
+    fn status(&self) -> Status {
+        self.book.lock().status
+    }
+
+    fn start(&self, target: Target) {
+        self.book.lock().target = Some(target);
+        self.write_latest();
+    }
+
+    fn update(self: &Arc<Self>, change: impl FnOnce(&mut Status)) {
+        let changed = {
+            let mut book = self.book.lock();
+            let before = book.status;
+            change(&mut book.status);
+            book.status != before && book.target.is_some()
+        };
+        if !changed {
+            return;
+        }
+        let me = Arc::clone(self);
+        let started =
+            crate::counted::thread_under("personal-receipt", crate::counted::token(), move || {
+                me.write_latest()
+            });
+        if let Err(problem) = started {
+            log::warn!("the launch receipt is written on this thread: {problem}");
+            self.write_latest();
+        }
+    }
+
+    fn write_latest(&self) {
+        let _one_at_a_time = self.writing.lock();
+        let (target, status) = {
+            let book = self.book.lock();
+            (book.target.clone(), book.status)
+        };
+        if let Some(target) = target
+            && let Err(problem) = (self.writer)(&target, status)
+        {
+            log::warn!("the launch receipt wasn't written: {problem}");
+        }
+    }
+}
+
+fn shared() -> &'static Arc<Receipt> {
+    static RECEIPT: OnceLock<Arc<Receipt>> = OnceLock::new();
+    RECEIPT.get_or_init(|| Receipt::new(Box::new(write)))
+}
 
 pub fn status() -> Status {
-    BOOK.lock().status
+    shared().status()
 }
 
 pub fn update(change: impl FnOnce(&mut Status)) {
-    let mut book = BOOK.lock();
-    let before = book.status;
-    change(&mut book.status);
-    if book.status != before {
-        publish(&book);
-    }
+    shared().update(change);
 }
 
 pub fn start_receipt(data_dir: &Path, launch: Launch, build: &str) {
     if !launch.personal() {
         return;
     }
-    let mut book = BOOK.lock();
-    book.target = Some(Target {
+    shared().start(Target {
         file: data_dir.join(FILE_NAME),
         launch,
         build: build.to_owned(),
         started_at: ardia_state::store::now_ms(),
     });
-    publish(&book);
-}
-
-fn publish(book: &Book) {
-    let Some(target) = &book.target else {
-        return;
-    };
-    if let Err(problem) = write(target, book.status) {
-        log::warn!("the launch receipt wasn't written: {problem}");
-    }
 }
 
 fn write(target: &Target, status: Status) -> std::io::Result<()> {
@@ -130,20 +170,26 @@ fn write(target: &Target, status: Status) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use serde_json::json;
 
     use super::*;
 
-    #[test]
-    fn the_receipt_holds_states_and_counts_in_the_agreed_shape() {
-        let folder = tempfile::tempdir().expect("data");
-        let target = Target {
-            file: folder.path().join(FILE_NAME),
+    fn target(folder: &Path) -> Target {
+        Target {
+            file: folder.join(FILE_NAME),
             launch: Launch::Verified,
             build: "1007".to_owned(),
             started_at: 1_795_000_000_000,
-        };
+        }
+    }
+
+    #[test]
+    fn the_receipt_holds_states_and_counts_in_the_agreed_shape() {
+        let folder = tempfile::tempdir().expect("data");
+        let target = target(folder.path());
         let status = Status {
             mock_keychain: false,
             web_crypto: WebCryptoStatus {
@@ -184,5 +230,63 @@ mod tests {
                 .expect("receipt")
                 .contains("\"source\": null")
         );
+    }
+
+    #[test]
+    fn a_change_is_written_by_another_thread_and_the_last_state_wins() {
+        let folder = tempfile::tempdir().expect("data");
+        let (wrote, written) = mpsc::channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let caller = std::thread::current().id();
+        let receipt = Receipt::new(Box::new(move |_, status| {
+            let _ = wrote.send((std::thread::current().id(), status));
+            if status.safe_storage_reads == 1 {
+                gate.lock().recv_timeout(Duration::from_secs(20)).ok();
+            }
+            Ok(())
+        }));
+        receipt.start(target(folder.path()));
+        let (first, initial) = written
+            .recv_timeout(Duration::from_secs(20))
+            .expect("start");
+        assert_eq!((first, initial), (caller, Status::default()));
+        receipt.update(|status| status.safe_storage_reads = 1);
+        let (second, blocked) = written
+            .recv_timeout(Duration::from_secs(20))
+            .expect("first change");
+        assert_ne!(second, caller, "a change is written off the calling thread");
+        assert_eq!(blocked.safe_storage_reads, 1);
+        for reads in [2, 3, 4] {
+            receipt.update(|status| status.safe_storage_reads = reads);
+        }
+        release.send(()).expect("release");
+        let last = std::iter::from_fn(|| written.recv_timeout(Duration::from_secs(2)).ok())
+            .last()
+            .expect("later writes");
+        assert_eq!(
+            last.1.safe_storage_reads, 4,
+            "the latest state is the one left"
+        );
+        assert_eq!(receipt.status().safe_storage_reads, 4);
+    }
+
+    #[test]
+    fn nothing_is_written_before_a_launch_receipt_is_started_or_when_nothing_changed() {
+        let writes = Arc::new(Mutex::new(0u32));
+        let counted = Arc::clone(&writes);
+        let receipt = Receipt::new(Box::new(move |_, _| {
+            *counted.lock() += 1;
+            Ok(())
+        }));
+        receipt.update(|status| status.safe_storage_reads = 1);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(*writes.lock(), 0);
+        let folder = tempfile::tempdir().expect("data");
+        receipt.start(target(folder.path()));
+        assert_eq!(*writes.lock(), 1);
+        receipt.update(|status| status.safe_storage_reads = 1);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(*writes.lock(), 1);
     }
 }
