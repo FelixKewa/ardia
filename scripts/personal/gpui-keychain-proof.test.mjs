@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createIdentity, refusal, runTool } from './gpui-keychain-proof.mjs';
+import { candidateSession, createIdentity, previousSession, refusal, runTool } from './gpui-keychain-proof.mjs';
 
 const hosted = { platform: 'darwin', environment: { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' }, home: '/Users/runner', exists: () => false, running: false };
 
@@ -49,4 +49,27 @@ test('the throwaway identity is made without a passphrase on the key and its bun
     runTool('/usr/bin/openssl', ['pkcs12', '-in', bundle, '-passin', 'env:PROOF_PASSWORD', '-noout'], { env: { PATH: '/usr/bin:/bin', PROOF_PASSWORD: password } });
     assert.throws(() => runTool('/usr/bin/openssl', ['pkcs12', '-in', bundle, '-passin', 'env:PROOF_PASSWORD', '-noout'], { env: { PATH: '/usr/bin:/bin', PROOF_PASSWORD: 'wrong' } }), /pkcs12 failed/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('the sessions that open the proof pages restore one page per window and route only localhost to WebKit', () => {
+  const origin = 'http://localhost:4100';
+  const cookie = 'http://127.0.0.1:4100/cookie';
+  const crypto = `${origin}/crypto`;
+  const engines = { [origin]: 'webkit' };
+
+  const previous = previousSession(crypto, origin);
+  assert.equal(previous.version, 2);
+  assert.deepEqual(previous.windows.map(window => window.tabIds), [['t1']]);
+  assert.deepEqual(previous.tabs.map(tab => [tab.id, tab.windowId, tab.url]), [['t1', 'w1', crypto]]);
+  assert.deepEqual(previous.settings.websiteEngines, engines);
+  assert.equal(previous.settings.restoreSession, true);
+
+  const candidate = candidateSession(cookie, crypto, origin);
+  assert.equal(candidate.version, 11);
+  assert.deepEqual(candidate.windows.map(window => [window.id, window.tabIds, window.activeTabIds]), [['w1', ['cookie'], { default: 'cookie' }], ['w2', ['crypto'], { default: 'crypto' }]]);
+  assert.deepEqual(candidate.tabs.map(tab => [tab.id, tab.windowId, tab.profileId, tab.url, tab.engine]), [['cookie', 'w1', 'default', cookie, 'chromium'], ['crypto', 'w2', 'default', crypto, 'webkit']]);
+  assert.deepEqual(candidate.settings.websiteEngines, engines);
+  assert.equal(candidate.settings.restoreSession, true);
+  assert.equal(candidate.settings.cliControl, false);
+  assert.equal(candidate.focusedWindowId, 'w1');
 });

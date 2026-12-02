@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { session } from '../lib/instance.mjs';
+import { gpuiSession } from './gpui-smoke-lib.mjs';
 import { collectCode, designatedRequirement, entitlementsFor } from './signing-policy.mjs';
 
 const bundleIdentifier = 'com.ardia.browser';
@@ -36,6 +37,20 @@ export function createIdentity({ openssl = OPENSSL, directory, password }) {
     '-keypbe', 'PBE-SHA1-3DES', '-certpbe', 'PBE-SHA1-3DES', '-macalg', 'sha1', '-out', bundle], { env: environment });
   const der = execFileSync(openssl, ['x509', '-in', certificate, '-outform', 'DER'], { env: environment });
   return { bundle, leaf: createHash('sha1').update(der).digest('hex'), pin: createHash('sha256').update(der).digest('hex') };
+}
+
+const quietSettings = { restoreSession: true, engineSwitchCarriesSiteData: false, warnBeforeQuitting: false, warnBeforeClosingWindow: false };
+
+export function previousSession(page, webkitOrigin) {
+  return session({ windows: [{ id: 'w1' }], tabs: [{ id: 't1', title: 't1', url: page }], settings: { ...quietSettings, websiteEngines: { [webkitOrigin]: 'webkit' } } });
+}
+
+export function candidateSession(cookiePage, cryptoPage, webkitOrigin) {
+  return gpuiSession({
+    windows: [{ id: 'w1', profileId: 'default' }, { id: 'w2', profileId: 'default' }],
+    tabs: [{ id: 'cookie', windowId: 'w1', url: cookiePage, engine: 'chromium' }, { id: 'crypto', windowId: 'w2', url: cryptoPage, engine: 'webkit' }],
+    settings: { ...quietSettings, cliControl: false, warnBeforeClosingLastTab: false, websiteEngines: { [webkitOrigin]: 'webkit' } },
+  });
 }
 
 export function refusal({ platform, environment, home, exists, running }) {
@@ -183,8 +198,10 @@ async function prove(previousArgument, candidateArgument) {
     const cookiePage = `http://127.0.0.1:${port}/cookie`;
     const cryptoPage = `http://localhost:${port}/crypto`;
     value = randomBytes(16).toString('hex');
-    mkdirSync(data, { mode: 0o700 });
-    writeFileSync(join(data, 'session.json'), JSON.stringify(session({ settings: { websiteEngines: { [`http://localhost:${port}`]: 'webkit' }, engineSwitchCarriesSiteData: false } })));
+    mkdirSync(data, { recursive: true, mode: 0o700 });
+    const webkitOrigin = `http://localhost:${port}`;
+    const seedPrevious = page => writeFileSync(join(data, 'session.json'), JSON.stringify(previousSession(page, webkitOrigin)));
+    const seedCandidate = () => writeFileSync(join(data, 'session.json'), JSON.stringify(candidateSession(cookiePage, cryptoPage, webkitOrigin)));
     writeFileSync(join(data, 'onboarding.json'), JSON.stringify({ version: 1, completedAt: 1 }));
     writeFileSync(join(data, 'telemetry.json'), JSON.stringify({ sharing: false, installId: null, decidedAt: 1, askDoneAt: 1 }));
     const sealed = join(data, 'Chromium/WebCrypto Master Key');
@@ -199,28 +216,33 @@ async function prove(previousArgument, candidateArgument) {
       catch { return null; }
       return processes(app).some(({ pid, main }) => main && pid === saved.pid) ? saved : null;
     };
-    const open = async (app, name, pages) => {
+    const open = async (app, name) => {
       const log = join(work, `${name}.log`);
       run('open', ['-n', '--stdout', log, '--stderr', log, app]);
       await until(`${name} to start`, () => processes(app).some(({ main }) => main));
-      await sleep(5000);
-      for (const page of pages) {
+    };
+    const requested = async (path, app, page) => {
+      const seen = () => requests.find(entry => entry.phase === phase && entry.path === path);
+      try { return await until(`the ${phase} ${path} request`, seen, 60000); }
+      catch {
+        step(`the ${phase} ${path} page was not restored from the seeded session, so it is opened by address`);
         run('open', ['-a', app, page]);
-        await sleep(2000);
+        return until(`the ${phase} ${path} request after opening it by address`, seen, 90000);
       }
     };
-    const requested = path => until(`the ${phase} ${path} request`, () => requests.find(entry => entry.phase === phase && entry.path === path));
     const storedPrefix = () => readdirSync(join(data, 'Chromium'), { recursive: true }).filter(name => name.endsWith('/Cookies'))
       .map(name => spawnSync('sqlite3', ['-readonly', join(data, 'Chromium', name), "select hex(substr(encrypted_value,1,3)) from cookies where name='ardia_proof'"], { encoding: 'utf8' }).stdout.trim()).find(Boolean);
 
-    await open(previous.app, 'previous-first', [cookiePage]);
-    await requested('/cookie');
+    seedPrevious(cookiePage);
+    await open(previous.app, 'previous-first');
+    await requested('/cookie', previous.app, cookiePage);
     await sleep(35000);
     await quit(previous.app);
     assert.equal(storedPrefix(), '763130', 'the previous app seals the cookie with Ardia Safe Storage');
     run('security', ['find-generic-password', ...safeStorage, keychain]);
-    await open(previous.app, 'previous-second', [cryptoPage]);
-    assert.deepEqual(JSON.parse((await requested('/result')).body), { webKit: true, state: 'stored now', usable: true });
+    seedPrevious(cryptoPage);
+    await open(previous.app, 'previous-second');
+    assert.deepEqual(JSON.parse((await requested('/result', previous.app, cryptoPage)).body), { webKit: true, state: 'stored now', usable: true });
     await until('the sealed WebCrypto key', () => existsSync(sealed));
     const sealedBefore = sealedKey();
     await sleep(5000);
@@ -230,9 +252,10 @@ async function prove(previousArgument, candidateArgument) {
     run('security', ['set-generic-password-partition-list', '-S', `cdhash:${previous.hash},cdhash:${candidate.hash}`, ...safeStorage, '-k', password, keychain]);
     rmSync(join(data, 'personal-launch.json'), { force: true });
     phase = 'after';
-    await open(candidate.app, 'candidate', [cookiePage, cryptoPage]);
-    assert.equal((await requested('/cookie')).cookie, `ardia_proof=${value}`, 'the GPUI app decrypts the cookie the previous app sealed');
-    assert.deepEqual(JSON.parse((await requested('/result')).body), { webKit: true, state: 'stored earlier', usable: true }, 'the stored WebCrypto key still opens');
+    seedCandidate();
+    await open(candidate.app, 'candidate');
+    assert.equal((await requested('/cookie', candidate.app, cookiePage)).cookie, `ardia_proof=${value}`, 'the GPUI app decrypts the cookie the previous app sealed');
+    assert.deepEqual(JSON.parse((await requested('/result', candidate.app, cryptoPage)).body), { webKit: true, state: 'stored earlier', usable: true }, 'the stored WebCrypto key still opens');
     const saved = await until('the launch receipt', () => {
       const current = receipt(candidate.app);
       return current?.webCrypto?.requested ? current : null;
@@ -252,8 +275,8 @@ async function prove(previousArgument, candidateArgument) {
     }
     server.closeAllConnections();
     server.close();
-    spawnSync('security', ['default-keychain', '-d', 'user', '-s', original]);
-    spawnSync('security', ['list-keychains', '-d', 'user', '-s', ...search]);
+    if (original) spawnSync('security', ['default-keychain', '-d', 'user', '-s', original]);
+    if (search.length) spawnSync('security', ['list-keychains', '-d', 'user', '-s', ...search]);
     if (existsSync(keychain)) spawnSync('security', ['delete-keychain', keychain]);
     if (copies.length) rmSync(data, { recursive: true, force: true });
     rmSync(work, { recursive: true, force: true });
