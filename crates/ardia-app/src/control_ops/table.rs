@@ -86,6 +86,7 @@ const AREAS: &[&[SocketMethod]] = &[
     super::air_traffic::METHODS,
     super::files::METHODS,
     super::webkit_extensions::METHODS,
+    super::personal::METHODS,
 ];
 
 pub fn methods() -> impl Iterator<Item = &'static SocketMethod> {

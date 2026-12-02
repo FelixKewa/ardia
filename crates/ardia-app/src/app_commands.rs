@@ -51,23 +51,54 @@ pub const JUMP_TO_SELECTION_SCRIPT: &str = r#"(() => {
   post("result", "true");
 })()"#;
 
-pub fn display_version(version: &str) -> String {
-    match version.rsplit_once("-nightly.") {
-        Some((base, number))
-            if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) =>
-        {
-            format!("{base} Nightly {number}")
-        }
-        _ => version.to_owned(),
-    }
+pub fn source_url(version: &str) -> Option<String> {
+    let (repository, tag) = release_source(version)?;
+    Some(format!("{repository}/tree/{tag}"))
 }
 
-pub fn about_links(version: &str) -> [(&'static str, String); 3] {
-    [
-        ("Source code", format!("{REPOSITORY}/tree/v{version}")),
-        ("License", format!("{REPOSITORY}/blob/v{version}/LICENSE")),
-        ("Credits", format!("{REPOSITORY}/blob/v{version}/NOTICE")),
-    ]
+pub fn about_links(version: &str) -> Vec<(&'static str, String)> {
+    release_source(version).map_or_else(Vec::new, |(repository, tag)| {
+        vec![
+            ("Source code", format!("{repository}/tree/{tag}")),
+            ("License", format!("{repository}/blob/{tag}/LICENSE")),
+            ("Credits", format!("{repository}/blob/{tag}/NOTICE")),
+        ]
+    })
+}
+
+fn upstream_source(version: &str) -> (String, String) {
+    (REPOSITORY.to_owned(), format!("v{version}"))
+}
+
+#[cfg(target_os = "macos")]
+fn release_source(version: &str) -> Option<(String, String)> {
+    let info = crate::personal::Info::main();
+    if info.is_personal() {
+        return crate::personal::update_policy::release_source(info);
+    }
+    Some(upstream_source(version))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn release_source(version: &str) -> Option<(String, String)> {
+    Some(upstream_source(version))
+}
+
+#[cfg(target_os = "macos")]
+fn release_notes_page() -> String {
+    let info = crate::personal::Info::main();
+    if info.is_personal() {
+        return info
+            .text("ACReleaseNotesURL")
+            .unwrap_or_default()
+            .to_owned();
+    }
+    crate::menu_bridge::RELEASE_NOTES_URL.to_owned()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn release_notes_page() -> String {
+    crate::menu_bridge::RELEASE_NOTES_URL.to_owned()
 }
 
 pub const VIDEO_TOUR_KEY: &str = "ACVideoTourURL";
@@ -261,11 +292,8 @@ impl AppCoordinator {
         &self,
         window: Option<WindowId>,
     ) -> Result<CommandOutcome, String> {
-        let url = release_notes_url(
-            crate::menu_bridge::RELEASE_NOTES_URL,
-            crate::cli::APP_VERSION,
-        )
-        .ok_or("release notes aren't set for this build")?;
+        let url = release_notes_url(&release_notes_page(), crate::cli::APP_VERSION)
+            .ok_or("release notes aren't set for this build")?;
         ardia_telemetry::counts::count("release_notes_opens_from_menu");
         self.open_in_tab_of(window, &url)?;
         Ok(CommandOutcome::Ran)
@@ -446,7 +474,7 @@ pub mod native {
                 append(title, linked);
             }
             let options: *mut AnyObject = msg_send![objc2::class!(NSMutableDictionary), new];
-            let shown = ns(&super::display_version(version));
+            let shown = ns(&crate::updater::display_version(version));
             let _: () = msg_send![options, setObject: &*shown, forKey: &*ns("ApplicationVersion")];
             let _: () = msg_send![options, setObject: credits, forKey: &*ns("Credits")];
             let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
@@ -460,10 +488,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nightly_versions_read_like_the_old_about_panel() {
-        assert_eq!(display_version("0.9.0-nightly.12"), "0.9.0 Nightly 12");
-        assert_eq!(display_version("0.9.0"), "0.9.0");
-        assert_eq!(display_version("0.9.0-nightly."), "0.9.0-nightly.");
+    fn the_about_links_point_at_this_release() {
+        assert_eq!(
+            about_links("0.9.0-nightly.12")[1],
+            (
+                "License",
+                format!("{REPOSITORY}/blob/v0.9.0-nightly.12/LICENSE")
+            )
+        );
+        assert_eq!(
+            source_url("0.9.0").as_deref(),
+            Some("https://github.com/ardia-browser/ardia/tree/v0.9.0")
+        );
     }
 
     #[test]

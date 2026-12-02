@@ -17,6 +17,11 @@ pub const SHOWN_DEFAULTS_KEY: &str = "ACUpdateButtonShownVersion";
 pub const FIRST_TICK_AFTER: Duration = Duration::from_secs(10);
 pub const BUSY_RETRY_AFTER: Duration = Duration::from_secs(60);
 pub const NOT_SET_UP_TITLE: &str = "Updates aren't set up for this build";
+pub const STAGED_BLOCKED_TITLE: &str = "A previous Ardia update is still pending";
+pub const STAGED_BLOCKED_DETAIL: &str = "This copy will not resume an update from another build. Complete the Ardia Personal replacement and remove the previous staged update before checking again.";
+pub const STAGED_BLOCKED: &str = "Ardia Personal: updates are paused because an existing staged update does not match this installation.";
+pub const STAGED_BLOCKS_CHECK: &str =
+    "Ardia Personal: a staged update from another build is blocking this update check.";
 pub const SWITCH_RETRY_EVERY: Duration = Duration::from_secs(1);
 pub const SWITCH_RETRY_LIMIT: u32 = 1800;
 
@@ -176,14 +181,19 @@ impl SwitchCheck {
 }
 
 pub fn display_version(version: &str) -> String {
-    let Some(at) = version.rfind("-nightly.") else {
-        return version.to_owned();
-    };
-    let number = &version[at + "-nightly.".len()..];
-    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-        return version.to_owned();
+    named_version(version, platform::personal_build())
+}
+
+pub fn named_version(version: &str, personal: bool) -> String {
+    let numbered = version
+        .rsplit_once("-nightly.")
+        .filter(|(_, number)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()));
+    match (numbered, personal) {
+        (Some((base, number)), true) => format!("{base} Personal {number}"),
+        (Some((base, number)), false) => format!("{base} Nightly {number}"),
+        (None, true) => format!("{version} Personal"),
+        (None, false) => version.to_owned(),
     }
-    format!("{} Nightly {number}", &version[..at])
 }
 
 pub fn channel_named(name: &str) -> Option<UpdateChannel> {
@@ -212,6 +222,7 @@ pub fn feed_configured(feed: &str, key: &str) -> bool {
 pub struct Updater {
     isolated: bool,
     background: bool,
+    staged_blocked: bool,
     switch: SwitchCheck,
     retry: SwitchRetry,
     sparkle: Option<platform::Sparkle>,
@@ -366,7 +377,7 @@ pub fn on_staged(build: &str, shown: &str, channel: Option<&str>) {
 fn effective_feed() -> Option<String> {
     Updater::feed_override()
         .or_else(|| FEED.with(|feed| feed.borrow().clone()))
-        .or_else(|| platform::info_string("SUFeedURL"))
+        .or_else(platform::bundle_feed)
 }
 
 pub fn begin_read(build: &str, channel: UpdateChannel) -> Option<u64> {
@@ -672,6 +683,7 @@ impl Updater {
         let mut updater = Updater {
             isolated,
             background,
+            staged_blocked: false,
             switch: SwitchCheck::default(),
             retry: SwitchRetry::default(),
             sparkle: None,
@@ -703,27 +715,32 @@ impl Updater {
                 downloaded: true,
             }));
         }
-        if updater.configured_by_bundle() {
-            updater.sparkle = platform::Sparkle::start();
-            if let Some(feed) = updater
-                .sparkle
-                .as_ref()
-                .and_then(platform::Sparkle::feed_url)
-            {
-                FEED.with(|slot| *slot.borrow_mut() = Some(feed));
-            }
-            if updater.sparkle.is_some() {
-                arm_tick(FIRST_TICK_AFTER);
-            }
-            match &updater.sparkle {
-                Some(_) => log::info!(
-                    "[updater] Sparkle started on the {} channel",
-                    channel_name(updater.channel())
-                ),
-                None => log::warn!("[updater] Sparkle didn't start"),
-            }
-        }
+        updater.start_sparkle();
         updater
+    }
+
+    fn start_sparkle(&mut self) {
+        if !self.configured_by_bundle() {
+            return;
+        }
+        self.staged_blocked = !platform::staged_updates_accepted();
+        if self.staged_blocked {
+            return log::warn!("{STAGED_BLOCKED}");
+        }
+        self.sparkle = platform::Sparkle::start();
+        if let Some(feed) = self.sparkle.as_ref().and_then(platform::Sparkle::feed_url) {
+            FEED.with(|slot| *slot.borrow_mut() = Some(feed));
+        }
+        if self.sparkle.is_some() {
+            arm_tick(FIRST_TICK_AFTER);
+        }
+        match &self.sparkle {
+            Some(_) => log::info!(
+                "[updater] Sparkle started on the {} channel",
+                channel_name(self.channel())
+            ),
+            None => log::warn!("[updater] Sparkle didn't start"),
+        }
     }
 
     fn remember_install(now: i64) -> (i64, bool) {
@@ -920,10 +937,14 @@ impl Updater {
         }
     }
 
-    fn feed_override() -> Option<String> {
+    fn requested_feed() -> Option<String> {
         std::env::var("ARDIA_UPDATE_FEED")
             .ok()
             .filter(|feed| !feed.is_empty())
+    }
+
+    fn feed_override() -> Option<String> {
+        platform::feed_override(Self::requested_feed())
     }
 
     fn configured_by_bundle(&self) -> bool {
@@ -931,7 +952,7 @@ impl Updater {
             return false;
         }
         let feed = Self::feed_override()
-            .or_else(|| platform::info_string("SUFeedURL"))
+            .or_else(platform::bundle_feed)
             .unwrap_or_default();
         let key = platform::info_string("SUPublicEDKey").unwrap_or_default();
         feed_configured(&feed, &key)
@@ -949,15 +970,16 @@ impl Updater {
     }
 
     pub fn channel(&self) -> UpdateChannel {
-        platform::default_string(CHANNEL_DEFAULTS_KEY)
+        platform::default_string(platform::channel_defaults_key())
             .as_deref()
             .and_then(channel_named)
             .unwrap_or_else(Self::build_channel)
     }
 
     fn remember_channel(&self) {
-        if platform::default_string(CHANNEL_DEFAULTS_KEY).is_none() {
-            platform::set_default_string(CHANNEL_DEFAULTS_KEY, channel_name(Self::build_channel()));
+        let key = platform::channel_defaults_key();
+        if platform::default_string(key).is_none() {
+            platform::set_default_string(key, channel_name(Self::build_channel()));
         }
     }
 
@@ -999,7 +1021,7 @@ impl Updater {
 
     pub fn set_channel(&mut self, channel: UpdateChannel) {
         let switched = channel != self.channel();
-        platform::set_default_string(CHANNEL_DEFAULTS_KEY, channel_name(channel));
+        platform::set_default_string(platform::channel_defaults_key(), channel_name(channel));
         if !switched {
             return;
         }
@@ -1062,6 +1084,17 @@ impl Updater {
     }
 
     pub fn check_now(&mut self) {
+        if self.staged_blocked {
+            self.start_sparkle();
+        }
+        if self.staged_blocked {
+            if self.background {
+                log::info!("{STAGED_BLOCKS_CHECK}");
+            } else {
+                platform::show_staged_blocked();
+            }
+            return;
+        }
         if !self.configured() {
             if self.background {
                 log::info!("update checks are off in this instance");
@@ -1099,6 +1132,7 @@ mod platform {
         PendingUpdate, StagedAnswer, SwitchEvent, allowed_channels, answer_for_staged,
         current_channel, display_version, note_later, pending_update, set_pending,
     };
+    use crate::personal::update_policy;
 
     pub const STAGE_INSTALLING: isize = 2;
     pub const CHOICE_SKIP: isize = 0;
@@ -1282,19 +1316,61 @@ mod platform {
         let _: () = unsafe { msg_send![&*defaults, setBool: Bool::new(on), forKey: &*key] };
     }
 
+    pub fn personal_build() -> bool {
+        crate::personal::Info::main().is_personal()
+    }
+
+    pub fn channel_defaults_key() -> &'static str {
+        update_policy::channel_defaults_key(
+            crate::personal::Info::main(),
+            super::CHANNEL_DEFAULTS_KEY,
+        )
+    }
+
+    pub fn feed_override(requested: Option<String>) -> Option<String> {
+        update_policy::feed_override(
+            crate::personal::Info::main(),
+            crate::personal::current(),
+            requested,
+        )
+    }
+
+    pub fn bundle_feed() -> Option<String> {
+        let info = crate::personal::Info::main();
+        if info.is_personal() {
+            return update_policy::pinned_feed(info).map(str::to_owned);
+        }
+        info_string("SUFeedURL")
+    }
+
+    pub fn staged_updates_accepted() -> bool {
+        update_policy::staged_updates_accepted()
+    }
+
     pub fn show_not_set_up() {
-        let alert: Option<Retained<AnyObject>> = unsafe { msg_send![class!(NSAlert), new] };
-        let Some(alert) = alert else {
-            return;
-        };
         let name: Retained<NSString> = unsafe {
             let info: Retained<AnyObject> = msg_send![class!(NSProcessInfo), processInfo];
             msg_send![&*info, processName]
         };
-        let title = NSString::from_str(super::NOT_SET_UP_TITLE);
-        let detail = NSString::from_str(&format!(
-            "This copy of {name} doesn't have an update feed, so it can't check for new versions. Get newer versions from wherever you got this one."
-        ));
+        show_alert(
+            super::NOT_SET_UP_TITLE,
+            &format!(
+                "This copy of {name} doesn't have an update feed, so it can't check for new versions. Get newer versions from wherever you got this one."
+            ),
+        );
+    }
+
+    pub fn show_staged_blocked() {
+        show_alert(super::STAGED_BLOCKED_TITLE, super::STAGED_BLOCKED_DETAIL);
+    }
+
+    fn show_alert(title: &str, detail: &str) {
+        let alert: Option<Retained<AnyObject>> = unsafe { msg_send![class!(NSAlert), new] };
+        let Some(alert) = alert else {
+            return;
+        };
+        let title = NSString::from_str(title);
+        let detail = NSString::from_str(detail);
         let ok = NSString::from_str("OK");
         unsafe {
             let _: () = msg_send![&*alert, setMessageText: &*title];
@@ -1335,7 +1411,12 @@ mod platform {
 
             #[unsafe(method_id(feedURLStringForUpdater:))]
             fn feed_override(&self, _updater: &AnyObject) -> Option<Retained<NSString>> {
-                super::Updater::feed_override().map(|feed| NSString::from_str(&feed))
+                update_policy::delegate_feed(
+                    crate::personal::Info::main(),
+                    crate::personal::current(),
+                    super::Updater::requested_feed(),
+                )
+                .map(|feed| NSString::from_str(&feed))
             }
 
             #[unsafe(method(updater:didFindValidUpdate:))]
@@ -1594,6 +1675,22 @@ mod platform {
     }
     pub fn set_default_bool(_key: &str, _on: bool) {}
     pub fn show_not_set_up() {}
+    pub fn show_staged_blocked() {}
+    pub fn personal_build() -> bool {
+        false
+    }
+    pub fn channel_defaults_key() -> &'static str {
+        super::CHANNEL_DEFAULTS_KEY
+    }
+    pub fn feed_override(requested: Option<String>) -> Option<String> {
+        requested
+    }
+    pub fn bundle_feed() -> Option<String> {
+        None
+    }
+    pub fn staged_updates_accepted() -> bool {
+        true
+    }
     pub fn retry_after(_after: std::time::Duration) {}
     pub fn later(_after: std::time::Duration, _job: impl FnOnce() + Send + 'static) {}
     pub fn now_secs() -> i64 {
@@ -2068,6 +2165,23 @@ mod tests {
         assert!(newly_shown(Some("0.2.51"), Some(&ready("0.2.52"))));
         assert!(!newly_shown(Some("0.2.51"), None));
         assert!(!newly_shown(None, None));
+    }
+
+    #[test]
+    fn personal_versions_read_like_the_old_about_box() {
+        assert_eq!(
+            named_version("0.2.49-nightly.1007", true),
+            "0.2.49 Personal 1007"
+        );
+        assert_eq!(named_version("0.2.49", true), "0.2.49 Personal");
+        assert_eq!(
+            named_version("0.2.49-nightly.x", true),
+            "0.2.49-nightly.x Personal"
+        );
+        assert_eq!(
+            named_version("0.2.49-nightly.12", false),
+            "0.2.49 Nightly 12"
+        );
     }
 
     #[test]

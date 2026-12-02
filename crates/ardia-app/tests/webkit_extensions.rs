@@ -864,6 +864,7 @@ mod macos {
         all_websites_are_two_explicit_patterns(run, h, &key, &tab, &root.join("everywhere"));
         let folder: PathBuf = root
             .join("data")
+            .join("Chromium")
             .join("WebKit Extensions")
             .join(page::extension_store_id(&key));
         run.check("the profile has its own saved approvals", folder.is_dir());

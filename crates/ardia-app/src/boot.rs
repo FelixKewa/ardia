@@ -13,13 +13,19 @@ use crate::policy::AppPolicy;
 use crate::shell::{self, ShellMode};
 
 pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
-    if cli::prewarm_only(&|name| std::env::var(name).ok()) {
+    let env = |name: &str| std::env::var(name).ok();
+    let (parsed, named_data_dir) = cli::parse_named(args, &env);
+    if let Some((code, refusal)) = personal_refusal(named_data_dir.as_deref()) {
+        eprintln!("Ardia Personal refused to open: {refusal}");
+        return code;
+    }
+    if cli::prewarm_only(&env) {
         return 0;
     }
     crate::telemetry_events::mark_main();
     crate::launch_journey::watch_appkit();
     crate::logging::init();
-    let config = match cli::parse(args, &|name| std::env::var(name).ok()) {
+    let config = match parsed {
         CliOutcome::Run(config) => *config,
         CliOutcome::Exit { code, message } => {
             if code == 0 {
@@ -43,6 +49,17 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
             1
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn personal_refusal(data_dir: Option<&std::path::Path>) -> Option<(i32, &'static str)> {
+    let refusal = crate::personal::authorize(data_dir).refusal()?;
+    Some((crate::personal::REFUSED_EXIT, refusal))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn personal_refusal(_: Option<&std::path::Path>) -> Option<(i32, &'static str)> {
+    None
 }
 
 fn prepare_environment(config: &LaunchConfig) {
@@ -436,7 +453,10 @@ fn launch(config: LaunchConfig) -> anyhow::Result<i32> {
     #[cfg(target_os = "macos")]
     if config.engine == EngineChoice::Auto {
         match chromium::load() {
-            Ok(engine) => return chromium::run(config, engine, adopts),
+            Ok(engine) => {
+                crate::personal::prepare_launch(&config);
+                return chromium::run(config, engine, adopts);
+            }
             Err(problem) if !config.scratch => {
                 return Ok(crate::adopt::refuse_without_engine(
                     &problem.to_string(),
@@ -455,6 +475,8 @@ fn launch(config: LaunchConfig) -> anyhow::Result<i32> {
             config.background,
         ));
     }
+    #[cfg(target_os = "macos")]
+    crate::personal::prepare_launch(&config);
     let adoption = match crate::adopt::decide(&config.data_dir, adopts) {
         crate::adopt::Prepared::Needed(adoption) if real => Some(adoption),
         _ => None,

@@ -38,7 +38,7 @@ every `WKWebExtension*` binding. The behaviour contract is `docs/personal-webkit
 | `WebKitExtensions.swift` (hosts per profile, availability, private refusal, counts) | `crates/ardia-app/src/webkit/extensions/mod.rs` | `webkit/mod.rs` |
 | `WebKitExtensionHost.swift` | `extensions/host.rs`: controller config (identifier `store_identifier`, default data store `page::data_store(profile)`), contexts (`webkit-extension://<id>/`, `hasAccessToPrivateData=false`), restore, load/grant/unload with rollback, 64 pt PNG icons, `forget` | `page.rs` `data_store()`, `scope()` |
 | `WebKitExtensionPackage.swift` | `extensions/package.rs`, pure Rust (`openat(O_NOFOLLOW)`, `icu_normalizer` NFC, `sha2`, 512 MB / 50k files) | — |
-| Records, v1 document | `extensions/records.rs`, same layout: `<data dir>/WebKit Extensions/<store uuid>/extensions.json` and `<id>/<fingerprint>/`, 0700, atomic writes; a document this version can't read is renamed aside before the first save, and unfinished copies are swept at start | — |
+| Records, v1 document | `extensions/records.rs`, same folder and layout as the old app: `<data>/Chromium/WebKit Extensions/<store uuid>/extensions.json` and `<id>/<fingerprint>/`, 0700, atomic writes; a document this version can't read is renamed aside before the first save, and unfinished copies are swept at start | — |
 | `WebKitExtensionTabs.swift` | `extensions/tabs.rs`: `ExtensionTab {TabId, WindowId, Weak<WKWebView>}`, `ExtensionWindow {WindowId}`, a cached layout the coordinator pushes | `webkit/tabs.rs`: `materialize_webkit`, `close_webkit_page`/`forget_webkit_page`, `reconcile_webkit`, `on_webkit_event`, `adopt_held_tab` |
 | `WebKitExtensionDelegate.swift` | `extensions/delegate.rs` (openWindows, focusedWindow, permission prompts approve only recorded grants, openNewTab) and `extensions/popup.rs` | `page.rs` `hold_worker_window(profile, url)` holds an extension's new tab until it is adopted |
 | `WebKitExtensionKeepAlive.swift` | `extensions/keep_alive.rs`, which observes `NSWorkspace` sleep itself (`control_signals.rs` observes only once a plugin subscribes) | `coordinator.rs` `claim_quit_attempt`, `end_quit_attempt`, `quit_cancelled_by_engine`, `hold_for_quit` |
@@ -245,6 +245,28 @@ profile without it).
 - `webCrypto` is as in `personal.state`.
 - It holds no secret material: only these states, counts, the build, the process id and the time.
 
+## App side of the packaged build
+
+| Old piece | GPUI home |
+| --- | --- |
+| `ArdiaPersonalSigning.mm` | `personal/mod.rs` (launch decision), `personal/signing.rs` (pinned certificate), `personal/scratch.rs` (test data clear of live data). `boot.rs` decides before the prewarm exit |
+| Mock keychain rule | `cli.rs` `mock_keychain_for` |
+| `AppKeychain.swift`, `LaunchKeychain.swift` | `personal/keychain.rs`; `personal::prepare_launch` runs once the engine loaded and before it starts |
+| `WebCryptoKeyFile.swift`, `WebCryptoMasterKey.swift` | `personal/webcrypto.rs` and `webcrypto/key_file.rs`, tested against files the Swift code sealed |
+| `WebCryptoStoreKeys.swift` | `webkit/store_keys.rs`; persistent stores answer through `notification_workers.rs`. A test fails when a new website data store lacks the delegate |
+| `WebKitImportedStores.swift` | `personal/imported_stores.rs`, used by `page.rs` for pages and extension hosts |
+| `PersonalUpdatePolicy.swift`, `StagedSurvey.swift`, `AppBuildIdentity.swift` | `personal/update_policy.rs`, `updater.rs`, `app_commands.rs` |
+| Launch receipt, `personal.state` | `personal/receipt.rs`, `control_ops/personal.rs` |
+
+As before, a staged update that doesn't match pauses updates until it is removed, and Check for Updates says one is
+pending.
+
+Differences from the old app:
+
+- The app sends no new telemetry. The key's source and WebKit's request go to the log
+  (`[webcrypto] master key: …`), as before.
+- Records a development build saved in `<data>/WebKit Extensions` aren't moved by the app.
+
 ## Stage 1 notes
 
 The branch merges upstream only through `0f0e732db`, the newest commit whose Mac engine, `748fc07d82c0`, is
@@ -260,6 +282,5 @@ personal build needs the exact engine. These come in with the next merge once up
 
 ## Later, for the packaged personal build
 
-Adopting the old app's `WebKit Extensions` folder in place (`<data>/Chromium/WebKit Extensions`; formats and store
-ids match), `contextMenus` items, the embedded popup, sharing across profiles, and switching the nightly to
+`contextMenus` items, the embedded popup, sharing across profiles, and switching the nightly to
 `scripts/release/gpui-archive.sh`.

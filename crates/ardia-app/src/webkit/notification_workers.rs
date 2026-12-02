@@ -37,6 +37,7 @@ mod mac {
     use super::*;
     use crate::webkit::notifications::{self, WorkerNote};
     use crate::webkit::site_answers::{self, NOTIFICATIONS};
+    use crate::webkit::store_keys;
 
     pub struct WorkerIvars {
         profile: String,
@@ -51,6 +52,19 @@ mod mac {
         unsafe impl NSObjectProtocol for WorkerDelegate {}
 
         impl WorkerDelegate {
+            #[unsafe(method(respondsToSelector:))]
+            fn responds_to(&self, selector: Sel) -> Bool {
+                match store_keys::answers_selector(selector) {
+                    Some(answers) => Bool::new(answers),
+                    None => unsafe { msg_send![super(self), respondsToSelector: selector] },
+                }
+            }
+
+            #[unsafe(method(webCryptoMasterKey:))]
+            fn master_key(&self, completion: &store_keys::KeyCompletion) {
+                store_keys::answer(completion);
+            }
+
             #[unsafe(method_id(notificationPermissionsForWebsiteDataStore:))]
             fn permissions(&self, _store: &AnyObject) -> Retained<NSDictionary<NSString, NSNumber>> {
                 let pairs = site_answers::answers_for(&self.ivars().profile, NOTIFICATIONS);

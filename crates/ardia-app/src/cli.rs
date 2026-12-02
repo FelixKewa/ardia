@@ -157,6 +157,20 @@ pub fn team_signed() -> bool {
     })
 }
 
+pub fn mock_keychain_for(scratch: bool, team_signed: bool, verified_personal: bool) -> bool {
+    scratch || !(team_signed || verified_personal)
+}
+
+#[cfg(target_os = "macos")]
+fn verified_personal_launch() -> bool {
+    crate::personal::current() == crate::personal::Launch::Verified
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verified_personal_launch() -> bool {
+    false
+}
+
 pub fn default_data_dir(home: Option<&Path>, env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     let home = home
         .map(Path::to_path_buf)
@@ -213,11 +227,32 @@ pub fn parse(
     args: impl IntoIterator<Item = OsString>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> CliOutcome {
+    parse_named(args, env).0
+}
+
+pub fn parse_named(
+    args: impl IntoIterator<Item = OsString>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> (CliOutcome, Option<PathBuf>) {
+    let mut data_dir: Option<PathBuf> = None;
+    let outcome = parse_into(args, env, &mut data_dir);
+    let named = data_dir.or_else(|| {
+        env(DATA_DIR_ENV)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    });
+    (outcome, named)
+}
+
+fn parse_into(
+    args: impl IntoIterator<Item = OsString>,
+    env: &dyn Fn(&str) -> Option<String>,
+    data_dir: &mut Option<PathBuf>,
+) -> CliOutcome {
     let mut args = args
         .into_iter()
         .map(|arg| arg.to_string_lossy().into_owned());
     let program = args.next().unwrap_or_else(|| "ardia".to_owned());
-    let mut data_dir: Option<PathBuf> = None;
     let mut mock = flag_on(env(MOCK_ENGINE_ENV));
     let mut background = flag_on(env(BACKGROUND_ENV));
     let mut remote_debugging_port = env(REMOTE_DEBUGGING_PORT_ENV).and_then(|value| port(&value));
@@ -251,7 +286,7 @@ pub fn parse(
             "-h" | "--help" => return exit(0, USAGE),
             "--version" => return exit(0, format!("Ardia {APP_VERSION}")),
             "--data-dir" => match value("a folder") {
-                Ok(dir) => data_dir = Some(PathBuf::from(dir)),
+                Ok(dir) => *data_dir = Some(PathBuf::from(dir)),
                 Err(outcome) => return outcome,
             },
             "--mock-engine" => mock = true,
@@ -285,7 +320,7 @@ pub fn parse(
             _ => return exit(2, format!("ardia doesn't know {arg:?}\n\n{USAGE}")),
         }
     }
-    let named = data_dir.or_else(|| {
+    let named = data_dir.clone().or_else(|| {
         env(DATA_DIR_ENV)
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
@@ -335,7 +370,8 @@ impl LaunchConfig {
         let mut options = LaunchOptions::new(self.chromium_data_dir());
         options.program = self.program.clone();
         options.scratch_data_dir = self.scratch;
-        options.mock_keychain = self.scratch || !team_signed();
+        options.mock_keychain =
+            mock_keychain_for(self.scratch, team_signed(), verified_personal_launch());
         options.background = self.background;
         options.remote_debugging_port = self.remote_debugging_port;
         options.extra_switches = self.switches.clone();
@@ -614,6 +650,41 @@ mod tests {
         };
         assert!(config.scratch);
         assert!(config.launch_options().mock_keychain);
+    }
+
+    #[test]
+    fn the_named_data_folder_comes_from_the_flag_before_the_environment() {
+        let env = |name: &str| (name == DATA_DIR_ENV).then(|| "/from/env".to_owned());
+        let named = |args: &[&str], env: &dyn Fn(&str) -> Option<String>| {
+            parse_named(args.iter().map(OsString::from), env).1
+        };
+        assert_eq!(named(&["ardia"], &env), Some(PathBuf::from("/from/env")));
+        assert_eq!(
+            named(&["ardia", "--data-dir=/from/flag"], &env),
+            Some(PathBuf::from("/from/flag"))
+        );
+        assert_eq!(
+            named(&["ardia", "--data-dir", "/from/flag", "--help"], &env),
+            Some(PathBuf::from("/from/flag"))
+        );
+        assert_eq!(
+            named(
+                &["ardia", "--nonsense", "--", "--data-dir=/engine"],
+                &|_| None
+            ),
+            None
+        );
+        assert_eq!(named(&["ardia"], &|_| Some(String::new())), None);
+    }
+
+    #[test]
+    fn only_a_scratch_folder_or_an_untrusted_signature_takes_the_mock_keychain() {
+        for team in [false, true] {
+            for verified in [false, true] {
+                assert!(mock_keychain_for(true, team, verified));
+                assert_eq!(mock_keychain_for(false, team, verified), !team && !verified);
+            }
+        }
     }
 
     #[test]

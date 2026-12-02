@@ -1176,6 +1176,7 @@ pub struct AppIconChoice {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AboutInfo {
     pub app_version: String,
+    pub source_url: Option<String>,
     pub chromium_version: Option<String>,
 }
 

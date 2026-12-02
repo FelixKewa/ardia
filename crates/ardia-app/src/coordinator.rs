@@ -3425,9 +3425,11 @@ impl UiHost for AppCoordinator {
     }
 
     fn about(&self) -> Option<ardia_ui::AboutInfo> {
+        let app_version = crate::system_probe::app_version()
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
         Some(ardia_ui::AboutInfo {
-            app_version: crate::system_probe::app_version()
-                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
+            source_url: crate::app_commands::source_url(&app_version),
+            app_version,
             chromium_version: self
                 .engine()
                 .and_then(|engine| engine.chromium_version().ok()),
