@@ -97,8 +97,9 @@ async function generic(previousKind, base, cover) {
     profiles: [{ id: "default", name: "Personal" }, { id: "work", name: "Work" }],
     windows: pages.map(page => ({ id: page.window, profileId: page.profile })),
     tabs: pages.map(page => ({ id: page.tab, windowId: page.window, profileId: page.profile, url: `${page.origin}${page.path}`, engine: page.engine })),
-    settings: { websiteEngines: { [base]: "webkit", [cover]: "chromium" } },
+    settings: { websiteEngines: { [base]: "webkit", [cover]: "chromium" }, newTabOpens: "commandBar" },
   };
+  const savedNewTab = () => JSON.parse(readFileSync(join(data, "session.json"), "utf8")).settings?.newTabOpens;
   const others = page => pages.filter(other => other.profile !== page.profile).map(other => other.tab);
   const readAll = async (phase, current, extra = {}) => {
     for (const page of pages) {
@@ -136,6 +137,7 @@ async function generic(previousKind, base, cover) {
       served = "read";
       await candidateDriver.start();
       await readAll("read", current);
+      assert.deepEqual(await candidateDriver.app.call("settings.get", { keys: ["newTabOpens"] }), { newTabOpens: "commandBar" }, "the candidate lost the new-tab setting");
     }],
   ]);
   if (!ready) return;
@@ -154,6 +156,7 @@ async function generic(previousKind, base, cover) {
     const session = readFileSync(join(data, "session.json"), "utf8");
     for (const page of pages) assert(session.includes(`${page.origin}${current[page.tab]}`), `the session lost ${current[page.tab]}`);
     for (const name of ["Personal", "Work"]) assert(session.includes(JSON.stringify(name)), `the session lost the ${name} profile`);
+    assert.equal(savedNewTab(), "commandBar", "the candidate saved a different new-tab setting");
   });
   await report.check(previousKind === "react-native"
     ? "the candidate kept an exact copy of the React Native documents before its first run"
@@ -203,7 +206,10 @@ async function generic(previousKind, base, cover) {
     assert(!/control socket at|session saved|session from/.test(log), "the second start opened the session or its control socket");
     assert.equal(shape(), session, "the hand-off changed the saved windows, tabs or profiles");
   });
-  await report.check("the previous app quits cleanly at the end", async () => assert.equal((await previousDriver.quit()).how, "quit"));
+  await report.check("the previous app quits cleanly at the end and keeps the new-tab setting", async () => {
+    assert.equal((await previousDriver.quit()).how, "quit");
+    assert.equal(savedNewTab(), "commandBar", "going back changed the new-tab setting");
+  });
 }
 
 function runUpstream(script, args, label) {
