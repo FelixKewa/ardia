@@ -7,6 +7,18 @@ on:
         description: Build unchanged source to verify the update pipeline
         type: boolean
         default: false
+      dry_run:
+        description: Build, sign and prove a candidate without publishing it
+        type: boolean
+        default: false
+      min_build:
+        description: Lowest personal build number to use
+        type: string
+        default: ''
+      upstream:
+        description: Merge no upstream commit newer than this full commit, or none to merge nothing
+        type: string
+        default: ''
   schedule:
     - cron: '17 23 * * *'
 
@@ -43,6 +55,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PERSONAL_FORCE: ${{ inputs.force == true && 'true' || 'false' }}
+          PERSONAL_MIN_BUILD: ${{ inputs.min_build }}
+          PERSONAL_UPSTREAM: ${{ inputs.upstream }}
         run: node scripts/personal/pipeline.mjs prepare "$RUNNER_TEMP/plan"
       - id: upload
         if: steps.plan.outputs.ready == 'true'
@@ -60,7 +74,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.ready == 'true'
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 180
     outputs:
       ready: ${{ steps.engine.outputs.ready }}
       artifact: ${{ steps.upload.outputs.artifact-id }}
@@ -87,20 +101,35 @@ jobs:
           test "$(uname -m)" = arm64
           xcodebuild -version
           xcrun swiftc -version
-          node --test scripts/personal/pipeline.test.mjs
+          node --test scripts/personal/pipeline.test.mjs scripts/personal/signing-policy.test.mjs
+          node --test "$RUNNER_TEMP/source/scripts/personal/gpui-keychain-proof.test.mjs"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          command -v pod || brew install cocoapods
           if ! test -x "$HOME/.cargo/bin/rustup"; then
             curl --fail --location --retry 3 --proto '=https' https://static.rust-lang.org/rustup/archive/1.28.2/aarch64-apple-darwin/rustup-init -o "$RUNNER_TEMP/rustup-init"
             test "$(shasum -a 256 "$RUNNER_TEMP/rustup-init" | cut -d ' ' -f 1)" = 20ef5516c31b1ac2290084199ba77dbbcaa1406c45c1d978ca68558ef5964ef5
             chmod 700 "$RUNNER_TEMP/rustup-init"
             "$RUNNER_TEMP/rustup-init" -y --no-modify-path --default-toolchain none
           fi
+          cd "$RUNNER_TEMP/source"
+          "$HOME/.cargo/bin/rustup" toolchain install
+          bash scripts/ci/metal-toolchain.sh
+      - id: toolchain
+        if: steps.engine.outputs.ready == 'true'
+        run: echo "inputs=$(cat "$RUNNER_TEMP/source/Cargo.lock" "$RUNNER_TEMP/source/rust-toolchain.toml" | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - if: steps.engine.outputs.ready == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/cargo-target
+          key: personal-gpui-${{ steps.toolchain.outputs.inputs }}
+          restore-keys: personal-gpui-
       - if: steps.engine.outputs.ready == 'true'
         env:
           ARDIA_PERSONAL_SOURCE: ${{ runner.temp }}/source
+          ARDIA_PERSONAL_TARGET: ${{ runner.temp }}/cargo-target
           PERSONAL_BUILD: ${{ needs.plan.outputs.build }}
-          PERSONAL_GRAPH_IN_SEPARATE_JOB: '1'
         run: bash scripts/personal/build-personal.sh "$RUNNER_TEMP/candidate" "$PERSONAL_BUILD"
       - id: pack
         if: steps.engine.outputs.ready == 'true'
@@ -124,11 +153,11 @@ jobs:
           path: ${{ runner.temp }}/candidate/*.log
           retention-days: 14
 
-  graph:
+  gate:
     needs: plan
     if: needs.plan.outputs.ready == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: macos-26
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -145,12 +174,20 @@ jobs:
           merge-multiple: true
       - run: node scripts/personal/pipeline.mjs materialize "$RUNNER_TEMP/plan" "$RUNNER_TEMP/source"
       - run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          if ! test -x "$HOME/.cargo/bin/rustup"; then
+            curl --fail --location --retry 3 --proto '=https' https://static.rust-lang.org/rustup/archive/1.28.2/aarch64-apple-darwin/rustup-init -o "$RUNNER_TEMP/rustup-init"
+            test "$(shasum -a 256 "$RUNNER_TEMP/rustup-init" | cut -d ' ' -f 1)" = 20ef5516c31b1ac2290084199ba77dbbcaa1406c45c1d978ca68558ef5964ef5
+            chmod 700 "$RUNNER_TEMP/rustup-init"
+            "$RUNNER_TEMP/rustup-init" -y --no-modify-path --default-toolchain none
+          fi
           cd "$RUNNER_TEMP/source"
-          npm exec --yes --package="$(node -p 'require("./package.json").packageManager')" -- pnpm install --frozen-lockfile
-      - run: bash scripts/personal/check-candidate.sh "$RUNNER_TEMP/source" graph
+          "$HOME/.cargo/bin/rustup" toolchain install
+          bash scripts/ci/metal-toolchain.sh
+      - run: bash scripts/personal/check-candidate.sh "$RUNNER_TEMP/source"
 
   sign:
-    needs: [plan, build, graph]
+    needs: [plan, build, gate]
     if: needs.build.outputs.ready == 'true'
     runs-on: macos-26
     timeout-minutes: 30
@@ -208,7 +245,7 @@ jobs:
   proof:
     needs: [plan, sign]
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
@@ -236,13 +273,6 @@ jobs:
       - env:
           SPARKLE_FRAMEWORK_ROOT: ${{ runner.temp }}/sparkle
         run: node scripts/personal/update-proof.mjs "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/signed" "$RUNNER_TEMP/proof/update-proof.json"
-      - run: |
-          node scripts/personal/pipeline.mjs materialize "$RUNNER_TEMP/plan" "$RUNNER_TEMP/source"
-          python3 -I scripts/personal/artifact.py unzip "$RUNNER_TEMP"/signed/updates/Ardia-Personal-*-arm64.zip "$RUNNER_TEMP/runtime"
-          node "$RUNNER_TEMP/source/scripts/personal/webkit-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/webkit.log" 2>&1
-          node "$RUNNER_TEMP/source/scripts/personal/webkit-upgrade-smoke.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/webkit-upgrade.log" 2>&1
-          node "$RUNNER_TEMP/source/scripts/personal/webcrypto-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/webcrypto.log" 2>&1
-          node "$RUNNER_TEMP/source/scripts/personal/prove-profile-import.mjs" "$RUNNER_TEMP/runtime/Ardia.app" > "$RUNNER_TEMP/proof/chromium.log" 2>&1
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -250,6 +280,15 @@ jobs:
           path: ${{ runner.temp }}/proof/update-proof.json
           if-no-files-found: error
           retention-days: 14
+      - run: |
+          node scripts/personal/pipeline.mjs materialize "$RUNNER_TEMP/plan" "$RUNNER_TEMP/source"
+          python3 -I scripts/personal/artifact.py unzip "$RUNNER_TEMP"/signed/updates/Ardia-Personal-*-arm64.zip "$RUNNER_TEMP/runtime"
+          node "$RUNNER_TEMP/source/scripts/personal/gpui-keychain-proof.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" > "$RUNNER_TEMP/proof/keychain.log" 2>&1
+          node "$RUNNER_TEMP/source/scripts/personal/gpui-launch-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/launch.log" 2>&1
+          node "$RUNNER_TEMP/source/scripts/personal/gpui-webkit-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/webkit.log" 2>&1
+          node "$RUNNER_TEMP/source/scripts/personal/gpui-webkit-upgrade-smoke.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/webkit-upgrade.log" 2>&1
+          node "$RUNNER_TEMP/source/scripts/personal/gpui-webcrypto-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/webcrypto.log" 2>&1
+          node "$RUNNER_TEMP/source/scripts/personal/gpui-carryover-smoke.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/carryover.log" 2>&1
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -259,6 +298,7 @@ jobs:
 
   publish:
     needs: [plan, sign, proof]
+    if: inputs.dry_run != true
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

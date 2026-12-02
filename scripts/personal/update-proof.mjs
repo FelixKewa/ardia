@@ -5,7 +5,7 @@ import { createReadStream, mkdirSync, mkdtempSync, readFileSync, realpathSync, r
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { designatedRequirement } from './signing-policy.mjs';
-import { proofPort, sha256, validateRelease, verifySignedFeed } from './release-policy.mjs';
+import { entitlementsKept, installedKind, proofPort, runsExactEngine, sha256, validateRelease, verifySignedFeed } from './release-policy.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const [oldArgument, signedArgument, resultArgument] = process.argv.slice(2);
@@ -48,7 +48,12 @@ const verifyApp = app => {
   run('codesign', ['--verify', '--deep', '--strict', '-R', '=' + designatedRequirement(config.bundleIdentifier, config.certificateSHA1).replace('designated => ', ''), app]);
   return value;
 };
+const grants = app => {
+  const xml = run('codesign', ['-d', '--entitlements', '-', '--xml', app]);
+  return xml.trim() ? JSON.parse(run('plutil', ['-convert', 'json', '-o', '-', '-'], { input: xml, stdio: ['pipe', 'pipe', 'pipe'] })) : {};
+};
 const before = verifyApp(old);
+const grantsBefore = grants(old);
 assert.ok(Number(before.CFBundleVersion) < Number(release.build), 'The proof must start with an older personal build.');
 mkdirSync(dirname(resolve(resultArgument)), { recursive: true });
 const requests = new Map();
@@ -103,8 +108,12 @@ try {
   const after = verifyApp(installed);
   assert.equal(after.CFBundleVersion, release.build);
   assert.equal(await sha256(sentinel), sentinelHash);
+  assert.equal(installedKind(after), 'gpui', 'The update installs the GPUI app.');
+  assert.ok(entitlementsKept(grantsBefore, grants(installed)), 'The installed app keeps every entitlement the previous app had.');
+  assert.ok(runsExactEngine(after, release), 'The installed app runs the exact engine the release records.');
   const proof = { schema: 1, archiveSHA256: release.sha256, source: release.source, previousBuild: before.CFBundleVersion,
-    installedBuild: after.CFBundleVersion, installed: true, rejectedBadFeed: true, rejectedBadArchive: true, sameSigner: true, sentinelRetained: true };
+    installedBuild: after.CFBundleVersion, installed: true, rejectedBadFeed: true, rejectedBadArchive: true, sameSigner: true, sentinelRetained: true,
+    previousKind: installedKind(before), installedKind: installedKind(after), entitlementsKept: true, engineExact: true };
   writeFileSync(resultArgument, JSON.stringify(proof, null, 2) + '\n');
   console.log(`PASS actual Sparkle update ${before.CFBundleVersion} -> ${after.CFBundleVersion}; invalid feed and archive rejected.`);
 } finally {

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { collectCode, describeFailure, designatedRequirement, diagnosticLineLimit, diagnosticPrefix, entitlementsFor, formatDiagnostic, forwardedDiagnostics, isMachO, matchingIdentities, parseDiagnostic, PolicyFailure, runSigningTool, ToolFailure } from './signing-policy.mjs';
@@ -165,7 +165,8 @@ test('forwarded paths stay inside the app even through symbolic links', () => {
 
 function signerHarness(work) {
   const repository = join(work, 'repository/scripts/personal'), tools = join(work, 'tools'), candidate = join(work, 'candidate'), app = join(candidate, 'Ardia.app');
-  for (const folder of [repository, tools, join(app, 'Contents/MacOS'), join(app, 'Contents/Resources'), join(work, 'home')]) mkdirSync(folder, { recursive: true });
+  for (const folder of [repository, tools, join(app, 'Contents/MacOS'), join(app, 'Contents/Resources'), join(app, 'Contents/Helpers'), join(app, 'Contents/PlugIns/ArdiaDockTile.plugin/Contents/MacOS'), join(work, 'home')]) mkdirSync(folder, { recursive: true });
+  for (const component of ['Contents/Helpers/ArdiaPluginHost', 'Contents/PlugIns/ArdiaDockTile.plugin/Contents/MacOS/ArdiaDockTile']) writeFileSync(join(app, component), 'fixture');
   for (const name of ['ci-sign.mjs', 'sign-personal.mjs', 'signing-policy.mjs', 'proof-feeds.mjs', 'release-policy.mjs']) copyFileSync(fileURLToPath(new URL(name, import.meta.url)), join(repository, name));
   const keys = generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' });
   const base64 = value => Buffer.from(value, 'base64url').toString('base64');
@@ -175,7 +176,7 @@ function signerHarness(work) {
   writeFileSync(join(repository, 'release-config.json'), JSON.stringify(config));
   writeFileSync(join(app, 'Contents/MacOS/Ardia'), Buffer.from('cffaedfe', 'hex'));
   writeFileSync(join(app, 'Contents/Resources/nested.txt'), 'fixture');
-  writeFileSync(join(app, 'Contents/Info.plist'), JSON.stringify({ CFBundleIdentifier: config.bundleIdentifier, CFBundleVersion: '1002', CFBundleShortVersionString: '0.0.0', ACPersonalBuild: true,
+  writeFileSync(join(app, 'Contents/Info.plist'), JSON.stringify({ CFBundleIdentifier: config.bundleIdentifier, CFBundleVersion: '1002', CFBundleShortVersionString: '0.0.0', ACPersonalBuild: true, ArdiaMacApp: 'gpui', CFBundleExecutable: 'Ardia', ArdiaEngineMatch: 'exact',
     ACPersonalSigningCertificateSHA256: config.certificateSHA256, SUFeedURL: config.feedURL, SUPublicEDKey: config.updatePublicKey, SUVerifyUpdateBeforeExtraction: true, SURequireSignedFeed: true,
     SUSignedFeedFailureExpirationInterval: 0, SUDefaultsDomain: 'com.ardia.browser.personal.updates', ACUpdateChannel: config.channel }));
   writeFileSync(join(candidate, 'source-commit.txt'), 'a'.repeat(40));
@@ -326,6 +327,55 @@ test('the CI signer drops everything from its child except valid diagnostics', (
 
     child(hidden + '\n', 7);
     assert.deepEqual(harness.sign().reported, [{ stage: 'child', tool: 'node', status: 7, reason: 'unclassified', stderrBytes: Buffer.byteLength(hidden + '\n') }]);
+  } finally { rmSync(work, { recursive: true, force: true }); }
+});
+
+test('only a complete GPUI app on the exact engine is signed', () => {
+  const work = mkdtempSync('/tmp/ardia-sign-gpui-');
+  try {
+    const harness = signerHarness(work);
+    const plist = join(harness.app, 'Contents/Info.plist');
+    const complete = JSON.parse(readFileSync(plist, 'utf8'));
+    const signed = harness.sign();
+    assert.equal(signed.status, 0, signed.stderr);
+    assert.equal(JSON.parse(readFileSync(join(harness.candidate, 'release.json'), 'utf8')).macApp, 'gpui');
+    const stopped = reason => {
+      const result = harness.sign();
+      assert.equal(result.status, 1);
+      assert.equal(result.reported[0].reason, reason);
+      assert.equal(result.calls.filter(args => args[0] === 'unlock-keychain').length, 1, 'the signer stops before it unlocks the keychain itself');
+    };
+    for (const patch of [{ ArdiaMacApp: undefined }, { CFBundleExecutable: 'ardia' }, { ArdiaEngineMatch: 'local' }]) {
+      writeFileSync(plist, JSON.stringify({ ...complete, ...patch }));
+      stopped('bundle-metadata-mismatch');
+    }
+    writeFileSync(plist, JSON.stringify(complete));
+    for (const component of ['Contents/Helpers/ArdiaPluginHost', 'Contents/PlugIns/ArdiaDockTile.plugin']) {
+      const path = join(harness.app, component);
+      renameSync(path, `${work}/set-aside`);
+      stopped('app-component-missing');
+      renameSync(`${work}/set-aside`, path);
+    }
+  } finally { rmSync(work, { recursive: true, force: true }); }
+});
+
+test('the GPUI layout signs every helper without extra grants', () => {
+  const work = mkdtempSync('/tmp/ardia-sign-layout-');
+  try {
+    const app = join(work, 'Ardia.app');
+    const helper = 'Contents/Frameworks/Chromium Framework.framework/Versions/1/Helpers/Chromium Helper (Aperitif Renderer).app';
+    const files = ['Contents/MacOS/Ardia', 'Contents/Helpers/ArdiaPluginHost', 'Contents/PlugIns/ArdiaDockTile.plugin/Contents/MacOS/ArdiaDockTile',
+      'Contents/Frameworks/Chromium Framework.framework/Versions/1/Chromium Framework', `${helper}/Contents/MacOS/Chromium Helper (Aperitif Renderer)`, 'Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle'];
+    for (const name of files) {
+      mkdirSync(join(app, name, '..'), { recursive: true });
+      writeFileSync(join(app, name), Buffer.from('cffaedfe', 'hex'));
+    }
+    const { binaries, bundles } = collectCode(app);
+    assert.deepEqual(binaries.map(path => relative(app, path)).sort(), [...files].sort());
+    assert.equal(bundles.at(-1), app);
+    for (const name of files.slice(1, 3)) assert.deepEqual(entitlementsFor(app, join(app, name)), {}, name);
+    assert.equal(entitlementsFor(app, join(app, files[0]))['com.apple.security.cs.allow-jit'], true);
+    assert.deepEqual(entitlementsFor(app, join(app, helper)), { 'com.apple.security.cs.allow-jit': true, 'com.apple.security.cs.disable-library-validation': true });
   } finally { rmSync(work, { recursive: true, force: true }); }
 });
 

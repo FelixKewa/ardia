@@ -2,7 +2,8 @@ import { createHash, createPublicKey, verify } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 
 export const repository = 'FelixKewa/ardia';
-export const sourceBranch = 'codex/webkit-kimchi';
+export const sourceBranch = 'codex/gpui-kimchi';
+export const macApp = 'gpui';
 export const feedBranch = 'personal-updates';
 export const proofPort = 18847;
 export const hexCommit = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
@@ -31,7 +32,8 @@ export function verifySignedFeed(bytes, key) {
 export function validateRelease(value, config) {
   if (value.schema !== 1 || !/^[1-9][0-9]{3,}$/.test(value.build) || !Number.isSafeInteger(Number(value.build)) ||
       value.tag !== `personal-${value.build}` || value.archive !== `Ardia-Personal-${value.build}-arm64.zip` ||
-      !/^[a-f0-9]{64}$/.test(value.sha256) || !Number.isSafeInteger(value.bytes) || value.bytes <= 0 || !hexCommit(value.source)) throw new Error('Invalid personal release provenance.');
+      !/^[a-f0-9]{64}$/.test(value.sha256) || !Number.isSafeInteger(value.bytes) || value.bytes <= 0 || !hexCommit(value.source) ||
+      (value.macApp !== undefined && value.macApp !== macApp)) throw new Error('Invalid personal release provenance.');
   for (const key of ['bundleIdentifier', 'certificateSHA256', 'updatePublicKey', 'feedURL']) if (value[key] !== config[key]) throw new Error(`Release ${key} differs from trusted configuration.`);
   return value;
 }
@@ -43,6 +45,12 @@ export function validatePlan(value) {
   return value;
 }
 
+export function buildFloor(value) {
+  if (value === undefined || value === '') return 0;
+  if (!/^[1-9][0-9]{3,}$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error('PERSONAL_MIN_BUILD must be a personal build number.');
+  return Number(value);
+}
+
 export function nextBuild(tags) {
   const values = tags.filter(tag => /^personal-[1-9][0-9]{3,}$/.test(tag)).map(tag => Number(tag.slice(9)));
   const build = Math.max(1000, ...values) + 1;
@@ -50,9 +58,37 @@ export function nextBuild(tags) {
   return build;
 }
 
+export function upstreamLimit(value) {
+  if (value === undefined || value === '') return null;
+  if (value === 'none' || /^[a-f0-9]{40}$/.test(value)) return value;
+  throw new Error('PERSONAL_UPSTREAM must be empty, none or a full upstream commit.');
+}
+
+export function hasPublishedEngine(table, key) {
+  return String(table).split('\n').some(line => {
+    const [row, version, digest] = line.split(/\s+/);
+    return row === key && Boolean(version) && /^[a-f0-9]{64}$/.test(digest ?? '');
+  });
+}
+
+export function installedKind(info) {
+  if (info.ArdiaMacApp === undefined) return 'react-native';
+  return info.ArdiaMacApp === macApp && info.CFBundleExecutable === 'Ardia' ? macApp : 'unknown';
+}
+
+export function entitlementsKept(before, after) {
+  return Object.entries(before).every(([key, value]) => JSON.stringify(after[key]) === JSON.stringify(value));
+}
+
+export function runsExactEngine(info, release) {
+  const [match, key] = String(release.engine ?? '').split(' ');
+  return info.ArdiaEngineMatch === 'exact' && hexCommit(info.ArdiaEngineKey) && match === 'match=exact' && key === `key=${info.ArdiaEngineKey}`;
+}
+
 export function assertPublishable(plan, release, proof, current) {
   validatePlan(plan);
   if (current.personal !== plan.personal || current.feedHead !== plan.feedHead) throw new Error('A branch moved after this candidate was frozen; retry with a fresh plan.');
   if (release.source !== plan.candidate || Number(release.build) !== plan.build || proof.archiveSHA256 !== release.sha256 || proof.source !== plan.candidate ||
-      proof.previousBuild !== plan.previous?.build || proof.installedBuild !== release.build || proof.installed !== true || proof.rejectedBadFeed !== true || proof.rejectedBadArchive !== true || proof.sameSigner !== true || proof.sentinelRetained !== true) throw new Error('The actual signed upgrade proof does not authorize this release.');
+      proof.previousBuild !== plan.previous?.build || proof.installedBuild !== release.build || proof.installed !== true || proof.rejectedBadFeed !== true || proof.rejectedBadArchive !== true || proof.sameSigner !== true || proof.sentinelRetained !== true ||
+      release.macApp !== macApp || proof.installedKind !== macApp || proof.entitlementsKept !== true || proof.engineExact !== true) throw new Error('The actual signed upgrade proof does not authorize this release.');
 }

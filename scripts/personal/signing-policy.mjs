@@ -22,7 +22,7 @@ const toolsReportingOnStdout = ['generate_appcast', 'sign_update'];
 const policyReasons = [
   'invalid-arguments', 'missing-secrets', 'installed-application-path', 'app-not-plain-directory', 'external-symlink', 'unresolved-symlink', 'special-file',
   'signing-material-not-private', 'certificate-pin-mismatch', 'update-key-invalid', 'update-key-pin-mismatch', 'bundle-metadata-mismatch',
-  'build-number-invalid', 'signing-identity-invalid', 'update-output-exists', 'production-feed-invalid', 'production-feed-without-release',
+  'build-number-invalid', 'app-component-missing', 'sparkle-tools-missing', 'signing-identity-invalid', 'update-output-exists', 'production-feed-invalid', 'production-feed-without-release',
   'proof-feed-invalid', 'invalid-feed-fixture-failed',
 ];
 
