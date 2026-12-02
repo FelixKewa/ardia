@@ -111,6 +111,7 @@ impl HostPolicy for AppPolicy {
 
     fn window_should_close(&self, window: EngineWindowId) -> bool {
         if let Some(coordinator) = self.coordinator.upgrade() {
+            crate::little_handoff::engine_close_asked(&coordinator, window);
             coordinator.engine_window_closing(window);
         }
         true
@@ -252,6 +253,9 @@ impl AppCoordinator {
         let state = self.store().snapshot();
         let window = self.command_window(&state);
         let tab = window.as_ref().and_then(|w| state.active_tab(w.as_str()));
+        if command == "findInPage" && arg.is_none() && self.settings_is_key() {
+            return true;
+        }
         match command {
             "noop" => false,
             "togglePin" if arg == Some("tile") => {
