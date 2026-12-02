@@ -28,11 +28,21 @@ pub enum Stored {
     Unreadable,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SetAside {
     Moved,
     Opened(Key),
     Failed,
+}
+
+impl std::fmt::Debug for SetAside {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SetAside::Moved => out.write_str("Moved"),
+            SetAside::Opened(key) => write!(out, "Opened(<{} bytes withheld>)", key.len()),
+            SetAside::Failed => out.write_str("Failed"),
+        }
+    }
 }
 
 fn cipher(secret: &[u8]) -> Option<Aes256Gcm> {

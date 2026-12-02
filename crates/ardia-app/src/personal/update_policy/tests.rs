@@ -98,8 +98,8 @@ fn only_a_plain_https_feed_is_pinned() {
 
 #[test]
 fn a_staged_copy_must_match_this_personal_build_in_every_pin() {
-    assert!(accepts_staged(&own(), &staged_info(&[]), true));
-    assert!(!accepts_staged(&own(), &staged_info(&[]), false));
+    assert!(accepts_staged(&own(), &staged_info(&[]), &|| true));
+    assert!(!accepts_staged(&own(), &staged_info(&[]), &|| false));
     for changed in [
         (MARKER_KEY, json!(false)),
         (MARKER_KEY, serde_json::Value::Null),
@@ -110,13 +110,44 @@ fn a_staged_copy_must_match_this_personal_build_in_every_pin() {
         ("SUFeedURL", serde_json::Value::Null),
     ] {
         assert!(
-            !accepts_staged(&own(), &staged_info(std::slice::from_ref(&changed)), true),
+            !accepts_staged(
+                &own(),
+                &staged_info(std::slice::from_ref(&changed)),
+                &|| true
+            ),
             "{changed:?}"
         );
     }
     let unpinned = Info::from([(MARKER_KEY, json!(true))]);
-    assert!(!accepts_staged(&unpinned, &staged_info(&[]), true));
-    assert!(accepts_staged(&Info::default(), &Info::default(), false));
+    assert!(!accepts_staged(&unpinned, &staged_info(&[]), &|| true));
+    assert!(accepts_staged(&Info::default(), &Info::default(), &|| {
+        false
+    }));
+}
+
+#[test]
+fn the_signature_is_checked_only_after_the_cheap_checks_pass() {
+    let checked = std::cell::Cell::new(0);
+    let signature = || {
+        checked.set(checked.get() + 1);
+        true
+    };
+    for changed in [
+        (MARKER_KEY, json!(false)),
+        ("CFBundleIdentifier", json!("com.example.other")),
+        (PIN_KEY, json!("f".repeat(64))),
+        ("SUPublicEDKey", json!("another-key")),
+        ("SUFeedURL", serde_json::Value::Null),
+    ] {
+        assert!(!accepts_staged(
+            &own(),
+            &staged_info(std::slice::from_ref(&changed)),
+            &signature
+        ));
+    }
+    assert_eq!(checked.get(), 0);
+    assert!(accepts_staged(&own(), &staged_info(&[]), &signature));
+    assert_eq!(checked.get(), 1);
 }
 
 struct Caches {
@@ -213,8 +244,16 @@ fn an_unsigned_or_foreign_staged_copy_pauses_updates() {
 }
 
 #[test]
-fn copies_of_other_apps_nested_helpers_and_deep_folders_are_not_judged() {
+fn nested_helpers_and_links_are_not_judged_but_a_foreign_app_or_a_deep_folder_is() {
     let caches = Caches::new();
+    let app = caches.good("c/d/Ardia.app");
+    std::fs::create_dir_all(app.join("Contents/Helpers/Broken.app")).expect("helper");
+    let linked = caches.installation().join("e");
+    std::fs::create_dir_all(&linked).expect("folder");
+    symlink(&app, linked.join("Linked.app")).expect("link");
+    assert_eq!(caches.found().ok(), Some(1));
+    assert!(caches.accepted());
+
     caches.app(
         "a/b/Other.app",
         &[
@@ -222,14 +261,51 @@ fn copies_of_other_apps_nested_helpers_and_deep_folders_are_not_judged() {
             ("CFBundleVersion", "1"),
         ],
     );
-    let app = caches.good("c/d/Ardia.app");
-    std::fs::create_dir_all(app.join("Contents/Helpers/Broken.app")).expect("helper");
-    std::fs::create_dir_all(caches.installation().join("1/2/3/4/Deep.app")).expect("deep");
-    let linked = caches.installation().join("e");
-    std::fs::create_dir_all(&linked).expect("folder");
-    symlink(&app, linked.join("Linked.app")).expect("link");
-    assert_eq!(caches.found().ok(), Some(1));
+    assert_eq!(caches.found().ok(), Some(2));
+    assert!(
+        !caches.accepted(),
+        "a copy of another app can't be judged ours"
+    );
+    std::fs::remove_dir_all(caches.installation().join("a")).expect("remove");
     assert!(caches.accepted());
+
+    std::fs::create_dir_all(caches.installation().join("1/2/3/4/Deep.app")).expect("deep");
+    assert!(caches.found().is_err());
+    assert!(
+        !caches.accepted(),
+        "a folder too deep to be read is not accepted"
+    );
+}
+
+#[test]
+fn a_copy_that_is_not_signed_like_this_app_isnt_checked_when_a_cheaper_check_fails() {
+    let caches = Caches::new();
+    caches.good("a/unsigned/Ardia.app");
+    caches.app(
+        "b/c/Foreign.app",
+        &[
+            ("CFBundleIdentifier", "com.example.other"),
+            ("CFBundleVersion", "1"),
+        ],
+    );
+    let seen = std::cell::RefCell::new(Vec::new());
+    let accepted = staged_copies_accepted(
+        &own(),
+        Some(caches.folder.path()),
+        Some(BUNDLE_ID),
+        &|bundle| {
+            seen.borrow_mut().push(bundle.to_path_buf());
+            true
+        },
+    );
+    assert!(!accepted);
+    assert!(
+        seen.borrow()
+            .iter()
+            .all(|bundle| !bundle.ends_with("Foreign.app")),
+        "{:?}",
+        seen.borrow()
+    );
 }
 
 #[test]

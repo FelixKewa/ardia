@@ -15,6 +15,9 @@ use crate::shell::{self, ShellMode};
 pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     let env = |name: &str| std::env::var(name).ok();
     let (parsed, named_data_dir) = cli::parse_named(args, &env);
+    cli::export_named_data_dir(named_data_dir.as_deref(), &mut |name, dir| unsafe {
+        std::env::set_var(name, dir)
+    });
     if let Some((code, refusal)) = personal_refusal(named_data_dir.as_deref()) {
         eprintln!("Ardia Personal refused to open: {refusal}");
         return code;
@@ -986,6 +989,7 @@ mod launch_session_counts {
             program: "ardia".into(),
             data_dir: data_dir.to_path_buf(),
             scratch: true,
+            data_dir_named: true,
             engine: crate::cli::EngineChoice::Mock,
             background: true,
             remote_debugging_port: None,

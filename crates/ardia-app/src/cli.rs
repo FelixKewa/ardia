@@ -38,6 +38,7 @@ pub struct LaunchConfig {
     pub program: String,
     pub data_dir: PathBuf,
     pub scratch: bool,
+    pub data_dir_named: bool,
     pub engine: EngineChoice,
     pub background: bool,
     pub remote_debugging_port: Option<u16>,
@@ -157,8 +158,14 @@ pub fn team_signed() -> bool {
     })
 }
 
-pub fn mock_keychain_for(scratch: bool, team_signed: bool, verified_personal: bool) -> bool {
-    scratch || !(team_signed || verified_personal)
+pub fn mock_keychain_for(data_dir_named: bool, team_signed: bool, verified_personal: bool) -> bool {
+    data_dir_named || !(team_signed || verified_personal)
+}
+
+pub fn export_named_data_dir(named: Option<&Path>, set: &mut dyn FnMut(&str, &Path)) {
+    if let Some(dir) = named {
+        set(DATA_DIR_ENV, dir);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -329,11 +336,13 @@ fn parse_into(
     let scratch = named
         .as_deref()
         .is_some_and(|named| !same_folder(named, &installed));
+    let data_dir_named = named.is_some();
     let data_dir = named.unwrap_or(installed);
     CliOutcome::Run(Box::new(LaunchConfig {
         program,
         data_dir,
         scratch,
+        data_dir_named,
         engine: if mock {
             EngineChoice::Mock
         } else {
@@ -370,8 +379,11 @@ impl LaunchConfig {
         let mut options = LaunchOptions::new(self.chromium_data_dir());
         options.program = self.program.clone();
         options.scratch_data_dir = self.scratch;
-        options.mock_keychain =
-            mock_keychain_for(self.scratch, team_signed(), verified_personal_launch());
+        options.mock_keychain = mock_keychain_for(
+            self.data_dir_named,
+            team_signed(),
+            verified_personal_launch(),
+        );
         options.background = self.background;
         options.remote_debugging_port = self.remote_debugging_port;
         options.extra_switches = self.switches.clone();
@@ -678,7 +690,67 @@ mod tests {
     }
 
     #[test]
-    fn only_a_scratch_folder_or_an_untrusted_signature_takes_the_mock_keychain() {
+    fn both_ways_of_naming_the_data_folder_give_one_scope() {
+        use std::collections::HashMap;
+
+        let run = |args: &[&str], vars: &[(&str, &str)]| {
+            let vars: HashMap<String, String> = vars
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let lookup = |name: &str| vars.get(name).cloned();
+            let (outcome, named) = parse_named(args.iter().map(OsString::from), &lookup);
+            let CliOutcome::Run(config) = outcome else {
+                panic!("didn't run");
+            };
+            let mut effective = vars.clone();
+            export_named_data_dir(named.as_deref(), &mut |name, dir| {
+                effective.insert(name.to_owned(), dir.to_string_lossy().into_owned());
+            });
+            let scope = crate::webkit::page::normalized_scope(
+                effective.get(DATA_DIR_ENV).map(String::as_str),
+                Path::new("/work"),
+            );
+            (config.data_dir_named, scope)
+        };
+        let by_flag = run(&["ardia", "--data-dir", "/tmp/scratch-a/"], &[]);
+        let by_environment = run(&["ardia"], &[(DATA_DIR_ENV, "/tmp/scratch-a/")]);
+        assert_eq!(by_flag, (true, "/tmp/scratch-a".to_owned()));
+        assert_eq!(by_flag, by_environment);
+        let both = run(
+            &["ardia", "--data-dir=/tmp/scratch-a"],
+            &[(DATA_DIR_ENV, "/tmp/scratch-b")],
+        );
+        assert_eq!(both, by_flag, "the flag wins, as it does for the launch");
+        let relative = run(&["ardia", "--data-dir", "scratch-a"], &[]);
+        assert_eq!(relative, (true, "/work/scratch-a".to_owned()));
+        let neither = run(&["ardia"], &[]);
+        assert_eq!(neither, (false, String::new()));
+    }
+
+    #[test]
+    fn naming_the_installed_folder_still_counts_as_naming_it() {
+        let home = tempfile::tempdir().unwrap();
+        let installed = default_data_dir(Some(home.path()), &|_| None);
+        std::fs::create_dir_all(&installed).unwrap();
+        let home_text = home.path().to_string_lossy().into_owned();
+        let env = |name: &str| (name == "HOME").then(|| home_text.clone());
+        let CliOutcome::Run(config) = parse(
+            [
+                "ardia".into(),
+                "--data-dir".into(),
+                installed.into_os_string(),
+            ],
+            &env,
+        ) else {
+            panic!("didn't run");
+        };
+        assert!(!config.scratch && config.data_dir_named);
+        assert!(config.launch_options().mock_keychain);
+    }
+
+    #[test]
+    fn only_a_named_folder_or_an_untrusted_signature_takes_the_mock_keychain() {
         for team in [false, true] {
             for verified in [false, true] {
                 assert!(mock_keychain_for(true, team, verified));

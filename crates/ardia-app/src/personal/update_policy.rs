@@ -49,18 +49,18 @@ pub fn delegate_feed(info: &Info, launch: Launch, requested: Option<String>) -> 
     })
 }
 
-pub fn accepts_staged(own: &Info, staged: &Info, signed_like_this_app: bool) -> bool {
+pub fn accepts_staged(own: &Info, staged: &Info, signed_like_this_app: &dyn Fn() -> bool) -> bool {
     if !own.is_personal() {
         return true;
     }
-    signed_like_this_app
-        && staged.marked()
+    staged.marked()
         && staged.text("CFBundleIdentifier") == Some(BUNDLE_ID)
         && [PIN_KEY, "SUPublicEDKey", "SUFeedURL"].iter().all(|key| {
             own.text(key)
                 .filter(|expected| !expected.is_empty())
                 .is_some_and(|expected| staged.text(key) == Some(expected))
         })
+        && signed_like_this_app()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -156,10 +156,8 @@ fn inspect(bundle: &Path, root: &Path, bundle_id: &str) -> Result<Option<Staged>
         return Err(Unreadable);
     }
     let info = Info::from_plist(&data).ok_or(Unreadable)?;
-    if info.text("CFBundleIdentifier") != Some(bundle_id) {
-        return Ok(None);
-    }
-    if info.text("CFBundleVersion").is_none() {
+    if info.text("CFBundleIdentifier") == Some(bundle_id) && info.text("CFBundleVersion").is_none()
+    {
         return Err(Unreadable);
     }
     Ok(Some(Staged {
@@ -190,7 +188,7 @@ fn walk(
             }
         };
         if depth > DEEPEST {
-            continue;
+            return Err(Unreadable);
         }
         let kind = match std::fs::symlink_metadata(&path) {
             Ok(kind) => kind,
@@ -242,9 +240,9 @@ pub fn staged_copies_accepted(
         return false;
     };
     survey(caches, bundle_id).is_ok_and(|found| {
-        found
-            .iter()
-            .all(|staged| accepts_staged(own, &staged.info, signed_like_this_app(&staged.bundle)))
+        found.iter().all(|staged| {
+            accepts_staged(own, &staged.info, &|| signed_like_this_app(&staged.bundle))
+        })
     })
 }
 
@@ -275,7 +273,7 @@ pub fn release_source(info: &Info) -> Option<(String, String)> {
 }
 
 pub fn staged_updates_accepted() -> bool {
-    let caches = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Caches"));
+    let caches = super::home().map(|home| home.join("Library/Caches"));
     staged_copies_accepted(
         Info::main(),
         caches.as_deref(),

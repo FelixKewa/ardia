@@ -1270,9 +1270,11 @@ mod platform {
         let bundle: Option<Retained<AnyObject>> =
             unsafe { msg_send![class!(NSBundle), mainBundle] };
         let bundle = bundle?;
+        let dictionary: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*bundle, infoDictionary] };
         let key = NSString::from_str(key);
         let value: Option<Retained<AnyObject>> =
-            unsafe { msg_send![&*bundle, objectForInfoDictionaryKey: &*key] };
+            unsafe { msg_send![&*dictionary?, objectForKey: &*key] };
         let value = value?;
         let is_string: bool = unsafe { msg_send![&*value, isKindOfClass: class!(NSString)] };
         if !is_string {

@@ -28,11 +28,21 @@ pub fn failure_named(name: &str) -> Option<i32> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum KeychainRead {
     Found(Zeroizing<Vec<u8>>),
     Missing,
     Failed(i32),
+}
+
+impl std::fmt::Debug for KeychainRead {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeychainRead::Found(data) => write!(out, "Found(<{} bytes withheld>)", data.len()),
+            KeychainRead::Missing => out.write_str("Missing"),
+            KeychainRead::Failed(status) => write!(out, "Failed({status})"),
+        }
+    }
 }
 
 impl KeychainRead {
@@ -57,6 +67,7 @@ pub trait AppKeychain: Send + Sync {
     fn safe_storage_secret(&self) -> KeychainRead;
     fn webcrypto_item(&self) -> KeychainRead;
     fn note(&self, _line: &str) {}
+    fn kind(&self) -> &'static str;
     fn is_closed(&self) -> bool {
         false
     }
@@ -81,6 +92,10 @@ fn read_result(found: security_framework::base::Result<Vec<u8>>) -> KeychainRead
 }
 
 impl AppKeychain for SystemKeychain {
+    fn kind(&self) -> &'static str {
+        "system"
+    }
+
     fn safe_storage_secret(&self) -> KeychainRead {
         read_result(security_framework::passwords::get_generic_password(
             SAFE_STORAGE_SERVICE,
@@ -110,6 +125,10 @@ impl AppKeychain for SystemKeychain {
 pub struct ClosedKeychain;
 
 impl AppKeychain for ClosedKeychain {
+    fn kind(&self) -> &'static str {
+        "closed"
+    }
+
     fn safe_storage_secret(&self) -> KeychainRead {
         KeychainRead::Failed(INTERACTION_NOT_ALLOWED)
     }
@@ -126,6 +145,10 @@ impl AppKeychain for ClosedKeychain {
 pub struct MockKeychain;
 
 impl AppKeychain for MockKeychain {
+    fn kind(&self) -> &'static str {
+        "mock"
+    }
+
     fn safe_storage_secret(&self) -> KeychainRead {
         KeychainRead::found(MOCK_SECRET.to_vec())
     }
@@ -155,6 +178,10 @@ impl FileKeychain {
 }
 
 impl AppKeychain for FileKeychain {
+    fn kind(&self) -> &'static str {
+        "file"
+    }
+
     fn safe_storage_secret(&self) -> KeychainRead {
         self.find(TEST_SAFE_STORAGE_FILE, "safe-storage")
     }
@@ -180,7 +207,7 @@ impl AppKeychain for FileKeychain {
 
 pub struct Circumstances<'a> {
     pub folder: &'a Path,
-    pub scratch: bool,
+    pub named: bool,
     pub background: bool,
     pub mock: bool,
     pub bundle: String,
@@ -189,22 +216,20 @@ pub struct Circumstances<'a> {
 pub struct Plan {
     pub keychain: Box<dyn AppKeychain>,
     pub key_file: PathBuf,
-    pub reads_system: bool,
 }
 
 pub fn plan(circumstances: Circumstances<'_>, test: &dyn Fn(&str) -> Option<String>) -> Plan {
     let Circumstances {
         folder,
-        scratch,
+        named,
         background,
         mock,
         bundle,
     } = circumstances;
     let mut name = KEY_FILE;
-    let reads_system = !scratch && !mock && !background;
-    let keychain: Box<dyn AppKeychain> = if reads_system {
+    let keychain: Box<dyn AppKeychain> = if !named && !mock && !background {
         Box::new(SystemKeychain { bundle })
-    } else if !scratch || !mock {
+    } else if !named || !mock {
         Box::new(ClosedKeychain)
     } else if test("keychain").as_deref() == Some("file") {
         Box::new(FileKeychain {
@@ -218,7 +243,6 @@ pub fn plan(circumstances: Circumstances<'_>, test: &dyn Fn(&str) -> Option<Stri
     Plan {
         keychain,
         key_file: folder.join(name),
-        reads_system,
     }
 }
 
@@ -228,7 +252,7 @@ mod tests {
 
     fn planned(
         folder: &Path,
-        scratch: bool,
+        named: bool,
         background: bool,
         mock: bool,
         test: &[(&str, &str)],
@@ -236,7 +260,7 @@ mod tests {
         plan(
             Circumstances {
                 folder,
-                scratch,
+                named,
                 background,
                 mock,
                 bundle: "com.ardia.browser".to_owned(),
@@ -252,11 +276,12 @@ mod tests {
     #[test]
     fn only_an_installed_foreground_instance_with_the_real_keychain_reads_it() {
         let folder = tempfile::tempdir().expect("folder");
-        for scratch in [false, true] {
+        for named in [false, true] {
             for background in [false, true] {
                 for mock in [false, true] {
-                    let plan = planned(folder.path(), scratch, background, mock, &[]);
-                    assert_eq!(plan.reads_system, !scratch && !background && !mock);
+                    let plan = planned(folder.path(), named, background, mock, &[]);
+                    let system = plan.keychain.kind() == "system";
+                    assert_eq!(system, !named && !background && !mock);
                 }
             }
         }
@@ -270,10 +295,10 @@ mod tests {
             (false, false, true),
             (true, false, false),
         ];
-        for (scratch, background, mock) in closed {
+        for (named, background, mock) in closed {
             let plan = planned(
                 folder.path(),
-                scratch,
+                named,
                 background,
                 mock,
                 &[("keychain", "file")],
@@ -332,6 +357,17 @@ mod tests {
                 KeychainRead::Failed(status)
             );
         }
+    }
+
+    #[test]
+    fn a_secret_never_reaches_a_debug_line() {
+        let secret = KeychainRead::found(b"synthetic-secret".to_vec());
+        let shown = format!("{secret:?} {:?}", Some(&secret));
+        assert!(!shown.contains("synthetic") && shown.contains("16 bytes withheld"));
+        assert_eq!(
+            format!("{:?}", KeychainRead::Failed(-25293)),
+            "Failed(-25293)"
+        );
     }
 
     #[test]
