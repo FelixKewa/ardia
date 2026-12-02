@@ -178,8 +178,9 @@ test('publication waits for WebKit to ask the signed app for its WebCrypto key',
   for (const proofCommand of [
     'node "$RUNNER_TEMP/source/scripts/personal/gpui-carryover-smoke.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/carryover.log" 2>&1',
     'node "$RUNNER_TEMP/source/scripts/personal/gpui-keychain-proof.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" > "$RUNNER_TEMP/proof/keychain.log" 2>&1',
+    'node "$RUNNER_TEMP/source/scripts/personal/gpui-launch-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release > "$RUNNER_TEMP/proof/launch.log" 2>&1',
   ]) assert.ok(lines.includes(`          ${proofCommand}`), proofCommand);
-  for (const name of ['gpui-webkit-smoke', 'gpui-carryover-smoke', 'gpui-keychain-proof']) assert.equal(source.split(`${name}.mjs`).length, 2, name);
+  for (const name of ['gpui-webkit-smoke', 'gpui-carryover-smoke', 'gpui-keychain-proof', 'gpui-launch-smoke']) assert.equal(source.split(`${name}.mjs`).length, 2, name);
 });
 
 test('bundle metadata replaces upstream release notes and update settings with the exact personal release', { skip: process.platform !== 'darwin' }, () => {
