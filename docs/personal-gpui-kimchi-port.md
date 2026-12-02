@@ -280,6 +280,23 @@ personal build needs the exact engine. These come in with the next merge once up
 - `35c9ba319` AGENTS: PRs merge only after their author adds the land label.
 - `3767d9ab4` GPUI: native messaging hosts for password-manager apps (#5269).
 
+## Pinned behind upstream
+
+While the branch waits for an engine, origin/main moves on and its `scripts/gpui-checks.sh` and `scripts/agent/run`
+change with it. `scripts/lib/current-copy.sh` then refuses the branch's older copies (exit 65: "this is an old copy"),
+and no push record can be written. Don't spoof `CI`, and don't merge origin/main to get past it. Refresh the tooling:
+
+1. Name the origin/main commit: `git rev-parse origin/main`.
+2. Write origin/main's blob of each refused script over the branch's, as `git show origin/main:<path> > <path>` with
+   mode 755, and read what the new `scripts/gpui-checks.sh` sources and calls. Take another script only when it
+   differs in more than comments and the new one needs it. Stop and ask when it needs a crate-side file this tree
+   lacks.
+3. Commit only those blobs, naming the origin/main commit in the message, then run the full checks again.
+
+A run records only with `fmt` and `clippy` among its steps. The default steps now include `lint`, which needs
+`ast-grep` and stops the run when it is missing, so name the steps (`fmt clippy test schema bundle`) until it is
+installed; CI runs the lint.
+
 ## Later, for the packaged personal build
 
 `contextMenus` items, the embedded popup, sharing across profiles, and switching the nightly to
