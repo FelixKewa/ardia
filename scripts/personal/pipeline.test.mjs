@@ -287,6 +287,7 @@ test('the personal build packages the candidate on its exact engine and passes s
     file('scripts/release/gpui-archive.sh', `#!/bin/sh\nset -e\n[ "$4 $5 $6 $7" = '0.2.50-nightly.1002 1002 nightly 14.0' ] || exit 9\napp="$1/Ardia.xcarchive/Products/Applications/Ardia.app/Contents"\nmkdir -p "$app"\necho built > "$1/gpui-build.log"\nprintf '{"CFBundleIdentifier":"com.ardia.browser","CFBundleExecutable":"Ardia","ArdiaMacApp":"gpui","CFBundleVersion":"%s","CFBundleShortVersionString":"%s","SUFeedURL":"https://ardia.dev/appcast.xml","SUPublicEDKey":"official"}' "$5" "$4" > "$app/Info.plist"\n`);
     file('scripts/lib/releases.sh', readFileSync(new URL('../lib/releases.sh', import.meta.url), 'utf8'));
     file(join('apps', 'browser', 'macos', 'Ardia.xcodeproj', 'project.pbxproj'), '\t\t\t\tMARKETING_VERSION = 0.2.50-nightly.2;\n');
+    file('version.env', 'ARDIA_VERSION=0.2.50-nightly.2\nARDIA_BUILD=144\nARDIA_MIN_MACOS=14.0\n');
     file('LICENSE', 'license');
     file('NOTICE', 'notice');
     git('init', '--quiet');

@@ -30,7 +30,8 @@ engine="$ARDIA_ENGINE_CACHE/${key:0:12}"
 read -r resolved release < "$engine/.complete"
 [[ "$resolved" == "$key" && -n "$release" ]] || { echo 'The downloaded engine is not the candidate engine.' >&2; exit 1; }
 . scripts/lib/releases.sh
-version="$(apple_version_of "$(mac_marketing_version)")"
+if declare -F app_version >/dev/null; then source_version="$(app_version)"; else source_version="$(mac_marketing_version)"; fi
+version="$(apple_version_of "$source_version")"
 printf 'Building the Release app %s on engine %s.\n' "$version" "${key:0:12}"
 scripts/release/gpui-archive.sh "$output/dist" "$framework" "$target" "$version-nightly.$build_number" "$build_number" "$channel" "$minimum_macos" \
   > "$output/build.log" 2>&1
