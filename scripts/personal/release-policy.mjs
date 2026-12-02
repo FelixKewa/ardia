@@ -58,6 +58,19 @@ export function nextBuild(tags) {
   return build;
 }
 
+export function upstreamLimit(value) {
+  if (value === undefined || value === '') return null;
+  if (value === 'none' || /^[a-f0-9]{40}$/.test(value)) return value;
+  throw new Error('PERSONAL_UPSTREAM must be empty, none or a full upstream commit.');
+}
+
+export function hasPublishedEngine(table, key) {
+  return String(table).split('\n').some(line => {
+    const [row, version, digest] = line.split(/\s+/);
+    return row === key && Boolean(version) && /^[a-f0-9]{64}$/.test(digest ?? '');
+  });
+}
+
 export function installedKind(info) {
   if (info.ArdiaMacApp === undefined) return 'react-native';
   return info.ArdiaMacApp === macApp && info.CFBundleExecutable === 'Ardia' ? macApp : 'unknown';

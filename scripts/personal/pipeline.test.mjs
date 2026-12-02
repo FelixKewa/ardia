@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { uploadAsset } from './pipeline.mjs';
-import { assertPublishable, buildFloor, entitlementsKept, installedKind, nextBuild, runsExactEngine, validatePlan, validateRelease, verifySignedFeed } from './release-policy.mjs';
+import { assertPublishable, buildFloor, entitlementsKept, hasPublishedEngine, installedKind, nextBuild, runsExactEngine, upstreamLimit, validatePlan, validateRelease, verifySignedFeed } from './release-policy.mjs';
 
 const config = JSON.parse(readFileSync(new URL('./release-config.json', import.meta.url)));
 const hash = letter => letter.repeat(40);
@@ -29,6 +29,11 @@ test('release numbers are monotonic and malformed provenance is refused', () => 
   assert.throws(() => validateRelease({ ...release, macApp: 'react-native' }, config));
   assert.deepEqual([buildFloor(undefined), buildFloor(''), buildFloor('1050')], [0, 0, 1050]);
   for (const value of ['999', '1050 ', '-1050', '1e4', '99999999999999999999']) assert.throws(() => buildFloor(value), /PERSONAL_MIN_BUILD/);
+  assert.deepEqual([undefined, '', 'none', hash('a')].map(upstreamLimit), [null, null, 'none', hash('a')]);
+  for (const value of ['abc', hash('a').toUpperCase(), 'None', `${hash('a')}\n`, 'main']) assert.throws(() => upstreamLimit(value), /PERSONAL_UPSTREAM/);
+  const row = `${hash('1')}\tengine-111111111111\t${'a'.repeat(64)}\n`;
+  assert.equal(hasPublishedEngine(row, hash('1')), true);
+  for (const [table, key] of [[row, hash('2')], [`${hash('1')}\tengine-1\tpending\n`, hash('1')], ['', hash('1')], [`${hash('1')}\n`, hash('1')]]) assert.equal(hasPublishedEngine(table, key), false, table);
 });
 
 test('the update proof recognises the GPUI app, its entitlements and its exact engine', () => {
@@ -161,6 +166,8 @@ test('publication waits for the extension approval to survive the update from th
   assert.match(jobs.publish, /^    needs: \[plan, sign, proof\]$/m);
   assert.deepEqual(jobs.publish.match(/^    if: .*$/gm), ['    if: inputs.dry_run != true']);
   assert.match(source.split('\njobs:\n')[0], /\n      dry_run:\n        description: [^\n]+\n        type: boolean\n        default: false\n/);
+  assert.match(source.split('\njobs:\n')[0], /\n      upstream:\n        description: [^\n]+\n        type: string\n        default: ''\n/);
+  assert.match(jobs.plan, /^          PERSONAL_UPSTREAM: \$\{\{ inputs\.upstream \}\}$/m);
 });
 
 test('publication waits for WebKit to ask the signed app for its WebCrypto key', () => {
@@ -421,10 +428,25 @@ test('prepare and publish authenticate every GitHub git call, as a throttled hos
     const upstreamRepository = join(work, 'repositories', `${config.upstream}.git`);
     mkdirSync(seed);
     for (const folder of [personalRepository, upstreamRepository]) execFileSync(realGit, ['init', '--quiet', '--bare', '--initial-branch=main', folder], { env: isolated });
+    const engineKeys = [hash('1'), hash('2'), hash('3'), hash('4')];
+    const engineFiles = (key, listed) => {
+      mkdirSync(join(seed, 'engine'), { recursive: true });
+      mkdirSync(join(seed, 'packages', 'ardiacore'), { recursive: true });
+      writeFileSync(join(seed, 'engine/engine-key.sh'), '#!/bin/sh\n[ "$1 $2" = "--platform macos" ] || exit 2\ngit show "$3:engine-key.txt"\n');
+      writeFileSync(join(seed, 'engine-key.txt'), key);
+      writeFileSync(join(seed, 'packages', 'ardiacore', 'prebuilt-engines.tsv'), listed.map(row => `${row}\tengine-${row.slice(0, 12)}\t${'a'.repeat(64)}\n`).join(''));
+    };
+    const engineCommit = (name, key, listed) => {
+      engineFiles(key, listed);
+      return commit(name, name);
+    };
     git('init', '--quiet', '--initial-branch=main');
+    engineFiles(engineKeys[0], [engineKeys[0]]);
     commit('base', 'base');
     git('checkout', '--quiet', '-b', 'upstream');
-    commit('upstream', 'upstream');
+    engineCommit('upstream-same-engine', engineKeys[0], [engineKeys[0]]);
+    const newestPublished = engineCommit('upstream-published', engineKeys[1], [engineKeys[0], engineKeys[1]]);
+    const unpublished = engineCommit('upstream-unpublished', engineKeys[2], [engineKeys[0], engineKeys[1]]);
     git('push', '--quiet', upstreamRepository, 'upstream:main');
     git('checkout', '--quiet', '-b', config.branch, 'main');
     const personal = commit('personal', 'personal');
@@ -476,7 +498,7 @@ globalThis.fetch = (input, options) => {
     const planFolder = join(work, 'plan');
     await pipeline('prepare', planFolder);
     const frozen = JSON.parse(readFileSync(join(planFolder, 'plan.json')));
-    assert.deepEqual([frozen.build, frozen.personal, frozen.feedHead], [1002, personal, feedHead]);
+    assert.deepEqual([frozen.build, frozen.personal, frozen.feedHead, frozen.upstream], [1002, personal, feedHead, newestPublished]);
     const signed = join(work, 'signed');
     mkdirSync(join(signed, 'updates'), { recursive: true });
     const archive = Buffer.from('signed archive');
@@ -490,6 +512,8 @@ globalThis.fetch = (input, options) => {
     assert.equal(published('refs/tags/personal-1002'), frozen.candidate);
     assert.equal(published(`refs/heads/${config.branch}`), frozen.candidate);
     assert.equal(published('refs/heads/personal-updates^'), feedHead);
+    const hasFile = name => spawnSync(realGit, ['cat-file', '-e', `${frozen.candidate}:${name}`], { cwd: personalRepository, env: isolated }).status === 0;
+    assert.deepEqual([hasFile('upstream-same-engine'), hasFile('upstream-published'), hasFile('upstream-unpublished')], [true, true, false], 'the merge stops at the newest upstream commit whose engine is published');
     const logged = readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     const online = logged.filter(call => call.args.some(value => value.startsWith('https://')));
     assert.deepEqual(online.map(call => call.args[4]), ['clone', 'fetch', 'fetch', 'ls-remote', 'ls-remote', 'push', 'fetch', 'push']);
@@ -503,7 +527,26 @@ globalThis.fetch = (input, options) => {
     for (const path of [planFolder, signed, join(controller, '.git')].flatMap(written)) assert.doesNotMatch(readFileSync(path, 'latin1'), secret, path);
     const floored = join(work, 'floored');
     await pipeline.with({ PERSONAL_FORCE: 'true', PERSONAL_MIN_BUILD: '1050' })('prepare', floored);
-    assert.equal(JSON.parse(readFileSync(join(floored, 'plan.json'))).build, 1050);
+    const refrozen = JSON.parse(readFileSync(join(floored, 'plan.json')));
+    assert.equal(refrozen.build, 1050);
+    assert.deepEqual([refrozen.candidate, refrozen.upstream], [refrozen.personal, newestPublished], 'the source already contains the newest upstream commit with an engine: nothing is merged');
+    git('checkout', '--quiet', 'upstream');
+    const fourth = engineCommit('upstream-fourth', engineKeys[3], [engineKeys[0], engineKeys[1], engineKeys[3]]);
+    git('push', '--quiet', upstreamRepository, 'upstream:main');
+    const planned = async (name, extra) => {
+      const folder = join(work, name);
+      await pipeline.with({ PERSONAL_FORCE: 'true', ...extra })('prepare', folder);
+      return JSON.parse(readFileSync(join(folder, 'plan.json')));
+    };
+    const stepped = await planned('newer', {});
+    assert.equal(stepped.upstream, fourth);
+    assert.notEqual(stepped.candidate, stepped.personal);
+    const held = await planned('held', { PERSONAL_UPSTREAM: 'none' });
+    assert.deepEqual([held.candidate === held.personal, held.upstream], [true, newestPublished]);
+    const capped = await planned('capped', { PERSONAL_UPSTREAM: unpublished });
+    assert.deepEqual([capped.candidate === capped.personal, capped.upstream], [true, newestPublished]);
+    const reached = await planned('reached', { PERSONAL_UPSTREAM: fourth });
+    assert.equal(reached.upstream, fourth);
   } finally {
     server.closeAllConnections();
     server.close();

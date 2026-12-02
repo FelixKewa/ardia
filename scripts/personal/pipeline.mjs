@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertPublishable, buildFloor, feedBranch, hexCommit, macApp, nextBuild, repository, sha256, sourceBranch, validatePlan, validateRelease, verifySignedFeed } from './release-policy.mjs';
+import { assertPublishable, buildFloor, feedBranch, hasPublishedEngine, hexCommit, macApp, nextBuild, repository, sha256, sourceBranch, upstreamLimit, validatePlan, validateRelease, verifySignedFeed } from './release-policy.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const config = JSON.parse(readFileSync(join(root, 'scripts/personal/release-config.json'), 'utf8'));
@@ -41,9 +41,26 @@ function controllerGuard() {
   if (process.env.GITHUB_REPOSITORY !== repository || process.env.GITHUB_REF !== 'refs/heads/main' || !['schedule', 'workflow_dispatch'].includes(process.env.GITHUB_EVENT_NAME) || !hexCommit(process.env.GITHUB_SHA)) throw new Error('This controller runs only from the trusted fork main branch.');
   if (git(root, ['rev-parse', 'HEAD']) !== process.env.GITHUB_SHA) throw new Error('Controller checkout differs from the workflow commit.');
 }
+const upstreamScanLimit = 1000;
+function newestPublishedUpstream(source, personal, tip) {
+  const newer = git(source, ['rev-list', '--first-parent', `--max-count=${upstreamScanLimit}`, tip, `^${personal}`]).split('\n').filter(Boolean);
+  const scrubbed = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' };
+  for (const [index, commit] of newer.entries()) {
+    let key;
+    let table;
+    try {
+      key = run('bash', [join(source, 'engine/engine-key.sh'), '--platform', 'macos', commit], { cwd: source, env: scrubbed, timeout: 60000 }).trim();
+      table = git(source, ['show', `${commit}:packages/ardiacore/prebuilt-engines.tsv`]);
+    } catch { continue; }
+    if (hexCommit(key) && hasPublishedEngine(table, key)) return { commit, key, newerSkipped: index, ahead: newer.length };
+  }
+  return { commit: null, ahead: newer.length };
+}
+
 async function prepare(folder) {
   controllerGuard();
   const floor = buildFloor(process.env.PERSONAL_MIN_BUILD);
+  const limit = upstreamLimit(process.env.PERSONAL_UPSTREAM);
   const environment = await api('environments/personal-signing');
   const rules = await api('environments/personal-signing/deployment-branch-policies');
   if (environment.deployment_branch_policy?.protected_branches !== false || environment.deployment_branch_policy?.custom_branch_policies !== true || rules.branch_policies?.length !== 1 || rules.branch_policies[0].name !== 'main' || (rules.branch_policies[0].type && rules.branch_policies[0].type !== 'branch')) throw new Error('personal-signing must allow only the trusted main branch.');
@@ -54,7 +71,7 @@ async function prepare(folder) {
   githubGit(source, ['fetch', '--no-tags', remote, `refs/heads/${sourceBranch}:refs/remotes/frozen/personal`, `refs/heads/${feedBranch}:refs/remotes/frozen/feed`]);
   githubGit(source, ['fetch', '--no-tags', `${github}${config.upstream}.git`, 'refs/heads/main:refs/remotes/frozen/upstream']);
   const personal = git(source, ['rev-parse', 'refs/remotes/frozen/personal']);
-  const upstream = git(source, ['rev-parse', 'refs/remotes/frozen/upstream']);
+  const upstreamTip = git(source, ['rev-parse', 'refs/remotes/frozen/upstream']);
   const feedHead = git(source, ['rev-parse', 'refs/remotes/frozen/feed']);
   const previous = validateRelease(JSON.parse(git(source, ['show', `${feedHead}:release.json`])), config);
   verifySignedFeed(Buffer.from(run('git', ['show', `${feedHead}:appcast.xml`], { cwd: source, encoding: null })), config.updatePublicKey);
@@ -62,11 +79,17 @@ async function prepare(folder) {
   if (!tags.includes(previous.tag)) throw new Error('The published feed has no corresponding personal release tag.');
   const build = Math.max(nextBuild(tags), Number(previous.build) + 1, floor);
   git(source, ['checkout', '-b', 'personal-candidate', personal]);
-  try { git(source, ['merge', '--no-ff', '--no-edit', upstream]); }
-  catch (error) {
-    if (git(source, ['diff', '--name-only', '--diff-filter=U'])) return skip('Upstream merge needs review. No source branch, release or feed changed.');
-    throw error;
-  }
+  if (limit && limit !== 'none') run('git', ['merge-base', '--is-ancestor', limit, upstreamTip], { cwd: source });
+  const target = limit === 'none' ? { commit: null, ahead: 0, held: true } : newestPublishedUpstream(source, personal, limit ?? upstreamTip);
+  const upstream = target.commit ?? git(source, ['merge-base', personal, limit && limit !== 'none' ? limit : upstreamTip]);
+  if (target.commit) {
+    console.log(`Upstream target ${upstream.slice(0, 12)} has its engine ${target.key.slice(0, 12)} published; ${target.newerSkipped} newer upstream commit(s) without one are left out.`);
+    try { git(source, ['merge', '--no-ff', '--no-edit', upstream]); }
+    catch (error) {
+      if (git(source, ['diff', '--name-only', '--diff-filter=U'])) return skip('Upstream merge needs review. No source branch, release or feed changed.');
+      throw error;
+    }
+  } else summary(target.held ? 'This run was told to merge no upstream commit.' : target.ahead ? `Upstream is ${target.ahead} commit(s) ahead, but none has its exact engine published, so nothing is merged.` : 'The source already contains every upstream commit this run may merge.');
   if (git(source, ['status', '--porcelain'])) throw new Error('The candidate merge is not clean. Conflicts require review.');
   const candidate = git(source, ['rev-parse', 'HEAD']);
   if (candidate === personal && previous.source === personal && process.env.PERSONAL_FORCE !== 'true') return skip('Already running the latest personal source. No new build is needed.');
@@ -90,11 +113,7 @@ async function engine(source) {
   const key = run('bash', [join(source, 'engine/engine-key.sh'), '--platform', 'macos', 'HEAD'], { cwd: source, timeout: 180000 }).trim();
   if (!hexCommit(key)) throw new Error('Candidate engine key is invalid.');
   const table = git(source, ['show', 'HEAD:packages/ardiacore/prebuilt-engines.tsv']);
-  const published = table.split('\n').some(line => {
-    const [row, version, digest] = line.split(/\s+/);
-    return row === key && Boolean(version) && /^[a-f0-9]{64}$/.test(digest ?? '');
-  });
-  if (!published) return skip('Waiting for the exact upstream engine. No source branch, release or feed changed.');
+  if (!hasPublishedEngine(table, key)) return skip('Waiting for the exact upstream engine. No source branch, release or feed changed.');
   output('ready', true);
 }
 async function verifyBuild(folder, planFile) {

@@ -15,6 +15,10 @@ on:
         description: Lowest personal build number to use
         type: string
         default: ''
+      upstream:
+        description: Merge no upstream commit newer than this full commit, or none to merge nothing
+        type: string
+        default: ''
   schedule:
     - cron: '17 23 * * *'
 
@@ -52,6 +56,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PERSONAL_FORCE: ${{ inputs.force == true && 'true' || 'false' }}
           PERSONAL_MIN_BUILD: ${{ inputs.min_build }}
+          PERSONAL_UPSTREAM: ${{ inputs.upstream }}
         run: node scripts/personal/pipeline.mjs prepare "$RUNNER_TEMP/plan"
       - id: upload
         if: steps.plan.outputs.ready == 'true'
