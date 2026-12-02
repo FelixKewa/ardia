@@ -163,6 +163,10 @@ when the build is neither team signed nor `verified`. `ARDIA_UPDATE_FEED` counts
 `ARDIA_DATA_DIR` is set; a staged update must be a personal `com.ardia.browser` build, signed like the running app,
 with the same pin, key and feed.
 
+`--data-dir <folder>` is the same as `ARDIA_DATA_DIR=<folder>`: the app exports the flag's folder to the variable before
+anything reads it. A personal build also takes the home folder from the user database, not from `HOME`, and exits with
+78 when `HOME` is unset or names another folder.
+
 ### Test settings
 
 `ARDIA_TEST` entries are honoured only when test hooks are allowed (a scratch data folder, and not a release build
