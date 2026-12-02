@@ -298,8 +298,9 @@ and no push record can be written. Don't spoof `CI`, and don't merge origin/main
 3. Commit only those blobs, naming the origin/main commit in the message, then run the full checks again.
 
 A run records only with `fmt` and `clippy` among its steps. The default steps now include `lint`, which needs
-`ast-grep` and stops the run when it is missing, so name the steps (`fmt clippy test schema bundle`) until it is
-installed; CI runs the lint.
+`ast-grep`. On a pinned tree the default run stops at upstream's newer lint rules, which flag upstream code older than
+this branch's base, so recorded runs name their steps (`fmt clippy test schema bundle`) and run `lint` separately over
+the areas the branch changed, until the merge that unpins it.
 
 ## Later, for the packaged personal build
 

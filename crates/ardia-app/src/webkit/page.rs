@@ -274,7 +274,7 @@ mod mac {
     use std::ffi::c_void;
     use std::ptr::NonNull;
 
-    use ardia_engine::NativeViewHandle;
+    use ardia_engine::{ArmedPanel, NativeViewHandle};
     use ardia_state::TabId;
     use block2::RcBlock;
     use objc2::rc::{Retained, Weak};
@@ -449,6 +449,7 @@ mod mac {
                 if let Some(tab) = self.ivars().tab.borrow().as_ref() {
                     crate::webkit::media::page_gone(tab);
                 }
+                cancel_dialogs(self);
                 self.emit(WebKitEvent::Crashed);
                 self.queue_navigation();
             }
@@ -574,6 +575,17 @@ mod mac {
                     crate::webkit::permissions::capture_kinds(kind),
                     handler.copy(),
                 );
+            }
+
+            #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+            fn open_panel(
+                &self,
+                _web: &WKWebView,
+                parameters: &AnyObject,
+                _frame: &AnyObject,
+                handler: &block2::DynBlock<dyn Fn(*mut AnyObject)>,
+            ) {
+                run_open_panel(self, parameters, handler.copy());
             }
 
             #[unsafe(method(_webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:))]
@@ -1554,7 +1566,7 @@ mod mac {
         Some((id, web))
     }
 
-    fn current_url(web: &WKWebView) -> String {
+    pub fn current_url(web: &WKWebView) -> String {
         unsafe {
             web.URL()
                 .or_else(|| web.backForwardList().currentItem().map(|item| item.URL()))
@@ -2537,7 +2549,7 @@ pub use mac::{
 };
 #[cfg(target_os = "macos")]
 pub use mac::{
-    any_web, closed_before_adoption, extension_store_id, generation, held_in_store,
+    any_web, closed_before_adoption, current_url, extension_store_id, generation, held_in_store,
     hold_worker_window, holds, live_tab_for, owner_of, popup_decisions_waiting, profile_of,
     set_host_zoom, store_for, web_of,
 };
@@ -2709,8 +2721,8 @@ pub use stub::*;
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    capture_history, flush_history, history_saved_by, open_blocked, resolve_external,
-    set_history_dir,
+    capture_history, close_main_pump, flush_history, history_saved_by, open_blocked,
+    resolve_external, set_history_dir,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -2729,6 +2741,9 @@ pub fn flush_history() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn capture_history() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn close_main_pump() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn history_saved_by(_: std::time::Instant) -> ardia_state::settled::Settled {
@@ -2770,6 +2785,10 @@ mod tests {
                 (
                     "_webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:completionHandler:",
                     "v@:@@@@@?",
+                ),
+                (
+                    "webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:",
+                    "v@:@@@@?",
                 ),
             ],
         );
