@@ -9,8 +9,11 @@ work="${DERIVED_FILE_DIR:-$here/build}/docktile"
 identity="${EXPANDED_CODE_SIGN_IDENTITY:--}"
 [ -z "$identity" ] && identity="-"
 min_os="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
-sources=("$here/DockTilePlugIn.swift" "$here/../ios/AppIcons.swift" "$here/../ios/UpdaterCore/IconStyle.swift" "$here/../ios/UpdaterCore/ApplicationIconName.swift" "$here/../ios/UpdaterCore/BundleIcon.swift")
+sources=("$here/DockTilePlugIn.swift" "$here/AppIcons.swift" "$here/IconStyle.swift" "$here/ApplicationIconName.swift" "$here/BundleIcon.swift")
 binary="$work/$name"
+for src in "${sources[@]}"; do
+  [ -f "$src" ] || { echo "build.sh: missing $src" >&2; exit 1; }
+done
 mkdir -p "$work" "$plugin/Contents/MacOS"
 
 stale=0
