@@ -451,11 +451,10 @@ fn skip_unconfirmed() -> bool {
 }
 
 #[cfg(test)]
-pub fn wait_for_skip_probe_for_test() {
-    let shared = SKIP_PROBE.with(|slot| slot.borrow().as_ref().map(|probe| probe.state.clone()));
-    let Some(shared) = shared else {
-        return;
-    };
+type ProbeShared = std::sync::Arc<(parking_lot::Mutex<ProbeState>, parking_lot::Condvar)>;
+
+#[cfg(test)]
+fn wait_while_probing(shared: &ProbeShared) {
     let mut state = shared.0.lock();
     while state.running {
         shared.1.wait(&mut state);
@@ -463,20 +462,26 @@ pub fn wait_for_skip_probe_for_test() {
 }
 
 #[cfg(test)]
+pub fn wait_for_skip_probe_for_test() {
+    let shared = SKIP_PROBE.with(|slot| slot.borrow().as_ref().map(|probe| probe.state.clone()));
+    if let Some(shared) = shared {
+        wait_while_probing(&shared);
+    }
+}
+
+#[cfg(test)]
 pub fn recheck_skip_probe_for_test() {
-    let shared = SKIP_PROBE.with(|slot| {
-        let slot = slot.borrow();
-        let probe = slot.as_ref()?;
-        probe.start();
-        Some(probe.state.clone())
-    });
+    let shared = SKIP_PROBE.with(|slot| slot.borrow().as_ref().map(|probe| probe.state.clone()));
     let Some(shared) = shared else {
         return;
     };
-    let mut state = shared.0.lock();
-    while state.running {
-        shared.1.wait(&mut state);
-    }
+    wait_while_probing(&shared);
+    SKIP_PROBE.with(|slot| {
+        if let Some(probe) = slot.borrow().as_ref() {
+            probe.start();
+        }
+    });
+    wait_while_probing(&shared);
 }
 
 pub(crate) mod staged_copies {
