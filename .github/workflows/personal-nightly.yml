@@ -102,7 +102,7 @@ jobs:
           xcodebuild -version
           xcrun swiftc -version
           node --test scripts/personal/pipeline.test.mjs scripts/personal/signing-policy.test.mjs
-          node --test "$RUNNER_TEMP/source/scripts/personal/gpui-keychain-proof.test.mjs"
+          node --test "$RUNNER_TEMP/source/scripts/personal/gpui-keychain-proof.test.mjs" "$RUNNER_TEMP/source/scripts/personal/gpui-smoke-lib.test.mjs"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           if ! test -x "$HOME/.cargo/bin/rustup"; then
             curl --fail --location --retry 3 --proto '=https' https://static.rust-lang.org/rustup/archive/1.28.2/aarch64-apple-darwin/rustup-init -o "$RUNNER_TEMP/rustup-init"

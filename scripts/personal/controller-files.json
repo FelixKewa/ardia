@@ -1,5 +1,6 @@
 [
   ".github/workflows/personal-nightly.yml",
+  ".github/workflows/personal-proof.yml",
   "scripts/personal/artifact.py",
   "scripts/personal/artifact.test.mjs",
   "scripts/personal/build-personal.sh",

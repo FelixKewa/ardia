@@ -218,6 +218,49 @@ test('the proof step runs every proof, shows the tail of each failing log and th
   } finally { rmSync(work, { recursive: true, force: true }); }
 });
 
+test('the proof-only workflow runs the proof job again on a finished run, with no secrets and nothing published', () => {
+  const read = name => readFileSync(new URL(`../../.github/workflows/${name}`, import.meta.url), 'utf8');
+  const nightly = read('personal-nightly.yml');
+  const only = read('personal-proof.yml');
+  const jobs = Object.fromEntries([...nightly.split('\njobs:\n')[1].matchAll(/^  ([a-z]+):\n([\s\S]*?)(?=^  [a-z]+:\n|$(?![\s\S]))/gm)].map(match => [match[1], match[2]]));
+  const stepsOf = text => text.split(/^      - /m).slice(1).map(step => step.trimEnd());
+  const nightlySteps = stepsOf(jobs.proof);
+  const onlySteps = stepsOf(only.split('\njobs:\n')[1]);
+  const body = step => step.replace(/^run: \|\n/, '').split('\n').filter(line => !line.includes('pipeline.mjs materialize')).join('\n');
+  const proofStep = steps => steps.find(step => step.includes('proof() {'));
+  assert.ok(proofStep(nightlySteps) && proofStep(onlySteps));
+  assert.equal(body(proofStep(onlySteps)), body(proofStep(nightlySteps)), 'the two workflows run the same proofs');
+  const shared = /fetch-sparkle\.sh|update-proof\.mjs|name: verified-upgrade\n|name: update-proof-logs\n/;
+  assert.equal(nightlySteps.filter(step => shared.test(step)).length, 4);
+  for (const step of nightlySteps.filter(step => shared.test(step))) assert.ok(onlySteps.includes(step), step.split('\n')[0]);
+  const head = only.split('\njobs:\n')[0];
+  assert.match(head, /^on:\n  workflow_dispatch:\n    inputs:\n      run:\n        description: [^\n]+\n        type: string\n        required: true\n      source:\n        description: [^\n]+\n        type: string\n        required: true\n\npermissions:\n  contents: read\n/m);
+  assert.deepEqual(head.match(/^on:\n(?:  [a-z_]+:\n)/m)[0], 'on:\n  workflow_dispatch:\n');
+  assert.match(head, /\nconcurrency:\n  group: ardia-personal-proof\n  cancel-in-progress: false\n/);
+  const job = only.split('\njobs:\n')[1];
+  assert.match(job, /^    if: github\.repository == 'FelixKewa\/ardia' && github\.ref == 'refs\/heads\/main'$/m);
+  assert.match(job, /^    runs-on: macos-26$/m);
+  assert.match(job, /^    timeout-minutes: 60$/m);
+  assert.match(job, /^    permissions:\n      contents: read\n      actions: read$/m);
+  assert.doesNotMatch(only, /secrets\.|environment:|GH_TOKEN|: write|write-all|continue-on-error|schedule:|gh release|git push|\bpublish\b/);
+  assert.deepEqual(only.match(/^ +github-token: .*$/gm), ['          github-token: ${{ github.token }}', '          github-token: ${{ github.token }}']);
+  assert.equal(only.split('github.token').length - 1, 2);
+  for (const name of ['frozen-plan', 'signed-candidate']) assert.match(job, new RegExp(`name: ${name}\\n          run-id: \\$\\{\\{ inputs\\.run \\}\\}\\n`));
+  for (const step of onlySteps.filter(step => /^(env:\n[\s\S]*)?run: /m.test(step))) assert.doesNotMatch(step.split(/^ {8}run: /m).slice(1).join('\n'), /\$\{\{ inputs\./, 'inputs reach shell only through env');
+  const pinned = text => [...text.matchAll(/uses: ([\w./-]+@[0-9a-f]{40})$/gm)].map(match => match[1]);
+  assert.ok(pinned(only).length >= 6 && pinned(only).every(action => pinned(nightly).includes(action)), 'every action is pinned to a commit the nightly already uses');
+  assert.equal(only.match(/uses: /g).length, pinned(only).length);
+  assert.match(onlySteps.find(step => step.includes('PROOF_RUN')), /\[\[ "\$PROOF_RUN" =~ \^\[1-9\]\[0-9\]\{5,14\}\$ \]\]\n.*\[\[ "\$PROOF_SOURCE" =~ \^\[0-9a-f\]\{40\}\$ \]\]/);
+  const before = onlySteps.findIndex(step => step.includes('PROOF_RUN'));
+  assert.equal(before, 0, 'the inputs are checked before anything else runs');
+  assert.ok(onlySteps.findIndex(step => step.includes('ref: ${{ inputs.source }}')) > before);
+  assert.match(nightly, /node --test "\$RUNNER_TEMP\/source\/scripts\/personal\/gpui-keychain-proof\.test\.mjs" "\$RUNNER_TEMP\/source\/scripts\/personal\/gpui-smoke-lib\.test\.mjs"/);
+  assert.match(only, /node --test "\$RUNNER_TEMP\/source\/scripts\/personal\/gpui-keychain-proof\.test\.mjs" "\$RUNNER_TEMP\/source\/scripts\/personal\/gpui-smoke-lib\.test\.mjs"/);
+  const listed = JSON.parse(readFileSync(new URL('./controller-files.json', import.meta.url), 'utf8'));
+  assert.ok(listed.includes('.github/workflows/personal-proof.yml'));
+  assert.deepEqual(listed, [...listed].sort());
+});
+
 test('bundle metadata replaces upstream release notes and update settings with the exact personal release', { skip: process.platform !== 'darwin' }, () => {
   const work = mkdtempSync('/tmp/ardia-personal-bundle-fixture-');
   try {
