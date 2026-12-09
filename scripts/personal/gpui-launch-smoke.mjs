@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { checks, executableOf, plistValue, releaseIdentity, run, scratchRoot, usage } from "./gpui-smoke-lib.mjs";
 
 const { apps: [candidate], release } = usage(`Usage: node scripts/personal/gpui-launch-smoke.mjs <Ardia.app> [--release]
@@ -74,7 +74,7 @@ try {
       const { flag, variable } = both(copy, "d", { cwd: root });
       assert.deepEqual(flag, { status: 0, stderr: "" });
       assert.deepEqual(variable, flag);
-      const inside = both(copy, "scratch", { cwd: installed });
+      const inside = both(copy, join(basename(installed), "scratch"), { cwd: support });
       assert.equal(inside.flag.status, REFUSED);
       assert.deepEqual(inside.variable, inside.flag);
     }],

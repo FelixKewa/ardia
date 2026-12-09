@@ -353,10 +353,59 @@ export class ReactNativeDriver {
 
 export const driverFor = (copy, options) => (copy.kind === "gpui" ? new GpuiDriver(copy, options) : new ReactNativeDriver(copy, options));
 
+const ABORT_CODES = new Set(["ECONNRESET", "ECONNABORTED", "EPIPE", "ERR_STREAM_PREMATURE_CLOSE"]);
+
+export const clientAborted = (request, error) => (request.destroyed && !request.complete) || ABORT_CODES.has(error?.code) || error?.message === "aborted";
+
+const TIMEOUT_SHIM = `
+const { spawn } = require("node:child_process");
+const { constants } = require("node:os");
+const [limit, command, ...args] = process.argv.slice(2);
+const seconds = Number(limit);
+if (!(seconds >= 0) || !command) {
+  console.error("usage: timeout SECONDS COMMAND [ARGUMENT]...");
+  process.exit(125);
+}
+const child = spawn(command, args, { stdio: "inherit", detached: true });
+const stop = name => {
+  try { process.kill(-child.pid, name); } catch { child.kill(name); }
+};
+let expired = false;
+const timer = setTimeout(() => {
+  expired = true;
+  stop("SIGTERM");
+  setTimeout(() => stop("SIGKILL"), 5000).unref();
+}, seconds * 1000);
+child.on("error", error => {
+  console.error("timeout: " + command + ": " + (error.code === "ENOENT" ? "No such file or directory" : error.message));
+  process.exit(error.code === "ENOENT" ? 127 : 126);
+});
+child.on("exit", (code, signal) => {
+  clearTimeout(timer);
+  process.exit(expired ? 124 : code ?? 128 + (constants.signals[signal] ?? 0));
+});
+for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => stop(name));
+`;
+
+export function installTimeoutShim(directory) {
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, "timeout"), `#!${process.execPath}\n${TIMEOUT_SHIM}`, { mode: 0o755 });
+  return directory;
+}
+
 export function fixtureServer(handler) {
-  const server = createServer(handler);
+  const failures = [];
+  const server = createServer((request, response) => {
+    Promise.resolve().then(() => handler(request, response)).catch(error => {
+      if (clientAborted(request, error)) return;
+      failures.push(error);
+      if (!response.headersSent) response.writeHead(500, { "Content-Type": "text/plain" });
+      if (!response.writableEnded) response.end(String(error?.message ?? error));
+    });
+  });
   return {
     server,
+    failures,
     async listen() {
       await new Promise((done, fail) => {
         server.on("error", fail);

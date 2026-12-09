@@ -6,7 +6,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statS
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  GpuiApp, GpuiDriver, buildOf, checks, driverFor, fixtureServer, forgetCopy, gpuiSession, hash, importedProfile, kindOf, lsregister,
+  GpuiApp, GpuiDriver, buildOf, checks, driverFor, fixtureServer, forgetCopy, gpuiSession, hash, importedProfile, installTimeoutShim, kindOf, lsregister,
   pidsOf, readBody, releaseIdentity, repo, scratchRoot, seedGpuiData, shortData, sleep, storeIdentifier, testBundleId, testCopy, until, usage,
 } from "./gpui-smoke-lib.mjs";
 
@@ -215,6 +215,7 @@ async function generic(previousKind, base, cover) {
 function runUpstream(script, args, label) {
   return new Promise(done => {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("ARDIA_")));
+    env.PATH = `${installTimeoutShim(join(root, "shim"))}:${process.env.PATH}`;
     const temp = tmpdir();
     const prefix = label === "carryover.sh" ? "ac-carryover." : "ac-handoff-race.";
     const seen = new Set(readdirSync(temp).filter(name => name.startsWith(prefix)));
@@ -426,6 +427,7 @@ try {
   await fixture.close();
   for (const copy of copies) forgetCopy(copy);
 }
+await report.check("the fixture server answered every request it was sent", () => assert.deepEqual(fixture.failures.map(String), []));
 if (report.passed) {
   scratch.remove();
   console.log("PASS every carryover check");

@@ -329,6 +329,7 @@ try {
   await fixture.close();
   forgetCopy(copy);
 }
+await report.check("the fixture server answered every request it was sent", () => assert.deepEqual(fixture.failures.map(String), []));
 if (report.passed) {
   scratch.remove();
   console.log("PASS all GPUI WebKit extension checks");

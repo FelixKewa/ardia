@@ -116,11 +116,12 @@ async function prove(previousArgument, candidateArgument) {
     if (saved === undefined) {
       const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
       const iv = crypto.getRandomValues(new Uint8Array(12));
-      await finished(keys().put({ key, iv, box: await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode('proof')) }, 'key'));
+      const box = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode('proof'));
+      await finished(keys().put({ key, iv, box }, 'key'));
       saved = await finished(keys().get('key'));
     }
     result.usable = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: saved.iv }, saved.key, saved.box)) === 'proof';
-  } catch (error) { result.error = error.name; }
+  } catch (error) { result.error = error.name + ': ' + String(error.message).slice(0, 160); }
   await fetch('/result', { method: 'POST', body: JSON.stringify(result) });
 })();
 `;

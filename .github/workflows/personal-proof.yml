@@ -1,0 +1,104 @@
+name: Ardia Personal proof
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Run id of a personal-nightly run whose signed candidate to prove
+        type: string
+        required: true
+      source:
+        description: Full commit of the source whose proof scripts to run
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ardia-personal-proof
+  cancel-in-progress: false
+
+jobs:
+  proof:
+    if: github.repository == 'FelixKewa/ardia' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - env:
+          PROOF_RUN: ${{ inputs.run }}
+          PROOF_SOURCE: ${{ inputs.source }}
+        run: |
+          [[ "$PROOF_RUN" =~ ^[1-9][0-9]{5,14}$ ]]
+          [[ "$PROOF_SOURCE" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: |
+          mv "$GITHUB_WORKSPACE/source" "$RUNNER_TEMP/source"
+          node --test "$RUNNER_TEMP/source/scripts/personal/gpui-keychain-proof.test.mjs" "$RUNNER_TEMP/source/scripts/personal/gpui-smoke-lib.test.mjs"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: frozen-plan
+          run-id: ${{ inputs.run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: signed-candidate
+          run-id: ${{ inputs.run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/signed
+      - run: |
+          bash scripts/personal/fetch-sparkle.sh "$RUNNER_TEMP/sparkle"
+          node scripts/personal/pipeline.mjs previous "$RUNNER_TEMP/previous" "$RUNNER_TEMP/plan/plan.json"
+      - env:
+          SPARKLE_FRAMEWORK_ROOT: ${{ runner.temp }}/sparkle
+        run: node scripts/personal/update-proof.mjs "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/signed" "$RUNNER_TEMP/proof/update-proof.json"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-upgrade
+          path: ${{ runner.temp }}/proof/update-proof.json
+          if-no-files-found: error
+          retention-days: 14
+      - run: |
+          python3 -I scripts/personal/artifact.py unzip "$RUNNER_TEMP"/signed/updates/Ardia-Personal-*-arm64.zip "$RUNNER_TEMP/runtime"
+          failed=0
+          proof() {
+            name="$1"
+            shift
+            if "$@" > "$RUNNER_TEMP/proof/$name.log" 2>&1; then
+              echo "The $name proof passed."
+            else
+              failed=1
+              echo "::error title=The $name proof failed::The last 80 lines of its log follow."
+              tail -n 80 "$RUNNER_TEMP/proof/$name.log"
+            fi
+          }
+          proof keychain node "$RUNNER_TEMP/source/scripts/personal/gpui-keychain-proof.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app"
+          proof launch node "$RUNNER_TEMP/source/scripts/personal/gpui-launch-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release
+          proof webkit node "$RUNNER_TEMP/source/scripts/personal/gpui-webkit-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release
+          proof webkit-upgrade node "$RUNNER_TEMP/source/scripts/personal/gpui-webkit-upgrade-smoke.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" --release
+          proof webcrypto node "$RUNNER_TEMP/source/scripts/personal/gpui-webcrypto-smoke.mjs" "$RUNNER_TEMP/runtime/Ardia.app" --release
+          proof carryover node "$RUNNER_TEMP/source/scripts/personal/gpui-carryover-smoke.mjs" "$RUNNER_TEMP/previous/extracted/Ardia.app" "$RUNNER_TEMP/runtime/Ardia.app" --release
+          exit "$failed"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: update-proof-logs
+          path: ${{ runner.temp }}/proof/*.log
+          retention-days: 14

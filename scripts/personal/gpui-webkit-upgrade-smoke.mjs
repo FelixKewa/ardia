@@ -248,6 +248,7 @@ try {
   forgetCopy(previous);
   forgetCopy(candidate);
 }
+await report.check("the fixture server answered every request it was sent", () => assert.deepEqual(fixture.failures.map(String), []));
 if (report.passed) {
   scratch.remove();
   console.log("PASS the extension approval survived the upgrade and the way back");

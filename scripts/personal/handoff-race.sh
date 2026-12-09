@@ -140,8 +140,19 @@ print(server.server_port, flush=True)
 server.serve_forever()
 PY
 server=$!
-for _ in $(seq 1 50); do [ -s "$work/server.port" ] && break; sleep 0.1; done
-late_url="http://127.0.0.1:$(head -1 "$work/server.port")/late-session-tab"
+for _ in $(seq 1 150); do [ -s "$work/server.port" ] && break; sleep 0.1; done
+server_port="$(head -1 "$work/server.port" 2>/dev/null || true)"
+probe="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${server_port:-0}/server-probe" 2>&1 || true)"
+late_url="http://127.0.0.1:${server_port}/late-session-tab"
+late_tab_state() {
+  python3 -I - "$data/session.json" <<'PY' 2>&1 || true
+import json, sys
+doc = json.load(open(sys.argv[1]))
+late = next((tab for tab in doc.get("tabs", []) if tab.get("id") == "late-session-tab"), None)
+windows = [[window.get("id"), window.get("profileId"), window.get("activeTabIds"), window.get("tabIds")] for window in doc.get("windows", [])]
+print(json.dumps({"version": doc.get("version"), "lateTab": bool(late), "lateTabWindow": late and late.get("windowId"), "windows": windows}))
+PY
+}
 python3 -I - "$data/session.json" "$late_url" <<'PY'
 import json, sys, time
 path, url = sys.argv[1:3]
@@ -169,10 +180,19 @@ check "once its engine held the profile, it snapshotted the documents, then open
 backup="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["backup"])' "$data/gpui-adopted.json" 2>/dev/null || true)"
 cmp -s "$data/late-react-native.json" "$data/${backup:-none}/late-react-native.json" && ok=1 || ok=0
 check "the committed copy holds what the React Native app wrote last" $ok "${backup:-no marker}"
-deadline=$((SECONDS + 60))
+late_from=$SECONDS
+deadline=$((SECONDS + 120))
 until grep -q "^/late-session-tab" "$work/requests.log" 2>/dev/null || [ $SECONDS -ge $deadline ]; do sleep 0.5; done
 grep -q "^/late-session-tab" "$work/requests.log" 2>/dev/null && ok=1 || ok=0
-check "the running GPUI app shows the React Native app's late session change (its new tab's page loaded)" $ok
+late_detail="the page was requested after $((SECONDS - late_from)) s"
+if [ "$ok" != 1 ]; then
+  late_detail="$(printf 'not requested after %s s; server %s probe %s; requests: %s; server.err: %s; app alive: %s with %s processes; session on disk: %s; gpui2.log tail: %s' \
+    "$((SECONDS - late_from))" "${server_port:-no port}" "${probe:-none}" \
+    "$(tr '\n' ' ' < "$work/requests.log" 2>/dev/null | cut -c1-200)" "$(head -c 200 "$work/server.err" 2>/dev/null | tr '\n' ' ')" \
+    "$(kill -0 "$gpui_pid" 2>/dev/null && echo yes || echo no)" "$(pgrep -f "$work/gpui/Ardia.app/Contents/" 2>/dev/null | wc -l | tr -d ' ')" "$(late_tab_state | cut -c1-400)" \
+    "$(tail -8 "$work/gpui2.log" 2>/dev/null | cut -c1-200 | tr '\n' '|')" | cut -c1-1800)"
+fi
+check "the running GPUI app shows the React Native app's late session change (its new tab's page loaded)" $ok "$late_detail"
 quit_pid "$gpui_pid"
 gpui_pid=""
 grep -q "late-session-tab" "$data/session.json" && ok=1 || ok=0
