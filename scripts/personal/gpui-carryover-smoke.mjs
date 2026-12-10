@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   GpuiApp, GpuiDriver, buildOf, checks, driverFor, fixtureServer, forgetCopy, gpuiSession, hash, importedProfile, installTimeoutShim, kindOf, lsregister,
-  pidsOf, readBody, releaseIdentity, repo, scratchRoot, seedGpuiData, shortData, sleep, storeIdentifier, testBundleId, testCopy, until, usage,
+  pidsOf, pythonTiming, readBody, releaseIdentity, repo, scratchRoot, seedGpuiData, shortData, sleep, storeIdentifier, testBundleId, testCopy, until, usage,
 } from "./gpui-smoke-lib.mjs";
 
 const { apps: [previousSource, candidateSource], release } = usage(`Usage: node scripts/personal/gpui-carryover-smoke.mjs <previous Ardia.app> <candidate Ardia.app> [--release]
@@ -23,6 +23,7 @@ extension storage under the imported store id.`, 2);
 
 const allParts = ["generic", "upstream", "imported"];
 const parts = (process.env.ARDIA_CARRYOVER_PARTS ?? allParts.join(",")).split(",").map(part => part.trim()).filter(Boolean);
+console.log(pythonTiming());
 const report = checks();
 const scratch = scratchRoot("carry");
 const root = scratch.dir;

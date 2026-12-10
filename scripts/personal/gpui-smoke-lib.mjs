@@ -185,6 +185,14 @@ export function pidsOf(executable) {
   });
 }
 
+export function pythonTiming() {
+  const found = spawnSync("/bin/bash", ["-c", "command -v python3"], { encoding: "utf8" }).stdout.trim() || "none";
+  const started = process.hrtime.bigint();
+  const probe = spawnSync("python3", ["-c", "import http.server"], { encoding: "utf8", timeout: 120_000 });
+  const seconds = Number(process.hrtime.bigint() - started) / 1e9;
+  return `INFO python3 is ${found}; import http.server took ${seconds.toFixed(2)} s (${probe.error ? probe.error.code ?? probe.error.message : `exit ${probe.status}`})`;
+}
+
 export const until = async (name, test, timeout = 30_000, interval = 150) => {
   let last;
   for (const end = Date.now() + timeout; Date.now() < end; await sleep(interval)) {

@@ -43,28 +43,28 @@ retag() {
 }
 
 free_port() {
-  python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+  node -e 'const server = require("node:net").createServer(); server.listen(0, "127.0.0.1", () => { console.log(server.address().port); server.close(); })'
 }
 
 serve_dir() {
-  local dir="$1" port_file
-  port_file="$(mktemp "${TMPDIR:-/tmp}/ac-serve.XXXXXX")"
-  python3 -c '
-import functools, http.server, sys
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1]))
-print(server.server_port, flush=True)
-server.serve_forever()
-' "$dir" >"$port_file" 2>/dev/null &
+  local dir="$1" scratch from deadline
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/ac-serve.XXXXXX")"
+  node "$harness_dir/lib/serve-dir.mjs" "$dir" >"$scratch/port" 2>"$scratch/err" &
   server=$!
+  from=$SECONDS
+  deadline=$((SECONDS + ${SERVE_DIR_SECONDS:-60}))
   served_port=""
-  for _ in $(seq 1 100); do
-    served_port="$(head -1 "$port_file")"
-    [ -n "$served_port" ] && break
-    kill -0 "$server" 2>/dev/null || break
-    sleep 0.1
+  until [ -n "$served_port" ] || [ $SECONDS -ge $deadline ] || ! kill -0 "$server" 2>/dev/null; do
+    served_port="$(sed -n '1{/^[0-9][0-9]*$/p;}' "$scratch/port" 2>/dev/null || true)"
+    [ -n "$served_port" ] || sleep 0.1
   done
-  rm -f "$port_file"
-  [ -n "$served_port" ] || { echo "error: couldn't serve $dir" >&2; return 1; }
+  [ -n "$served_port" ] || served_port="$(sed -n '1{/^[0-9][0-9]*$/p;}' "$scratch/port" 2>/dev/null || true)"
+  if [ -z "$served_port" ]; then
+    echo "error: couldn't serve $dir: no port after $((SECONDS - from)) s; node: $(command -v node || echo missing); server alive: $(kill -0 "$server" 2>/dev/null && echo yes || echo no); stderr: $(head -c 400 "$scratch/err" 2>/dev/null | tr '\n' ' ')" >&2
+    rm -rf "$scratch"
+    return 1
+  fi
+  rm -rf "$scratch"
 }
 
 open_until_seen() {
