@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { createConnection } from 'node:net';
@@ -74,4 +74,50 @@ test('every smoke that serves a fixture checks that the server answered every re
   assert.ok(smokes.length >= 4, smokes.join(', '));
   for (const name of smokes) assert.match(readFileSync(join(here, name), 'utf8'), /fixture\.failures/, name);
   assert.ok(existsSync(join(here, 'gpui-smoke-lib.mjs')));
+});
+
+test('the handoff fixture server prints its port at once, logs each path it is asked for and answers 200', async () => {
+  const directory = scratch();
+  const log = join(directory, 'requests.log');
+  const child = spawn(process.execPath, [join(here, 'handoff-race-server.mjs'), log], { stdio: ['ignore', 'pipe', 'pipe'] });
+  try {
+    const port = await new Promise((done, fail) => {
+      let text = '';
+      child.stdout.on('data', chunk => { text += chunk; if (/^\d+\n/.test(text)) done(Number(text)); });
+      child.once('exit', code => fail(new Error(`the server exited ${code} before printing its port`)));
+      setTimeout(() => fail(new Error('no port within 10 s')), 10000).unref();
+    });
+    assert.ok(port > 0 && port < 65536);
+    for (const path of ['/server-probe', '/late-session-tab']) assert.deepEqual(await get(port, path), { status: 200, body: '<!doctype html><title>late</title>late' });
+    await new Promise(done => {
+      const link = createConnection({ host: '127.0.0.1', port }, () => {
+        link.write('GET /half HTTP/1.1\r\nHost: x\r\n');
+        setTimeout(() => { link.destroy(); done(); }, 50);
+      });
+    });
+    assert.equal((await get(port, '/after-abort')).status, 200);
+    assert.equal(readFileSync(log, 'utf8'), '/server-probe\n/late-session-tab\n/after-abort\n');
+  } finally {
+    child.kill();
+    rmSync(directory, { recursive: true, force: true });
+  }
+  const usage = spawnSync(process.execPath, [join(here, 'handoff-race-server.mjs')], { encoding: 'utf8' });
+  assert.equal(usage.status, 64);
+});
+
+test('handoff-race.sh starts its node fixture server before any app, checks it, and builds no URL without a port', () => {
+  const script = readFileSync(join(here, 'handoff-race.sh'), 'utf8');
+  assert.equal(spawnSync('bash', ['-n', join(here, 'handoff-race.sh')], { encoding: 'utf8' }).status, 0);
+  assert.doesNotMatch(script, /python3 -I -u|http\.server/);
+  const at = text => script.indexOf(text);
+  const server = at('handoff-race-server.mjs" "$work/requests.log"');
+  assert.ok(server > 0);
+  assert.ok(server < at('copy "$react_native"') && server < at('legacy-ac.mjs" launch') && server < at('"$gpui_exe" >'), 'the server starts before any app is copied or launched');
+  assert.ok(at('check "the fixture server is listening') > server);
+  assert.match(script, /deadline=\$\(\(SECONDS \+ 60\)\)\nuntil grep -qE '\^\[0-9\]\+\$' "\$work\/server\.port"/);
+  assert.match(script, /late_url="about:blank"\n\[ -n "\$server_port" \] && late_url="http:\/\/127\.0\.0\.1:\$\{server_port\}\/late-session-tab"/);
+  assert.match(script, /late_detail="skipped: no fixture server"/);
+  assert.match(script, /port_now="\$\(sed -n '1\{\/\^\[0-9\]\[0-9\]\*\$\/p;\}' "\$work\/server\.port"/);
+  assert.equal(script.split('late-session-tab"').filter(part => /late_url="http/.test(part.slice(-80))).length, 1, 'the late tab URL is built in one place only');
+  assert.ok(!JSON.parse(readFileSync(join(here, 'controller-files.json'), 'utf8')).some(path => /handoff-race/.test(path)), 'a source-branch script, not a controller file');
 });

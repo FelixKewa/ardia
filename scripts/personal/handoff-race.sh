@@ -49,6 +49,21 @@ copy() {
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.ardia.browser.handoffrace" "$2/Contents/Info.plist"
   codesign --force --deep --sign - "$2" 2>/dev/null
 }
+node "$harness_root/scripts/personal/handoff-race-server.mjs" "$work/requests.log" > "$work/server.port" 2> "$work/server.err" &
+server=$!
+server_from=$SECONDS
+deadline=$((SECONDS + 60))
+until grep -qE '^[0-9]+$' "$work/server.port" 2>/dev/null || [ $SECONDS -ge $deadline ] || ! kill -0 "$server" 2>/dev/null; do sleep 0.1; done
+server_port="$(sed -n '1{/^[0-9][0-9]*$/p;}' "$work/server.port" 2>/dev/null || true)"
+server_probe=""
+[ -n "$server_port" ] && server_probe="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${server_port}/server-probe" 2>&1 || true)"
+[ -n "$server_port" ] && [ "$server_probe" = 200 ] && ok=1 || ok=0
+server_detail="port ${server_port}, answered the probe"
+if [ "$ok" != 1 ]; then
+  server_detail="no answer after $((SECONDS - server_from)) s; port ${server_port:-none}; probe ${server_probe:-none}; node: $(command -v node || echo missing); server alive: $(kill -0 "$server" 2>/dev/null && echo yes || echo no); server.err: $(head -c 400 "$work/server.err" 2>/dev/null | tr '\n' ' ')"
+fi
+check "the fixture server is listening ($((SECONDS - server_from)) s)" $ok "$server_detail"
+
 copy "$react_native" "$work/react-native/Ardia.app"
 copy "$gpui" "$work/gpui/Ardia.app"
 
@@ -123,27 +138,8 @@ until [ -S "$data/Chromium/SingletonSocket" ] || [ $SECONDS -ge $deadline ]; do 
 second_holder="$(readlink "$data/Chromium/SingletonLock" 2>/dev/null || true)"
 printf '{"writtenBy":"react-native","after":"the GPUI check"}' > "$data/late-react-native.json"
 node "$harness_root/scripts/personal/legacy-ac.mjs" quit "$data" >/dev/null
-python3 -I -u - "$work/requests.log" > "$work/server.port" 2>"$work/server.err" <<'PY' &
-import http.server, sys
-log = open(sys.argv[1], "a", buffering=1)
-class Page(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        log.write(self.path + "\n")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html")
-        self.end_headers()
-        self.wfile.write(b"<!doctype html><title>late</title>late")
-    def log_message(self, *args):
-        pass
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
-print(server.server_port, flush=True)
-server.serve_forever()
-PY
-server=$!
-for _ in $(seq 1 150); do [ -s "$work/server.port" ] && break; sleep 0.1; done
-server_port="$(head -1 "$work/server.port" 2>/dev/null || true)"
-probe="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${server_port:-0}/server-probe" 2>&1 || true)"
-late_url="http://127.0.0.1:${server_port}/late-session-tab"
+late_url="about:blank"
+[ -n "$server_port" ] && late_url="http://127.0.0.1:${server_port}/late-session-tab"
 late_tab_state() {
   python3 -I - "$data/session.json" <<'PY' 2>&1 || true
 import json, sys
@@ -181,14 +177,21 @@ backup="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ba
 cmp -s "$data/late-react-native.json" "$data/${backup:-none}/late-react-native.json" && ok=1 || ok=0
 check "the committed copy holds what the React Native app wrote last" $ok "${backup:-no marker}"
 late_from=$SECONDS
-deadline=$((SECONDS + 120))
-until grep -q "^/late-session-tab" "$work/requests.log" 2>/dev/null || [ $SECONDS -ge $deadline ]; do sleep 0.5; done
-grep -q "^/late-session-tab" "$work/requests.log" 2>/dev/null && ok=1 || ok=0
-late_detail="the page was requested after $((SECONDS - late_from)) s"
-if [ "$ok" != 1 ]; then
-  late_detail="$(printf 'not requested after %s s; server %s probe %s; requests: %s; server.err: %s; app alive: %s with %s processes; session on disk: %s; gpui2.log tail: %s' \
-    "$((SECONDS - late_from))" "${server_port:-no port}" "${probe:-none}" \
+if [ -z "$server_port" ]; then
+  ok=0
+  late_detail="skipped: no fixture server"
+else
+  deadline=$((SECONDS + 120))
+  until grep -q "^/late-session-tab" "$work/requests.log" 2>/dev/null || [ $SECONDS -ge $deadline ]; do sleep 0.5; done
+  grep -q "^/late-session-tab" "$work/requests.log" 2>/dev/null && ok=1 || ok=0
+  late_detail="the page was requested after $((SECONDS - late_from)) s"
+fi
+if [ "$ok" != 1 ] && [ -n "$server_port" ]; then
+  port_now="$(sed -n '1{/^[0-9][0-9]*$/p;}' "$work/server.port" 2>/dev/null || true)"
+  late_detail="$(printf 'not requested after %s s; server port %s now %s, alive %s; requests: %s; server.err: %s; probe now: %s; app alive: %s with %s processes; session on disk: %s; gpui2.log tail: %s' \
+    "$((SECONDS - late_from))" "$server_port" "${port_now:-none}" "$(kill -0 "$server" 2>/dev/null && echo yes || echo no)" \
     "$(tr '\n' ' ' < "$work/requests.log" 2>/dev/null | cut -c1-200)" "$(head -c 200 "$work/server.err" 2>/dev/null | tr '\n' ' ')" \
+    "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port_now:-0}/server-probe" 2>&1 || true)" \
     "$(kill -0 "$gpui_pid" 2>/dev/null && echo yes || echo no)" "$(pgrep -f "$work/gpui/Ardia.app/Contents/" 2>/dev/null | wc -l | tr -d ' ')" "$(late_tab_state | cut -c1-400)" \
     "$(tail -8 "$work/gpui2.log" 2>/dev/null | cut -c1-200 | tr '\n' '|')" | cut -c1-1800)"
 fi
