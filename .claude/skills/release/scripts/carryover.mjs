@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { UBO_ID, launch, listenerPids, sleep } from "../../../../scripts/lib/instance.mjs";
+import { READ_UBO, UBO_WANT, describeMade, makeUbo, readiness, uboWhenReady } from "./lib/ubo-made.mjs";
 
 const [phase, app, home, port, origin, extra, out] = process.argv.slice(2);
 const here = path.dirname(new URL(import.meta.url).pathname);
@@ -10,7 +11,7 @@ const bundleId = execFileSync("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundle
 const docs = path.join(home, "Library/Application Support", bundleId);
 let instance = null;
 const alive = () => !!instance && !instance.exited;
-setTimeout(() => { console.error("carryover: no result in 420 s"); try { instance?.kill(); } catch {} process.exit(3); }, 420_000).unref();
+setTimeout(() => { console.error("carryover: no result in 540 s"); try { instance?.kill(); } catch {} process.exit(3); }, 540_000).unref();
 
 if (listenerPids(port).length) { console.error(`carryover: port ${port} is taken`); process.exit(4); }
 fs.mkdirSync(docs, { recursive: true });
@@ -32,7 +33,7 @@ async function start(scratchDataDir, logName) {
 }
 async function quit(pid) {
   execFileSync(process.env.CARRYOVER_QUIT, [String(pid)]);
-  for (let i = 0; i < 60 && alive(); i++) await sleep(500);
+  for (let i = 0; i < 180 && alive(); i++) await sleep(500);
   const quitted = !alive();
   if (alive()) instance.kill("SIGKILL");
   return quitted;
@@ -77,7 +78,7 @@ async function inApp(body, timeoutMs = 30_000) {
   return instance.eval(legacy ? inLegacyNames(body) : body, { timeout: timeoutMs });
 }
 async function inPage(urlPart, expression) {
-  for (let i = 0; i < 40; i++) {
+  for (const end = Date.now() + 90_000; Date.now() < end;) {
     const page = await instance.page(urlPart, { timeout: 0 }).catch(() => null);
     if (page) {
       const v = await page.send("Runtime.evaluate", { expression, returnByValue: true }).then((r) => r?.result?.value, () => undefined);
@@ -107,8 +108,12 @@ async function inUbo(body) {
   }
   return "(uBO's dashboard didn't answer)";
 }
-const READ_UBO = `const f = await send({ what: "readUserFilters" }); const u = await send({ what: "userSettings" }); const w = await send({ what: "getWhitelist" });
-  return { filters: f && f.content, filtersOn: f && f.enabled, advancedUser: u && u.advancedUserEnabled, trusted: w && w.whitelist.filter((h) => /carryover/.test(h)) };`;
+async function readUbo() {
+  const ready = await uboWhenReady(inUbo);
+  const value = await inUbo(READ_UBO);
+  console.log(`INFO  uBO read (${phase}): ${readiness(ready)}`);
+  return value;
+}
 const READ_SETTINGS = `const t = ac.store.getState().settings; return { appearance: t.appearance, sidebarWidth: t.sidebarWidth, newTabPosition: t.newTabPosition };`;
 const show = (pattern) => inApp(`const s = ac.store.getState(); const t = Object.values(s.tabs).find((t) => ${pattern}.test(t.url));
   if (t) { ac.actions.switchProfile(${window}, t.profileId); ac.actions.switchToTab(t.id); } return !!t;`);
@@ -170,9 +175,8 @@ try {
         .then(() => E.call("sites.setSetting", { profile: "", origin: O, type: "notifications", value: "allow", engine: "chromium" }))
         .then(() => E.call("sites.setZoom", { profile: "", host: "127.0.0.1", zoom: 1.5 }))
         .then(() => orError(E.call("extensions.install", { profile: "", path: ${JSON.stringify(extra)} })));`, 60_000);
-    report.madeUbo = await inUbo(`await send({ what: "writeUserFilters", content: "||carryover-ads.example^\\n##.carryover-banner", enabled: true, trusted: false });
-      await send({ what: "userSettings", name: "advancedUserEnabled", value: true });
-      const w = await send({ what: "getWhitelist" }); await send({ what: "setWhitelist", whitelist: w.whitelist.concat("carryover.example").join("\\n") }); return 1;`);
+    report.madeUbo = await makeUbo(inUbo);
+    console.log(`INFO  ${describeMade(report.madeUbo)}`);
     await inApp(`ac.store.getState().updateSettings({ appearance: "dark", sidebarWidth: 244, newTabPosition: "bottom" }); return 1;`);
     await sleep(4000);
   }
@@ -191,7 +195,7 @@ try {
     await sleep(4000);
   }
   report.read = await inApp(READ, 90_000);
-  report.read["Personal uBlock Origin"] = await inUbo(READ_UBO);
+  report.read["Personal uBlock Origin"] = await readUbo();
   report.read["settings"] = await inApp(READ_SETTINGS);
   if (phase === "use" || phase === "back") {
     await show("/page3/"); await sleep(2500);
@@ -235,10 +239,10 @@ if (phase === "create") {
     "Personal addresses": '["Ada Lovelace, London"]', "Personal notifications": '"allow"', "Personal zoom": '{"127.0.0.1":1.5}',
     "Personal extensions": '["ArdiaCore spike extension"]',
     "Personal page": '"p_persist=yes; p_session=yes; localStorage yes"', "Work page": '"w_persist=yes; w_session=yes; localStorage yes"',
-    "Personal uBlock Origin": '{"filters":"||carryover-ads.example^\\n##.carryover-banner","filtersOn":true,"advancedUser":true,"trusted":["carryover.example"]}',
+    "Personal uBlock Origin": JSON.stringify(UBO_WANT),
     "settings": '{"appearance":"dark","sidebarWidth":244,"newTabPosition":"bottom"}',
   };
-  const wrong = Object.entries(want).filter(([k, v]) => JSON.stringify(r[k]) !== v).map(([k]) => `${k}: ${JSON.stringify(r[k])}`);
+  const wrong = Object.entries(want).filter(([k, v]) => JSON.stringify(r[k]) !== v).map(([k]) => `${k}: ${JSON.stringify(r[k])}${k === "Personal uBlock Origin" ? ` (made: ${JSON.stringify(report.madeUbo)})` : ""}`);
   if (!(r["Personal history"] ?? []).includes(`${origin}/page1.html`) || !(r["Work history"] ?? []).includes(`${origin}/work.html`)) wrong.push("history");
   const ok = !report.error && report.quit && !wrong.length;
   if (!ok && !report.error) report.error = `not as made: ${wrong.join("; ")}`;

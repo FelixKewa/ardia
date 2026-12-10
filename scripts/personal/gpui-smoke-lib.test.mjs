@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { fixtureServer, installTimeoutShim, pythonTiming, readBody } from './gpui-smoke-lib.mjs';
+import { READ_UBO, READY_UBO, UBO_WANT, WRITE_UBO, describeMade, makeUbo, uboWhenReady } from '../../.claude/skills/release/scripts/lib/ubo-made.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const scratch = () => mkdtempSync(join(tmpdir(), 'ardia-smoke-lib-'));
@@ -235,4 +236,66 @@ test('the carryover smoke reports how long python takes to start before anything
   assert.match(pythonTiming(), /^INFO python3 is \S+; import http\.server took \d+\.\d\d s \((exit \d+|[A-Z]+)\)$/);
   const smoke = readFileSync(join(here, 'gpui-carryover-smoke.mjs'), 'utf8');
   assert.ok(smoke.indexOf('console.log(pythonTiming());') > 0 && smoke.indexOf('console.log(pythonTiming());') < smoke.indexOf('const report = checks();'));
+});
+
+const fakeClock = () => {
+  let at = 0;
+  return { now: () => at, sleep: async ms => { at += ms + 5; } };
+};
+const fakeUbo = ({ readyAfter = 0, lostWrites = 0, answers = {} } = {}) => {
+  const calls = [];
+  let readyAsked = 0;
+  let writes = 0;
+  let stored = { filters: '', filtersOn: true, advancedUser: false, trusted: [] };
+  const inUbo = async body => {
+    calls.push(body === READY_UBO ? 'ready' : body === WRITE_UBO ? 'write' : body === READ_UBO ? 'read' : 'other');
+    if (body === READY_UBO) return ++readyAsked > readyAfter ? true : answers.notReady ?? false;
+    if (body === WRITE_UBO) { if (++writes > lostWrites) stored = { ...UBO_WANT }; return 1; }
+    if (body === READ_UBO) return stored;
+    throw new Error('unexpected script');
+  };
+  return { inUbo, calls };
+};
+
+test('the uBO make waits until uBO says it is ready to filter, writes, reads back and writes again when the read-back is not what it wrote', async () => {
+  const clock = fakeClock();
+  const slow = fakeUbo({ readyAfter: 3, lostWrites: 2 });
+  const made = await makeUbo(slow.inUbo, { ...clock });
+  assert.deepEqual(slow.calls, ['ready', 'ready', 'ready', 'ready', 'write', 'read', 'write', 'read', 'write', 'read']);
+  assert.deepEqual([made.ready.tries, made.attempts, made.matches], [4, 3, true]);
+  assert.match(describeMade(made), /^uBO made: ready after 4 tries in [\d.]+ s; written 3 times in [\d.]+ s; read back as made$/);
+  const quick = await makeUbo(fakeUbo().inUbo, { ...fakeClock() });
+  assert.deepEqual([quick.ready.tries, quick.attempts, quick.matches], [1, 1, true]);
+  assert.match(describeMade(quick), /ready after 1 try in .*; written 1 time in/);
+});
+
+test('the uBO make gives up inside its deadline and reports the exact read-back, or that uBO never answered true', async () => {
+  const clock = fakeClock();
+  const lost = fakeUbo({ lostWrites: 1e9 });
+  const made = await makeUbo(lost.inUbo, { limitMs: 20_000, ...clock });
+  assert.equal(made.matches, false);
+  assert.ok(made.attempts >= 2 && made.attempts < 12, `attempts ${made.attempts}`);
+  assert.deepEqual(made.readBack, { filters: '', filtersOn: true, advancedUser: false, trusted: [] });
+  assert.match(describeMade(made), /read back \{"filters":"","filtersOn":true,"advancedUser":false,"trusted":\[\]\}$/);
+  const never = await uboWhenReady(fakeUbo({ readyAfter: 1e9, answers: { notReady: "(uBO's dashboard didn't answer)" } }).inUbo, { limitMs: 10_000, ...fakeClock() });
+  assert.equal(never.notReady, JSON.stringify("(uBO's dashboard didn't answer)"));
+  assert.ok(never.tries >= 2 && never.tries <= 6);
+  const stuck = await makeUbo(fakeUbo({ readyAfter: 1e9 }).inUbo, { limitMs: 6_000, ...fakeClock() });
+  assert.equal(stuck.matches, false);
+  assert.match(describeMade(stuck), /never answered true: false/);
+});
+
+test('the uBO scripts are idempotent, ask the dashboard for readyToFilter and carryover.mjs reads uBO only once it is ready', () => {
+  assert.match(READY_UBO, /what: "readyToFilter"/);
+  assert.match(WRITE_UBO, /filter\(\(h\) => h !== "carryover\.example"\)\.concat\("carryover\.example"\)/);
+  assert.match(WRITE_UBO, /"\|\|carryover-ads\.example\^\\n##\.carryover-banner"/);
+  const source = readFileSync(join(here, '../../.claude/skills/release/scripts/carryover.mjs'), 'utf8');
+  assert.match(source, /report\.madeUbo = await makeUbo\(inUbo\)/);
+  assert.match(source, /async function readUbo\(\) \{\n  const ready = await uboWhenReady\(inUbo\);\n  const value = await inUbo\(READ_UBO\);/);
+  assert.equal(source.match(/inUbo\(READ_UBO\)/g).length, 1);
+  assert.equal(source.match(/await readUbo\(\)/g).length, 1);
+  assert.match(source, /JSON\.stringify\(UBO_WANT\)/);
+  assert.match(source, /\(made: \$\{JSON\.stringify\(report\.madeUbo\)\}\)/);
+  const inPage = source.slice(source.indexOf('async function inPage'), source.indexOf('const window ='));
+  assert.match(inPage, /Date\.now\(\) \+ 90_000/);
 });

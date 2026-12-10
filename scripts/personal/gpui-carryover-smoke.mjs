@@ -225,7 +225,7 @@ function runUpstream(script, args, label) {
       for (const name of readdirSync(temp)) if (name.startsWith(prefix) && !seen.has(name)) work.add(join(temp, name));
     }, 500);
     const child = spawn("bash", [script === "handoff-race.sh" ? join(repo, "scripts/personal", script) : join(repo, ".claude/skills/release/scripts", script), ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
-    const deadline = setTimeout(() => child.kill("SIGTERM"), 900_000);
+    const deadline = setTimeout(() => child.kill("SIGTERM"), 1_500_000);
     let passes = 0;
     let failures = 0;
     let buffer = "";
