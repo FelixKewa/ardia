@@ -29,12 +29,24 @@ const skip = message => { output('ready', false); summary(message); };
 const output = (key, value) => {
   if (process.env.GITHUB_OUTPUT) writeFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`, { flag: 'a' });
 };
-async function api(path, method = 'GET', body) {
+export async function githubRefusal(response) {
+  const text = await response.text().catch(() => '');
+  let detail = text;
+  try {
+    const parsed = JSON.parse(text);
+    detail = [parsed.message, ...(parsed.errors ?? []).map(error => error.message ?? error.code ?? JSON.stringify(error)), parsed.documentation_url].filter(Boolean).join(' | ');
+  } catch {}
+  return detail.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 400);
+}
+export async function api(path, method = 'GET', body) {
   const response = await fetch(`https://api.github.com/repos/${repository}/${path}`, {
     method, headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(process.env.GH_TOKEN ? { Authorization: `Bearer ${process.env.GH_TOKEN}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(60000),
   });
-  if (!response.ok) throw new Error(`GitHub ${method} ${path} failed (${response.status}).`);
+  if (!response.ok) {
+    const detail = await githubRefusal(response);
+    throw new Error(`GitHub ${method} ${path} failed (${response.status})${detail ? `: ${detail}` : ''}.`);
+  }
   return response.status === 204 ? null : response.json();
 }
 function controllerGuard() {
@@ -170,7 +182,7 @@ async function publish(folder, planFolder, proofFile) {
     if (/refusing to allow[\s\S]*workflow|workflow[\s\S]*(?:permission|scope)/i.test(error.stderr?.toString() ?? '')) return skip('GitHub requires an owner-approved source merge for changed workflow files. Push that reviewed merge to the personal branch, then retry. Atomic publication stopped before any release or feed changed.');
     throw error;
   }
-  const made = await api('releases', 'POST', { tag_name: release.tag, target_commitish: plan.candidate, name: `Ardia Personal ${release.build}`, draft: true, prerelease: true,
+  const made = await api('releases', 'POST', { tag_name: release.tag, name: `Ardia Personal ${release.build}`, draft: true, prerelease: true,
     body: `Source: ${plan.candidate}\nUpstream: ${plan.upstream}\nController: ${plan.controller}\nEngine: ${release.engine ?? 'recorded in signed app metadata'}\nArchive SHA-256: ${release.sha256}\nActual signed Sparkle update proof: ${proof.previousBuild} → ${proof.installedBuild}.` });
   const uploads = [archive, join(folder, 'release.json'), join(folder, 'updates/appcast.xml'), proofFile];
   for (const path of uploads) await uploadAsset(made.upload_url, path === proofFile ? 'update-proof.json' : basename(path), path, process.env.GH_TOKEN);
