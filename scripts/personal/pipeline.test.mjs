@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { uploadAsset } from './pipeline.mjs';
+import { api, uploadAsset } from './pipeline.mjs';
 import { assertPublishable, buildFloor, entitlementsKept, hasPublishedEngine, installedKind, nextBuild, runsExactEngine, upstreamLimit, validatePlan, validateRelease, verifySignedFeed } from './release-policy.mjs';
 
 const config = JSON.parse(readFileSync(new URL('./release-config.json', import.meta.url)));
@@ -16,6 +16,20 @@ const plan = { schema: 1, repository: config.repository, controller: hash('a'), 
 const release = { schema: 1, tag: 'personal-1002', build: '1002', version: '0.3.0-nightly.1002', archive: 'Ardia-Personal-1002-arm64.zip', sha256: '1'.repeat(64), bytes: 123, source: plan.candidate, macApp: 'gpui', ...Object.fromEntries(['bundleIdentifier', 'certificateSHA256', 'updatePublicKey', 'feedURL'].map(key => [key, config[key]])) };
 const proof = { schema: 1, archiveSHA256: release.sha256, source: release.source, previousBuild: '1001', installedBuild: '1002', installed: true, rejectedBadFeed: true, rejectedBadArchive: true, sameSigner: true, sentinelRetained: true, previousKind: 'react-native', installedKind: 'gpui', entitlementsKept: true, engineExact: true };
 const current = { personal: plan.personal, feedHead: plan.feedHead };
+
+test('a refused GitHub request reports the reason GitHub gave, on one line', async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({ message: 'Resource not accessible by integration\nsecond line', errors: [{ code: 'custom', message: 'workflows permission' }], documentation_url: 'https://docs.github.com/rest/releases/releases#create-a-release' }), { status: 403 });
+    await assert.rejects(api('releases', 'POST', { tag_name: 'personal-1002' }), { message: 'GitHub POST releases failed (403): Resource not accessible by integration second line | workflows permission | https://docs.github.com/rest/releases/releases#create-a-release.' });
+    globalThis.fetch = async () => new Response('upstream gateway text', { status: 502 });
+    await assert.rejects(api('releases'), { message: 'GitHub GET releases failed (502): upstream gateway text.' });
+    globalThis.fetch = async () => new Response('', { status: 404 });
+    await assert.rejects(api('releases/9'), { message: 'GitHub GET releases/9 failed (404).' });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
 
 test('release numbers are monotonic and malformed provenance is refused', () => {
   assert.equal(nextBuild(['v0.3.0', 'personal-1000', 'personal-1008', 'personal-1009^{}']), 1009);
@@ -456,6 +470,7 @@ test('prepare and publish authenticate every GitHub git call, as a throttled hos
     return git('rev-parse', 'HEAD');
   };
   const requests = [];
+  const releaseBodies = [];
   let base;
   const server = createServer((request, response) => {
     const url = new URL(request.url, base);
@@ -480,7 +495,7 @@ test('prepare and publish authenticate every GitHub git call, as a throttled hos
     request.on('end', () => {
       if (url.pathname.endsWith('/environments/personal-signing')) return reply(200, { deployment_branch_policy: { protected_branches: false, custom_branch_policies: true } });
       if (url.pathname.endsWith('/deployment-branch-policies')) return reply(200, { branch_policies: [{ name: 'main', type: 'branch' }] });
-      if (url.pathname.endsWith('/releases') && request.method === 'POST') return reply(201, { id: 1, upload_url: `${base}/uploads{?name,label}` });
+      if (url.pathname.endsWith('/releases') && request.method === 'POST') { releaseBodies.push(JSON.parse(Buffer.concat(chunks).toString() || '{}')); return reply(201, { id: 1, upload_url: `${base}/uploads{?name,label}` }); }
       if (url.pathname === '/uploads') return reply(201, { digest: `sha256:${createHash('sha256').update(Buffer.concat(chunks)).digest('hex')}` });
       if (url.pathname.endsWith('/releases/1') && request.method === 'PATCH') return reply(200, {});
       return reply(404, {});
@@ -582,6 +597,7 @@ globalThis.fetch = (input, options) => {
     await pipeline('publish', signed, planFolder, join(work, 'update-proof.json'));
     const published = name => execFileSync(realGit, ['rev-parse', name], { cwd: personalRepository, env: isolated, encoding: 'utf8' }).trim();
     assert.equal(published('refs/tags/personal-1002'), frozen.candidate);
+    assert.deepEqual(releaseBodies.map(body => [body.tag_name, 'target_commitish' in body, body.draft, body.prerelease]), [['personal-1002', false, true, true]], 'the release names the tag pushed with the source, so GitHub never has to create a ref');
     assert.equal(published(`refs/heads/${config.branch}`), frozen.candidate);
     assert.equal(published('refs/heads/personal-updates^'), feedHead);
     const hasFile = name => spawnSync(realGit, ['cat-file', '-e', `${frozen.candidate}:${name}`], { cwd: personalRepository, env: isolated }).status === 0;
