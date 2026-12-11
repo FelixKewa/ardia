@@ -1,10 +1,12 @@
 mod carried_consent;
 mod closed_cleanup;
+#[cfg(unix)]
 mod cold_init;
+#[cfg(unix)]
 mod consent;
-mod control_restore;
 mod control_writes;
 mod off_main;
+mod pinned_close;
 mod quit_close;
 mod reply_context;
 mod site_moves;
@@ -87,7 +89,6 @@ pub(crate) enum Invariant {
     NoStalePrompt,
     EveryRequestSettled,
     HeldTabStaysInItsEngine,
-    RestoreCountedOnlyWhenBack,
 }
 
 impl fmt::Display for Invariant {
@@ -105,9 +106,6 @@ impl fmt::Display for Invariant {
             Self::EveryRequestSettled => "every request gets exactly one answer",
             Self::HeldTabStaysInItsEngine => {
                 "a tab the ardia command holds stays in the engine it attached to"
-            }
-            Self::RestoreCountedOnlyWhenBack => {
-                "a control restore is counted once, only when its own start comes back on"
             }
         })
     }
@@ -163,6 +161,19 @@ pub(crate) struct Lab {
     _scope: crate::control_scope::Entered,
 }
 
+pub(crate) struct HeldTime {
+    passed: Arc<parking_lot::Mutex<Duration>>,
+    clock: crate::clock::Clock,
+}
+
+impl HeldTime {
+    pub fn advance(&self, lab: &Lab, by: Duration) {
+        *self.passed.lock() += by;
+        self.clock.moved();
+        lab.settle();
+    }
+}
+
 type Prepare = Box<dyn FnOnce(&std::path::Path)>;
 
 #[derive(Default)]
@@ -179,7 +190,7 @@ impl Lab {
         let quiet_telemetry = (!options.telemetry).then(crate::telemetry::test_client::serial);
         let telemetry = options
             .telemetry
-            .then(|| crate::telemetry::test_client::start(true));
+            .then(|| crate::telemetry::test_client::start_shared(true));
         let data = options
             .data_dir
             .then(|| tempfile::tempdir().expect("data dir"));
@@ -260,6 +271,17 @@ impl Lab {
             std::thread::sleep(Duration::from_millis(2));
         }
         self.settle();
+    }
+
+    pub fn hold_time(&self) -> HeldTime {
+        let start = Instant::now();
+        let passed = Arc::new(parking_lot::Mutex::new(Duration::ZERO));
+        let reading = passed.clone();
+        self.app.set_clock(move || start + *reading.lock());
+        HeldTime {
+            passed,
+            clock: self.app.clock(),
+        }
     }
 
     pub fn state(&self) -> Arc<BrowserState> {
@@ -509,17 +531,19 @@ pub(crate) struct Report {
     pub found: Vec<Found>,
 }
 
-impl Report {
-    pub fn print(&self) {
-        eprintln!(
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
             "race_lab {}: {} interleavings, {} broken invariants",
             self.scenario,
             self.runs,
             self.found.len()
-        );
+        )?;
         for found in &self.found {
-            eprintln!("  {found}");
+            write!(f, "\n  {found}")?;
         }
+        Ok(())
     }
 }
 
@@ -633,7 +657,11 @@ fn note(report: &mut Report, broken: Broken, trace: &[Step]) {
 }
 
 pub(crate) fn expect_only(report: &Report, known: &[Invariant]) {
-    report.print();
+    let _ = env_logger::builder()
+        .is_test(true)
+        .filter_level(log::LevelFilter::Info)
+        .try_init();
+    log::info!("{report}");
     let unexpected: Vec<String> = report
         .found
         .iter()

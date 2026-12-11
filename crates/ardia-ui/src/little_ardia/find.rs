@@ -25,6 +25,23 @@ impl LittleFind {
     }
 }
 
+pub fn toast_room(tab: Option<&ardia_state::tabs::Tab>, page: Rect) -> Rect {
+    let Some(find) = tab
+        .filter(|tab| tab.live.find.open && !tab.url.is_empty())
+        .map(|tab| &tab.live.find)
+    else {
+        return page;
+    };
+    let replace = if find.replace {
+        1.0 + crate::content::find_bar::REPLACE_HEIGHT
+    } else {
+        0.0
+    };
+    let below =
+        crate::content::find_bar::FIND_TOP + crate::content::find_bar::FIND_HEIGHT + replace;
+    Rect::new(page.x, page.y + below, page.w, (page.h - below).max(0.0))
+}
+
 pub fn little_find_bar(
     c: &Chrome,
     find: &LittleFind,

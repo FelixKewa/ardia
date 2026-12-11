@@ -71,6 +71,7 @@ std::optional<StartupTab> StartupTabFor(const base::DictValue& session, std::str
   const std::string* active = Text(window->FindDict("activeTabIds"), profile);
   const base::DictValue* tab = active ? tabs->FindDict(*active) : nullptr;
   if (!tab || !Is(tab, "windowId", *chosen) || !Is(tab, "profileId", profile)) return std::nullopt;
+  if (Text(tab, "containerId")) return std::nullopt;
   if (!Is(tab->FindDict("page"), "kind", "idle")) return std::nullopt;
   const std::string* url = Text(tab, "url");
   if (!url || !WebUrl(*url)) return std::nullopt;

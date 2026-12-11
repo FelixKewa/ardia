@@ -7,6 +7,7 @@ use gpui::{AnyElement, Bounds, IntoElement, Pixels, SharedString, Styled, canvas
 pub enum Mark {
     Row,
     NewTabRow,
+    ProfileTooltip,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +38,48 @@ pub fn record(on: bool) {
 
 pub fn take() -> Vec<Painted> {
     LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
+pub fn capture<R>(f: impl FnOnce() -> R) -> (R, Vec<Painted>) {
+    if !recording() {
+        return (f(), Vec::new());
+    }
+    struct Guard {
+        start: usize,
+        active: bool,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.active {
+                LOG.with(|log| log.borrow_mut().truncate(self.start));
+            }
+        }
+    }
+    let start = LOG.with(|log| log.borrow().len());
+    let mut guard = Guard {
+        start,
+        active: true,
+    };
+    let result = f();
+    guard.active = false;
+    let captured = LOG.with(|log| log.borrow_mut().split_off(start));
+    (result, captured)
+}
+
+pub fn replay_translated(entries: &[Painted], offset: gpui::Point<Pixels>, clip: Bounds<Pixels>) {
+    if !recording() || entries.is_empty() {
+        return;
+    }
+    LOG.with(|log| {
+        let mut log = log.borrow_mut();
+        for entry in entries {
+            let mut translated = entry.clone();
+            translated.bounds.origin += offset;
+            translated.clip.origin += offset;
+            translated.clip = translated.clip.intersect(&clip);
+            log.push(translated);
+        }
+    });
 }
 
 fn push(painted: Painted) {

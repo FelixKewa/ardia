@@ -2,6 +2,7 @@ use std::path::{Component, Path, PathBuf};
 
 #[cfg(not(target_os = "macos"))]
 use ardia_engine::NativeViewHandle;
+use ardia_engine::Rgba;
 use ardia_state::TabId;
 use sha2::{Digest, Sha256};
 
@@ -11,13 +12,46 @@ pub static FRAUD_WARNINGS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_fraud_warnings(on: bool) -> bool {
-    let before = FRAUD_WARNINGS.swap(on, std::sync::atomic::Ordering::Relaxed);
-    if before == on {
+    let changed = FRAUD_WARNINGS.swap(on, std::sync::atomic::Ordering::Relaxed) != on;
+    #[cfg(target_os = "macos")]
+    if changed {
+        mac::apply_fraud_warnings(on);
+    }
+    changed
+}
+
+static DEFAULT_ZOOM: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1.0f64.to_bits());
+
+pub fn default_zoom() -> f64 {
+    f64::from_bits(DEFAULT_ZOOM.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn set_default_zoom(zoom: f64) -> bool {
+    if !zoom.is_finite() || zoom <= 0.0 {
         return false;
     }
+    let changed =
+        DEFAULT_ZOOM.swap(zoom.to_bits(), std::sync::atomic::Ordering::Relaxed) != zoom.to_bits();
     #[cfg(target_os = "macos")]
-    mac::apply_fraud_warnings(on);
-    true
+    if changed {
+        mac::follow_default_zoom(zoom);
+    }
+    changed
+}
+
+pub fn opening_zoom(stored: Option<f64>, carried: f64, default: f64) -> (f64, bool) {
+    if let Some(stored) = stored {
+        return (stored, false);
+    }
+    if carried.is_finite() && carried > 0.0 && (carried - default).abs() >= 0.001 {
+        return (carried, true);
+    }
+    (default, false)
+}
+
+pub fn without_default_zooms<K>(zooms: &mut std::collections::HashMap<K, f64>, default: f64) {
+    zooms.retain(|_, kept| (*kept - default).abs() >= 0.001);
 }
 
 #[derive(Clone)]
@@ -29,8 +63,42 @@ pub struct PageSpec {
     pub zoom: f64,
     pub muted: bool,
     pub inspectable: bool,
+    pub hidden_until_painted: bool,
+    pub backdrop: Option<Rgba>,
     pub generation: u64,
     pub sink: WebKitSink,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PaintMark {
+    showing: u64,
+    painted: u64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PaintMark {
+    pub(crate) fn hidden(&mut self) {
+        self.showing += 1;
+    }
+
+    pub(crate) fn shown(&mut self) -> u64 {
+        self.showing += 1;
+        self.showing
+    }
+
+    pub(crate) fn presented(&mut self, showing: u64) {
+        if showing == self.showing {
+            self.painted = showing;
+        }
+    }
+
+    pub(crate) fn frame(self, widget_hidden: bool) -> ardia_engine::PageFrame {
+        ardia_engine::PageFrame {
+            mark: self.painted,
+            widget_hidden,
+        }
+    }
 }
 
 static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -40,6 +108,7 @@ pub fn next_generation() -> u64 {
 }
 
 pub type Evaluated = Box<dyn FnOnce(Option<String>) + Send>;
+pub type Pictured = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
 
 pub const FALLBACK_SAFARI_VERSION: &str = "18.6";
 pub const EVALUATE_TIMEOUT_MS: u32 = 3000;
@@ -195,21 +264,53 @@ pub fn popup_blocked(disposition: Disposition, user_initiated: bool) -> bool {
     !user_initiated && matches!(disposition, Disposition::Popup | Disposition::Foreground)
 }
 
-pub fn page_message(text: &str) -> Option<Vec<String>> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    if value.get("kind")?.as_str()? != "icons" {
-        return None;
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageTheme {
+    pub color: String,
+    pub sampled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PageNote {
+    Icons(Vec<String>),
+    Theme(Option<PageTheme>),
+}
+
+fn page_theme(data: &serde_json::Value) -> Option<PageTheme> {
+    let color = data.get("color")?.as_str()?;
+    let sampled = match data.get("source")?.as_str()? {
+        "meta" => false,
+        "header" | "background" => true,
+        _ => return None,
+    };
+    let digits = color.strip_prefix('#')?;
+    let hex = digits.len() == 6
+        && digits
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b));
+    hex.then(|| PageTheme {
+        color: color.to_owned(),
+        sampled,
+    })
+}
+
+pub fn page_message(value: &serde_json::Value) -> Option<PageNote> {
+    match value.get("kind")?.as_str()? {
+        "theme" => Some(PageNote::Theme(value.get("data").and_then(page_theme))),
+        "icons" => {
+            let icons = value.get("data")?.get("icons")?.as_array()?;
+            Some(PageNote::Icons(
+                icons
+                    .iter()
+                    .filter_map(|icon| icon.as_str())
+                    .filter(|icon| icon.starts_with("https://") || icon.starts_with("http://"))
+                    .take(16)
+                    .map(str::to_owned)
+                    .collect(),
+            ))
+        }
+        _ => None,
     }
-    let icons = value.get("data")?.get("icons")?.as_array()?;
-    Some(
-        icons
-            .iter()
-            .filter_map(|icon| icon.as_str())
-            .filter(|icon| icon.starts_with("https://") || icon.starts_with("http://"))
-            .take(16)
-            .map(str::to_owned)
-            .collect(),
-    )
 }
 
 pub const PAGE_SCRIPT: &str = r#"(() => {
@@ -260,6 +361,27 @@ pub const HIDE_PASSKEYS: &str = r#"(() => {
   }
 })();"#;
 
+pub fn swallows_paused_video_click(class_name: &str) -> bool {
+    class_name == "VKCImageSubjectHighlightView"
+}
+
+pub fn is_fullscreen_window_class(class_name: &str) -> bool {
+    class_name.contains("FullScreenWindow")
+}
+
+pub fn is_plain_escape_key(
+    is_key_down: bool,
+    is_repeat: bool,
+    key_code: u16,
+    characters_ignoring_modifiers: Option<&str>,
+    has_blocked_modifiers: bool,
+) -> bool {
+    is_key_down
+        && !is_repeat
+        && !has_blocked_modifiers
+        && (key_code == 53 || characters_ignoring_modifiers == Some("\u{1b}"))
+}
+
 pub fn count_script(query: &str) -> String {
     let quoted = serde_json::Value::String(query.to_owned()).to_string();
     format!(
@@ -283,17 +405,21 @@ mod mac {
         AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class,
         msg_send, sel,
     };
-    use objc2_app_kit::NSEventModifierFlags;
+    use objc2_app_kit::{
+        NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventModifierFlags, NSEventType,
+        NSImage, NSResponder, NSView,
+    };
     use objc2_foundation::{
-        NSDictionary, NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest, NSUUID,
+        NSDictionary, NSError, NSNumber, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest,
+        NSUUID,
     };
     use objc2_web_kit::{
         WKAudiovisualMediaTypes, WKContentMode, WKContentWorld, WKFindConfiguration, WKFindResult,
         WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
         WKNavigationDelegate, WKNavigationType, WKPreferences, WKScriptMessage,
-        WKScriptMessageHandler, WKUIDelegate, WKUserContentController, WKUserScript,
-        WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebpagePreferences,
-        WKWebsiteDataStore, WKWindowFeatures,
+        WKScriptMessageHandler, WKSnapshotConfiguration, WKUIDelegate, WKUserContentController,
+        WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration,
+        WKWebpagePreferences, WKWebsiteDataStore, WKWindowFeatures,
     };
 
     use super::super::{WebKitEvent, WebKitNavigation, WebKitSink, next_zoom};
@@ -320,6 +446,7 @@ mod mac {
     }
 
     pub struct Ivars {
+        site_data_navigation: RefCell<Option<Retained<WKNavigation>>>,
         tab: RefCell<Option<TabId>>,
         sink: RefCell<Option<WebKitSink>>,
         generation: Cell<u64>,
@@ -328,9 +455,15 @@ mod mac {
         queued: Cell<bool>,
         watching: RefCell<Vec<&'static str>>,
         fullscreen: Cell<bool>,
+        fullscreen_exit_waiters: RefCell<Vec<Box<dyn FnOnce() + Send>>>,
         find: RefCell<FindState>,
         muted: Cell<bool>,
+        committed_document: Cell<i32>,
+        committed_origin: RefCell<Option<String>>,
         held_decisions: RefCell<Vec<HeldDecision>>,
+        reported_theme: RefCell<Option<String>>,
+        sampled_tint_counted: Cell<bool>,
+        error_document: Cell<bool>,
     }
 
     type DecisionHandler = RcBlock<dyn Fn(WKNavigationActionPolicy, NonNull<WKWebpagePreferences>)>;
@@ -367,6 +500,7 @@ mod mac {
     impl Ivars {
         fn new(profile: &str) -> Self {
             Self {
+                site_data_navigation: RefCell::new(None),
                 tab: RefCell::new(None),
                 sink: RefCell::new(None),
                 generation: Cell::new(0),
@@ -375,9 +509,15 @@ mod mac {
                 queued: Cell::new(false),
                 watching: RefCell::new(Vec::new()),
                 fullscreen: Cell::new(false),
+                fullscreen_exit_waiters: RefCell::new(Vec::new()),
                 find: RefCell::new(FindState::default()),
                 muted: Cell::new(false),
+                committed_document: Cell::new(0),
+                committed_origin: RefCell::new(None),
                 held_decisions: RefCell::new(Vec::new()),
+                reported_theme: RefCell::new(None),
+                sampled_tint_counted: Cell::new(false),
+                error_document: Cell::new(false),
             }
         }
     }
@@ -406,18 +546,29 @@ mod mac {
             }
 
             #[unsafe(method(webView:didStartProvisionalNavigation:))]
-            unsafe fn started(&self, web: &WKWebView, _navigation: Option<&WKNavigation>) {
+            unsafe fn started(&self, web: &WKWebView, navigation: Option<&WKNavigation>) {
+                self.ivars().site_data_navigation.replace(navigation.map(|navigation| navigation.retain()));
                 provisional_started(self, web);
                 self.queue_navigation();
             }
 
+            #[unsafe(method(webView:didReceiveServerRedirectForProvisionalNavigation:))]
+            unsafe fn redirected(&self, _web: &WKWebView, navigation: Option<&WKNavigation>) {
+                self.ivars()
+                    .site_data_navigation
+                    .replace(navigation.map(|navigation| navigation.retain()));
+            }
+
             #[unsafe(method(webView:didCommitNavigation:))]
-            unsafe fn committed(&self, web: &WKWebView, _navigation: Option<&WKNavigation>) {
-                self.on_commit(web);
+            unsafe fn committed(&self, web: &WKWebView, navigation: Option<&WKNavigation>) {
+                self.on_commit(web, self.finish_site_data_navigation(navigation));
             }
 
             #[unsafe(method(webView:didFinishNavigation:))]
-            unsafe fn finished(&self, web: &WKWebView, _navigation: Option<&WKNavigation>) {
+            unsafe fn finished(&self, web: &WKWebView, navigation: Option<&WKNavigation>) {
+                if self.finish_site_data_navigation(navigation) {
+                    self.emit(WebKitEvent::PendingLoadEnded);
+                }
                 if self.ivars().muted.get() {
                     apply_mute(web, true);
                 }
@@ -428,9 +579,12 @@ mod mac {
             unsafe fn failed_early(
                 &self,
                 web: &WKWebView,
-                _navigation: Option<&WKNavigation>,
+                navigation: Option<&WKNavigation>,
                 error: &NSError,
             ) {
+                if self.finish_site_data_navigation(navigation) {
+                    self.emit(WebKitEvent::PendingLoadEnded);
+                }
                 load_failed(self, web, error, false);
             }
 
@@ -445,7 +599,8 @@ mod mac {
             }
 
             #[unsafe(method(webViewWebContentProcessDidTerminate:))]
-            unsafe fn terminated(&self, _web: &WKWebView) {
+            unsafe fn terminated(&self, web: &WKWebView) {
+                reveal_initial_page(web);
                 if let Some(tab) = self.ivars().tab.borrow().as_ref() {
                     crate::webkit::media::page_gone(tab);
                 }
@@ -582,10 +737,10 @@ mod mac {
                 &self,
                 _web: &WKWebView,
                 parameters: &AnyObject,
-                _frame: &AnyObject,
+                frame: &AnyObject,
                 handler: &block2::DynBlock<dyn Fn(*mut AnyObject)>,
             ) {
-                run_open_panel(self, parameters, handler.copy());
+                run_open_panel(self, parameters, frame, handler.copy());
             }
 
             #[unsafe(method(_webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:))]
@@ -616,6 +771,73 @@ mod mac {
                 ask_display(self, web, origin, handler.copy());
             }
 
+            #[unsafe(method(_webViewFullscreenMayReturnToInline:))]
+            fn fullscreen_may_return_to_inline(&self, web: &WKWebView) {
+                let Some(ours) = self.web() else {
+                    return;
+                };
+                if !std::ptr::eq(Retained::as_ptr(&ours), web) {
+                    return;
+                }
+                if self.ivars().tab.borrow().is_none() || self.ivars().sink.borrow().is_none() {
+                    return;
+                }
+                let from_other_app = unsafe {
+                    let app: *mut AnyObject =
+                        msg_send![objc2::class!(NSApplication), sharedApplication];
+                    if app.is_null() {
+                        false
+                    } else {
+                        let active: bool = msg_send![app, isActive];
+                        if !background() {
+                            crate::pip_activation::claim_webkit_return(!active);
+                        }
+                        if !active && !background() {
+                            let current: *mut AnyObject =
+                                msg_send![objc2::class!(NSRunningApplication), currentApplication];
+                            if !current.is_null() {
+                                let _: bool = msg_send![current, activateWithOptions: 3usize];
+                            }
+                            let _: () = msg_send![app, activateIgnoringOtherApps: true];
+                        }
+                        !active
+                    }
+                };
+                unsafe {
+                    let superview: Option<Retained<AnyObject>> = msg_send![web, superview];
+                    let mut target_window: Option<Retained<AnyObject>> = msg_send![web, window];
+                    if let Some(container) = superview.as_ref()
+                        && container.class().name().to_string_lossy() == "GPUINativeViewContainer"
+                    {
+                        let hidden: bool = msg_send![&**container, isHidden];
+                        if hidden {
+                            let _: () = msg_send![&**container, setHidden: false];
+                        }
+                        if target_window.is_none() {
+                            target_window = msg_send![&**container, window];
+                        }
+                    }
+                    let web_hidden: bool = msg_send![web, isHidden];
+                    if web_hidden {
+                        let _: () = msg_send![web, setHidden: false];
+                    }
+                    if !background()
+                        && let Some(window) = target_window.as_ref()
+                    {
+                        let mini: bool = msg_send![&**window, isMiniaturized];
+                        if mini {
+                            let _: () =
+                                msg_send![&**window, deminiaturize: std::ptr::null::<AnyObject>()];
+                        }
+                        let _: () = msg_send![
+                            &**window,
+                            makeKeyAndOrderFront: std::ptr::null::<AnyObject>()
+                        ];
+                    }
+                }
+                self.emit(WebKitEvent::ActivateForPictureInPicture { from_other_app });
+            }
+
             #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
             fn observe(
                 &self,
@@ -635,6 +857,9 @@ mod mac {
                 self.ivars().queued.set(false);
                 if let Some(web) = self.web() {
                     let mut nav = snapshot(&web);
+                    if let Some(color) = self.ivars().reported_theme.borrow().clone() {
+                        nav.theme_color = Some(color);
+                    }
                     adjust_snapshot(self, &mut nav);
                     self.emit(WebKitEvent::Navigation(nav));
                 }
@@ -642,12 +867,28 @@ mod mac {
 
             #[unsafe(method(ardiaShowNextDialog))]
             fn show_next_dialog_now(&self) {
-                show_next_dialog(self);
+                show_next_dialog_later(self);
+            }
+
+            #[unsafe(method(ardiaAnswerDialog:))]
+            fn answer_dialog_button(&self, sender: &AnyObject) {
+                let response: isize = unsafe { msg_send![sender, tag] };
+                answer_dialog_from(self, sender, response);
+            }
+
+            #[unsafe(method(control:textView:doCommandBySelector:))]
+            fn dialog_field_command_now(
+                &self,
+                control: &AnyObject,
+                _view: &AnyObject,
+                command: Sel,
+            ) -> Bool {
+                Bool::new(dialog_field_command(self, control, command))
             }
 
             #[unsafe(method(ardiaSaveHistory))]
             fn save_history(&self) {
-                save_history_now(self);
+                run_scheduled_history_save(self);
             }
 
             #[unsafe(method(ardiaLoadUrl:))]
@@ -751,6 +992,19 @@ mod mac {
             }
         }
 
+        fn note_theme(&self, theme: Option<PageTheme>) {
+            let theme = theme.filter(|_| !self.ivars().error_document.get());
+            if theme.as_ref().is_some_and(|theme| theme.sampled)
+                && !self.ivars().sampled_tint_counted.replace(true)
+            {
+                crate::webkit::telemetry::note_webkit_count("sampledTint");
+            }
+            self.ivars()
+                .reported_theme
+                .replace(theme.map(|theme| theme.color));
+            self.queue_navigation();
+        }
+
         fn queue_navigation(&self) {
             if self.ivars().queued.replace(true) {
                 return;
@@ -782,10 +1036,12 @@ mod mac {
                     if let Some(web) = self.web() {
                         let state: isize = unsafe { msg_send![&*web, fullscreenState] };
                         let on = matches!(state, 1 | 2);
-                        if let Some(moved) = ardia_ui::window::native_views::set_held_elsewhere(
-                            handle_of(&web),
-                            state != 0,
-                        ) {
+                        if let ardia_ui::window::native_views::HeldRelease::Deferred(moved) =
+                            ardia_ui::window::native_views::set_held_elsewhere(
+                                handle_of(&web),
+                                state != 0,
+                            )
+                        {
                             crate::webkit::telemetry::note_webkit_count_for(
                                 moved.as_ref(),
                                 "fullscreenMovedWithTab",
@@ -796,6 +1052,11 @@ mod mac {
                                 crate::webkit::telemetry::note_webkit_count("fullscreen");
                             }
                             self.emit(WebKitEvent::Fullscreen(on));
+                        }
+                        if state == 0 {
+                            for waiter in self.ivars().fullscreen_exit_waiters.take() {
+                                waiter();
+                            }
                         }
                         crate::webkit::media::page_full_screen_changed();
                     }
@@ -846,7 +1107,39 @@ mod mac {
             mine && self.ivars().find.borrow().text == string.to_string()
         }
 
-        fn on_commit(&self, web: &WKWebView) {
+        fn reveal_after_first_paint(&self, web: &WKWebView) {
+            if web.alphaValue() != 0.0 && !has_backdrop(web) {
+                return;
+            }
+            if !responds(web, sel!(_doAfterNextPresentationUpdate:)) {
+                reveal_initial_page(web);
+                return;
+            }
+            let weak = self.ivars().web.borrow().clone();
+            let carried = crate::counted::carried();
+            let completion = RcBlock::new(move || {
+                let _counting = carried.enter();
+                if let Some(web) = weak.as_ref().and_then(Weak::load) {
+                    reveal_initial_page(&web);
+                }
+            });
+            let _: () = unsafe { msg_send![web, _doAfterNextPresentationUpdate: &*completion] };
+        }
+
+        fn finish_site_data_navigation(&self, navigation: Option<&WKNavigation>) -> bool {
+            let mut current = self.ivars().site_data_navigation.borrow_mut();
+            let matches = current
+                .as_deref()
+                .zip(navigation)
+                .is_some_and(|(current, finished)| std::ptr::eq(current, finished));
+            if matches {
+                current.take();
+            }
+            matches
+        }
+
+        fn on_commit(&self, web: &WKWebView, finished_pending: bool) {
+            self.reveal_after_first_paint(web);
             let url = current_url(web);
             let host = host_of(&url);
             if !host.is_empty() {
@@ -854,15 +1147,30 @@ mod mac {
                 let zoom = stored_zoom(&profile, &host);
                 if (unsafe { web.pageZoom() } - zoom).abs() > 0.001 {
                     unsafe { web.setPageZoom(zoom) };
+                    self.emit(WebKitEvent::Zoom(zoom));
                 }
             }
             self.ivars().find.borrow_mut().active = 0;
+            self.ivars().reported_theme.replace(None);
+            self.ivars().sampled_tint_counted.set(false);
+            self.ivars()
+                .error_document
+                .set(known_safety(self, |s| s.showing_error).unwrap_or(false));
+            let next = self.ivars().committed_document.get().saturating_add(1);
+            self.ivars().committed_document.set(next);
+            *self.ivars().committed_origin.borrow_mut() =
+                crate::webkit::site_settings::origin_of(&url);
+            forget_external_asks_for_delegate(self);
             if let Some(tab) = self.ivars().tab.borrow().as_ref() {
                 crate::webkit::services::forget_frames(tab);
                 drop_capture_requests(tab);
+                crate::control_ops::challenge::navigated(tab);
             }
             committed(self, web);
-            self.emit(WebKitEvent::Committed);
+            self.emit(WebKitEvent::Committed {
+                url: committed_url(web),
+                finished_pending,
+            });
             self.emit(WebKitEvent::Zoom(unsafe { web.pageZoom() }));
             self.queue_navigation();
         }
@@ -1073,6 +1381,12 @@ mod mac {
         delegate: Retained<PageDelegate>,
     }
 
+    impl Drop for Page {
+        fn drop(&mut self) {
+            self.delegate.unwatch(&self.web);
+        }
+    }
+
     struct PopupDecision {
         delegate: Retained<PageDelegate>,
         web: Retained<WKWebView>,
@@ -1177,6 +1491,16 @@ mod mac {
             handler.call((policy, NonNull::from(preferences)));
             return;
         };
+        let owner =
+            delegate
+                .ivars()
+                .tab
+                .borrow()
+                .clone()
+                .map(|tab| crate::webkit::site_gate::Owner {
+                    tab,
+                    generation: delegate.ivars().generation.get(),
+                });
         let gated = crate::webkit::site_gate::gated_host(&url).is_some();
         let current = unsafe { web.backForwardList().currentItem() }
             .and_then(|item| unsafe { item.URL() }.absoluteString())
@@ -1190,6 +1514,9 @@ mod mac {
         let profile = delegate.ivars().profile.borrow().clone();
         let gate_url = url.clone();
         let gate_profile = profile.clone();
+        if crate::webkit::site_gate::gate_origin(&profile, &url, current.as_deref()).is_some() {
+            delegate.ivars().site_data_navigation.take();
+        }
         let decided: Box<dyn FnOnce()> = Box::new(move || {
             let proceed: crate::webkit::site_gate::Proceed = Box::new(move || {
                 answer.give(WKNavigationActionPolicy::Allow);
@@ -1201,6 +1528,7 @@ mod mac {
                 &gate_profile,
                 &gate_url,
                 current.as_deref(),
+                owner,
                 proceed,
             ) {
                 proceed();
@@ -1310,13 +1638,16 @@ mod mac {
         }
     }
 
-    fn stored_zoom(profile: &str, host: &str) -> f64 {
+    fn stored_override(profile: &str, host: &str) -> Option<f64> {
         ZOOMS.with(|z| {
             z.borrow()
                 .get(&(profile.to_owned(), host.to_owned()))
                 .copied()
-                .unwrap_or(1.0)
         })
+    }
+
+    fn stored_zoom(profile: &str, host: &str) -> f64 {
+        stored_override(profile, host).unwrap_or_else(super::default_zoom)
     }
 
     fn store_zoom(profile: &str, host: &str, zoom: f64) {
@@ -1326,7 +1657,7 @@ mod mac {
         ZOOMS.with(|z| {
             let mut z = z.borrow_mut();
             let key = (profile.to_owned(), host.to_owned());
-            if (zoom - 1.0).abs() < 0.001 {
+            if (zoom - super::default_zoom()).abs() < 0.001 {
                 z.remove(&key);
             } else {
                 z.insert(key, zoom);
@@ -1474,6 +1805,7 @@ mod mac {
                 &NSString::from_str("ardia"),
             );
             crate::webkit::content_rules::attach(&controller);
+            crate::webkit::plugin_scripts::attach(&controller, private);
             crate::webkit::services::install(&controller);
             config.setUserContentController(&controller);
             config.setApplicationNameForUserAgent(Some(&NSString::from_str(&application_name(
@@ -1508,6 +1840,7 @@ mod mac {
             }
         }
         delegate.watch(web);
+        crate::webkit::plugin_scripts::attach_view(web);
         stamp_history(delegate);
     }
 
@@ -1525,14 +1858,253 @@ mod mac {
         }
     }
 
+    thread_local! {
+        static COUNTED_OVERLAYS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+        static PLAIN_ESCAPE_PENDING: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    }
+
+    fn event_is_plain_escape(event: &NSEvent) -> bool {
+        let is_key_down = event.r#type() == NSEventType::KeyDown;
+        let is_repeat = is_key_down && event.isARepeat();
+        let blocked = event.modifierFlags().intersects(
+            NSEventModifierFlags::Command
+                | NSEventModifierFlags::Option
+                | NSEventModifierFlags::Control
+                | NSEventModifierFlags::Shift,
+        );
+        let key_code = if is_key_down { event.keyCode() } else { 0 };
+        let chars = is_key_down
+            .then(|| event.charactersIgnoringModifiers().map(|s| s.to_string()))
+            .flatten();
+        is_plain_escape_key(is_key_down, is_repeat, key_code, chars.as_deref(), blocked)
+    }
+
+    define_class!(
+        #[unsafe(super(WKWebView, NSView, NSResponder, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "ArdiaWKWebView"]
+        #[ivars = Cell<PaintMark>]
+        pub(super) struct ArdiaWKWebView;
+
+        unsafe impl NSObjectProtocol for ArdiaWKWebView {}
+
+        impl ArdiaWKWebView {
+            #[unsafe(method(viewDidHide))]
+            fn view_did_hide(&self) {
+                let mut mark = self.ivars().get();
+                mark.hidden();
+                self.ivars().set(mark);
+                unsafe {
+                    let _: () = msg_send![super(self), viewDidHide];
+                }
+            }
+
+            #[unsafe(method(viewDidUnhide))]
+            fn view_did_unhide(&self) {
+                let showing = self.next_showing();
+                unsafe {
+                    let _: () = msg_send![super(self), viewDidUnhide];
+                }
+                self.mark_next_presentation(showing);
+            }
+
+            #[unsafe(method(viewDidMoveToWindow))]
+            fn view_did_move_to_window(&self) {
+                let showing = self.next_showing();
+                unsafe {
+                    let _: () = msg_send![super(self), viewDidMoveToWindow];
+                }
+                if self.window().is_some() && !self.isHiddenOrHasHiddenAncestor() {
+                    self.mark_next_presentation(showing);
+                }
+            }
+
+            #[unsafe(method(hitTest:))]
+            fn hit_test(&self, point: NSPoint) -> *mut NSView {
+                let hit: *mut NSView = unsafe { msg_send![super(self), hitTest: point] };
+                if let Some(view) = unsafe { hit.as_ref() } {
+                    let name = view.class().name().to_string_lossy();
+                    if swallows_paused_video_click(&name) {
+                        let fresh = COUNTED_OVERLAYS.with(|seen| {
+                            let mut seen = seen.borrow_mut();
+                            if seen.len() >= 256 {
+                                seen.clear();
+                            }
+                            seen.insert(hit as usize)
+                        });
+                        if fresh {
+                            ardia_telemetry::counts::count(
+                                "webkit_paused_video_overlay_clicks_passed",
+                            );
+                        }
+                        return (self as *const Self).cast::<NSView>().cast_mut();
+                    }
+                }
+                hit
+            }
+
+            #[unsafe(method(becomeFirstResponder))]
+            fn become_first_responder(&self) -> Bool {
+                let became: Bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+                if became.as_bool() {
+                    dialog_takes_focus_from(self);
+                }
+                became
+            }
+
+            #[unsafe(method(mouseDown:))]
+            fn mouse_down(&self, event: &NSEvent) {
+                note_person_input(self);
+                unsafe {
+                    let _: () = msg_send![super(self), mouseDown: event];
+                }
+            }
+
+            #[unsafe(method(keyDown:))]
+            fn key_down(&self, event: &NSEvent) {
+                if dialog_takes_key(self, event) {
+                    return;
+                }
+                note_person_input(self);
+                let key = self as *const Self as usize;
+                let plain = event_is_plain_escape(event);
+                PLAIN_ESCAPE_PENDING.with(|pending| {
+                    let mut pending = pending.borrow_mut();
+                    if plain {
+                        pending.insert(key);
+                    } else {
+                        pending.remove(&key);
+                    }
+                });
+                unsafe {
+                    let _: () = msg_send![super(self), keyDown: event];
+                }
+            }
+
+            #[unsafe(method(performKeyEquivalent:))]
+            fn perform_key_equivalent(&self, event: &NSEvent) -> Bool {
+                if dialog_holds_keys(self) {
+                    return Bool::NO;
+                }
+                if !event_is_plain_escape(event) {
+                    let key = self as *const Self as usize;
+                    PLAIN_ESCAPE_PENDING.with(|pending| {
+                        pending.borrow_mut().remove(&key);
+                    });
+                }
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            }
+
+            #[unsafe(method(resignFirstResponder))]
+            fn resign_first_responder(&self) -> Bool {
+                let key = self as *const Self as usize;
+                PLAIN_ESCAPE_PENDING.with(|pending| {
+                    pending.borrow_mut().remove(&key);
+                });
+                unsafe { msg_send![super(self), resignFirstResponder] }
+            }
+
+            #[unsafe(method_id(accessibilityAttributeValue:))]
+            fn accessibility_attribute_value(
+                &self,
+                attribute: &NSString,
+            ) -> Option<Retained<AnyObject>> {
+                let base: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] };
+                if attribute.to_string() == "AXChildren" {
+                    dialog_accessibility_children(self, base)
+                } else {
+                    base
+                }
+            }
+
+            #[unsafe(method_id(accessibilityFocusedUIElement))]
+            fn accessibility_focused_element(&self) -> Option<Retained<AnyObject>> {
+                match dialog_accessibility_focus(self) {
+                    Some(focused) => Some(focused),
+                    None => unsafe { msg_send![super(self), accessibilityFocusedUIElement] },
+                }
+            }
+
+            #[unsafe(method_id(accessibilityHitTest:))]
+            fn accessibility_hit_test(&self, point: NSPoint) -> Option<Retained<AnyObject>> {
+                match dialog_accessibility_hit(self, point) {
+                    Some(hit) => Some(hit),
+                    None => unsafe { msg_send![super(self), accessibilityHitTest: point] },
+                }
+            }
+
+            #[unsafe(method(cancelOperation:))]
+            fn cancel_operation(&self, _sender: Option<&AnyObject>) {
+                let key = self as *const Self as usize;
+                let had_plain =
+                    PLAIN_ESCAPE_PENDING.with(|pending| pending.borrow_mut().remove(&key));
+                if !had_plain {
+                    return;
+                }
+                if let Some((tab, sink)) = owner_of(self) {
+                    sink(tab, WebKitEvent::UnclaimedEscape);
+                }
+            }
+        }
+    );
+
     fn make_view(
         mtm: MainThreadMarker,
         configuration: &WKWebViewConfiguration,
     ) -> Retained<WKWebView> {
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
-        unsafe {
-            WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, configuration)
+        let web = ArdiaWKWebView::alloc(mtm).set_ivars(Cell::new(PaintMark::default()));
+        let web: Retained<ArdiaWKWebView> = unsafe {
+            msg_send![
+                super(web),
+                initWithFrame: frame,
+                configuration: configuration
+            ]
+        };
+        Retained::into_super(web)
+    }
+
+    impl ArdiaWKWebView {
+        fn next_showing(&self) -> u64 {
+            let mut mark = self.ivars().get();
+            let showing = mark.shown();
+            self.ivars().set(mark);
+            showing
         }
+
+        fn mark_next_presentation(&self, showing: u64) {
+            if !responds(self, sel!(_doAfterNextPresentationUpdate:)) {
+                return;
+            }
+            let weak = Weak::new(self);
+            let carried = crate::counted::carried();
+            let completion = RcBlock::new(move || {
+                let _counting = carried.enter();
+                if let Some(web) = weak.load() {
+                    web.presented(showing);
+                }
+            });
+            let _: () = unsafe { msg_send![self, _doAfterNextPresentationUpdate: &*completion] };
+        }
+
+        fn presented(&self, showing: u64) {
+            let mut mark = self.ivars().get();
+            mark.presented(showing);
+            self.ivars().set(mark);
+        }
+    }
+
+    pub fn page_frame(tab: &TabId) -> Option<ardia_engine::PageFrame> {
+        with_page(tab, |page| {
+            let web = page.web.downcast_ref::<ArdiaWKWebView>()?;
+            if !responds(web, sel!(_doAfterNextPresentationUpdate:)) {
+                return None;
+            }
+            let hidden = web.window().is_none() || web.isHiddenOrHasHiddenAncestor();
+            Some(web.ivars().get().frame(hidden))
+        })
+        .flatten()
     }
 
     fn hold_popup(
@@ -1540,6 +2112,9 @@ mod mac {
         configuration: &WKWebViewConfiguration,
         profile: &str,
     ) -> Option<(String, Retained<WKWebView>)> {
+        if pump_closed() {
+            return None;
+        }
         unsafe {
             let preferences = WKPreferences::new(mtm);
             base_preferences(&preferences);
@@ -1591,16 +2166,21 @@ mod mac {
         }
     }
 
+    fn committed_url(web: &WKWebView) -> String {
+        unsafe {
+            web.backForwardList()
+                .currentItem()
+                .and_then(|item| item.URL().absoluteString())
+                .map(|url| url.to_string())
+                .unwrap_or_default()
+        }
+    }
+
     fn snapshot(web: &WKWebView) -> WebKitNavigation {
         unsafe {
             WebKitNavigation {
                 url: current_url(web),
-                committed_url: web
-                    .backForwardList()
-                    .currentItem()
-                    .and_then(|item| item.URL().absoluteString())
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
+                committed_url: committed_url(web),
                 title: web.title().map(|t| t.to_string()).unwrap_or_default(),
                 can_go_back: web.canGoBack(),
                 can_go_forward: web.canGoForward(),
@@ -1622,13 +2202,9 @@ mod mac {
             return;
         }
         let body = unsafe { message.body() };
-        let Some(text) = body.downcast_ref::<NSString>().map(|s| s.to_string()) else {
-            return;
-        };
-        if text.len() > 64 << 10 {
-            return;
-        }
-        let Some(icons) = page_message(&text) else {
+        let Some(note) =
+            crate::webkit::services::message_json(&body).and_then(|value| page_message(&value))
+        else {
             return;
         };
         let pointer = Retained::as_ptr(&web);
@@ -1639,13 +2215,23 @@ mod mac {
                 .find(|p| std::ptr::eq(Retained::as_ptr(&p.web), pointer))
                 .map(|p| p.delegate.clone())
         });
-        if let Some(delegate) = delegate {
-            delegate.emit(WebKitEvent::Icons(icons));
+        let Some(delegate) = delegate else {
+            return;
+        };
+        match note {
+            PageNote::Icons(icons) => delegate.emit(WebKitEvent::Icons(icons)),
+            PageNote::Theme(theme) => delegate.note_theme(theme),
         }
     }
 
     fn with_page<R>(tab: &TabId, run: impl FnOnce(&Page) -> R) -> Option<R> {
         PAGES.with(|pages| pages.borrow().get(tab).map(run))
+    }
+
+    fn note_person_input(web: &WKWebView) {
+        if let Some((tab, sink)) = owner_of(web) {
+            sink(tab, crate::webkit::WebKitEvent::PersonInput);
+        }
     }
 
     pub fn owner_of(web: &WKWebView) -> Option<(TabId, crate::webkit::WebKitSink)> {
@@ -1717,6 +2303,117 @@ mod mac {
             .map(|s| s.to_string())
     }
 
+    fn reveal_initial_page(web: &WKWebView) {
+        show_hidden(web);
+        lift_backdrop(web);
+    }
+
+    fn show_hidden(web: &WKWebView) {
+        if web.alphaValue() == 0.0 {
+            web.setAlphaValue(1.0);
+        }
+    }
+
+    const BACKDROP_LAYER: &str = "ardia.unpaintedBackdrop";
+    const LAYER_FILLS_WIDTH_AND_HEIGHT: u32 = 2 | 16;
+
+    fn paint_backdrop(backdrop: &AnyObject, wanted: Rgba) {
+        if backdrop_color(backdrop).is_some_and(|shown| {
+            [shown.r - wanted.r, shown.g - wanted.g, shown.b - wanted.b]
+                .iter()
+                .all(|gap| gap.abs() < 1e-3)
+        }) {
+            return;
+        }
+        unsafe {
+            let color: Retained<AnyObject> = msg_send![
+                objc2::class!(NSColor),
+                colorWithSRGBRed: wanted.r,
+                green: wanted.g,
+                blue: wanted.b,
+                alpha: 1.0f64
+            ];
+            let cg: *const objc2_core_graphics::CGColor = msg_send![&*color, CGColor];
+            let _: () = msg_send![backdrop, setBackgroundColor: cg];
+        }
+    }
+
+    fn backdrop_color(backdrop: &AnyObject) -> Option<Rgba> {
+        unsafe {
+            let cg: *const objc2_core_graphics::CGColor = msg_send![backdrop, backgroundColor];
+            if cg.is_null() {
+                return None;
+            }
+            let color: Option<Retained<AnyObject>> =
+                msg_send![objc2::class!(NSColor), colorWithCGColor: cg];
+            let color: Option<Retained<AnyObject>> =
+                msg_send![&*color?, colorUsingColorSpace: &*srgb()];
+            let color = color?;
+            Some(Rgba {
+                r: msg_send![&*color, redComponent],
+                g: msg_send![&*color, greenComponent],
+                b: msg_send![&*color, blueComponent],
+                a: msg_send![&*color, alphaComponent],
+            })
+        }
+    }
+
+    fn srgb() -> Retained<AnyObject> {
+        unsafe { msg_send![objc2::class!(NSColorSpace), sRGBColorSpace] }
+    }
+
+    fn lay_backdrop(web: &WKWebView, color: Rgba) {
+        let layer: Option<Retained<AnyObject>> = unsafe {
+            let _: () = msg_send![web, setWantsLayer: true];
+            msg_send![web, layer]
+        };
+        let Some(layer) = layer else {
+            return;
+        };
+        unsafe {
+            let backdrop: Retained<AnyObject> = msg_send![objc2::class!(CALayer), layer];
+            let _: () = msg_send![&*backdrop, setName: &*NSString::from_str(BACKDROP_LAYER)];
+            paint_backdrop(&backdrop, color);
+            let bounds: NSRect = msg_send![&*layer, bounds];
+            let _: () = msg_send![&*backdrop, setFrame: bounds];
+            let _: () = msg_send![&*backdrop, setAutoresizingMask: LAYER_FILLS_WIDTH_AND_HEIGHT];
+            let _: () = msg_send![&*layer, insertSublayer: &*backdrop, atIndex: 0u32];
+        }
+    }
+
+    fn backdrops(web: &WKWebView) -> Vec<Retained<AnyObject>> {
+        let layer: Option<Retained<AnyObject>> = unsafe { msg_send![web, layer] };
+        let Some(layer) = layer else {
+            return Vec::new();
+        };
+        unsafe {
+            let sublayers: Option<Retained<AnyObject>> = msg_send![&*layer, sublayers];
+            let Some(sublayers) = sublayers else {
+                return Vec::new();
+            };
+            let count: usize = msg_send![&*sublayers, count];
+            (0..count)
+                .filter_map(|index| {
+                    let sublayer: Retained<AnyObject> =
+                        msg_send![&*sublayers, objectAtIndex: index];
+                    let name: Option<Retained<NSString>> = msg_send![&*sublayer, name];
+                    name.is_some_and(|name| name.to_string() == BACKDROP_LAYER)
+                        .then_some(sublayer)
+                })
+                .collect()
+        }
+    }
+
+    fn has_backdrop(web: &WKWebView) -> bool {
+        !backdrops(web).is_empty()
+    }
+
+    fn lift_backdrop(web: &WKWebView) {
+        for backdrop in backdrops(web) {
+            let _: () = unsafe { msg_send![&*backdrop, removeFromSuperlayer] };
+        }
+    }
+
     fn handle_of(web: &WKWebView) -> NativeViewHandle {
         NativeViewHandle((web as *const WKWebView).cast_mut().cast::<c_void>())
     }
@@ -1756,17 +2453,35 @@ mod mac {
             return Some(handle);
         }
         let mtm = MainThreadMarker::new()?;
+        if pump_closed() {
+            return None;
+        }
         let config = configuration(mtm, &spec.profile, spec.private);
         let web = make_view(mtm, &config);
+        if let Some(color) = spec.backdrop.filter(|_| !spec.url.is_empty()) {
+            lay_backdrop(&web, color);
+        }
+        if spec.hidden_until_painted && !spec.url.is_empty() {
+            web.setAlphaValue(0.0);
+            ardia_telemetry::counts::count("tab_loading_backdrops_applied");
+        }
         let delegate = PageDelegate::make(mtm, &spec.profile);
         *delegate.ivars().web.borrow_mut() = Some(Weak::from_retained(&web));
         bind(&delegate, &spec);
         prepare(&web, &delegate, spec.inspectable && !spec.private);
         apply_mute(&web, spec.muted);
         let host = host_of(&spec.url);
-        if spec.zoom.is_finite() && spec.zoom > 0.0 {
-            store_zoom(&spec.profile, &host, spec.zoom);
-            unsafe { web.setPageZoom(spec.zoom) };
+        let (zoom, carried) = super::opening_zoom(
+            stored_override(&spec.profile, &host),
+            spec.zoom,
+            super::default_zoom(),
+        );
+        if carried {
+            store_zoom(&spec.profile, &host, zoom);
+        }
+        unsafe { web.setPageZoom(zoom) };
+        if (zoom - spec.zoom).abs() > 0.001 {
+            delegate.emit(WebKitEvent::Zoom(zoom));
         }
         let handle = handle_of(&web);
         let first = Weak::from_retained(&web);
@@ -1917,6 +2632,7 @@ mod mac {
         cancel_history_save(&page.delegate);
         save_history_now(&page.delegate);
         forget_safety(&page.delegate);
+        forget_external_asks_for_delegate(&page.delegate);
         ardia_ui::window::native_views::set_held_elsewhere(handle_of(&page.web), false);
         ardia_ui::window::native_views::page_retired(handle_of(&page.web));
         if let Some(tab) = page.delegate.ivars().tab.borrow().as_ref() {
@@ -1933,9 +2649,191 @@ mod mac {
             page.web.stopLoading();
             page.web.pauseAllMediaPlaybackWithCompletionHandler(None);
         }
+        exit_fullscreen_view(&page.web);
         end_page(&page.web);
         page.web.removeFromSuperview();
         *page.delegate.ivars().sink.borrow_mut() = None;
+        for waiter in page.delegate.ivars().fullscreen_exit_waiters.take() {
+            waiter();
+        }
+    }
+
+    fn fullscreen_state_of(web: &WKWebView) -> isize {
+        if !responds(web, sel!(fullscreenState)) {
+            return 0;
+        }
+        unsafe { msg_send![web, fullscreenState] }
+    }
+
+    fn fullscreen_window_of(web: &WKWebView) -> Option<Retained<AnyObject>> {
+        if fullscreen_state_of(web) == 0 {
+            return None;
+        }
+        unsafe {
+            let superview: Option<Retained<AnyObject>> = msg_send![web, superview];
+            let superview = superview?;
+            if NSString::from_class(superview.class()).to_string() == "GPUINativeViewContainer" {
+                return None;
+            }
+            let window: Option<Retained<AnyObject>> = msg_send![web, window];
+            let window = window?;
+            let name = window.class().name().to_string_lossy();
+            is_fullscreen_window_class(&name).then_some(window)
+        }
+    }
+
+    fn exit_fullscreen_view(web: &WKWebView) -> bool {
+        if fullscreen_state_of(web) == 0 {
+            return false;
+        }
+        if let Some(window) = fullscreen_window_of(web) {
+            let controller: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*window, windowController] };
+            if let Some(controller) = controller {
+                let can_exit: bool = unsafe {
+                    msg_send![&*controller, respondsToSelector: sel!(requestExitFullScreen)]
+                };
+                if can_exit {
+                    unsafe {
+                        let _: () = msg_send![&*controller, requestExitFullScreen];
+                    }
+                    return true;
+                }
+            }
+        }
+        let script = NSString::from_str(
+            "if (document.fullscreenElement) document.exitFullscreen(); else if (document.webkitFullscreenElement) document.webkitExitFullscreen();",
+        );
+        unsafe {
+            web.evaluateJavaScript_completionHandler(&script, None);
+        }
+        true
+    }
+
+    pub fn is_in_fullscreen(tab: &TabId) -> bool {
+        with_page(tab, |page| fullscreen_state_of(&page.web) != 0).unwrap_or(false)
+    }
+
+    pub fn is_held_in_fullscreen(tab: &TabId) -> bool {
+        with_page(tab, |page| fullscreen_window_of(&page.web).is_some()).unwrap_or(false)
+    }
+
+    pub fn view_has_fullscreen_window(view: NativeViewHandle) -> bool {
+        let Some(web) = (unsafe { view.0.cast::<WKWebView>().as_ref() }) else {
+            return false;
+        };
+        fullscreen_window_of(web).is_some()
+    }
+
+    pub fn exit_fullscreen(tab: &TabId) -> bool {
+        with_page(tab, |page| exit_fullscreen_view(&page.web)).unwrap_or(false)
+    }
+
+    pub fn when_fullscreen_exits(tab: &TabId, then: impl FnOnce() + Send + 'static) -> bool {
+        let mut callback = Some(then);
+        with_page(tab, |page| {
+            if fullscreen_state_of(&page.web) == 0 {
+                return false;
+            }
+            if let Some(cb) = callback.take() {
+                page.delegate
+                    .ivars()
+                    .fullscreen_exit_waiters
+                    .borrow_mut()
+                    .push(Box::new(cb));
+                return true;
+            }
+            false
+        })
+        .unwrap_or(false)
+    }
+
+    fn fullscreen_focus_allowed(
+        state: isize,
+        key: Option<usize>,
+        fullscreen: usize,
+        owner: Option<usize>,
+        pip: Option<usize>,
+    ) -> bool {
+        state == objc2_web_kit::WKFullscreenState::InFullscreen.0
+            && key.is_none_or(|key| {
+                key != fullscreen && (Some(key) == pip || owner.is_none_or(|owner| key == owner))
+            })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn held_fullscreen_can_take_focus_from_only_its_owner_or_video_pip() {
+        let full = objc2_web_kit::WKFullscreenState::InFullscreen.0;
+        for state in [0, 1, 3] {
+            assert!(!fullscreen_focus_allowed(
+                state,
+                Some(3),
+                1,
+                Some(2),
+                Some(3)
+            ));
+        }
+        assert!(fullscreen_focus_allowed(full, None, 1, Some(2), None));
+        assert!(fullscreen_focus_allowed(full, Some(2), 1, Some(2), None));
+        assert!(fullscreen_focus_allowed(full, Some(3), 1, Some(2), Some(3)));
+        assert!(!fullscreen_focus_allowed(full, Some(3), 1, Some(2), None));
+        assert!(!fullscreen_focus_allowed(
+            full,
+            Some(4),
+            1,
+            Some(2),
+            Some(3)
+        ));
+        assert!(!fullscreen_focus_allowed(
+            full,
+            Some(1),
+            1,
+            Some(2),
+            Some(3)
+        ));
+    }
+
+    pub fn focus_fullscreen_window(
+        tab: &TabId,
+        owner_window: Option<ardia_engine::NativeWindowHandle>,
+        pip_key_window: Option<usize>,
+    ) -> bool {
+        if background() {
+            return false;
+        }
+        with_page(tab, |page| {
+            let state = fullscreen_state_of(&page.web);
+            let Some(fs_window) = fullscreen_window_of(&page.web) else {
+                return false;
+            };
+            unsafe {
+                let app: *mut AnyObject =
+                    msg_send![objc2::class!(NSApplication), sharedApplication];
+                if app.is_null() {
+                    return false;
+                }
+                let active: bool = msg_send![app, isActive];
+                if !active {
+                    return false;
+                }
+                let key: *mut AnyObject = msg_send![app, keyWindow];
+                if !fullscreen_focus_allowed(
+                    state,
+                    (!key.is_null()).then_some(key as usize),
+                    Retained::as_ptr(&fs_window) as usize,
+                    owner_window.map(|owner| owner.0 as usize),
+                    pip_key_window,
+                ) {
+                    return false;
+                }
+                let _: () =
+                    msg_send![&*fs_window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+                ardia_telemetry::counts::count("webkit_fullscreen_focus_restored_on_activate");
+                true
+            }
+        })
+        .unwrap_or(false)
     }
 
     fn capturing(web: &WKWebView) -> bool {
@@ -1960,6 +2858,10 @@ mod mac {
     }
 
     fn end_page(web: &WKWebView) {
+        let key = web as *const WKWebView as usize;
+        PLAIN_ESCAPE_PENDING.with(|pending| {
+            pending.borrow_mut().remove(&key);
+        });
         if capturing(web) {
             ardia_telemetry::counts::count("webkit_captures_stopped_on_close");
         }
@@ -2045,15 +2947,104 @@ mod mac {
         with_page(tab, |_| ()).is_some()
     }
 
+    pub fn document_count(tab: &TabId) -> i32 {
+        with_page(tab, |page| page.delegate.ivars().committed_document.get()).unwrap_or(0)
+    }
+
+    pub fn committed_document(tab: &TabId) -> Option<(i32, String)> {
+        with_page(tab, |page| {
+            let count = page.delegate.ivars().committed_document.get();
+            if count == 0 {
+                return None;
+            }
+            let origin = page.delegate.ivars().committed_origin.borrow().clone()?;
+            Some((count, origin))
+        })
+        .flatten()
+    }
+
     pub fn close(tab: &TabId) {
         if let Some(page) = PAGES.with(|pages| pages.borrow_mut().remove(tab)) {
             retire(page);
         }
     }
 
+    pub fn drain_on_exit() {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        let pending_popups: Vec<PopupDecision> = DECIDING
+            .try_with(|deciding| {
+                std::mem::take(&mut *deciding.borrow_mut())
+                    .into_values()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for decision in pending_popups {
+            decision.answer.give(None);
+        }
+        let pages: Vec<Page> = PAGES
+            .try_with(|pages| {
+                std::mem::take(&mut *pages.borrow_mut())
+                    .into_values()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let held: Vec<Page> = HELD
+            .try_with(|held| {
+                std::mem::take(&mut *held.borrow_mut())
+                    .into_values()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let retiring: Vec<Page> = RETIRING
+            .try_with(|retiring| {
+                std::mem::take(&mut *retiring.borrow_mut())
+                    .into_values()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for page in pages.into_iter().chain(held).chain(retiring) {
+            retire(page);
+        }
+        let leftover_safety: Vec<Safety> = SAFETY
+            .try_with(|safety| {
+                std::mem::take(&mut *safety.borrow_mut())
+                    .into_values()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for mut entry in leftover_safety {
+            if let Some(panel) = entry.file_panel.take() {
+                panel.answer.give(None);
+                if let Some(dialog) = &panel.panel {
+                    crate::webkit::file_panel::mac::dismiss(dialog);
+                }
+            }
+            for request in entry.waiting.drain(..) {
+                (request.cancelled)();
+            }
+            if let Some(shown) = entry.shown.take() {
+                dismiss_shade(&shown.views.shade);
+                (shown.cancelled)();
+            }
+            drop(entry.retired_dialog.take());
+        }
+        let _ = PENDING_EXTERNAL.try_with(|pending| pending.borrow_mut().clear());
+        let _ = SCHEDULED_HISTORY_SAVES.try_with(|saves| saves.borrow_mut().clear());
+        let _ = PLAIN_ESCAPE_PENDING.try_with(|pending| pending.borrow_mut().clear());
+        let _ = COUNTED_OVERLAYS.try_with(|counted| counted.borrow_mut().clear());
+        crate::webkit::site_gate::drain_on_exit();
+        crate::webkit::site_settings::drain_on_exit();
+        crate::webkit::permissions::drain_on_exit();
+        crate::webkit::retiring::drain_on_exit();
+    }
+
     pub fn hold_retiring(tab: &TabId) -> Option<NativeViewHandle> {
         let page = PAGES.with(|pages| pages.borrow_mut().remove(tab))?;
         crate::webkit::extensions::closed(&page.web);
+        retire_dialogs(&page.delegate);
+        forget_external_asks_for_delegate(&page.delegate);
         *page.delegate.ivars().sink.borrow_mut() = None;
         let handle = handle_of(&page.web);
         if let Some(old) = RETIRING.with(|r| r.borrow_mut().insert(tab.clone(), page)) {
@@ -2066,26 +3057,60 @@ mod mac {
         RETIRING.with(|r| r.borrow().get(tab).map(|page| handle_of(&page.web)))
     }
 
+    pub fn retiring_tabs() -> Vec<TabId> {
+        RETIRING.with(|r| r.borrow().keys().cloned().collect())
+    }
+
     pub fn release_retiring(tab: &TabId) {
         if let Some(page) = RETIRING.with(|r| r.borrow_mut().remove(tab)) {
             retire(page);
         }
     }
 
+    pub fn show_unpainted(tab: &TabId) {
+        with_page(tab, |page| show_hidden(&page.web));
+    }
+
+    pub fn recolor_backdrop(tab: &TabId, color: Rgba) {
+        let recolor = |page: &Page| {
+            for backdrop in backdrops(&page.web) {
+                paint_backdrop(&backdrop, color);
+            }
+        };
+        RETIRING.with(|retiring| retiring.borrow().get(tab).map(&recolor));
+        with_page(tab, recolor);
+    }
+
     pub fn load(tab: &TabId, url: &str) {
-        with_page(tab, |page| start_loading(&page.web, url));
+        with_page(tab, |page| {
+            if !url.is_empty() && NSURL::URLWithString(&NSString::from_str(url)).is_some() {
+                cancel_dialogs(&page.delegate);
+            }
+            start_loading(&page.web, url);
+        });
     }
 
     pub fn go_back(tab: &TabId) {
-        with_page(tab, |page| unsafe { page.web.goBack() });
+        with_page(tab, |page| unsafe {
+            if page.web.canGoBack() {
+                cancel_dialogs(&page.delegate);
+            }
+            page.web.goBack();
+        });
     }
 
     pub fn go_forward(tab: &TabId) {
-        with_page(tab, |page| unsafe { page.web.goForward() });
+        with_page(tab, |page| unsafe {
+            if page.web.canGoForward() {
+                cancel_dialogs(&page.delegate);
+            }
+            page.web.goForward();
+        });
     }
 
     pub fn reload(tab: &TabId, ignore_cache: bool) {
         with_page(tab, |page| unsafe {
+            cancel_dialogs(&page.delegate);
             if reload_error(&page.delegate, &page.web) {
                 return;
             }
@@ -2098,7 +3123,10 @@ mod mac {
     }
 
     pub fn stop(tab: &TabId) {
-        with_page(tab, |page| unsafe { page.web.stopLoading() });
+        with_page(tab, |page| {
+            unsafe { page.web.stopLoading() };
+            reveal_initial_page(&page.web);
+        });
     }
 
     fn apply_zoom(page: &Page, zoom: f64) {
@@ -2110,7 +3138,14 @@ mod mac {
 
     pub fn zoom_step(tab: &TabId, direction: i32) {
         with_page(tab, |page| {
-            let next = next_zoom(unsafe { page.web.pageZoom() }, direction);
+            if direction == 0 {
+                let _: () = unsafe { msg_send![&*page.web, setMagnification: 1.0f64] };
+            }
+            let next = if direction == 0 {
+                super::default_zoom()
+            } else {
+                next_zoom(unsafe { page.web.pageZoom() }, direction)
+            };
             apply_zoom(page, next);
         });
     }
@@ -2334,6 +3369,50 @@ mod mac {
         }
     }
 
+    pub fn picture(tab: &TabId, scale: f64, done: Pictured) {
+        let Some(web) = with_page(tab, |p| p.web.clone()) else {
+            done(None);
+            return;
+        };
+        let Some(mtm) = MainThreadMarker::new() else {
+            done(None);
+            return;
+        };
+        let size = web.bounds().size;
+        let width = (size.width * scale).round();
+        let drawable = size.width.is_finite() && size.height.is_finite() && size.height >= 1.0;
+        if !drawable || !width.is_finite() || width < 1.0 || !shown_in_window(tab) {
+            done(None);
+            return;
+        }
+        let slot = Cell::new(Some(done));
+        let carried = crate::counted::carried();
+        let reply = RcBlock::new(move |image: *mut NSImage, _error: *mut NSError| {
+            let _counting = carried.enter();
+            let bytes = unsafe { image.as_ref() }.and_then(picture_jpeg);
+            if let Some(done) = slot.take() {
+                done(bytes);
+            }
+        });
+        unsafe {
+            let configuration = WKSnapshotConfiguration::new(mtm);
+            configuration.setSnapshotWidth(Some(&NSNumber::new_f64(width)));
+            web.takeSnapshotWithConfiguration_completionHandler(Some(&configuration), &reply);
+        }
+    }
+
+    fn picture_jpeg(image: &NSImage) -> Option<Vec<u8>> {
+        let tiff = image.TIFFRepresentation()?;
+        let bitmap = NSBitmapImageRep::imageRepWithData(&tiff)?;
+        let jpeg = unsafe {
+            bitmap.representationUsingType_properties(
+                NSBitmapImageFileType::JPEG,
+                &NSDictionary::new(),
+            )
+        }?;
+        Some(jpeg.to_vec())
+    }
+
     pub fn set_visible(tab: &TabId, visible: bool) {
         with_page(tab, |page| page.web.setHidden(!visible));
     }
@@ -2363,6 +3442,9 @@ mod mac {
 
     pub fn focus(tab: &TabId) -> Option<bool> {
         with_page(tab, |page| unsafe {
+            if focus_dialog(&page.delegate) {
+                return Some(true);
+            }
             let window: Option<Retained<AnyObject>> = msg_send![&*page.web, window];
             window.map(|window| -> bool { msg_send![&*window, makeFirstResponder: &*page.web] })
         })
@@ -2480,7 +3562,7 @@ mod mac {
         }));
         let since_ms = since_ms.filter(|ms| ms.is_finite() && *ms > 0.0);
         if history && !profile.contains('@') {
-            clear_history(profile, since_ms);
+            clear_history(profile, since_ms, clear_part(&join));
         }
         if site_data && !profile.contains('@') {
             crate::webkit::certs::forget_transport(
@@ -2517,6 +3599,24 @@ mod mac {
         store_zoom(profile, host, zoom);
     }
 
+    pub(super) fn follow_default_zoom(zoom: f64) {
+        ZOOMS.with(|z| super::without_default_zooms(&mut z.borrow_mut(), zoom));
+        PAGES.with(|pages| {
+            for page in pages.borrow().values() {
+                let host = host_of(&current_url(&page.web));
+                let profile = page.delegate.ivars().profile.borrow().clone();
+                let overridden = ZOOMS.with(|z| z.borrow().contains_key(&(profile, host.clone())));
+                if host.is_empty() || overridden {
+                    continue;
+                }
+                if (unsafe { page.web.pageZoom() } - zoom).abs() > 0.001 {
+                    unsafe { page.web.setPageZoom(zoom) };
+                    page.delegate.emit(WebKitEvent::Zoom(zoom));
+                }
+            }
+        });
+    }
+
     pub fn count() -> usize {
         PAGES.with(|pages| pages.borrow().len())
     }
@@ -2544,8 +3644,8 @@ mod mac {
 #[cfg(target_os = "macos")]
 pub use mac::{
     adopt_held, close, count, drop_held, end_private_session, evaluate, find, focus, go_back,
-    go_forward, has, held_count, load, open, reload, set_muted, set_visible, set_zoom, stop,
-    stop_capture, stop_finding, view, zoom_step,
+    go_forward, has, held_count, load, open, picture, reload, set_muted, set_visible, set_zoom,
+    stop, stop_capture, stop_finding, view, zoom_step,
 };
 #[cfg(target_os = "macos")]
 pub use mac::{
@@ -2554,9 +3654,16 @@ pub use mac::{
     set_host_zoom, store_for, web_of,
 };
 #[cfg(target_os = "macos")]
-pub use mac::{clear_browsing_data, hold_retiring, release_retiring, retiring_view};
+pub use mac::{
+    clear_browsing_data, hold_retiring, recolor_backdrop, release_retiring, retiring_tabs,
+    retiring_view, show_unpainted,
+};
 #[cfg(target_os = "macos")]
-pub use mac::{page_under_press, shown_in_window};
+pub use mac::{
+    committed_document, document_count, exit_fullscreen, focus_fullscreen_window,
+    is_held_in_fullscreen, is_in_fullscreen, page_frame, page_under_press, shown_in_window,
+    view_has_fullscreen_window, when_fullscreen_exits,
+};
 
 #[cfg(not(target_os = "macos"))]
 mod stub {
@@ -2582,8 +3689,25 @@ mod stub {
         None
     }
 
+    pub fn retiring_tabs() -> Vec<TabId> {
+        Vec::new()
+    }
+
     pub fn release_retiring(tab: &TabId) {
         let _ = tab;
+    }
+
+    pub fn show_unpainted(tab: &TabId) {
+        let _ = tab;
+    }
+
+    pub fn page_frame(tab: &TabId) -> Option<ardia_engine::PageFrame> {
+        let _ = tab;
+        None
+    }
+
+    pub fn recolor_backdrop(tab: &TabId, color: Rgba) {
+        let _ = (tab, color);
     }
 
     pub fn drop_held(held: &str) {
@@ -2612,9 +3736,53 @@ mod stub {
         false
     }
 
+    pub fn is_in_fullscreen(tab: &TabId) -> bool {
+        let _ = tab;
+        false
+    }
+
+    pub fn is_held_in_fullscreen(tab: &TabId) -> bool {
+        let _ = tab;
+        false
+    }
+
+    pub fn view_has_fullscreen_window(view: NativeViewHandle) -> bool {
+        let _ = view;
+        false
+    }
+
+    pub fn exit_fullscreen(tab: &TabId) -> bool {
+        let _ = tab;
+        false
+    }
+
+    pub fn when_fullscreen_exits(tab: &TabId, then: impl FnOnce() + Send + 'static) -> bool {
+        let _ = (tab, then);
+        false
+    }
+
+    pub fn focus_fullscreen_window(
+        tab: &TabId,
+        owner_window: Option<ardia_engine::NativeWindowHandle>,
+        pip_key_window: Option<usize>,
+    ) -> bool {
+        let _ = (tab, owner_window, pip_key_window);
+        false
+    }
+
     pub fn has(tab: &TabId) -> bool {
         let _ = tab;
         false
+    }
+
+    pub fn document_count(tab: &TabId) -> i32 {
+        let _ = tab;
+        0
+    }
+
+    pub fn committed_document(tab: &TabId) -> Option<(i32, String)> {
+        let _ = tab;
+        None
     }
 
     pub fn close(tab: &TabId) {
@@ -2666,6 +3834,11 @@ mod stub {
         done(None);
     }
 
+    pub fn picture(tab: &TabId, scale: f64, done: Pictured) {
+        let _ = (tab, scale);
+        done(None);
+    }
+
     pub fn set_visible(tab: &TabId, visible: bool) {
         let _ = (tab, visible);
     }
@@ -2714,6 +3887,14 @@ mod stub {
         let _ = held;
         false
     }
+
+    pub fn live_tab_for(
+        profile: &str,
+        origin: Option<&str>,
+    ) -> Option<(TabId, crate::webkit::WebKitSink)> {
+        let _ = (profile, origin);
+        None
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2721,8 +3902,14 @@ pub use stub::*;
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    capture_history, close_main_pump, flush_history, history_saved_by, open_blocked,
-    resolve_external, set_history_dir,
+    capture_history, close_main_pump, copy_history, drain_on_exit, flush_history,
+    forget_external_asks, history_save_scheduled, history_saved_by, keep_copied_history,
+    open_blocked, resolve_external, set_history_dir,
+};
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use mac::{
+    has_external_grant_for_test, has_pending_external_for_test, seed_external_ask_for_test,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -2734,6 +3921,9 @@ pub fn open_blocked(_: &TabId, _: &str, _: bool) -> bool {
 pub fn resolve_external(_: &str, _: bool, _: bool) {}
 
 #[cfg(not(target_os = "macos"))]
+pub fn forget_external_asks(_: &TabId) {}
+
+#[cfg(not(target_os = "macos"))]
 pub fn set_history_dir(_: Option<PathBuf>) {}
 
 #[cfg(not(target_os = "macos"))]
@@ -2743,7 +3933,18 @@ pub fn flush_history() {}
 pub fn capture_history() {}
 
 #[cfg(not(target_os = "macos"))]
+pub fn copy_history(_: &TabId, _: &TabId, _: &str) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn keep_copied_history(_: impl Fn(&TabId) -> bool) {}
+
+#[cfg(not(target_os = "macos"))]
 pub fn close_main_pump() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn history_save_scheduled(_: &TabId) -> bool {
+    false
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn history_saved_by(_: std::time::Instant) -> ardia_state::settled::Settled {
@@ -2757,6 +3958,114 @@ pub fn profile_of(_: &TabId) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::PaintMark;
+    use ardia_state::TabId;
+    use ardia_ui::window::switch_hold::{SWITCH_HOLD_MAX, Settled, begin};
+
+    fn painted_and_hidden() -> PaintMark {
+        let mut mark = PaintMark::default();
+        let showing = mark.shown();
+        mark.presented(showing);
+        mark.hidden();
+        mark
+    }
+
+    #[test]
+    fn a_hidden_web_view_reports_a_new_mark_only_after_it_presents_again() {
+        let mut mark = painted_and_hidden();
+        let cold = mark.frame(true);
+        assert!(cold.widget_hidden);
+        let showing = mark.shown();
+        assert_eq!(mark.frame(false).mark, cold.mark, "shown but not drawn");
+        mark.presented(showing);
+        assert_ne!(mark.frame(false).mark, cold.mark, "drawn after showing");
+        let drawn = mark.frame(false).mark;
+        mark.hidden();
+        assert_eq!(mark.frame(true).mark, drawn, "hiding keeps the last mark");
+    }
+
+    #[test]
+    fn a_presentation_armed_before_the_view_was_hidden_never_counts_as_its_next_paint() {
+        let mut mark = painted_and_hidden();
+        let before = mark.frame(true).mark;
+        let stale = mark.shown();
+        mark.hidden();
+        mark.presented(stale);
+        assert_eq!(mark.frame(true).mark, before);
+        let showing = mark.shown();
+        mark.presented(stale);
+        assert_eq!(mark.frame(false).mark, before);
+        mark.presented(showing);
+        assert_ne!(mark.frame(false).mark, before);
+    }
+
+    #[test]
+    fn switching_onto_a_hidden_web_view_holds_until_it_presents_or_the_limit() {
+        let now = std::time::Instant::now();
+        let (outgoing, incoming) = (TabId::new("chromium"), TabId::new("webkit"));
+        for never_shown in [true, false] {
+            let mut mark = if never_shown {
+                PaintMark::default()
+            } else {
+                painted_and_hidden()
+            };
+            let hold = begin(
+                std::slice::from_ref(&outgoing),
+                std::slice::from_ref(&incoming),
+                true,
+                Some(mark.frame(true)),
+                now,
+            )
+            .expect("a hidden web view is held");
+            assert_eq!(hold.settle(Some(mark.frame(true)), now), Settled::Holding);
+            let showing = mark.shown();
+            assert_eq!(hold.settle(Some(mark.frame(false)), now), Settled::Holding);
+            assert_eq!(
+                hold.settle(Some(mark.frame(false)), now + SWITCH_HOLD_MAX),
+                Settled::TimedOut
+            );
+            mark.presented(showing);
+            assert_eq!(hold.settle(Some(mark.frame(false)), now), Settled::Drawn);
+        }
+    }
+
+    #[test]
+    fn a_web_view_still_on_screen_is_never_held() {
+        let mut mark = PaintMark::default();
+        let showing = mark.shown();
+        mark.presented(showing);
+        let now = std::time::Instant::now();
+        assert_eq!(
+            begin(
+                &[TabId::new("a")],
+                &[TabId::new("b")],
+                true,
+                Some(mark.frame(false)),
+                now
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_opening_page_keeps_its_hosts_zoom_and_never_saves_an_untouched_one() {
+        assert_eq!(super::opening_zoom(Some(1.5), 1.0, 1.25), (1.5, false));
+        assert_eq!(super::opening_zoom(Some(1.5), 1.25, 1.25), (1.5, false));
+        assert_eq!(super::opening_zoom(None, 1.25, 1.25), (1.25, false));
+        assert_eq!(super::opening_zoom(None, 1.5, 1.25), (1.5, true));
+        assert_eq!(super::opening_zoom(None, f64::NAN, 1.25), (1.25, false));
+        assert_eq!(super::opening_zoom(None, 0.0, 1.25), (1.25, false));
+    }
+
+    #[test]
+    fn a_new_default_drops_only_the_site_zooms_that_match_it() {
+        let mut zooms = std::collections::HashMap::from([("a", 1.25), ("b", 1.5), ("c", 1.2504)]);
+        super::without_default_zooms(&mut zooms, 1.25);
+        let mut kept: Vec<_> = zooms.into_iter().collect();
+        kept.sort_by(|x, y| x.0.cmp(y.0));
+        assert_eq!(kept, [("b", 1.5)]);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn native_classes_match_their_protocols() {
@@ -2790,8 +4099,36 @@ mod tests {
                     "webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:",
                     "v@:@@@@?",
                 ),
+                ("_webViewFullscreenMayReturnToInline:", "v@:@"),
             ],
         );
+        crate::webkit::native_audit::assert_signatures(
+            super::mac::ArdiaWKWebView::class(),
+            &[
+                ("hitTest:", "@@:{CGPoint=dd}"),
+                ("viewDidHide", "v@:"),
+                ("viewDidUnhide", "v@:"),
+                ("viewDidMoveToWindow", "v@:"),
+            ],
+        );
+    }
+
+    #[test]
+    fn paused_video_click_filter_matches_only_subject_highlight_overlay() {
+        assert!(swallows_paused_video_click("VKCImageSubjectHighlightView"));
+        assert!(!swallows_paused_video_click("VKCImageAnalysisOverlayView"));
+        assert!(!swallows_paused_video_click("VKImageAnalysisButton"));
+        assert!(!swallows_paused_video_click("WKWebView"));
+        assert!(!swallows_paused_video_click(""));
+    }
+
+    #[test]
+    fn fullscreen_window_class_matches_only_fullscreen_windows() {
+        assert!(is_fullscreen_window_class("WebCoreFullScreenWindow"));
+        assert!(is_fullscreen_window_class("WKFullScreenWindow"));
+        assert!(!is_fullscreen_window_class("GPUIWindow"));
+        assert!(!is_fullscreen_window_class("NSWindow"));
+        assert!(!is_fullscreen_window_class(""));
     }
 
     #[test]
@@ -2866,11 +4203,58 @@ mod tests {
             evaluate_body("post(\"result\", \"1\")")
                 .contains("setTimeout(() => resolve(null), 3000)")
         );
+        let note = |text: &str| page_message(&serde_json::from_str(text).unwrap());
         assert_eq!(
-            page_message(r#"{"kind":"icons","data":{"icons":["https://a/x.ico","javascript:1"]}}"#),
-            Some(vec!["https://a/x.ico".to_owned()])
+            note(r#"{"kind":"icons","data":{"icons":["https://a/x.ico","javascript:1"]}}"#),
+            Some(PageNote::Icons(vec!["https://a/x.ico".to_owned()]))
         );
-        assert_eq!(page_message(r#"{"kind":"other"}"#), None);
+        assert_eq!(note(r#"{"kind":"other"}"#), None);
+        assert_eq!(
+            note(r##"{"kind":"theme","data":{"color":"#1A2B3C","source":"header"}}"##),
+            Some(PageNote::Theme(Some(PageTheme {
+                color: "#1A2B3C".to_owned(),
+                sampled: true
+            })))
+        );
+        assert_eq!(
+            note(r##"{"kind":"theme","data":{"color":"#FFFFFF","source":"meta"}}"##),
+            Some(PageNote::Theme(Some(PageTheme {
+                color: "#FFFFFF".to_owned(),
+                sampled: false
+            })))
+        );
+        assert_eq!(
+            note(r##"{"kind":"theme","data":{"color":"#1E5A3C","source":"background"}}"##),
+            Some(PageNote::Theme(Some(PageTheme {
+                color: "#1E5A3C".to_owned(),
+                sampled: true
+            })))
+        );
+        for bad in [
+            r##"{"kind":"theme","data":{"color":"red","source":"header"}}"##,
+            r##"{"kind":"theme","data":{"color":"#1a2b3c","source":"header"}}"##,
+            r##"{"kind":"theme","data":{"color":"#1A2B3C","source":"page"}}"##,
+            r##"{"kind":"theme","data":{"color":null,"source":"meta"}}"##,
+        ] {
+            assert_eq!(note(bad), Some(PageNote::Theme(None)));
+        }
         assert!(count_script("a\"b").contains("\"a\\\"b\""));
+    }
+
+    #[test]
+    fn plain_escape_key_matches_only_unmodified_non_repeat_escape_down() {
+        assert!(is_plain_escape_key(true, false, 53, Some("\u{1b}"), false));
+        assert!(is_plain_escape_key(true, false, 53, None, false));
+        assert!(is_plain_escape_key(true, false, 0, Some("\u{1b}"), false));
+        assert!(!is_plain_escape_key(
+            false,
+            false,
+            53,
+            Some("\u{1b}"),
+            false
+        ));
+        assert!(!is_plain_escape_key(true, true, 53, Some("\u{1b}"), false));
+        assert!(!is_plain_escape_key(true, false, 53, Some("\u{1b}"), true));
+        assert!(!is_plain_escape_key(true, false, 0, Some("a"), false));
     }
 }

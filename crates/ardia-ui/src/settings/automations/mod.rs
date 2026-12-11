@@ -1,7 +1,7 @@
 pub mod calendar;
 mod connect;
 mod links;
-mod live_folders;
+pub(crate) mod live_folders;
 mod parts;
 mod rules;
 #[cfg(test)]
@@ -112,6 +112,7 @@ pub struct Automations {
     pub test_typed: String,
     pub rule_sheet: Option<RuleSheet>,
     pub connect_sheet: Option<ConnectSheet>,
+    pub connect_attempt: u64,
     pub app_links_profile: Option<ProfileId>,
     _subscriptions: Vec<Subscription>,
 }
@@ -123,7 +124,7 @@ impl Automations {
         cx: &mut Context<SettingsWindowView>,
     ) -> Automations {
         let make = |placeholder: &'static str, cx: &mut Context<SettingsWindowView>| {
-            let input = cx.new(|cx| TextInput::new(placeholder, cx));
+            let input = cx.new(|cx| TextInput::new(placeholder, cx).tab_to_next());
             input.update(cx, |input, cx| input.set_style(style, cx));
             input
         };
@@ -162,8 +163,26 @@ impl Automations {
             test_typed: String::new(),
             rule_sheet: None,
             connect_sheet: None,
+            connect_attempt: 0,
             app_links_profile: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn set_style(&self, style: InputStyle, cx: &mut Context<SettingsWindowView>) {
+        for field in [
+            Field::TestLink,
+            Field::RuleApp,
+            Field::RuleText,
+            Field::Token,
+            Field::User,
+            Field::Site,
+            Field::ClientId,
+            Field::Secret,
+        ] {
+            self.fields
+                .get(field)
+                .update(cx, |input, cx| input.set_style(style, cx));
         }
     }
 
@@ -204,10 +223,11 @@ fn on_input(
             match event {
                 InputEvent::Changed { .. } => cx.notify(),
                 InputEvent::Submit(_) => connect::submit(view, field, window, cx),
+                InputEvent::Cancel => view.dismiss_top(window, cx),
                 _ => {}
             }
         }
-        (_, InputEvent::Cancel) => close_sheet(view, cx),
+        (_, InputEvent::Cancel) => view.dismiss_top(window, cx),
         _ => {}
     }
 }
@@ -240,6 +260,9 @@ pub fn run(
         "deleteFolder" => live_folders::delete(view, argument),
         "folderOption" => live_folders::set_option(view, argument),
         "disconnect" => live_folders::disconnect(view, argument),
+        "githubSession" => live_folders::set_github_session(view, argument),
+        "githubSignIn" => live_folders::sign_in_github(view, window, cx),
+        "githubCheck" => live_folders::check_github_session(view),
         "connect" => connect::open(view, argument, window, cx),
         "connectCancel" | "sheetClose" => close_sheet(view, cx),
         "connectGo" => connect::go(view, window, cx),

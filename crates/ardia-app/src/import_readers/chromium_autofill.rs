@@ -235,10 +235,11 @@ fn legacy_addresses(
 
 pub fn load(profile: &Path, key: Option<&Key>, cancel: &AtomicBool) -> Result<Outcome, String> {
     let file = profile.join("Web Data");
-    if std::fs::symlink_metadata(&file).is_err() {
-        return Err(NO_AUTOFILL.into());
+    match std::fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(NO_AUTOFILL.into()),
+        Err(e) => Err(format!("Couldn't read Web Data: {e}")),
+        Ok(_) => load_database(&file, key, cancel),
     }
-    load_database(&file, key, cancel)
 }
 
 pub fn load_database(
@@ -289,6 +290,13 @@ pub fn load_database(
             if stopped() {
                 cancelled = true;
                 return false;
+            }
+            if row
+                .byte_len("card_number_encrypted")
+                .is_some_and(|n| n > super::chromium_secrets::MAX_SECRET_FIELD_BYTES)
+            {
+                out.undecryptable += 1;
+                return true;
             }
             let Some(blob) = row.blob("card_number_encrypted").filter(|b| !b.is_empty()) else {
                 return true;
@@ -435,12 +443,7 @@ mod tests {
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count}) \
              INSERT INTO autofill_profiles SELECT 'g' || i, 'City ' || i FROM n;"
         );
-        let made = std::process::Command::new("/usr/bin/sqlite3")
-            .arg(dir.path().join("Web Data"))
-            .arg(&sql)
-            .status()
-            .unwrap();
-        assert!(made.success());
+        super::super::sqlite::write_database(&dir.path().join("Web Data"), &sql);
         let outcome = load(dir.path(), None, &AtomicBool::new(false)).unwrap();
         assert_eq!(outcome.addresses.len(), MAX_ADDRESSES);
         assert_eq!(outcome.addresses[0].city.as_deref(), Some("City 1"));
@@ -461,12 +464,7 @@ mod tests {
              INSERT INTO credit_cards VALUES (X'{plain}', 'Alex', 4, 2030, NULL);\
              INSERT INTO credit_cards VALUES (X'{other}', 'Alex', 4, 2030, NULL);"
         );
-        let made = std::process::Command::new("/usr/bin/sqlite3")
-            .arg(dir.path().join("Web Data"))
-            .arg(&sql)
-            .status()
-            .unwrap();
-        assert!(made.success());
+        super::super::sqlite::write_database(&dir.path().join("Web Data"), &sql);
         let outcome = load(dir.path(), Some(&fixture_key()), &AtomicBool::new(false)).unwrap();
         assert!(outcome.cards.is_empty());
         assert_eq!(outcome.undecryptable, 2);

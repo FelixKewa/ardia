@@ -132,10 +132,12 @@ mod macos {
     thread_local! {
         static PAGE_KEYS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static CHILD_SENDS: Cell<usize> = const { Cell::new(0) };
+        static MENU_COMMANDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
     static FOREIGN_NEXT: AtomicUsize = AtomicUsize::new(0);
     static FOREIGN_SENDS: AtomicUsize = AtomicUsize::new(0);
+    static MENU_PERFORM_NEXT: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "C" {
         fn class_getInstanceMethod(class: *const AnyClass, selector: Sel) -> *mut c_void;
@@ -413,13 +415,43 @@ mod macos {
         key_code: u16,
         command: bool,
     ) -> Retained<AnyObject> {
+        let modifiers = if command { 1 << 20 } else { 0 };
+        key_event_with_modifiers(window, key, key_code, modifiers)
+    }
+
+    fn key_event_with_modifiers(
+        window: &AnyObject,
+        key: &CStr,
+        key_code: u16,
+        modifiers: usize,
+    ) -> Retained<AnyObject> {
+        key_event_held(window, key, key_code, modifiers, false)
+    }
+
+    fn key_event_held(
+        window: &AnyObject,
+        key: &CStr,
+        key_code: u16,
+        modifiers: usize,
+        held: bool,
+    ) -> Retained<AnyObject> {
+        key_event_of_type(10, window, key, key_code, modifiers, held)
+    }
+
+    fn key_event_of_type(
+        event_type: usize,
+        window: &AnyObject,
+        key: &CStr,
+        key_code: u16,
+        modifiers: usize,
+        held: bool,
+    ) -> Retained<AnyObject> {
         let characters = ns_string(key);
         unsafe {
             let window_number: isize = msg_send![window, windowNumber];
-            let modifiers: usize = if command { 1 << 20 } else { 0 };
             let event: *mut AnyObject = msg_send![
                 class!(NSEvent),
-                keyEventWithType: 10usize,
+                keyEventWithType: event_type,
                 location: Point { x: 0., y: 0. },
                 modifierFlags: modifiers,
                 timestamp: 0f64,
@@ -427,11 +459,322 @@ mod macos {
                 context: ptr::null_mut::<AnyObject>(),
                 characters: &*characters,
                 charactersIgnoringModifiers: &*characters,
-                isARepeat: Bool::NO,
+                isARepeat: Bool::new(held),
                 keyCode: key_code
             ];
             Retained::retain(event).expect("a key event")
         }
+    }
+
+    #[repr(C)]
+    struct CgEvent {
+        _private: [u8; 0],
+    }
+
+    unsafe impl objc2::RefEncode for CgEvent {
+        const ENCODING_REF: objc2::Encoding =
+            objc2::Encoding::Pointer(&objc2::Encoding::Struct("__CGEvent", &[]));
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreateKeyboardEvent(
+            source: *const c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut CgEvent;
+        fn CGEventSetFlags(event: *mut CgEvent, flags: u64);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    fn cg_key_event(key_code: u16, modifiers: u64) -> Retained<AnyObject> {
+        cg_keyboard_event(key_code, modifiers, true)
+    }
+
+    fn cg_keyboard_event(key_code: u16, modifiers: u64, down: bool) -> Retained<AnyObject> {
+        unsafe {
+            let cg = CGEventCreateKeyboardEvent(ptr::null(), key_code, down);
+            assert!(!cg.is_null(), "CGEventCreateKeyboardEvent returned null");
+            CGEventSetFlags(cg, modifiers);
+            let event: *mut AnyObject = msg_send![class!(NSEvent), eventWithCGEvent: cg];
+            CFRelease(cg.cast::<c_void>());
+            Retained::retain(event).expect("a CGEvent-backed key event")
+        }
+    }
+
+    extern "C" fn record_menu_perform(this: &AnyObject, selector: Sel, item: *mut AnyObject) {
+        unsafe {
+            if !item.is_null() {
+                let represented: *mut AnyObject = msg_send![item, representedObject];
+                if !represented.is_null() {
+                    let is_dict: Bool = msg_send![represented, isKindOfClass: class!(NSDictionary)];
+                    if is_dict.as_bool() {
+                        let key = ns_string(c"command");
+                        let command: *mut AnyObject = msg_send![represented, objectForKey: &*key];
+                        if !command.is_null() {
+                            let arg: *mut AnyObject =
+                                msg_send![represented, objectForKey: &*ns_string(c"arg")];
+                            let mut id = text_of(command);
+                            let has_arg: Bool = msg_send![arg, isKindOfClass: class!(NSString)];
+                            if has_arg.as_bool() {
+                                id.push(':');
+                                id.push_str(&text_of(arg));
+                            }
+                            MENU_COMMANDS.with_borrow_mut(|commands| {
+                                commands.push(id);
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let next = MENU_PERFORM_NEXT.load(Ordering::Relaxed);
+        if next != 0 {
+            let next: extern "C" fn(&AnyObject, Sel, *mut AnyObject) =
+                unsafe { std::mem::transmute(next) };
+            next(this, selector, item);
+        }
+    }
+
+    struct MenuCommandCapture {
+        class: &'static AnyClass,
+        previous: usize,
+    }
+
+    impl MenuCommandCapture {
+        fn install() -> Result<Self, String> {
+            let class = AnyClass::get(c"ABMenuTarget").ok_or("ABMenuTarget class missing")?;
+            let previous = implementation(class, sel!(perform:));
+            ensure(previous != 0, "ABMenuTarget does not implement perform:")?;
+            MENU_PERFORM_NEXT.store(previous, Ordering::Relaxed);
+            set_implementation(
+                class,
+                sel!(perform:),
+                record_menu_perform as extern "C" fn(&AnyObject, Sel, *mut AnyObject) as *const ()
+                    as usize,
+            );
+            Ok(Self { class, previous })
+        }
+
+        fn take(&self) -> Vec<String> {
+            MENU_COMMANDS.with_borrow_mut(std::mem::take)
+        }
+    }
+
+    impl Drop for MenuCommandCapture {
+        fn drop(&mut self) {
+            set_implementation(self.class, sel!(perform:), self.previous);
+            MENU_PERFORM_NEXT.store(0, Ordering::Relaxed);
+            MENU_COMMANDS.with_borrow_mut(Vec::clear);
+        }
+    }
+
+    fn appkit_dispatches_hidden_shortcuts_and_replaces_them_on_rebind() -> Result<(), String> {
+        use ardia_app::menu_bridge::native;
+        use ardia_engine::Modifiers;
+        use ardia_state::shortcuts::{
+            Platform, Shortcut, ShortcutMap, default_sources, set_override,
+        };
+
+        let sources = default_sources(Platform::Mac, &[]);
+        let mut overrides = Default::default();
+        let window = host_window(class!(NSWindow));
+        let app: *mut AnyObject = unsafe { msg_send![class!(NSApplication), sharedApplication] };
+        let install = |map| {
+            let mut bar = native::menu_bar(&Default::default());
+            native::apply_shortcuts(&mut bar, &map);
+            bar.install().map_err(|e| e.to_string())
+        };
+        let capture = MenuCommandCapture::install()?;
+        let perform = |event: &AnyObject| -> (bool, Vec<String>) {
+            let _ = capture.take();
+            let performed = unsafe {
+                let menu: *mut AnyObject = msg_send![app, mainMenu];
+                let performed: Bool = msg_send![menu, performKeyEquivalent: event];
+                performed.as_bool()
+            };
+            (performed, capture.take())
+        };
+        let press = |key_code, mods: Modifiers| {
+            let event = cg_key_event(key_code, u64::from(mods.0));
+            perform(&event)
+        };
+        let cmd = Modifiers::COMMAND;
+        let shift_cmd = Modifiers::SHIFT | cmd;
+        install(ShortcutMap::resolve(&sources, &overrides))?;
+        for (code, mods, expected) in [
+            (123, cmd, "back"),
+            (124, cmd, "forward"),
+            (24, cmd, "zoomIn"),
+            (24, shift_cmd, "zoomIn"),
+            (69, Modifiers::NUMERIC_PAD | cmd, "zoomIn"),
+            (27, cmd, "zoomOut"),
+            (33, shift_cmd, "previousTab"),
+            (30, shift_cmd, "nextTab"),
+            (37, shift_cmd, "toggleSidebar"),
+            (48, Modifiers::CONTROL, "tabSwitcher:forward"),
+            (
+                48,
+                Modifiers::CONTROL | Modifiers::SHIFT,
+                "tabSwitcher:backward",
+            ),
+        ] {
+            let (performed, commands) = press(code, mods);
+            ensure(
+                performed && commands == [expected],
+                format!(
+                    "{expected} alias should dispatch {expected}, got performed={performed} commands={commands:?}"
+                ),
+            )?;
+        }
+        let synthetic_shift_l = key_event_with_modifiers(&window, c"L", 37, shift_cmd.0 as usize);
+        let (performed, commands) = perform(&synthetic_shift_l);
+        ensure(
+            performed && commands == ["toggleSidebar"],
+            format!(
+                "synthetic Shift-Cmd-L should dispatch toggleSidebar, got performed={performed} commands={commands:?}"
+            ),
+        )?;
+        set_override(
+            &mut overrides,
+            "back",
+            Shortcut::parse_glyphs("⌃⌘B").as_ref(),
+        );
+        set_override(&mut overrides, "forward", None);
+        set_override(
+            &mut overrides,
+            "downloads",
+            Shortcut::parse_glyphs("⇧⌘L").as_ref(),
+        );
+        install(ShortcutMap::resolve(&sources, &overrides))?;
+        let (performed, commands) = press(11, Modifiers::CONTROL | cmd);
+        ensure(
+            performed && commands == ["back"],
+            format!(
+                "the new Back shortcut should dispatch back, got performed={performed} commands={commands:?}"
+            ),
+        )?;
+        let (performed, commands) = press(37, shift_cmd);
+        ensure(
+            performed && commands == ["downloads"],
+            format!(
+                "rebound Shift-Cmd-L should dispatch downloads, got performed={performed} commands={commands:?}"
+            ),
+        )?;
+        for (label, code) in [("Left", 123), ("Right", 124), ("[", 33), ("]", 30)] {
+            let (performed, commands) = press(code, cmd);
+            ensure(
+                !performed && commands.is_empty(),
+                format!(
+                    "{label} should be unbound, got performed={performed} commands={commands:?}"
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn a_held_close_stops_with_the_window_it_was_pressed_in() -> Result<(), String> {
+        use ardia_app::menu_bridge::native;
+        use ardia_state::shortcuts::{Platform, ShortcutMap, default_sources};
+
+        let mut bar = native::menu_bar(&Default::default());
+        let sources = default_sources(Platform::Mac, &[]);
+        native::apply_shortcuts(
+            &mut bar,
+            &ShortcutMap::resolve(&sources, &Default::default()),
+        );
+        bar.install().map_err(|e| e.to_string())?;
+        let capture = MenuCommandCapture::install()?;
+        ardia_app::held_keys::install();
+
+        let app: *mut AnyObject = unsafe { msg_send![class!(NSApplication), sharedApplication] };
+        let shown_window = || {
+            let window = host_window(class!(NSWindow));
+            unsafe {
+                let _: () = msg_send![&*window, setAlphaValue: 0f64];
+                let _: () = msg_send![&*window, orderBack: ptr::null_mut::<AnyObject>()];
+            }
+            window
+        };
+        let command = ardia_engine::Modifiers::COMMAND.0 as usize;
+        let deliver = |event: &AnyObject| -> Vec<String> {
+            let _ = capture.take();
+            unsafe {
+                let _: () = msg_send![app, postEvent: event, atStart: Bool::YES];
+                let next: Option<Retained<AnyObject>> = msg_send![
+                    app,
+                    nextEventMatchingMask: (1u64 << 10) | (1u64 << 11),
+                    untilDate: ptr::null_mut::<AnyObject>(),
+                    inMode: &*ns_string(c"kCFRunLoopDefaultMode"),
+                    dequeue: Bool::YES
+                ];
+                if let Some(next) = next {
+                    let _: () = msg_send![app, sendEvent: &*next];
+                }
+            }
+            capture.take()
+        };
+        let press = |window: &AnyObject, key: &CStr, key_code: u16, held: bool| {
+            deliver(&key_event_held(window, key, key_code, command, held))
+        };
+        let close_tab = |window: &AnyObject, held: bool| press(window, c"w", 13, held);
+        let release_w =
+            |window: &AnyObject| deliver(&key_event_of_type(11, window, c"w", 13, command, false));
+        let closes = |what: &str, commands: Vec<String>| {
+            ensure(
+                commands == ["closeTab"],
+                format!("{what} should close once, got {commands:?}"),
+            )
+        };
+
+        let little = shown_window();
+        let behind = shown_window();
+        closes("a press", close_tab(&little, false))?;
+        closes("holding it in the same window", close_tab(&little, true))?;
+        closes(
+            "holding it into another window while the first is open",
+            close_tab(&behind, true),
+        )?;
+        let queued_in_little = key_event_held(&little, c"w", 13, command, true);
+        unsafe {
+            let _: () = msg_send![&*little, close];
+        }
+        let queued = deliver(&queued_in_little);
+        ensure(
+            queued.is_empty(),
+            format!("a repeat queued for the closed window still ran {queued:?}"),
+        )?;
+        let other_key = press(&behind, c"t", 17, false);
+        ensure(
+            !other_key.is_empty(),
+            "a fresh press of another key in the window behind runs its shortcut",
+        )?;
+        let carried_on = close_tab(&behind, true);
+        ensure(
+            carried_on.is_empty(),
+            format!("a held key outlived its window and ran {carried_on:?} in the one behind"),
+        )?;
+        closes("a new press behind", close_tab(&behind, false))?;
+        closes("holding that one", close_tab(&behind, true))?;
+
+        let released = shown_window();
+        closes("a press in a third window", close_tab(&released, false))?;
+        release_w(&released);
+        unsafe {
+            let _: () = msg_send![&*released, close];
+        }
+        closes(
+            "a repeat after the key was let go, judged by no earlier press",
+            close_tab(&behind, true),
+        )?;
+        unsafe {
+            let _: () = msg_send![&*behind, close];
+        }
+        Ok(())
     }
 
     fn mouse_down(window: &AnyObject, x: f64, y: f64) -> Retained<AnyObject> {
@@ -670,6 +1013,163 @@ mod macos {
                 && counts.perform_key_equivalent.get() >= 1,
             "every override went through the routes",
         )?;
+        let control_states = || -> Vec<bool> {
+            inputs
+                .borrow()
+                .iter()
+                .filter_map(|input| match input {
+                    PlatformInput::ModifiersChanged(event) => Some(event.control),
+                    _ => None,
+                })
+                .collect()
+        };
+        let control = u64::from(ardia_engine::Modifiers::CONTROL.0);
+        unsafe {
+            let _: () = msg_send![&*host, sendEvent: &*cg_keyboard_event(59, control, true)];
+        }
+        ensure(
+            control_states() == [true],
+            format!(
+                "GPUI hears Control while the page has focus, got {:?}",
+                control_states()
+            ),
+        )?;
+        window.set_focused_native_view(None);
+        ensure(
+            ptr::eq(first_responder(), gpui_view),
+            "GPUI takes the keyboard back",
+        )?;
+        run_main_queue(0.2);
+        ensure(
+            control_states() == [true, false],
+            format!(
+                "GPUI catches up to the modifiers actually held, got {:?}",
+                control_states()
+            ),
+        )?;
+        drop(attachment);
+        drop(window);
+        run_main_queue(0.2);
+        drop(hooks);
+        Ok(())
+    }
+
+    fn hosted_window_delivers_control_release_while_appkit_owns_first_responder()
+    -> Result<(), String> {
+        use ardia_engine::Modifiers;
+
+        let (hooks, _) = install()?;
+        let platform = MacPlatform::new_attached();
+        let host = host_window(class!(NSWindow));
+        hooks.attach(&native(&host)).map_err(|e| e.to_string())?;
+        let (window, gpui_view) = open_hosted(&platform, 74, &host, None)?;
+        let inputs = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let inputs = inputs.clone();
+            move |input| {
+                if let PlatformInput::ModifiersChanged(event) = input {
+                    inputs.borrow_mut().push(event.control);
+                }
+                DispatchEventResult {
+                    propagate: true,
+                    default_prevented: false,
+                    invalidated: false,
+                }
+            }
+        }));
+        let send_flags = |modifiers: Modifiers, down| {
+            let event = cg_keyboard_event(59, u64::from(modifiers.0), down);
+            unsafe {
+                let _: () = msg_send![&*host, sendEvent: &*event];
+            }
+        };
+        unsafe {
+            let accepted: Bool = msg_send![&*host, makeFirstResponder: gpui_view];
+            ensure(accepted.as_bool(), "GPUI accepts first responder")?;
+        }
+        send_flags(Modifiers::CONTROL, true);
+        ensure(*inputs.borrow() == [true], "GPUI saw Control go down")?;
+
+        unsafe {
+            let accepted: Bool = msg_send![&*host, makeFirstResponder: &*host];
+            ensure(
+                accepted.as_bool(),
+                "AppKit moves first responder to the host",
+            )?;
+        }
+        send_flags(Modifiers::NONE, false);
+        ensure(
+            *inputs.borrow() == [true, false],
+            format!("GPUI gets one Control release, got {:?}", inputs.borrow()),
+        )?;
+        drop(window);
+        run_main_queue(0.2);
+        drop(hooks);
+        Ok(())
+    }
+
+    fn an_explicit_page_focus_reaches_the_renderer_view_that_replaced_the_focused_one()
+    -> Result<(), String> {
+        let (hooks, _) = install()?;
+        let platform = MacPlatform::new_attached();
+        let host = host_window(class!(NSWindow));
+        hooks.attach(&native(&host)).map_err(|e| e.to_string())?;
+        let (window, _) = open_hosted(&platform, 73, &host, None)?;
+        let contents: Retained<AnyObject> = unsafe { msg_send![class!(NSView), new] };
+        let old_renderer: Retained<AnyObject> = unsafe { msg_send![page_class(), new] };
+        unsafe {
+            let _: () = msg_send![&*contents, addSubview: &*old_renderer];
+        }
+        let page_id = NativeViewId::for_test(9);
+        let attachment = unsafe {
+            window.attach_native_view(page_id, NonNull::from(&*contents).cast::<c_void>())
+        }
+        .ok_or("native views attach to hosted windows")?;
+        window.on_key_down_before_native_view(Box::new(|_| false));
+        window.on_hit_test_native_view(Box::new(move |_| Some(page_id)));
+        let draw = |window: &dyn PlatformWindow| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(page_view(9, scaled(0., 0., 1200., 1000.)));
+            scene.finish();
+            window.draw(&scene);
+        };
+        draw(window.as_ref());
+        let first_responder = || -> *mut AnyObject { unsafe { msg_send![&*host, firstResponder] } };
+        window.set_focused_native_view(Some(page_id));
+        let took: Bool = unsafe { msg_send![&*host, makeFirstResponder: &*old_renderer] };
+        ensure(
+            took.as_bool() && ptr::eq(first_responder(), &*old_renderer),
+            "the page's first renderer view holds the keyboard",
+        )?;
+        let new_renderer: Retained<AnyObject> = unsafe { msg_send![page_class(), new] };
+        unsafe {
+            let _: () = msg_send![&*old_renderer, removeFromSuperview];
+            let _: () = msg_send![&*contents, addSubview: &*new_renderer];
+        }
+        draw(window.as_ref());
+        run_main_queue(0.1);
+        ensure(
+            !ptr::eq(first_responder(), &*new_renderer),
+            "a swapped-in renderer view doesn't get the keyboard by itself",
+        )?;
+        let took: Bool = unsafe { msg_send![&*host, makeFirstResponder: &*new_renderer] };
+        ensure(
+            took.as_bool() && ptr::eq(first_responder(), &*new_renderer),
+            "the explicit focus request gives the new renderer view the keyboard",
+        )?;
+        draw(window.as_ref());
+        window.set_focused_native_view(Some(page_id));
+        run_main_queue(0.1);
+        ensure(
+            ptr::eq(first_responder(), &*new_renderer),
+            "GPUI's next focus pass leaves the new renderer view holding the keyboard",
+        )?;
+        PAGE_KEYS.with_borrow_mut(Vec::clear);
+        unsafe {
+            let _: () = msg_send![&*host, sendEvent: &*key_event(&host, c"j", 38, false)];
+        }
+        let keys = PAGE_KEYS.with_borrow(|keys| keys.clone());
+        ensure(keys == ["j"], format!("the new renderer saw {keys:?}"))?;
         drop(attachment);
         drop(window);
         run_main_queue(0.2);
@@ -947,7 +1447,7 @@ mod macos {
 
     pub fn run() -> i32 {
         let _app: *mut AnyObject = unsafe { msg_send![class!(NSApplication), sharedApplication] };
-        let checks: [(&str, Check); 8] = [
+        let checks: [(&str, Check); 12] = [
             (
                 "hooks install once and track windows",
                 hooks_install_once_and_track_windows,
@@ -955,6 +1455,14 @@ mod macos {
             (
                 "GPUI routes input through a plain host window",
                 gpui_routes_input_through_a_plain_host_window,
+            ),
+            (
+                "the hosted window delivers Control release while AppKit owns first responder",
+                hosted_window_delivers_control_release_while_appkit_owns_first_responder,
+            ),
+            (
+                "an explicit page focus reaches the renderer view that replaced the focused one",
+                an_explicit_page_focus_reaches_the_renderer_view_that_replaced_the_focused_one,
             ),
             (
                 "unattached windows of a hooked class are untouched",
@@ -979,6 +1487,14 @@ mod macos {
             (
                 "in the background an activated hosted window stays lowered",
                 in_the_background_an_activated_hosted_window_stays_lowered,
+            ),
+            (
+                "AppKit dispatches hidden shortcuts and replaces them on rebind",
+                appkit_dispatches_hidden_shortcuts_and_replaces_them_on_rebind,
+            ),
+            (
+                "a held close stops with the window it was pressed in",
+                a_held_close_stops_with_the_window_it_was_pressed_in,
             ),
         ];
         let mut failed = 0;

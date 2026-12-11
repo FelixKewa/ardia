@@ -5,7 +5,7 @@ use ardia_state::ids::{IdGen, WindowId};
 use ardia_state::persistence::DataDir;
 use ardia_state::persistence::session::{LoadOptions, SESSION, SessionData, SessionSource};
 use ardia_state::state::BrowserState;
-use ardia_state::store::{BrowserStore, Interest, Mismatch, Update};
+use ardia_state::store::{BrowserStore, Interest, Mismatch, ReplaceBookmarksOutcome, Update};
 use ardia_state::windows::WindowKind;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -697,4 +697,57 @@ fn settled_replacements_keep_cleanup_on_the_store_clock() {
             assert!(idle_tabs(now + inactive_for).contains(&left));
         });
     }
+}
+
+#[test]
+fn replace_bookmarks_if_current_emits_only_bookmarks_topic_and_detects_stale_base() {
+    let store = memory_store();
+    let seen = Arc::new(Mutex::new(Vec::<Topics>::new()));
+    let capture = Arc::clone(&seen);
+    let _sub = store.subscribe(Interest::Topics(Topics::ALL), move |update| {
+        capture.lock().push(update.changes.topics);
+    });
+    let first = Arc::new(ardia_state::bookmarks::BookmarkTree::new("", 1));
+    assert_eq!(
+        store.replace_bookmarks_if_current("", None, Arc::clone(&first)),
+        ReplaceBookmarksOutcome::Applied
+    );
+    assert_eq!(*seen.lock(), vec![Topics::BOOKMARKS]);
+    let second = Arc::new(ardia_state::bookmarks::BookmarkTree::new("", 2));
+    assert_eq!(
+        store.replace_bookmarks_if_current("", None, Arc::clone(&second)),
+        ReplaceBookmarksOutcome::Stale
+    );
+    assert_eq!(
+        store.replace_bookmarks_if_current("", Some(&first), Arc::clone(&second)),
+        ReplaceBookmarksOutcome::Applied
+    );
+    assert_eq!(*seen.lock(), vec![Topics::BOOKMARKS, Topics::BOOKMARKS]);
+    let missing = Arc::new(ardia_state::bookmarks::BookmarkTree::new(
+        "deleted-profile",
+        3,
+    ));
+    assert_eq!(
+        store.replace_bookmarks_if_current("deleted-profile", None, missing),
+        ReplaceBookmarksOutcome::MissingProfile
+    );
+    assert!(store.snapshot().bookmarks.get("deleted-profile").is_none());
+}
+
+#[test]
+fn dropping_first_subscriber_preserves_registration_order() {
+    let store = memory_store();
+    let window = open_window(&store);
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let push = |label: &'static str| {
+        let order = Arc::clone(&order);
+        move |_: &Update| order.lock().push(label)
+    };
+    let sub_a = store.subscribe(Interest::Topics(Topics::ALL), push("A"));
+    let _sub_b = store.subscribe(Interest::Topics(Topics::ALL), push("B"));
+    let _sub_c = store.subscribe(Interest::Topics(Topics::ALL), push("C"));
+    let _sub_d = store.subscribe(Interest::Topics(Topics::ALL), push("D"));
+    drop(sub_a);
+    let _ = new_tab(&store, &window, "order.example");
+    assert_eq!(*order.lock(), vec!["B", "C", "D"]);
 }

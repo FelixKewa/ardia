@@ -50,6 +50,7 @@ fn list(c: &AppCoordinator, _: u64, _: &Value) -> Result<Value, ControlError> {
                     "position": n.position,
                     "duration": n.duration,
                     "playbackRate": n.rate,
+                    "volume": n.volume,
                     "pictureInPicture": pip.contains(&tab),
                     "playedAt": session.played_at,
                 }),

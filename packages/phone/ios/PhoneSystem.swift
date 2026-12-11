@@ -3,6 +3,7 @@ import Darwin
 import ArdiaDesign
 import CoreSpotlight
 import ExpoModulesCore
+import PhoneSync
 import UIKit
 
 @MainActor
@@ -24,9 +25,10 @@ public final class PhoneSystemLinks {
   private var queued: [[String: Any]] = []
 
   @discardableResult
-  public func receive(url: URL, source: String = "system") -> Bool {
+  public func receive(url: URL) -> Bool {
+    guard SystemInputLimits.fitsLink(url.absoluteString) else { return false }
     if let link = SystemLink(url) {
-      deliver(Self.payload(link, source: source))
+      deliver(Self.payload(link, source: SystemLinkKey.isSigned(url, by: SystemLinkKey.shared) ? "extension" : "system"))
       return true
     }
     guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
@@ -51,7 +53,7 @@ public final class PhoneSystemLinks {
       return true
     }
     guard userActivity.activityType == NSUserActivityTypeBrowsingWeb, let url = userActivity.webpageURL,
-          let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
+          SystemInputLimits.fitsLink(url.absoluteString), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
     deliver(["kind": "open", "url": url.absoluteString, "source": "handoff"])
     return true
   }
@@ -63,6 +65,10 @@ public final class PhoneSystemLinks {
 
   public func post(_ link: SystemLink, source: String) {
     deliver(Self.payload(link, source: source))
+  }
+
+  func openDownload(_ id: String) {
+    deliver(["kind": "downloadFile", "id": id, "source": "notification"])
   }
 
   public func openTab(_ id: String, source: String) {
@@ -85,14 +91,8 @@ public final class PhoneSystemLinks {
 
   private func drainInbox() {
     guard let store = SystemStore.shared else { return }
-    for item in store.pendingInbox() {
-      switch item.action {
-      case .open:
-        store.removeFromInbox(item.id)
-        if let url = item.url { deliver(["kind": "open", "url": url, "source": "share"]) }
-      case .send(let target):
-        PhoneSyncHost.shared.sendFromShareSheet(item, to: target, store: store)
-      }
+    for url in store.takeOpenInbox() {
+      deliver(["kind": "open", "url": url.absoluteString, "source": "share"])
     }
   }
 
@@ -132,7 +132,12 @@ public final class SystemModule: Module {
 
     OnCreate {
       PhoneExits.shared.follow(sharing: UsageConsent.state().sharing)
-      DispatchQueue.main.async { MainActor.assumeIsolated { KeyboardWarmUp.watchTouches() } }
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          KeyboardWarmUp.watchTouches()
+          PhoneDisplayCorner.warm(in: nil)
+        }
+      }
     }
 
     Events("onSystemLink")
@@ -147,12 +152,37 @@ public final class SystemModule: Module {
       onMain { PhoneSystemLinks.shared.sink = nil }
     }
 
+    Function("databaseDirectory") { () throws -> String in
+      guard let folder = BrowserDatabaseLocation.settledFolder else { throw BrowserDatabaseUnsettled() }
+      return folder.path(percentEncoded: false)
+    }
+
+    Function("browserDatabaseExists") { () throws -> Bool in
+      guard BrowserDatabaseLocation.settledFolder != nil else { throw BrowserDatabaseUnsettled() }
+      return try BrowserDatabaseLocation.app.databaseExists()
+    }
+
+    Function("browserDatabaseRecoveryPending") { BrowserDatabaseLocation.app.recoveryPending }
+
+    Function("acknowledgeBrowserDatabaseRecovery") { BrowserDatabaseLocation.app.acknowledgeRecovery() }
+
+    Function("browserDatabaseMoved") { BrowserDatabaseLocation.movedAtLaunch }
+
+    Function("setAsideDatabase") { (name: String, stamp: String) throws -> Bool in
+      guard BrowserDatabaseLocation.settledFolder != nil else { return false }
+      return try BrowserDatabaseLocation.app.setAside(name, stamp: stamp)
+    }
+
     Function("labLog") { (line: String) in
       if PhoneTestBuild.isOn { NSLog("%@", line) }
     }
 
     Function("setWidgetColorChoice") { (choice: String?) in
       DispatchQueue.main.async { MainActor.assumeIsolated { PhoneSyncHost.shared.widgetColorChoice = choice } }
+    }
+
+    Function("displayCornerRadius") { () -> Double? in
+      DisplayCorner.current().map(Double.init)
     }
 
     Function("usageConsent") { () -> [String: Any] in
@@ -207,6 +237,8 @@ public final class SystemModule: Module {
   }
 }
 
+struct BrowserDatabaseUnsettled: Error {}
+
 public final class DefaultBrowserModule: Module {
   public func definition() -> ModuleDefinition {
     Name("ArdiaPhoneDefaultBrowser")
@@ -241,5 +273,16 @@ enum ProcessStart {
     let start = record.kp_proc.p_un.__p_starttime
     let milliseconds = Double(start.tv_sec) * 1000 + Double(start.tv_usec) / 1000
     return milliseconds > 0 ? milliseconds.rounded() : nil
+  }
+}
+
+@MainActor
+public enum PhoneDisplayCorner {
+  public static func warm(in window: UIWindow?) {
+    let measured = DisplayCorner.warm(in: window)
+    if PhoneTestBuild.isOn {
+      let current = DisplayCorner.current()
+      NSLog("ARDIA_DISPLAY_CORNER measured=%.2f current=%.2f model=%@", measured ?? -1, current ?? -1, DisplayCorner.hardwareModel() ?? "nil")
+    }
   }
 }

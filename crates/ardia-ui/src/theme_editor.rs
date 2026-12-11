@@ -1,3 +1,5 @@
+pub mod hex;
+
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -88,6 +90,18 @@ pub fn same_look(a: &ThemeLook, b: &ThemeLook) -> bool {
 
 pub fn is_untouched(theme: &ProfileTheme, start: &ProfileTheme) -> bool {
     theme.dark.is_none() && theme.mode == start.mode && same_look(&theme.look, &start.look)
+}
+
+pub fn should_write_theme(
+    expected: &mut Option<ProfileTheme>,
+    current: Option<&ProfileTheme>,
+    kept: Option<&ProfileTheme>,
+) -> bool {
+    if kept == expected.as_ref() || current != expected.as_ref() {
+        return false;
+    }
+    *expected = kept.cloned();
+    true
 }
 
 pub fn snap_to_start(value: f64, start: f64, pixels: f64) -> f64 {
@@ -198,6 +212,7 @@ pub fn pad_image() -> Arc<Image> {
 
 pub struct ThemeEditor {
     pub id: SharedString,
+    pub subject: SharedString,
     pub theme: ProfileTheme,
     pub start: Option<ProfileTheme>,
     pub selected: usize,
@@ -260,8 +275,10 @@ fn track(
     let (down, moved, up) = (on_change.clone(), on_change.clone(), on_change);
     let down_bounds = Rc::clone(&bounds);
     let up_bounds = Rc::clone(&bounds);
+    let debug_id = id.clone();
     div()
         .id(id)
+        .debug_selector(move || debug_id.to_string())
         .px(px(THUMB / 2.))
         .child(
             div()
@@ -565,6 +582,33 @@ impl ThemeEditor {
             .into_any_element()
     }
 
+    fn hex_entry(&self) -> AnyElement {
+        let index = self
+            .selected
+            .min(self.theme.look.stops.len().saturating_sub(1));
+        let Some(stop) = self.theme.look.stops.get(index) else {
+            return div().into_any_element();
+        };
+        let base = self.theme.clone();
+        let change = self.on_change.clone();
+        let apply: hex::ApplyHex = Rc::new(move |color, settle, window, cx| {
+            let mut next = base.clone();
+            next.look = next
+                .look
+                .with_stop_color(index, ThemeColor::from_rgba(color));
+            change(next, settle, window, cx);
+        });
+        hex::HexEntry {
+            id: SharedString::from(format!("{}-hex", self.id)),
+            target: SharedString::from(format!("{}:{index}", self.subject)),
+            color: stop.color.to_rgba(),
+            apply,
+            p: self.p,
+            width: PAD,
+        }
+        .into_any_element()
+    }
+
     fn stop_row(&self) -> AnyElement {
         let p = self.p;
         let count = self.theme.look.stops.len();
@@ -636,7 +680,7 @@ impl ThemeEditor {
                                 .text_color(p.accent)
                                 .hover(|s| s.underline())
                                 .on_click(move |_, window, cx| reset(window, cx))
-                                .child("Reset"),
+                                .child(crate::i18n::t("Reset")),
                         )
                     })
                     .child(stepper(
@@ -799,27 +843,34 @@ impl ThemeEditor {
         preview: Option<AnyElement>,
         appearance: Option<AnyElement>,
     ) -> AnyElement {
+        let full = preview.is_some();
         let look = &self.theme.look;
         let start = self.start.as_ref().map(|s| s.look.clone());
         let menu = self.on_texture_menu.clone();
-        let noise_pop = PopUp::new(
-            SharedString::from(format!("{}-texture", self.id)),
-            texture_name(look.texture),
-            &self.p,
-        )
-        .min_width(78.)
-        .native(self.native_form)
-        .on_click(move |_, window, cx| menu(window, cx))
-        .into_any_element();
+        let texture_id = SharedString::from(format!("{}-texture", self.id));
+        let texture_debug = texture_id.clone();
+        let noise_pop = div()
+            .debug_selector(move || texture_debug.to_string())
+            .child(
+                PopUp::new(texture_id, texture_name(look.texture), &self.p)
+                    .min_width(78.)
+                    .native(self.native_form)
+                    .on_click(move |_, window, cx| menu(window, cx)),
+            )
+            .into_any_element();
         let stops = div()
+            .when(full, |this| this.flex_none())
             .flex()
             .flex_col()
             .gap(px(8.))
             .child(self.pad())
             .child(self.lightness())
+            .child(self.hex_entry())
             .child(self.stop_row());
         let controls = div()
             .flex_1()
+            .min_w_0()
+            .when(full, |this| this.flex_basis(px(256.)))
             .flex()
             .flex_col()
             .gap(px(if self.stacked { 16.0 } else { 12.0 }))
@@ -854,6 +905,9 @@ impl ThemeEditor {
             .id(self.id.clone())
             .flex()
             .flex_row()
+            .when(full, |this| {
+                this.flex_wrap().debug_selector(|| "theme-editor".into())
+            })
             .gap(px(16.))
             .text_color(self.p.text)
             .font_weight(FontWeight::NORMAL)
@@ -927,5 +981,48 @@ mod tests {
         let file = bmp(20, 20, &pixels);
         assert_eq!(&file[0..2], b"BM");
         assert_eq!(file.len(), 14 + 108 + 20 * 20 * 4);
+    }
+
+    #[test]
+    fn should_write_theme_clears_only_themes_this_editor_owns() {
+        let start = preset_starting_theme(ardia_theme::ProfileColor::Blue.spec().swatch);
+        let mut local = start.clone();
+        local.look.grain = 0.7;
+        let mut tweed = start.clone();
+        tweed.look.texture = ardia_theme::ThemeTexture::Tweed;
+        let mut synced = start;
+        synced.look.grain = 0.4;
+        synced.look.texture = ardia_theme::ThemeTexture::Denim;
+
+        let mut expected = None;
+        assert!(!should_write_theme(&mut expected, None, None));
+        assert!(!should_write_theme(&mut expected, Some(&synced), None));
+        assert!(!should_write_theme(
+            &mut expected,
+            Some(&synced),
+            Some(&local)
+        ));
+        assert!(should_write_theme(&mut expected, None, Some(&local)));
+        assert_eq!(expected.as_ref(), Some(&local));
+        assert!(!should_write_theme(
+            &mut expected,
+            Some(&local),
+            Some(&local)
+        ));
+        assert!(!should_write_theme(&mut expected, Some(&synced), None));
+        assert!(should_write_theme(&mut expected, Some(&local), None));
+        assert_eq!(expected, None);
+        assert!(!should_write_theme(&mut expected, None, None));
+
+        let mut custom = Some(tweed.clone());
+        assert!(!should_write_theme(&mut custom, Some(&tweed), Some(&tweed)));
+        assert!(!should_write_theme(
+            &mut custom,
+            Some(&synced),
+            Some(&tweed)
+        ));
+        assert_eq!(custom.as_ref(), Some(&tweed));
+        assert!(should_write_theme(&mut custom, Some(&tweed), Some(&local)));
+        assert_eq!(custom.as_ref(), Some(&local));
     }
 }

@@ -5,27 +5,6 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-final class SearchStagePanelView: ExpoView {
-  var takesTouches = true
-  var onResize: (() -> Void)?
-  private var placedSize: CGSize = .zero
-
-  var content: UIView? {
-    subviews.first { !($0 is UIImageView) }
-  }
-
-  override func layoutSubviews() {
-    super.layoutSubviews()
-    guard bounds.size != placedSize else { return }
-    placedSize = bounds.size
-    onResize?()
-  }
-
-  override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-    takesTouches ? super.hitTest(point, with: event) : nil
-  }
-}
-
 final class SearchStageView: ExpoView {
   enum Exit: String {
     case morph
@@ -46,18 +25,36 @@ final class SearchStageView: ExpoView {
   var revealNativeId: String?
   var rowsRevealNativeId: String?
   var focusPending = false
-  private var contentIsLate = false
+  var contentIsLate = false
   private(set) var isStarted = false
-  private var contentGaveUp = false
+  var contentGaveUp = false
+  private var pendingAnchor: StageAnchor?
+  private var resumedShape: StageMorph.Start?
   private var startWaiters: [() -> Void] = []
   var fieldCenter = BrowseLayout.stageFieldCenter(fieldHeight: BrowseLayout.searchFieldHeight)
   var commandTop: CGFloat?
   var landsDirectly = false
+  var docked = false
+  var backdropNativeId: String?
+  var panelFaceNativeId: String?
+  let backdrop = StageBackdrop()
+  var travelling = false
+  var travelStartup = StageTravelStartup()
+  var travelReveal = StageTravelReveal()
+  weak var watchedField: CompletingFieldView?
+  var ledEarly = false
+  var earlyLeadTimeout: Task<Void, Never>?
+  var landingWatch: Task<Void, Never>?
+  var travelFallback: Task<Void, Never>?
+  var travelGeneration: UInt64 = 0
+  var hiddenAnchor: (view: UIView, alpha: CGFloat)?
   var look = StageMorphLook()
   var corners = StageCorners()
   var cardPlace = StageCardPlace()
 
   let keyboardSentinel = UIView()
+  let keyboardProbe = UIView()
+  var keyboardGlue: CADisplayLink?
   private var keyboard: StageKeyboardTracker?
   private var keyboardHeight: CGFloat = 0
   private(set) var reduceMotion = UIAccessibility.isReduceMotionEnabled
@@ -65,16 +62,16 @@ final class SearchStageView: ExpoView {
   private(set) var isShown = false
   var isClosing = false
   private var isDeparting = false
-  private var hasLanded = false
+  var hasLanded = false
   private var isHoldingLift = false
   private var heldLift: CGFloat?
   private var dragOffset: CGFloat = 0
   var releaseVelocity: CGFloat = 0
-  private var revealsContents = true
-  private var hasRevealed = false
+  var revealsContents = true
+  var hasRevealed = false
   private var reportedLift: (lift: CGFloat, up: Bool, predicted: Bool)?
   var face: StageFace?
-  private var emergence: StageEmergence?
+  var emergence: StageEmergence?
   var morph: StageMorph?
   var fadingMorph: StageMorph?
   var pendingFlight: CGFloat?
@@ -84,9 +81,9 @@ final class SearchStageView: ExpoView {
   var settleTask: Task<Void, Never>?
   var arrivalTask: Task<Void, Never>?
   var settledReported = false
-  private var revealDeadline: Task<Void, Never>?
-  private var revealHold: Task<Void, Never>?
-  private var revealLink: CADisplayLink?
+  var revealDeadline: Task<Void, Never>?
+  var revealHold: Task<Void, Never>?
+  var revealLink: CADisplayLink?
   private var rise: UIViewPropertyAnimator?
   private var anticipatedLift: CGFloat?
   var closingPath = "none"
@@ -95,14 +92,16 @@ final class SearchStageView: ExpoView {
 
   private static let keyboardThreshold: CGFloat = 120
   static let keyboardGrace: Duration = .milliseconds(50)
-  private static let keyboardAnticipation: Duration = .milliseconds(600)
+  static let keyboardAnticipation: Duration = .milliseconds(600)
   static let landingLead: TimeInterval = 0.05
-  private static let contentDeadline: Duration = .milliseconds(250)
-  private static let contentCap: Duration = .milliseconds(750)
+  static let contentDeadline: Duration = .milliseconds(250)
+  static let contentCap: Duration = .milliseconds(750)
   static let settlePoll: Duration = .milliseconds(16)
   static let settleDeadline: Duration = .milliseconds(1500)
   static let stillReleaseSpeed: CGFloat = 1
   private static let commandBarTuckedScale: CGFloat = 0.96
+  private static let panelTuckedScale: CGFloat = 0.94
+  private static let panelTuckedDrop: CGFloat = 36
 
   required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
@@ -110,6 +109,7 @@ final class SearchStageView: ExpoView {
     keyboardSentinel.isHidden = true
     keyboardSentinel.isUserInteractionEnabled = false
     addSubview(keyboardSentinel)
+    probeKeyboard()
     NotificationCenter.default.addObserver(self, selector: #selector(reduceMotionChanged), name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
   }
 
@@ -138,6 +138,7 @@ final class SearchStageView: ExpoView {
   }
 
   private func tearDown() {
+    resumedShape = nil
     releaseStartWaiters()
     stopAnticipating()
     landingTask?.cancel()
@@ -148,8 +149,12 @@ final class SearchStageView: ExpoView {
     stopWaitingForContent()
     cancelPendingFlight()
     dropMorph()
+    endTravel()
+    showAnchor()
+    backdrop.clear()
     if let panel { emergence?.end(on: panel) }
     emergence = nil
+    pendingAnchor = nil
     keyboardHeight = 0
     isShown = false
     isClosing = false
@@ -161,6 +166,7 @@ final class SearchStageView: ExpoView {
 
   @objc private func reduceMotionChanged() {
     reduceMotion = UIAccessibility.isReduceMotionEnabled
+    if reduceMotion { settleForReduceMotion() }
   }
 
   var panel: SearchStagePanelView? {
@@ -178,7 +184,8 @@ final class SearchStageView: ExpoView {
 
   override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
     guard isShown else { return nil }
-    if isClosing { return bounds.contains(point) ? self : nil }
+    if isClosing { return bounds.contains(point) && !anchorTakesTouch(at: point) ? self : nil }
+    if !hasRevealed || travelling, anchorTakesTouch(at: point) { return self }
     let hit = super.hitTest(point, with: event)
     return hit === self ? nil : hit
   }
@@ -192,23 +199,29 @@ final class SearchStageView: ExpoView {
     } else if turnedOff, isShown {
       finish()
     } else {
+      switch stageBackdropUpdate(hasBackdropId: backdropNativeId != nil, isShown: isShown, isClosing: isClosing, backdropShown: backdrop.isShown) {
+      case .clear: backdrop.clear()
+      case .show: showBackdrop(true)
+      case .attach: attachBackdrop()
+      case .none: break
+      }
       place()
     }
   }
 
   var keyboardUp: Bool { keyboardHeight > 0 }
+  var keyboardHeightNow: CGFloat { keyboardHeight }
   private var trayHeight: CGFloat { panel?.bounds.height ?? 0 }
-  private var isCommandBar: Bool { commandTop != nil }
-  private var isUp: Bool { keyboardUp || (!isClosing && hasLanded) }
+  var isUp: Bool { keyboardUp || (!isClosing && hasLanded) }
   private var offscreenDrop: CGFloat { trayHeight + BrowseLayout.sheetTopRadius }
-  private var safeBottom: CGFloat { window?.safeAreaInsets.bottom ?? 0 }
 
-  private var liveLift: CGFloat {
-    let restsWithoutKeyboard = hasLanded && !keyboardUp && !isClosing
-    return restsWithoutKeyboard ? max(anticipatedLift ?? keyboardHeight, safeBottom) : keyboardHeight
+  private var liftState: StageLiftState {
+    StageLiftState(keyboardHeight: keyboardHeight, safeBottom: safeBottom, anticipated: anticipatedLift, hasLanded: hasLanded, isShown: isShown, isClosing: isClosing, reduceMotion: reduceMotion)
   }
 
-  private func stopAnticipating() {
+  private var liveLift: CGFloat { liftState.lift }
+
+  func stopAnticipating() {
     anticipationTask?.cancel()
     anticipationTask = nil
     anticipatedLift = nil
@@ -218,19 +231,28 @@ final class SearchStageView: ExpoView {
     CGRect(x: cardPlace.cardInset, y: 0, width: (panel?.bounds.width ?? 0) - 2 * cardPlace.cardInset, height: max(trayHeight - cardPlace.cardGap, 0))
   }
 
-  private var trayOffset: CGFloat {
+  var trayOffset: CGFloat {
     let departure = isDeparting ? -BrowseLayout.stageDepartLift : 0
     guard !isCommandBar else { return dragOffset + departure }
+    if travelling, !isUp, !isClosing, let lead {
+      return lead.anchorMidY - (panelField?.midY ?? lead.anchorMidY) + dragOffset
+    }
     if let emergence, !isUp, !isClosing {
       return emergence.restingOffset(trayHeight: trayHeight, stageBottom: bounds.maxY) + dragOffset
     }
-    let restingDrop = isUp || isDeparting || reduceMotion ? 0 : offscreenDrop
+    let restingDrop: CGFloat
+    if isUp || isDeparting || reduceMotion {
+      restingDrop = 0
+    } else if isClosing {
+      restingDrop = offscreenDrop
+    } else {
+      restingDrop = Self.panelTuckedDrop
+    }
     return -(heldLift ?? liveLift) + dragOffset + restingDrop + departure
   }
 
   private var trayAlpha: CGFloat {
-    if !isStarted || isDeparting || morph?.isShown == true { return 0 }
-    return isUp || (!reduceMotion && !isCommandBar) ? 1 : 0
+    stageTrayAlpha(isStarted: isStarted, isDeparting: isDeparting, morphShown: morph?.isShown == true, isUp: isUp, reduceMotion: reduceMotion, isCommandBar: isCommandBar, hasEmergence: emergence != nil, travelling: travelling, isClosing: isClosing)
   }
 
   var hasSettled: Bool {
@@ -257,9 +279,31 @@ final class SearchStageView: ExpoView {
     settleTask?.cancel()
     arrivalTask?.cancel()
     stopAnticipating()
-    dropMorph()
+    let resumed = isClosing ? morph?.shownShape : nil
+    let early = ledEarly && !isShown && lead != nil
+    earlyLeadTimeout?.cancel()
+    ledEarly = false
+    if early { dropMorphKeepingLead() } else { dropMorph() }
     endEmergence()
-    face = nil
+    let anchor = resolveAnchor()
+    travelStartup.reset()
+    clearFieldEditWatch()
+    travelling = early || (travels && (anchor != nil || resumed == nil))
+    if !early { travelReveal = StageTravelReveal() }
+    resumedShape = travelling ? nil : resumed
+    face = anchor.flatMap(renderFace(of:))
+    pendingAnchor = anchor
+    Self.animatingDuringMount { [self] in
+      if travelling, !early {
+        if let anchor { beginTravel(from: anchor, resumed: resumed) } else { riseFromBar() }
+      } else if travelling, early, !leadRidesKeyboard {
+        glueLeadToKeyboard()
+      } else if !travelling, resumed == nil, let anchor, !reduceMotion, !keyboardUp, !isCommandBar {
+        startLead(from: convert(anchor.frame, from: nil), radius: corners.anchor(height: anchor.frame.height), tint: nil, rest: face?.makeView(), words: nil)
+      }
+      if anchor != nil || early { hideAnchor() }
+      showBackdrop(true)
+    }
     if PhoneTestBuild.isOn { NSLog("PAGELAB time stage present %.0f", Date().timeIntervalSince1970 * 1000) }
     move(.immediate) { [self] in
       isShown = true
@@ -282,20 +326,36 @@ final class SearchStageView: ExpoView {
     startIfLaidOut()
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
+      let resumes = self.resumedShape != nil
       self.startIfLaidOut()
-      if self.isShown, !self.isClosing, self.face == nil { self.face = self.resolveAnchor().flatMap(self.renderFace(of:)) }
+      if self.isShown, !self.isClosing, !resumes, self.face == nil { self.face = self.resolveAnchor().flatMap(self.renderFace(of:)) }
+      self.attachBackdrop()
     }
   }
 
-  private func startIfLaidOut() {
+  func startIfLaidOut() {
     guard isShown, !isStarted, !isClosing, contentIsLaidOut || contentGaveUp, let panel else { return }
     isStarted = true
     holdReveals()
-    place()
-    focusField()
-    releaseStartWaiters()
-    guard !hasLanded else { return }
-    if focusNativeId != nil, !isCommandBar, let predicted = predictedKeyboardHeight {
+    if travelling {
+      revealsContents = false
+      switch travelStartup.stageStarted(travelling: true, keyboardUp: keyboardUp, now: CACurrentMediaTime(), fallbackDuration: Motion.stageDeepen.settlingDuration, revealShare: Self.travelRevealShare, landsAt: 1, landingGrace: Self.landingGrace) {
+      case .arrive(let arrival):
+        arriveTravel(arrival)
+      case .armFallback:
+        armTravelFallback()
+      case .none:
+        break
+      }
+    } else if let anchor = pendingAnchor, !keyboardUp, !isCommandBar, !reduceMotion {
+      revealsContents = false
+      resumedShape = takeLeadShape() ?? resumedShape
+      let start = resumedShape ?? StageMorph.Start(frame: convert(anchor.frame, from: nil), radius: corners.anchor(height: anchor.frame.height))
+      emergence = StageEmergence(pill: start.frame, pillRadius: start.radius, fieldCenter: fieldCenter, corners: corners, place: cardPlace, face: resumedShape == nil ? face?.makeView() : nil, on: panel)
+    }
+    pendingAnchor = nil
+    resumedShape = nil
+    if !hasLanded, focusNativeId != nil, !isCommandBar, let predicted = predictedKeyboardHeight {
       anticipatedLift = predicted
       anticipationTask = Task { [weak self] in
         try? await Task.sleep(for: Self.keyboardAnticipation)
@@ -303,7 +363,11 @@ final class SearchStageView: ExpoView {
         self.settleWithoutKeyboard()
       }
     }
-    rise = move(.immediate) { [self] in self.hasLanded = true }
+    place()
+    focusField()
+    releaseStartWaiters()
+    guard !hasLanded, !travelling else { return }
+    rise = move(reduceMotion ? .timing(Motion.stageReduced) : .spring(Motion.stageOpenSpring, velocity: 0)) { [self] in self.hasLanded = true }
   }
 
   private var keyboardGeometry: StageKeyboardGeometry? {
@@ -326,7 +390,7 @@ final class SearchStageView: ExpoView {
   private func settleWithoutKeyboard() {
     anticipationTask?.cancel()
     anticipationTask = nil
-    guard anticipatedLift != nil else { return }
+    guard liftState.settlesAnticipation else { return }
     stopRise()
     move(.spring(Motion.smoothSpring, velocity: 0)) { [self] in self.anticipatedLift = nil }
   }
@@ -358,15 +422,18 @@ final class SearchStageView: ExpoView {
   func close(_ exit: Exit, velocity: CGFloat) {
     guard isShown, !isClosing else { return }
     settledReported = false
-    if anticipatedLift != nil, !keyboardUp { heldLift = heldLift ?? liveLift }
+    if liftState.holdsLiftOnClose { heldLift = heldLift ?? liveLift }
     stopAnticipating()
     landingTask?.cancel()
     releaseTask?.cancel()
     foldDragIntoStage()
     releaseVelocity = velocity
     defer { releaseVelocity = 0 }
-    let shownSurface = emergence.flatMap { emergence in panel.map { emergence.shownSurface(of: $0, card: card, in: self) } }
+    let shownSurface = emergence.flatMap { emergence in panel.map { emergence.shownSurface(of: $0, card: card, in: self) } } ?? takeLeadShape()
+    endTravel()
     endEmergence()
+    showBackdrop(false)
+    if exit != .morph || reduceMotion || isCommandBar { showAnchor() }
     closingPath = exit.rawValue
     if exit == .morph, !reduceMotion, !isCommandBar {
       beginMorph(from: shownSurface)
@@ -403,7 +470,11 @@ final class SearchStageView: ExpoView {
     arrivalTask?.cancel()
     stopWaitingForContent()
     handOffMorph()
+    endTravel()
     endEmergence()
+    showAnchor()
+    backdrop.clear()
+    pendingAnchor = nil
     move(.immediate) { [self] in
       isShown = false
       isClosing = false
@@ -432,14 +503,14 @@ final class SearchStageView: ExpoView {
     guard window != nil else { return }
     let height = move.height
     if height > 0, isShown, !isClosing, searchFieldFocused, let geometry = keyboardGeometry { Self.keyboardMemory = StageKeyboardMemory(height: height, geometry: geometry) }
-    stopAnticipating()
+    if !liftState.keepsAnticipation(whenKeyboardMovesTo: height) { stopAnticipating() }
     keyboardHeight = height
     if isShown, keyboardUp, !isClosing, !hasLanded {
       landingTask?.cancel()
       hasLanded = true
     }
     stopRise()
-    if !isHoldingLift, let held = heldLift, abs(liveLift - held) < 2 {
+    if !isHoldingLift, liftState.releasesHeldLiftOnKeyboardMatch, let held = heldLift, abs(liveLift - held) < 2 {
       heldLift = nil
     }
     if move.duration > 0 {
@@ -454,76 +525,12 @@ final class SearchStageView: ExpoView {
       }
     }
     if let velocity = pendingFlight, !keyboardUp { flyMorph(velocity: velocity) }
-  }
-
-  private func endEmergence() {
-    revealHold?.cancel()
-    revealHold = nil
-    if let panel { emergence?.end(on: panel) }
-    emergence = nil
-    if !revealsContents { revealsContents = true }
-    revealIfReady()
-  }
-
-  private func startWaitingForContent() {
-    stopWaitingForContent()
-    revealDeadline = Task { [weak self] in
-      try? await Task.sleep(for: Self.contentDeadline)
-      guard let self, !Task.isCancelled, isShown, !hasRevealed else { return }
-      if !contentIsLaidOut, PhoneTestBuild.isOn { NSLog("ARDIA_SEARCH_STAGE content not laid out 250 ms after shown") }
-      contentIsLate = !contentIsLaidOut
-      revealIfReady()
-      try? await Task.sleep(for: Self.contentCap)
-      guard !Task.isCancelled, isShown, !isStarted else { return }
-      contentGaveUp = true
-      startIfLaidOut()
-    }
-    let link = CADisplayLink(target: self, selector: #selector(contentTick))
-    link.add(to: .main, forMode: .common)
-    revealLink = link
-  }
-
-  private func stopWaitingForContent() {
-    revealDeadline?.cancel()
-    revealDeadline = nil
-    revealLink?.invalidate()
-    revealLink = nil
-  }
-
-  @objc private func contentTick() {
-    startIfLaidOut()
-    focusField()
-    revealIfReady()
-  }
-
-  private var contentIsLaidOut: Bool {
-    guard let content = panel?.content else { return false }
-    return content.bounds.width > 0 && content.bounds.height > 0
-  }
-
-  private func revealIfReady() {
-    guard isShown, isStarted, !hasRevealed, revealsContents, contentIsLaidOut || contentIsLate else { return }
-    reveal(late: contentIsLate)
-  }
-
-  private func reveal(late: Bool) {
-    guard !hasRevealed else { return }
-    hasRevealed = true
-    stopWaitingForContent()
-    let base = CACurrentMediaTime()
-    emergence?.fadeFace(from: base)
-    fadeInReveals(from: base)
-    onReveal(["late": late])
-    place()
-  }
-
-  private func revealContentsAfterUnfold() {
-    guard !revealsContents, revealHold == nil else { return }
-    revealHold = Task { [weak self] in
-      try? await Task.sleep(for: .seconds(Motion.stageRevealHold))
-      guard let self, !Task.isCancelled, !revealsContents else { return }
-      revealsContents = true
-      revealIfReady()
+    let duration = move.duration > 0 ? move.duration : Motion.stageDeepen.settlingDuration
+    if let arrival = travelStartup.keyboardMoved(up: keyboardUp, travelling: travelling, isShown: isShown, isClosing: isClosing, isStarted: isStarted, now: CACurrentMediaTime(), duration: duration, revealShare: Self.travelRevealShare, landsAt: 1, landingGrace: Self.landingGrace) {
+      arriveTravel(arrival)
+    } else if travelling, keyboardUp, isShown, !isClosing {
+      travelFallback?.cancel()
+      if !leadRidesKeyboard { glueLeadToKeyboard() }
     }
   }
 
@@ -543,11 +550,14 @@ final class SearchStageView: ExpoView {
       }
       return nil
     case .spring(let spring, let velocity):
-      UIView.animate(springDuration: spring.duration, bounce: spring.bounce, initialSpringVelocity: velocity, delay: 0, options: [.allowUserInteraction]) {
+      let animator = UIViewPropertyAnimator(duration: 0, timingParameters: spring.stageTimingParameters(initialVelocity: velocity))
+      animator.addAnimations {
         changes()
         self.place()
       }
-      return nil
+      animator.isUserInteractionEnabled = true
+      animator.startAnimation()
+      return animator
     case .timing(let timing):
       let animator = timing.stageAnimator {
         changes()
@@ -558,34 +568,27 @@ final class SearchStageView: ExpoView {
     }
   }
 
-  private func place() {
+  func place() {
     guard window != nil, let panel, panel.window != nil else { return }
     let lift = heldLift ?? liveLift
-    let scale: CGFloat = isCommandBar && !isUp && !reduceMotion ? Self.commandBarTuckedScale : 1
+    let scale: CGFloat = !isUp && !isClosing && !reduceMotion ? (isCommandBar ? Self.commandBarTuckedScale : (emergence == nil && !travelling ? Self.panelTuckedScale : 1)) : 1
     let height = panel.bounds.height
     let pivot = isCommandBar ? -height / 2 : height / 2
     panel.isHidden = !isShown
     panel.transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: 0, ty: trayOffset + pivot * (1 - scale))
     panel.alpha = trayAlpha
+    placeLead(offset: trayOffset)
     placeEmergence(on: panel)
-    let isUnrevealed = !isStarted || (emergence != nil && !isUp)
+    let isUnrevealed = !isStarted || ((emergence != nil || travelling) && !isUp)
     panel.takesTouches = isShown && !isClosing && !isUnrevealed
     panel.accessibilityElementsHidden = isUnrevealed
     accessibilityViewIsModal = isShown
-    panel.accessibilityViewIsModal = isShown
+    panel.accessibilityViewIsModal = false
     let up = isShown && isUp
     let predicted = anticipatedLift != nil && !keyboardUp
     if reportedLift?.lift != lift || reportedLift?.up != up || reportedLift?.predicted != predicted {
       reportedLift = (lift, up, predicted)
       onLift(["lift": lift, "up": up, "predicted": predicted])
     }
-  }
-
-  private func placeEmergence(on panel: UIView) {
-    guard let emergence else { return }
-    emergence.place(on: panel, in: self, card: card, isOpen: isUp)
-    guard isUp else { return }
-    emergence.whenSettled { [weak self] in self?.endEmergence() }
-    revealContentsAfterUnfold()
   }
 }

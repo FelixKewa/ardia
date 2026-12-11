@@ -18,6 +18,29 @@ impl Drop for Sharing {
     }
 }
 
+impl Sharing {
+    pub(crate) fn events(&self, name: &str) -> Vec<serde_json::Map<String, serde_json::Value>> {
+        let client = ardia_telemetry::client::client().expect("telemetry is running");
+        assert!(
+            client.persist_now(Duration::from_secs(5)),
+            "the local log was written"
+        );
+        let Ok(days) = std::fs::read_dir(self.dir.join("Telemetry").join("local")) else {
+            return Vec::new();
+        };
+        let mut paths: Vec<_> = days.filter_map(Result::ok).map(|d| d.path()).collect();
+        paths.sort();
+        paths
+            .iter()
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+            .filter(|line| line["event"] == name)
+            .filter_map(|line| line["properties"].as_object().cloned())
+            .collect()
+    }
+}
+
 pub(crate) fn sharing_on(tag: &str) -> Sharing {
     let scope = ardia_telemetry::scope::isolated();
     let dir = std::env::temp_dir().join(format!("ardia-ui-{tag}-{}", std::process::id()));

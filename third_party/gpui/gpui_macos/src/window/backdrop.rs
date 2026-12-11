@@ -1,5 +1,9 @@
-use super::liquid_glass::{
-    appearance, new_layer, ns_color, set_layer_color, transparent_class, with_disabled_actions,
+use super::{
+    layout_writes::{self, Writer},
+    liquid_glass::{
+        appearance, new_layer, ns_color, same_appearance, set_layer_color, transparent_class,
+        with_disabled_actions,
+    },
 };
 use gpui::{
     BackdropAppearance, BackdropGradient, BackdropGradients, BackdropLayerSpec, DEFAULT_GRAIN_SEED,
@@ -11,23 +15,71 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool},
 };
 use objc2_app_kit::{
-    NSAppearanceCustomization, NSAutoresizingMaskOptions, NSColor, NSImage, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowOrderingMode,
+    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSAutoresizingMaskOptions, NSColor, NSImage, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
     CGBitmapContextGetData, CGColor, CGColorSpace, CGImageAlphaInfo,
     kCGColorSpaceExtendedDisplayP3, kCGColorSpaceExtendedSRGB, kCGColorSpaceSRGB,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
-use std::{cell::RefCell, ops::Deref, ptr, sync::OnceLock};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Deref,
+    ptr,
+    sync::OnceLock,
+};
 
 const GRAIN_TILE: usize = 128;
 const WOVEN_GRAIN_POINTS: f64 = 64.;
 const FILM_GRAIN_POINTS: f64 = 128.;
 const MAX_GRAIN_PIXELS: f64 = 4096.;
 const SIZABLE_LAYER: u32 = (1 << 1) | (1 << 4);
+const DARK_MATERIAL: isize = 29;
+const LIGHT_MATERIAL: isize = 13;
+const DARK_INACTIVE_FILL: Rgba = Rgba {
+    r: 30. / 255.,
+    g: 30. / 255.,
+    b: 30. / 255.,
+    a: 1.,
+};
+
+pub(super) fn may_need_backing(material: isize) -> bool {
+    material == DARK_MATERIAL
+}
+
+pub(super) fn inactive_backing(material: isize, dark: bool) -> Option<Rgba> {
+    (dark && may_need_backing(material)).then_some(DARK_INACTIVE_FILL)
+}
+
+pub(super) fn shows_inactive_look(state: NSVisualEffectState, looks_key: bool) -> bool {
+    state == NSVisualEffectState::Inactive
+        || (state == NSVisualEffectState::FollowsWindowActiveState && !looks_key)
+}
+
+pub(super) fn renders_dark(view: &NSView) -> bool {
+    unsafe {
+        let appearance: Retained<AnyObject> = msg_send![view, effectiveAppearance];
+        let dark: &NSString = NSAppearanceNameDarkAqua;
+        let names = NSArray::from_slice(&[NSAppearanceNameAqua, dark]);
+        let best: Option<Retained<NSString>> =
+            msg_send![&*appearance, bestMatchFromAppearancesWithNames: &*names];
+        best.is_some_and(|best| *best == *dark)
+    }
+}
+
+pub(super) fn effect_backing(effect: &NSVisualEffectView) -> Option<Rgba> {
+    inactive_backing(effect.material().0, renders_dark(effect))
+}
+
+fn backdrop_material(appearance: BackdropAppearance) -> isize {
+    match appearance {
+        BackdropAppearance::Dark | BackdropAppearance::System => DARK_MATERIAL,
+        BackdropAppearance::Light => LIGHT_MATERIAL,
+    }
+}
 
 fn blur_class() -> &'static AnyClass {
     static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
@@ -42,11 +94,12 @@ fn overlay_class() -> &'static AnyClass {
 pub(super) struct Backdrop {
     blur: Retained<NSVisualEffectView>,
     overlay: Option<Overlay>,
+    fullscreen: bool,
 }
 
 struct Overlay {
     layers: LayerStack,
-    spec: BackdropLayerSpec,
+    spec: Option<BackdropLayerSpec>,
     gradients: BackdropGradients,
     size: [f64; 2],
     scale_factor: f64,
@@ -56,15 +109,17 @@ struct Overlay {
 /// that order from the back, shared by the window backdrop and visual effects.
 pub(super) struct LayerStack {
     pub(super) view: Retained<NSView>,
+    pub(super) backing: Retained<AnyObject>,
+    pub(super) content: Retained<AnyObject>,
     pub(super) base: Retained<AnyObject>,
     pub(super) gradient: Retained<AnyObject>,
     pub(super) overlay_gradient: Retained<AnyObject>,
     pub(super) gradient_group: Retained<AnyObject>,
     pub(super) grain: Retained<AnyObject>,
-    grain_key: Option<(GrainTexture, u32, u64)>,
+    grain_key: Option<(GrainTexture, u32, u64, bool)>,
+    backing_fill: Cell<Option<Rgba>>,
 }
 
-/// What a [`LayerStack`] draws.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct LayerContent {
     pub(super) tint: Option<Rgba>,
@@ -73,10 +128,11 @@ pub(super) struct LayerContent {
     pub(super) group_opacity: f32,
     pub(super) grain: GrainLayer,
     pub(super) display_p3: bool,
+    pub(super) dark: bool,
 }
 
 impl LayerContent {
-    pub(super) fn for_effect(layers: &VisualEffectLayers) -> Self {
+    pub(super) fn for_effect(layers: &VisualEffectLayers, appearance: BackdropAppearance) -> Self {
         let gradients = layers.gradients.sanitized();
         let grain = layers.grain.unwrap_or(GrainLayer {
             texture: GrainTexture::Film,
@@ -97,6 +153,7 @@ impl LayerContent {
                 ..grain
             },
             display_p3: layers.display_p3,
+            dark: appearance == BackdropAppearance::Dark,
         }
     }
 }
@@ -115,7 +172,12 @@ impl Backdrop {
         Self {
             blur,
             overlay: None,
+            fullscreen: false,
         }
+    }
+
+    pub(super) fn is_fullscreen(&self) -> bool {
+        self.fullscreen
     }
 
     pub(super) fn update(
@@ -125,21 +187,26 @@ impl Backdrop {
         gradients: &BackdropGradients,
         scale_factor: f64,
         is_key: bool,
+        fullscreen: bool,
     ) {
         with_disabled_actions(|| {
+            self.fullscreen = fullscreen;
             configure_blur(&self.blur, spec);
-            let Some(spec) = spec else {
+            if spec.is_none() && !fullscreen {
                 if let Some(overlay) = self.overlay.take() {
                     overlay.layers.view.removeFromSuperview();
                 }
-                return;
-            };
-            let blur = &self.blur;
-            let overlay = self
-                .overlay
-                .get_or_insert_with(|| Overlay::new(host, blur, *spec));
-            overlay.gradients = *gradients;
-            overlay.apply(*spec, host.bounds().size, scale_factor, is_key);
+            } else {
+                let overlay = self
+                    .overlay
+                    .get_or_insert_with(|| Overlay::new(host, &self.blur));
+                overlay.gradients = *gradients;
+                overlay.apply(spec.copied(), host.bounds().size, scale_factor, is_key);
+                self.sync_backing(is_key);
+            }
+            if self.blur.isHidden() != fullscreen {
+                self.blur.setHidden(fullscreen);
+            }
         });
     }
 
@@ -154,7 +221,36 @@ impl Backdrop {
 
     pub(super) fn set_key(&self, is_key: bool) {
         if let Some(overlay) = &self.overlay {
-            overlay.layers.view.setAlphaValue(overlay.opacity(is_key));
+            overlay.layers.set_content_opacity(overlay.opacity(is_key));
+        }
+        self.sync_backing(is_key);
+    }
+
+    pub(super) fn sync_backing(&self, is_key: bool) {
+        if let Some(overlay) = &self.overlay {
+            if self.fullscreen {
+                let appearance = if renders_dark(&self.blur) {
+                    BackdropAppearance::Dark
+                } else {
+                    BackdropAppearance::Light
+                };
+                overlay
+                    .layers
+                    .set_backing(Some(appearance.opaque_material()));
+            } else {
+                overlay.layers.sync_backing(&self.blur, is_key);
+            }
+        }
+    }
+
+    pub(super) fn set_keeps_key(&self, keeps_key: bool) {
+        let state = if keeps_key {
+            NSVisualEffectState::Active
+        } else {
+            NSVisualEffectState::FollowsWindowActiveState
+        };
+        if self.blur.state() != state {
+            self.blur.setState(state);
         }
     }
 
@@ -172,26 +268,28 @@ impl Backdrop {
 }
 
 fn configure_blur(blur: &NSVisualEffectView, spec: Option<&BackdropLayerSpec>) {
-    match spec {
-        Some(spec) => {
-            let material = match spec.appearance {
-                BackdropAppearance::Dark | BackdropAppearance::System => 29,
-                BackdropAppearance::Light => 13,
-            };
-            blur.setMaterial(NSVisualEffectMaterial(material));
-            blur.setEmphasized(true);
-            blur.setAppearance(appearance(Some(spec.appearance)).as_deref());
-        }
-        None => {
-            blur.setMaterial(NSVisualEffectMaterial::Sidebar);
-            blur.setEmphasized(false);
-            blur.setAppearance(None);
-        }
+    let (material, emphasized, target_appearance) = match spec {
+        Some(spec) => (
+            NSVisualEffectMaterial(backdrop_material(spec.appearance)),
+            true,
+            appearance(Some(spec.appearance)),
+        ),
+        None => (NSVisualEffectMaterial::Sidebar, false, None),
+    };
+    if blur.material() != material {
+        blur.setMaterial(material);
+    }
+    if blur.isEmphasized() != emphasized {
+        blur.setEmphasized(emphasized);
+    }
+    if !same_appearance(blur.appearance().as_deref(), target_appearance.as_deref()) {
+        layout_writes::record_in_view(Writer::Appearance, blur);
+        blur.setAppearance(target_appearance.as_deref());
     }
 }
 
 impl Overlay {
-    fn new(host: &NSView, blur: &NSView, spec: BackdropLayerSpec) -> Self {
+    fn new(host: &NSView, blur: &NSView) -> Self {
         let layers = LayerStack::new(host.bounds());
         host.addSubview_positioned_relativeTo(
             &layers.view,
@@ -200,25 +298,40 @@ impl Overlay {
         );
         Self {
             layers,
-            spec,
+            spec: None,
             gradients: BackdropGradients::default(),
             size: [0., 0.],
             scale_factor: 0.,
         }
     }
 
-    fn opacity(&self, is_key: bool) -> f64 {
-        f64::from(if is_key {
-            self.spec.active_opacity
-        } else {
-            self.spec.inactive_opacity
+    fn opacity(&self, is_key: bool) -> f32 {
+        self.spec.map_or(1., |spec| {
+            if is_key {
+                spec.active_opacity
+            } else {
+                spec.inactive_opacity
+            }
         })
     }
 
-    fn apply(&mut self, spec: BackdropLayerSpec, size: NSSize, scale_factor: f64, is_key: bool) {
+    fn apply(
+        &mut self,
+        spec: Option<BackdropLayerSpec>,
+        size: NSSize,
+        scale_factor: f64,
+        is_key: bool,
+    ) {
+        if self.spec.is_some() != spec.is_some() {
+            unsafe {
+                let _: () = msg_send![&*self.layers.content, setHidden: Bool::new(spec.is_none())];
+            }
+        }
         self.spec = spec;
         self.size = [size.width, size.height];
         self.scale_factor = scale_factor;
+        self.layers.set_size(size);
+        let Some(spec) = spec else { return };
         let (start, end) = gradient_points(spec.gradient_angle, size.width, size.height);
         let base = self.gradients.base.unwrap_or_else(|| {
             BackdropGradient::new(
@@ -229,7 +342,6 @@ impl Overlay {
                 [end[0] as f32, end[1] as f32],
             )
         });
-        self.layers.set_size(size);
         self.layers.set_content(
             &LayerContent {
                 tint: Some(spec.base_tint),
@@ -242,10 +354,11 @@ impl Overlay {
                     seed: spec.grain_seed,
                 },
                 display_p3: spec.display_p3,
+                dark: spec.appearance == BackdropAppearance::Dark,
             },
             scale_factor,
         );
-        self.layers.view.setAlphaValue(self.opacity(is_key));
+        self.layers.set_content_opacity(self.opacity(is_key));
     }
 }
 
@@ -259,6 +372,11 @@ impl LayerStack {
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         let layer: Option<Retained<AnyObject>> = unsafe { msg_send![&*view, layer] };
+        let backing = unsafe { new_layer() };
+        unsafe {
+            let _: () = msg_send![&*backing, setHidden: Bool::YES];
+        }
+        let content = unsafe { new_layer() };
         let base = unsafe { new_layer() };
         let gradient: Retained<AnyObject> = unsafe { msg_send![class!(CAGradientLayer), layer] };
         let overlay_gradient: Retained<AnyObject> =
@@ -274,6 +392,12 @@ impl LayerStack {
         for sublayer in [&base, &gradient_group, &grain] {
             unsafe {
                 let _: () = msg_send![&**sublayer, setAutoresizingMask: SIZABLE_LAYER];
+                let _: () = msg_send![&*content, addSublayer: &**sublayer];
+            }
+        }
+        for sublayer in [&backing, &content] {
+            unsafe {
+                let _: () = msg_send![&**sublayer, setAutoresizingMask: SIZABLE_LAYER];
                 if let Some(layer) = &layer {
                     let _: () = msg_send![&**layer, addSublayer: &**sublayer];
                 }
@@ -281,18 +405,52 @@ impl LayerStack {
         }
         Self {
             view,
+            backing,
+            content,
             base,
             gradient,
             overlay_gradient,
             gradient_group,
             grain,
             grain_key: None,
+            backing_fill: Cell::new(None),
         }
+    }
+
+    pub(super) fn sync_backing(&self, effect: &NSVisualEffectView, looks_key: bool) {
+        let fill = if shows_inactive_look(effect.state(), looks_key) {
+            effect_backing(effect)
+        } else {
+            None
+        };
+        self.set_backing(fill);
+    }
+
+    fn set_backing(&self, fill: Option<Rgba>) {
+        if self.backing_fill.get() == fill {
+            return;
+        }
+        with_disabled_actions(|| unsafe {
+            set_layer_color(
+                &self.backing,
+                fill.map(|fill| ns_color(fill, false)).as_deref(),
+            );
+            let _: () = msg_send![&*self.backing, setHidden: Bool::new(fill.is_none())];
+            self.backing_fill.set(fill);
+        });
+    }
+
+    pub(super) fn set_content_opacity(&self, opacity: f32) {
+        with_disabled_actions(|| unsafe {
+            let _: () = msg_send![&*self.content, setOpacity: opacity];
+        });
     }
 
     pub(super) fn set_size(&self, size: NSSize) {
         let bounds = NSRect::new(NSPoint::new(0., 0.), size);
         for sublayer in [
+            &self.backing,
+            &self.content,
             &self.base,
             &self.gradient_group,
             &self.gradient,
@@ -320,9 +478,15 @@ impl LayerStack {
             );
         }
         let grain = content.grain;
-        let grain_key = (grain.texture, grain.seed, scale_factor.to_bits());
+        let grain_key = (
+            grain.texture,
+            grain.seed,
+            scale_factor.to_bits(),
+            content.dark,
+        );
         if grain.intensity > 0. && self.grain_key != Some(grain_key) {
-            let pattern = cached_grain_pattern(grain.texture, grain.seed, scale_factor);
+            let pattern =
+                cached_grain_pattern(grain.texture, grain.seed, scale_factor, content.dark);
             unsafe { set_layer_color(&self.grain, pattern.as_deref()) };
             self.grain_key = Some(grain_key);
         }
@@ -337,13 +501,14 @@ fn cached_grain_pattern(
     texture: GrainTexture,
     seed: u32,
     scale_factor: f64,
+    dark: bool,
 ) -> Option<Retained<NSColor>> {
-    const CACHED_PATTERNS: usize = 8;
-    type Patterns = Vec<((GrainTexture, u32, u64), Retained<NSColor>)>;
+    const CACHED_PATTERNS: usize = 16;
+    type Patterns = Vec<((GrainTexture, u32, u64, bool), Retained<NSColor>)>;
     thread_local! {
         static PATTERNS: RefCell<Patterns> = const { RefCell::new(Vec::new()) };
     }
-    let key = (texture, seed, scale_factor.to_bits());
+    let key = (texture, seed, scale_factor.to_bits(), dark);
     PATTERNS.with_borrow_mut(|patterns| {
         if let Some(index) = patterns.iter().position(|(cached, _)| *cached == key) {
             let entry = patterns.remove(index);
@@ -351,7 +516,7 @@ fn cached_grain_pattern(
             patterns.push(entry);
             return Some(pattern);
         }
-        let pattern = grain_pattern(texture, seed, scale_factor)?;
+        let pattern = grain_pattern(texture, seed, scale_factor, dark)?;
         if patterns.len() >= CACHED_PATTERNS {
             patterns.remove(0);
         }
@@ -435,8 +600,24 @@ fn grain_points(texture: GrainTexture) -> f64 {
     }
 }
 
-fn grain_pattern(texture: GrainTexture, seed: u32, scale_factor: f64) -> Option<Retained<NSColor>> {
+fn grain_dark_pivot(alpha: &[u8]) -> u8 {
+    if alpha.is_empty() {
+        return 0;
+    }
+    let min = *alpha.iter().min().unwrap_or(&0);
+    let sum: u64 = alpha.iter().map(|&value| u64::from(value)).sum();
+    let mean = (sum / alpha.len() as u64) as u8;
+    min.max(mean / 3)
+}
+
+fn grain_pattern(
+    texture: GrainTexture,
+    seed: u32,
+    scale_factor: f64,
+    dark: bool,
+) -> Option<Retained<NSColor>> {
     let alpha = grain_alpha(texture, seed);
+    let pivot = if dark { grain_dark_pivot(&alpha) } else { 0 };
     let points = grain_points(texture);
     let side = (points * scale_factor).round().clamp(1., MAX_GRAIN_PIXELS) as usize;
     let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
@@ -461,8 +642,12 @@ fn grain_pattern(texture: GrainTexture, seed: u32, scale_factor: f64) -> Option<
         for x in 0..side {
             let texel = (y * GRAIN_TILE / side) * GRAIN_TILE + x * GRAIN_TILE / side;
             let pixel = y * row + x * 4;
-            pixels[pixel..pixel + 3].fill(0);
-            pixels[pixel + 3] = alpha[texel];
+            let a = alpha[texel];
+            let rgb = if dark { a.saturating_sub(pivot) } else { 0 };
+            pixels[pixel] = rgb;
+            pixels[pixel + 1] = rgb;
+            pixels[pixel + 2] = rgb;
+            pixels[pixel + 3] = a;
         }
     }
     let image = CGBitmapContextCreateImage(Some(&context))?;
@@ -592,6 +777,205 @@ mod tests {
     }
 
     #[test]
+    fn only_the_dark_material_needs_an_opaque_backing_while_it_looks_inactive() {
+        assert_eq!(
+            inactive_backing(DARK_MATERIAL, true),
+            Some(DARK_INACTIVE_FILL)
+        );
+        assert_eq!(DARK_INACTIVE_FILL.a, 1.);
+        assert_eq!(inactive_backing(DARK_MATERIAL, false), None);
+        assert_eq!(inactive_backing(LIGHT_MATERIAL, true), None);
+        assert_eq!(inactive_backing(LIGHT_MATERIAL, false), None);
+        assert_eq!(
+            inactive_backing(NSVisualEffectMaterial::Sidebar.0, true),
+            None
+        );
+        let follows = NSVisualEffectState::FollowsWindowActiveState;
+        assert!(shows_inactive_look(follows, false));
+        assert!(!shows_inactive_look(follows, true));
+        assert!(shows_inactive_look(NSVisualEffectState::Inactive, true));
+        assert!(!shows_inactive_look(NSVisualEffectState::Active, false));
+    }
+
+    #[test]
+    fn an_unfocused_dark_backdrop_sits_on_an_opaque_backing() {
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 180.));
+        let host: Retained<NSView> =
+            unsafe { msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame] };
+        let backing_shown = |backdrop: &Backdrop| {
+            let layers = &backdrop.overlay.as_ref().unwrap().layers;
+            let hidden: Bool = unsafe { msg_send![&*layers.backing, isHidden] };
+            let bounds: NSRect = unsafe { msg_send![&*layers.backing, bounds] };
+            assert_eq!(bounds.size, frame.size, "the backing fills the window");
+            !hidden.as_bool()
+        };
+        let dark = BackdropLayerSpec::default();
+        assert_eq!(dark.appearance, BackdropAppearance::Dark);
+        let light = BackdropLayerSpec::treatment(BackdropAppearance::Light, gpui::rgba(0xb25b6b5c));
+        let mut backdrop = Backdrop::new(&host);
+
+        backdrop.update(
+            &host,
+            Some(&dark),
+            &BackdropGradients::default(),
+            2.,
+            false,
+            false,
+        );
+        assert!(backing_shown(&backdrop), "unfocused dark window");
+        let layers = &backdrop.overlay.as_ref().unwrap().layers;
+        let color: *const CGColor = unsafe { msg_send![&*layers.backing, backgroundColor] };
+        assert!(!color.is_null());
+        assert_eq!(
+            unsafe { CGColor::alpha(Some(&*color)) },
+            1.,
+            "the backing is opaque"
+        );
+
+        backdrop.set_key(true);
+        assert!(
+            !backing_shown(&backdrop),
+            "a key window shows its live blur"
+        );
+        backdrop.set_key(false);
+        assert!(backing_shown(&backdrop), "resigning key brings it back");
+
+        backdrop.set_keeps_key(true);
+        backdrop.set_key(false);
+        assert!(
+            !backing_shown(&backdrop),
+            "a window keeping its key look keeps its live blur"
+        );
+        backdrop.set_keeps_key(false);
+        backdrop.set_key(false);
+        assert!(backing_shown(&backdrop));
+
+        backdrop.update(
+            &host,
+            Some(&light),
+            &BackdropGradients::default(),
+            2.,
+            false,
+            false,
+        );
+        assert!(
+            !backing_shown(&backdrop),
+            "the light material is already opaque while inactive"
+        );
+        backdrop.update(
+            &host,
+            Some(&dark),
+            &BackdropGradients::default(),
+            2.,
+            false,
+            false,
+        );
+        assert!(backing_shown(&backdrop));
+        backdrop.remove();
+    }
+
+    fn backing_is_opaque_and_shown(backdrop: &Backdrop) -> bool {
+        let layers = &backdrop.overlay.as_ref().unwrap().layers;
+        unsafe {
+            let hidden: Bool = msg_send![&*layers.backing, isHidden];
+            let color: *const CGColor = msg_send![&*layers.backing, backgroundColor];
+            !hidden.as_bool() && !color.is_null() && CGColor::alpha(Some(&*color)) == 1.
+        }
+    }
+
+    #[test]
+    fn fullscreen_has_a_backing_before_a_theme_is_set() {
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 180.));
+        let host: Retained<NSView> =
+            unsafe { msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame] };
+        let mut backdrop = Backdrop::new(&host);
+        let gradients = BackdropGradients::default();
+        backdrop.update(&host, None, &gradients, 2., true, true);
+        assert!(backdrop.blur.isHidden());
+        assert!(backing_is_opaque_and_shown(&backdrop));
+        backdrop.update(&host, None, &gradients, 2., true, false);
+        assert!(!backdrop.blur.isHidden());
+        assert!(backdrop.overlay.is_none());
+        backdrop.remove();
+    }
+
+    #[test]
+    fn a_system_backdrop_takes_the_backing_its_window_appearance_needs() {
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 180.));
+        let host: Retained<NSView> =
+            unsafe { msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame] };
+        let system =
+            BackdropLayerSpec::treatment(BackdropAppearance::System, gpui::rgba(0x7f7f7f5c));
+        let mut backdrop = Backdrop::new(&host);
+        host.setAppearance(appearance(Some(BackdropAppearance::Dark)).as_deref());
+        backdrop.update(
+            &host,
+            Some(&system),
+            &BackdropGradients::default(),
+            2.,
+            false,
+            false,
+        );
+        assert_eq!(backdrop.blur.material().0, DARK_MATERIAL);
+        assert!(
+            backing_is_opaque_and_shown(&backdrop),
+            "a system backdrop in a dark window shows the dark material's backing"
+        );
+        host.setAppearance(appearance(Some(BackdropAppearance::Light)).as_deref());
+        backdrop.sync_backing(false);
+        assert!(
+            !backing_is_opaque_and_shown(&backdrop),
+            "the same backdrop in a light window shows the opaque light material"
+        );
+        host.setAppearance(appearance(Some(BackdropAppearance::Dark)).as_deref());
+        backdrop.sync_backing(false);
+        assert!(backing_is_opaque_and_shown(&backdrop));
+        backdrop.remove();
+    }
+
+    #[test]
+    fn an_inactive_opacity_fades_the_theme_but_never_the_backing() {
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 180.));
+        let host: Retained<NSView> =
+            unsafe { msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame] };
+        let faded = BackdropLayerSpec {
+            inactive_opacity: 0.5,
+            ..BackdropLayerSpec::default()
+        };
+        let mut backdrop = Backdrop::new(&host);
+        backdrop.update(
+            &host,
+            Some(&faded),
+            &BackdropGradients::default(),
+            2.,
+            false,
+            false,
+        );
+        let layers = &backdrop.overlay.as_ref().unwrap().layers;
+        unsafe {
+            let content: f32 = msg_send![&*layers.content, opacity];
+            assert_eq!(content, 0.5, "the theme layers fade while inactive");
+            let backing: f32 = msg_send![&*layers.backing, opacity];
+            assert_eq!(backing, 1.);
+            let parent: *mut AnyObject = msg_send![&*layers.backing, superlayer];
+            let root: Retained<AnyObject> = msg_send![&*layers.view, layer];
+            assert_eq!(parent, Retained::as_ptr(&root).cast_mut());
+        }
+        assert_eq!(
+            layers.view.alphaValue(),
+            1.,
+            "the stack's view stays opaque"
+        );
+        assert!(backing_is_opaque_and_shown(&backdrop));
+        backdrop.set_key(true);
+        let layers = &backdrop.overlay.as_ref().unwrap().layers;
+        let content: f32 = unsafe { msg_send![&*layers.content, opacity] };
+        assert_eq!(content, 1.);
+        assert!(!backing_is_opaque_and_shown(&backdrop));
+        backdrop.remove();
+    }
+
+    #[test]
     fn theme_gradients_share_one_group_layer_and_its_opacity() {
         let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(200., 100.));
         let host: Retained<NSView> =
@@ -599,7 +983,7 @@ mod tests {
         let blur: Retained<NSView> =
             unsafe { msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame] };
         host.addSubview(&blur);
-        let mut overlay = Overlay::new(&host, &blur, BackdropLayerSpec::default());
+        let mut overlay = Overlay::new(&host, &blur);
         overlay.gradients = BackdropGradients::arc(
             135.,
             &[
@@ -610,7 +994,7 @@ mod tests {
             [200., 100.],
         )
         .opacity(0.65);
-        overlay.apply(BackdropLayerSpec::default(), frame.size, 2., true);
+        overlay.apply(Some(BackdropLayerSpec::default()), frame.size, 2., true);
         unsafe {
             for layer in [&overlay.layers.gradient, &overlay.layers.overlay_gradient] {
                 let parent: *mut AnyObject = msg_send![&**layer, superlayer];
@@ -633,6 +1017,19 @@ mod tests {
             assert_eq!(
                 order,
                 [
+                    Retained::as_ptr(&overlay.layers.backing),
+                    Retained::as_ptr(&overlay.layers.content),
+                ]
+            );
+            let content: Retained<objc2_foundation::NSArray<AnyObject>> =
+                msg_send![&*overlay.layers.content, sublayers];
+            let content: Vec<*const AnyObject> = content
+                .iter()
+                .map(|layer| Retained::as_ptr(&layer))
+                .collect();
+            assert_eq!(
+                content,
+                [
                     Retained::as_ptr(&overlay.layers.base),
                     Retained::as_ptr(&overlay.layers.gradient_group),
                     Retained::as_ptr(&overlay.layers.grain),
@@ -640,7 +1037,7 @@ mod tests {
             );
         }
         overlay.gradients = BackdropGradients::default();
-        overlay.apply(BackdropLayerSpec::default(), frame.size, 2., true);
+        overlay.apply(Some(BackdropLayerSpec::default()), frame.size, 2., true);
         let opacity: f32 = unsafe { msg_send![&*overlay.layers.gradient_group, opacity] };
         assert_eq!(opacity, 1.);
     }
@@ -699,7 +1096,8 @@ mod tests {
 
     fn describe_overlay(overlay: &Overlay) -> String {
         unsafe {
-            let mut text = format!("alpha={}\n", overlay.layers.view.alphaValue());
+            let opacity: f32 = msg_send![&*overlay.layers.content, opacity];
+            let mut text = format!("alpha={opacity}\n");
             for layer in [
                 &overlay.layers.base,
                 &overlay.layers.gradient_group,
@@ -742,7 +1140,7 @@ mod tests {
             [320., 180.],
         )
         .opacity(0.65);
-        let mut overlay = Overlay::new(&host, &blur, plain);
+        let mut overlay = Overlay::new(&host, &blur);
         let mut output = String::new();
         for (spec, gradients, size, is_key) in [
             (plain, BackdropGradients::default(), frame.size, true),
@@ -752,7 +1150,7 @@ mod tests {
             (plain, BackdropGradients::default(), frame.size, true),
         ] {
             overlay.gradients = gradients;
-            overlay.apply(spec, size, 2., is_key);
+            overlay.apply(Some(spec), size, 2., is_key);
             output += &describe_overlay(&overlay);
         }
         assert_eq!(
@@ -773,12 +1171,21 @@ mod tests {
             ..BackdropLayerSpec::default()
         };
         let mut backdrop = Backdrop::new(&host);
-        backdrop.update(&host, Some(&spec), &BackdropGradients::default(), 1., true);
+        backdrop.update(
+            &host,
+            Some(&spec),
+            &BackdropGradients::default(),
+            1.,
+            true,
+            false,
+        );
         let grain = |backdrop: &Backdrop| {
             let layers = &backdrop.overlay.as_ref().unwrap().layers;
             let color: *const CGColor = unsafe { msg_send![&*layers.grain, backgroundColor] };
             (
-                layers.grain_key.map(|(_, _, scale)| f64::from_bits(scale)),
+                layers
+                    .grain_key
+                    .map(|(_, _, scale, _)| f64::from_bits(scale)),
                 color,
             )
         };
@@ -882,5 +1289,198 @@ mod tests {
         assert!(floor(&tiles[2]) >= (0.068f32 * 255.) as u8);
         assert!(floor(&tiles[3]) >= (0.261f32 * 255.) as u8);
         assert_eq!(grain_alpha(GrainTexture::Grain, 0), tiles[0]);
+    }
+
+    fn render_grain_pixels(layer: &AnyObject, side: usize) -> Vec<u8> {
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).expect("sRGB");
+        let context = unsafe {
+            CGBitmapContextCreate(
+                ptr::null_mut(),
+                side,
+                side,
+                8,
+                side * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .expect("bitmap context");
+        unsafe {
+            let _: () = msg_send![layer, renderInContext: &*context];
+        }
+        let data = CGBitmapContextGetData(Some(&context)).cast::<u8>();
+        let row = CGBitmapContextGetBytesPerRow(Some(&context));
+        let raw = unsafe { std::slice::from_raw_parts(data, row * side) };
+        let mut pixels = Vec::with_capacity(side * side * 4);
+        for y in 0..side {
+            pixels.extend_from_slice(&raw[y * row..y * row + side * 4]);
+        }
+        pixels
+    }
+
+    #[test]
+    fn dark_backdrop_rebuilds_grain_pattern_and_keeps_key_activates_blur() {
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(320., 180.));
+        let host: Retained<NSView> =
+            unsafe { msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame] };
+        let light = BackdropLayerSpec {
+            grain_intensity: 0.8,
+            grain_texture: GrainTexture::Grain,
+            appearance: BackdropAppearance::Light,
+            ..BackdropLayerSpec::default()
+        };
+        let dark = BackdropLayerSpec {
+            appearance: BackdropAppearance::Dark,
+            ..light
+        };
+        let mut backdrop = Backdrop::new(&host);
+        backdrop.update(
+            &host,
+            Some(&light),
+            &BackdropGradients::default(),
+            2.,
+            true,
+            false,
+        );
+        let grain = |backdrop: &Backdrop| {
+            let layers = &backdrop.overlay.as_ref().unwrap().layers;
+            let color: *const CGColor = unsafe { msg_send![&*layers.grain, backgroundColor] };
+            (layers.grain_key.map(|(_, _, _, is_dark)| is_dark), color)
+        };
+        let (is_dark, light_color) = grain(&backdrop);
+        assert_eq!(is_dark, Some(false));
+        assert!(!light_color.is_null());
+        let light_pixels =
+            render_grain_pixels(&backdrop.overlay.as_ref().unwrap().layers.grain, 64);
+        assert!(
+            light_pixels
+                .chunks_exact(4)
+                .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0),
+            "light grain paints pure black darkening"
+        );
+        assert!(
+            light_pixels.chunks_exact(4).any(|px| px[3] > 0),
+            "light grain carries non-zero alpha"
+        );
+
+        backdrop.update(
+            &host,
+            Some(&dark),
+            &BackdropGradients::default(),
+            2.,
+            true,
+            false,
+        );
+        let (is_dark, dark_color) = grain(&backdrop);
+        assert_eq!(is_dark, Some(true));
+        assert_ne!(dark_color, light_color);
+        let dark_pixels = render_grain_pixels(&backdrop.overlay.as_ref().unwrap().layers.grain, 64);
+        let max_rgb = dark_pixels
+            .chunks_exact(4)
+            .map(|px| px[0].max(px[1]).max(px[2]))
+            .max()
+            .unwrap_or(0);
+        let min_rgb = dark_pixels
+            .chunks_exact(4)
+            .map(|px| px[0].min(px[1]).min(px[2]))
+            .min()
+            .unwrap_or(255);
+        assert!(
+            max_rgb >= 15 && min_rgb == 0,
+            "dark grain paints luminous highlights over dark valleys: min={min_rgb} max={max_rgb}"
+        );
+        assert!(
+            dark_pixels
+                .chunks_exact(4)
+                .all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]),
+            "dark grain pixels remain valid premultiplied RGBA"
+        );
+
+        backdrop.set_keeps_key(true);
+        backdrop.set_keeps_key(true);
+        assert_eq!(backdrop.blur.state(), NSVisualEffectState::Active);
+        backdrop.set_keeps_key(false);
+        backdrop.set_keeps_key(false);
+        assert_eq!(
+            backdrop.blur.state(),
+            NSVisualEffectState::FollowsWindowActiveState
+        );
+        backdrop.remove();
+    }
+
+    #[test]
+    fn configure_blur_skips_redundant_material_and_appearance_writes() {
+        use objc2::{
+            runtime::{ClassBuilder, Sel},
+            sel,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static APPEARANCE_WRITES: AtomicUsize = AtomicUsize::new(0);
+        static MATERIAL_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn set_appearance(this: &AnyObject, _: Sel, value: *mut AnyObject) {
+            APPEARANCE_WRITES.fetch_add(1, Ordering::SeqCst);
+            unsafe {
+                let _: () =
+                    msg_send![super(this, class!(NSVisualEffectView)), setAppearance: value];
+            }
+        }
+
+        extern "C" fn set_material(this: &AnyObject, _: Sel, value: NSVisualEffectMaterial) {
+            MATERIAL_WRITES.fetch_add(1, Ordering::SeqCst);
+            unsafe {
+                let _: () = msg_send![super(this, class!(NSVisualEffectView)), setMaterial: value];
+            }
+        }
+
+        let class = {
+            static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+            *CLASS.get_or_init(|| {
+                let name = c"GPUITestCountingBlurView";
+                let Some(mut builder) = ClassBuilder::new(name, class!(NSVisualEffectView)) else {
+                    return AnyClass::get(name).unwrap_or(class!(NSVisualEffectView));
+                };
+                unsafe {
+                    builder.add_method(
+                        sel!(setAppearance:),
+                        set_appearance as extern "C" fn(_, Sel, *mut AnyObject),
+                    );
+                    builder.add_method(
+                        sel!(setMaterial:),
+                        set_material as extern "C" fn(_, Sel, NSVisualEffectMaterial),
+                    );
+                }
+                builder.register()
+            })
+        };
+
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(100., 100.));
+        let blur: Retained<NSVisualEffectView> =
+            unsafe { msg_send![msg_send![class, alloc], initWithFrame: frame] };
+        let dark = BackdropLayerSpec::default();
+        let light = BackdropLayerSpec::treatment(BackdropAppearance::Light, gpui::rgba(0xb25b6b5c));
+
+        APPEARANCE_WRITES.store(0, Ordering::SeqCst);
+        MATERIAL_WRITES.store(0, Ordering::SeqCst);
+        configure_blur(&blur, Some(&dark));
+        assert_eq!(APPEARANCE_WRITES.load(Ordering::SeqCst), 1);
+        assert_eq!(MATERIAL_WRITES.load(Ordering::SeqCst), 1);
+
+        configure_blur(&blur, Some(&dark));
+        assert_eq!(
+            APPEARANCE_WRITES.load(Ordering::SeqCst),
+            1,
+            "unchanged spec must not re-set appearance"
+        );
+        assert_eq!(
+            MATERIAL_WRITES.load(Ordering::SeqCst),
+            1,
+            "unchanged spec must not re-set material"
+        );
+
+        configure_blur(&blur, Some(&light));
+        assert_eq!(APPEARANCE_WRITES.load(Ordering::SeqCst), 2);
+        assert_eq!(MATERIAL_WRITES.load(Ordering::SeqCst), 2);
     }
 }

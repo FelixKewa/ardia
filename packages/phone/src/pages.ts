@@ -1,11 +1,11 @@
 import type { CleanedTitle, CleanedUrl } from "@ardia/core/src/cleanUrl.ts";
 import { requireNativeModule } from "expo-modules-core";
 import { normalizeState } from "./normalize";
+import { createPageEvents, type NativePageEvent } from "./pageEvents";
 import type {
   NightShade,
   NightShadeMode,
   PageEngineCapabilities,
-  PageEngineEvent,
   PageMediaCommand,
   PageMediaSettings,
   PageRequestAnswer,
@@ -50,11 +50,12 @@ type PagesNative = {
   remembersSitePermissions?: boolean;
   sitePermissions?(): Promise<SitePermissionGrant[]>;
   revokeSitePermission?(origin: string, permission: SitePermissionKind | null): Promise<boolean>;
-  addListener(eventName: "onPageEngineEvent", listener: (event: PageEngineEvent) => void): Subscription;
+  addListener(eventName: "onPageEngineEvent", listener: (event: NativePageEvent) => void): Subscription;
   capabilities(): PageEngineCapabilities;
   launchOptions(): { pageLab: boolean; syncDemo?: boolean; lab?: boolean; arguments?: Record<string, LaunchArgumentValue> } | null;
   appRelease?(): AppRelease | null;
   captureOffscreen?(url: string, pageId: string): Promise<OffscreenCapture | null>;
+  prepareNewPage?(): Promise<void>;
   openPage(pageId: string, setup: PageSetup): Promise<void>;
   closePage(pageId: string): Promise<void>;
   pageIds(): Promise<string[]>;
@@ -62,6 +63,7 @@ type PagesNative = {
   load(pageId: string, url: string): Promise<void>;
   reload(pageId: string): Promise<void>;
   stopLoading(pageId: string): Promise<void>;
+  visitDespiteCertificate?(pageId: string, token: string): Promise<boolean>;
   goBack(pageId: string): Promise<boolean>;
   goForward(pageId: string): Promise<boolean>;
   find(pageId: string, text: string): Promise<void>;
@@ -75,6 +77,7 @@ type PagesNative = {
   download(pageId: string, url: string, fileName: string | null): Promise<void>;
   readableContent(pageId: string): Promise<ReadableContent | null>;
   print?(pageId: string): Promise<boolean>;
+  addToHomeScreen?(pageId: string, url: CleanedUrl): Promise<boolean>;
   sharePage?(pageId: string, url: CleanedUrl, title: CleanedTitle): Promise<string | null>;
   summarizePage?(pageId: string): Promise<boolean>;
   dismissPageSummaries?(): Promise<void>;
@@ -96,6 +99,7 @@ type PagesNative = {
   deleteSnapshots(pageId: string): Promise<void>;
   deleteSnapshotsFor?(pageIds: string[]): Promise<void>;
   snapshotIsCurrent?(pageId: string): boolean | null;
+  snapshotUriIsCurrent?(pageId: string, uri: string): boolean | null;
   snapshotsCommitted?(entries: Record<string, string>): void;
   saveState(pageId: string): Promise<string | null>;
   answerRequest(pageId: string, requestId: string, answer: PageRequestAnswer): Promise<boolean>;
@@ -116,12 +120,20 @@ type PagesNative = {
   clearWebsiteDataSince?(kinds: WebsiteDataKind[], since: number): Promise<void>;
   setInspectable(inspectable: boolean): Promise<void>;
   pictureInPictureSupported?(): boolean;
+  pictureInPictureShown?(automatic: boolean): Promise<boolean>;
+  confirmsWebsiteDataDeletion?(): boolean;
   mediaCommand?(pageId: string, command: PageMediaCommand, seconds: number | null): Promise<boolean>;
   setMediaSettings?(settings: PageMediaSettings): Promise<void>;
 };
 
 let loaded: PagesNative | undefined;
+
 const native = () => (loaded ??= requireNativeModule<PagesNative>("ArdiaPhonePageView"));
+
+const pageEvents = createPageEvents({
+  subscribe: (listener) => native().addListener("onPageEngineEvent", listener),
+  read: (pageId) => native().pageState(pageId),
+});
 
 export const pages = {
   capabilities: (): PageEngineCapabilities => {
@@ -150,8 +162,12 @@ export const pages = {
     const options = native().launchOptions();
     return options ? { pageLab: options.pageLab, syncDemo: options.syncDemo ?? false, lab: options.lab ?? false, arguments: options.arguments ?? {} } : null;
   },
-  open: (pageId: string, setup: PageSetup = {}) => native().openPage(pageId, setup),
-  close: (pageId: string) => native().closePage(pageId),
+  prepareNewPage: () => native().prepareNewPage?.(),
+  open: (pageId: string, setup: PageSetup = {}) => {
+    pageEvents.forget(pageId);
+    return native().openPage(pageId, setup);
+  },
+  close: (pageId: string) => pageEvents.close(pageId, () => native().closePage(pageId)),
   ids: () => native().pageIds(),
   state: async (pageId: string) => {
     const state = await native().pageState(pageId);
@@ -160,6 +176,7 @@ export const pages = {
   load: (pageId: string, url: string) => native().load(pageId, url),
   reload: (pageId: string) => native().reload(pageId),
   stopLoading: (pageId: string) => native().stopLoading(pageId),
+  visitDespiteCertificate: (pageId: string, token: string): Promise<boolean> => native().visitDespiteCertificate?.(pageId, token) ?? Promise.resolve(false),
   goBack: (pageId: string) => native().goBack(pageId),
   goForward: (pageId: string) => native().goForward(pageId),
   find: (pageId: string, text: string) => native().find(pageId, text),
@@ -179,6 +196,8 @@ export const pages = {
     native().revokeSitePermission?.(origin, permission ?? null) ?? Promise.resolve(false),
   print: (pageId: string): Promise<boolean> => native().print?.(pageId) ?? Promise.resolve(false),
   canPrint: (): boolean => typeof native().print === "function",
+  addToHomeScreen: (pageId: string, url: CleanedUrl): Promise<boolean> => native().addToHomeScreen?.(pageId, url) ?? Promise.resolve(false),
+  canAddToHomeScreen: (): boolean => typeof native().addToHomeScreen === "function",
   sharePage: (pageId: string, url: CleanedUrl, title: CleanedTitle): Promise<string | null> => native().sharePage?.(pageId, url, title) ?? Promise.resolve(null),
   sharesWithPrint: (): boolean => typeof native().sharePage === "function",
   summarize: (pageId: string): Promise<boolean> => native().summarizePage?.(pageId) ?? Promise.resolve(false),
@@ -212,7 +231,10 @@ export const pages = {
   deleteSnapshots: (pageId: string) => native().deleteSnapshots(pageId),
   deletesSnapshotsTogether: (): boolean => typeof native().deleteSnapshotsFor === "function",
   deleteSnapshotsFor: (pageIds: string[]) => native().deleteSnapshotsFor!(pageIds),
-  snapshotIsCurrent: (pageId: string): boolean | null => native().snapshotIsCurrent?.(pageId) ?? null,
+  snapshotIsCurrent: (pageId: string, uri: string): boolean | null => {
+    const module = native();
+    return (module.snapshotUriIsCurrent ? module.snapshotUriIsCurrent(pageId, uri) : module.snapshotIsCurrent?.(pageId)) ?? null;
+  },
   snapshotsCommitted: (entries: Record<string, string>): void => native().snapshotsCommitted?.(entries),
   saveState: (pageId: string) => native().saveState(pageId),
   answerRequest: (pageId: string, requestId: string, answer: PageRequestAnswer) => native().answerRequest(pageId, requestId, answer),
@@ -238,6 +260,13 @@ export const pages = {
     return since != null && bounded ? bounded(kinds, since) : native().clearWebsiteData(kinds);
   },
   clearsWebsiteDataSince: (): boolean => typeof native().clearWebsiteDataSince === "function",
+  confirmsWebsiteDataDeletion: (): boolean => {
+    try {
+      return native().confirmsWebsiteDataDeletion?.() ?? true;
+    } catch {
+      return false;
+    }
+  },
   setInspectable: (inspectable: boolean) => native().setInspectable(inspectable),
   reportsMedia: (): boolean => {
     try {
@@ -245,6 +274,10 @@ export const pages = {
     } catch {
       return false;
     }
+  },
+  pictureInPictureShown: async (automatic: boolean): Promise<boolean | null> => {
+    const ask = native().pictureInPictureShown;
+    return ask ? (await ask(automatic)) === true : null;
   },
   pictureInPictureSupported: (): boolean => {
     try {
@@ -257,8 +290,5 @@ export const pages = {
   setMediaSettings: async (settings: PageMediaSettings): Promise<void> => {
     await native().setMediaSettings?.(settings);
   },
-  addListener: (listener: (event: PageEngineEvent) => void): Subscription =>
-    native().addListener("onPageEngineEvent", (event) =>
-      listener(event.name === "page.state" ? { ...event, state: normalizeState(event.state, false) } : event),
-    ),
+  addListener: pageEvents.addListener,
 };

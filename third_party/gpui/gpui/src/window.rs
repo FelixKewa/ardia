@@ -18,20 +18,18 @@ use crate::{
     MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
     PromptButton, PromptLevel, Quad, Radians, Render, RenderGlyphParams, RenderImage,
-    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
-    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowDecorations, WindowFrameTiming, WindowInsets,
-    WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point, prelude::*, px, rems,
-    size, transparent_black,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, ScaledPixels,
+    Scene, Shadow, SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle,
+    Style, SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap,
+    Task, TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowFrameTiming, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
 use crate::interactive::TouchEvent;
-use crate::text_system::rebase_index;
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, FxHashSet};
 use derive_more::{Deref, DerefMut};
@@ -46,7 +44,6 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVPixelBuffer;
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
-use refineable::Refineable;
 use scheduler::Instant;
 use slotmap::SlotMap;
 use smallvec::SmallVec;
@@ -72,18 +69,22 @@ use uuid::Uuid;
 
 pub(crate) mod a11y;
 #[cfg(test)]
+mod catch_panic_tests;
+#[cfg(test)]
 mod input_frame_tests;
 mod liquid_glass;
 mod native_view;
 #[cfg(test)]
 mod paint_effects_tests;
+#[cfg(test)]
+mod press_style_tests;
 mod prompts;
 mod visual_effect;
 
 pub use a11y::A11ySubtreeBuilder;
 pub use liquid_glass::PaintLiquidGlass;
 use native_view::NativeViewState;
-pub use native_view::{NativeView, NativeViewId};
+pub use native_view::{ForeignWindowShade, NativeView, NativeViewId, NativeViewInputStep};
 pub use visual_effect::PaintVisualEffect;
 
 use self::a11y::A11y;
@@ -136,7 +137,7 @@ impl DispatchPhase {
     }
 }
 
-struct WindowInvalidatorInner {
+pub(crate) struct WindowInvalidatorInner {
     #[cfg(feature = "profiler")]
     pub window_id: WindowId,
     pub dirty: bool,
@@ -156,14 +157,14 @@ struct WindowInvalidatorInner {
 /// `profiler::trace_enabled()` controls, not this measurement.
 #[cfg(feature = "profiler")]
 #[derive(Default)]
-struct FrameDirtyAccumulator {
+pub(crate) struct FrameDirtyAccumulator {
     dirty_at: Option<Instant>,
     invalidations: u64,
 }
 
 #[derive(Clone)]
 pub(crate) struct WindowInvalidator {
-    inner: Rc<RefCell<WindowInvalidatorInner>>,
+    pub(crate) inner: Rc<RefCell<WindowInvalidatorInner>>,
 }
 
 impl WindowInvalidator {
@@ -295,6 +296,10 @@ impl WindowInvalidator {
         self.inner.borrow().draw_phase == DrawPhase::None
     }
 
+    pub(crate) fn is_painting(&self) -> bool {
+        self.inner.borrow().draw_phase == DrawPhase::Paint
+    }
+
     #[track_caller]
     pub fn debug_assert_paint(&self) {
         debug_assert!(
@@ -352,6 +357,18 @@ pub struct FocusOutEvent {
 slotmap::new_key_type! {
     /// A globally unique identifier for a focusable element.
     pub struct FocusId;
+}
+
+thread_local! {
+    static MOUSE_DOWN_SERIAL: Cell<u64> = const { Cell::new(0) };
+}
+
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PressMark {
+    pub serial: u64,
+    pub clicks: usize,
+    pub target: &'static str,
 }
 
 thread_local! {
@@ -879,11 +896,14 @@ impl HitboxId {
     ///
     /// See [`Hitbox::is_hovered`] for details.
     pub fn is_hovered(self, window: &Window) -> bool {
+        if let Some(hovered) = crate::fast::retained::note_hover_read(window, self) {
+            return hovered;
+        }
         // If this hitbox has captured the pointer, it's always considered hovered
         if window.captured_hitbox == Some(self) {
             return true;
         }
-        if window.last_input_was_keyboard() {
+        if crate::fast::layers::hover_freeze::hides_hover(window) {
             return false;
         }
         self.hit_test(window)
@@ -901,7 +921,7 @@ impl HitboxId {
         self.hit_test(window)
     }
 
-    fn hit_test(self, window: &Window) -> bool {
+    pub(crate) fn hit_test(self, window: &Window) -> bool {
         let hit_test = &window.mouse_hit_test;
         for id in hit_test.ids.iter().take(hit_test.hover_hitbox_count) {
             if self == *id {
@@ -947,7 +967,7 @@ pub struct Hitbox {
     pub behavior: HitboxBehavior,
     /// The hitbox of the element holding the one that inserted this, even
     /// when it was drawn deferred or reused from an earlier frame.
-    parent: Option<HitboxId>,
+    pub(crate) parent: Option<HitboxId>,
 }
 
 impl Hitbox {
@@ -1110,6 +1130,7 @@ impl TooltipId {
             .as_ref()
             .is_some_and(|tooltip_bounds| {
                 tooltip_bounds.id == *self
+                    && !window.pointer_exited
                     && tooltip_bounds.bounds.contains(&window.mouse_position())
             })
     }
@@ -1154,7 +1175,7 @@ impl ElementIdStack {
     }
 
     /// The hash of the whole path on the stack.
-    fn hash(&self) -> PathHash {
+    pub(crate) fn hash(&self) -> PathHash {
         self.hashes.last().copied().unwrap_or(PathHash::EMPTY)
     }
 
@@ -1171,37 +1192,47 @@ impl std::ops::Deref for ElementIdStack {
     }
 }
 
+pub(crate) type DeferredPaintHook = Rc<dyn Fn(&Window, usize)>;
+
 pub(crate) struct DeferredDraw {
-    current_view: EntityId,
-    priority: usize,
-    parent_node: DispatchNodeId,
-    element_id_stack: ElementIdStack,
-    text_style_stack: Vec<TextStyleRefinement>,
-    content_mask: Option<ContentMask<Pixels>>,
-    rem_size: Pixels,
-    element: Option<AnyElement>,
-    absolute_offset: Point<Pixels>,
-    paint_transform: Option<crate::PaintTransform>,
-    hitbox_parent: Option<HitboxId>,
-    prepaint_range: Range<PrepaintStateIndex>,
-    paint_range: Range<PaintIndex>,
+    pub(crate) current_view: EntityId,
+    pub(crate) priority: usize,
+    pub(crate) parent_node: DispatchNodeId,
+    pub(crate) element_id_stack: ElementIdStack,
+    pub(crate) text_style_stack: crate::fast::text_style::TextStyleStack,
+    pub(crate) content_mask: Option<ContentMask<Pixels>>,
+    pub(crate) rem_size: Pixels,
+    pub(crate) element: Option<AnyElement>,
+    pub(crate) absolute_offset: Point<Pixels>,
+    pub(crate) paint_transform: Option<crate::PaintTransform>,
+    pub(crate) hitbox_parent: Option<HitboxId>,
+    pub(crate) prepaint_range: Range<PrepaintStateIndex>,
+    pub(crate) paint_range: Range<PaintIndex>,
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
-    accessed_entities: FxHashSet<EntityId>,
-    cached_views: Rc<[GlobalElementId]>,
-    rem_dependent: bool,
+    pub(crate) accessed_entities: FxHashSet<EntityId>,
+    pub(crate) rem_dependent: bool,
+    pub(crate) enclosing_retained: crate::fast::retained::EnclosingRetained,
+    pub(crate) retained_records: crate::fast::retained::DeferredRecords,
+    pub(crate) fast_beyond_window: crate::fast::beyond_window::DeferredBeyond,
+    pub(crate) a11y_ids: Vec<accesskit::NodeId>,
+    pub(crate) guard: Option<Rc<std::cell::Cell<bool>>>,
+    pub(crate) caught_token: Option<CaughtPrepaintToken>,
+    pub(crate) paint_hook: Option<DeferredPaintHook>,
 }
 
 pub(crate) struct Frame {
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
-    accessed_element_states: Vec<(GlobalElementId, TypeId)>,
+    pub(crate) accessed_element_states: Vec<(GlobalElementId, TypeId)>,
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
+    pub(crate) fast_composition_starts: crate::fast::composition::SurfaceStarts,
+    pub(crate) fast_composition_input: crate::fast::composition::SurfaceInput,
     pub(crate) hitboxes: Vec<Hitbox>,
-    drag_preview_hitboxes: Range<usize>,
+    pub(crate) drag_preview_hitboxes: Range<usize>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
@@ -1210,14 +1241,64 @@ pub(crate) struct Frame {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
-    debug_bounds_records: Vec<(String, Bounds<Pixels>)>,
+    pub(crate) debug_bounds_records: Vec<(String, Bounds<Pixels>)>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     pub(crate) tab_stops: TabStopMap,
     pub(crate) viewport_size: Size<Pixels>,
-    pub(crate) generation: u64,
+    pub(crate) retained: crate::fast::retained::RetainedSubtrees,
+    caught_prepaints: Vec<CaughtPrepaint>,
+    next_caught_prepaint: usize,
+}
+
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaughtPrepaintToken(usize);
+
+#[derive(Clone)]
+struct CaughtPrepaint {
+    token: CaughtPrepaintToken,
+    range: Range<PrepaintStateIndex>,
+    a11y_ids: Vec<accesskit::NodeId>,
+}
+
+struct PreparedTooltip {
+    request_index: usize,
+    prepaint: CaughtPrepaint,
+    element: AnyElement,
+}
+
+struct DrawCheckpoint {
+    prepaint: PrepaintStateIndex,
+    paint: PaintIndex,
+    scene: crate::scene::SceneMark,
+    dispatch: crate::key_dispatch::DispatchMark,
+    a11y: a11y::A11yMark,
+    a11y_finished: usize,
+    retained: usize,
+    retained_subtrees: usize,
+    retained_open_paints: usize,
+    fast_layout: crate::fast::layout_key::LayoutKeyCheckpoint,
+    hitbox_owners: SmallVec<[Option<HitboxId>; 32]>,
+    caught_prepaints: usize,
+    guards: usize,
+    deferred_paint_hooks: usize,
+    active_deferred_priority: Option<usize>,
+    active_deferred_depth: usize,
+    focus: Option<FocusId>,
+    rem_sizes: usize,
+    element_ids: usize,
+    text_styles: usize,
+    rendered: usize,
+    offsets: usize,
+    opacity: f32,
+    masks: usize,
+    image_caches: usize,
+    refreshing: bool,
+    view_cache_disabled: usize,
+    access: usize,
 }
 
 /// For each element being prepainted, from the outermost, the first hitbox
@@ -1273,149 +1354,29 @@ impl Drop for HitboxOwnerFrame {
     }
 }
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub(crate) struct PrepaintStateIndex {
-    hitboxes_index: usize,
-    tooltips_index: usize,
-    deferred_draws_index: usize,
-    dispatch_tree_index: usize,
-    accessed_element_states_index: usize,
-    line_layout_index: LineLayoutIndex,
+    pub(crate) hitboxes_index: usize,
+    pub(crate) tooltips_index: usize,
+    pub(crate) deferred_draws_index: usize,
+    pub(crate) dispatch_tree_index: usize,
+    pub(crate) accessed_element_states_index: usize,
+    pub(crate) line_layout_index: LineLayoutIndex,
+    pub(crate) fast_a11y_index: usize,
 }
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default)]
 pub(crate) struct PaintIndex {
-    scene_index: usize,
+    pub(crate) scene_index: usize,
     #[cfg(any(test, feature = "test-support"))]
-    debug_bounds_index: usize,
-    mouse_listeners_index: usize,
-    input_handlers_index: usize,
-    cursor_styles_index: usize,
-    window_controls_index: usize,
-    accessed_element_states_index: usize,
-    tab_handle_index: usize,
-    line_layout_index: LineLayoutIndex,
-}
-
-impl PrepaintStateIndex {
-    pub(crate) fn deferred_draws(range: &Range<Self>) -> Range<usize> {
-        range.start.deferred_draws_index..range.end.deferred_draws_index
-    }
-
-    pub(crate) fn rebased(&self, from: &Self, to: &Self) -> Option<Self> {
-        Some(Self {
-            hitboxes_index: rebase_index(
-                self.hitboxes_index,
-                from.hitboxes_index,
-                to.hitboxes_index,
-            )?,
-            tooltips_index: rebase_index(
-                self.tooltips_index,
-                from.tooltips_index,
-                to.tooltips_index,
-            )?,
-            deferred_draws_index: rebase_index(
-                self.deferred_draws_index,
-                from.deferred_draws_index,
-                to.deferred_draws_index,
-            )?,
-            dispatch_tree_index: rebase_index(
-                self.dispatch_tree_index,
-                from.dispatch_tree_index,
-                to.dispatch_tree_index,
-            )?,
-            accessed_element_states_index: rebase_index(
-                self.accessed_element_states_index,
-                from.accessed_element_states_index,
-                to.accessed_element_states_index,
-            )?,
-            line_layout_index: self
-                .line_layout_index
-                .rebased(&from.line_layout_index, &to.line_layout_index)?,
-        })
-    }
-}
-
-impl PaintIndex {
-    pub(crate) fn rebased_through_replay(
-        &self,
-        from: &Self,
-        to: &Self,
-        drift: &[(usize, isize)],
-    ) -> Option<Self> {
-        let mut rebased = self.rebased(from, to)?;
-        let drifted = match drift.partition_point(|(at, _)| *at <= self.scene_index) {
-            0 => 0,
-            reached => drift[reached - 1].1,
-        };
-        rebased.scene_index = rebased.scene_index.checked_add_signed(drifted)?;
-        Some(rebased)
-    }
-
-    pub(crate) fn replayed_one_to_one_besides_the_scene(
-        recorded: &Range<Self>,
-        replayed: &Range<Self>,
-    ) -> bool {
-        let Some(mut expected) = recorded.end.rebased(&recorded.start, &replayed.start) else {
-            return false;
-        };
-        expected.scene_index = replayed.end.scene_index;
-        expected == replayed.end
-    }
-
-    pub(crate) fn rebased(&self, from: &Self, to: &Self) -> Option<Self> {
-        Some(Self {
-            scene_index: rebase_index(self.scene_index, from.scene_index, to.scene_index)?,
-            #[cfg(any(test, feature = "test-support"))]
-            debug_bounds_index: rebase_index(
-                self.debug_bounds_index,
-                from.debug_bounds_index,
-                to.debug_bounds_index,
-            )?,
-            mouse_listeners_index: rebase_index(
-                self.mouse_listeners_index,
-                from.mouse_listeners_index,
-                to.mouse_listeners_index,
-            )?,
-            input_handlers_index: rebase_index(
-                self.input_handlers_index,
-                from.input_handlers_index,
-                to.input_handlers_index,
-            )?,
-            cursor_styles_index: rebase_index(
-                self.cursor_styles_index,
-                from.cursor_styles_index,
-                to.cursor_styles_index,
-            )?,
-            window_controls_index: rebase_index(
-                self.window_controls_index,
-                from.window_controls_index,
-                to.window_controls_index,
-            )?,
-            accessed_element_states_index: rebase_index(
-                self.accessed_element_states_index,
-                from.accessed_element_states_index,
-                to.accessed_element_states_index,
-            )?,
-            tab_handle_index: rebase_index(
-                self.tab_handle_index,
-                from.tab_handle_index,
-                to.tab_handle_index,
-            )?,
-            line_layout_index: self
-                .line_layout_index
-                .rebased(&from.line_layout_index, &to.line_layout_index)?,
-        })
-    }
-}
-
-pub(crate) fn rebased_range<I>(
-    range: &Range<I>,
-    from: &I,
-    to: &I,
-    rebase: impl Fn(&I, &I, &I) -> Option<I>,
-) -> Option<Range<I>> {
-    Some(rebase(&range.start, from, to)?..rebase(&range.end, from, to)?)
+    pub(crate) debug_bounds_index: usize,
+    pub(crate) fast: crate::fast::retained::FastPaintIndex,
+    pub(crate) mouse_listeners_index: usize,
+    pub(crate) input_handlers_index: usize,
+    pub(crate) cursor_styles_index: usize,
+    pub(crate) accessed_element_states_index: usize,
+    pub(crate) tab_handle_index: usize,
+    pub(crate) line_layout_index: LineLayoutIndex,
 }
 
 impl Frame {
@@ -1423,6 +1384,34 @@ impl Frame {
     pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
         self.debug_bounds.insert(selector.clone(), bounds);
         self.debug_bounds_records.push((selector, bounds));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn truncate_debug_bounds(&mut self, index: usize) {
+        if self.debug_bounds_records.len() <= index {
+            return;
+        }
+        let dropped = self
+            .debug_bounds_records
+            .drain(index..)
+            .map(|(selector, _)| selector)
+            .collect::<FxHashSet<_>>();
+        for selector in dropped {
+            let earlier = self
+                .debug_bounds_records
+                .iter()
+                .rev()
+                .find(|(recorded, _)| *recorded == selector)
+                .map(|(_, bounds)| *bounds);
+            match earlier {
+                Some(bounds) => {
+                    self.debug_bounds.insert(selector, bounds);
+                }
+                None => {
+                    self.debug_bounds.remove(&selector);
+                }
+            }
+        }
     }
 
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
@@ -1434,6 +1423,8 @@ impl Frame {
             mouse_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
+            fast_composition_starts: crate::fast::composition::SurfaceStarts::default(),
+            fast_composition_input: crate::fast::composition::SurfaceInput::default(),
             hitboxes: Vec::new(),
             drag_preview_hitboxes: 0..0,
             window_control_hitboxes: Vec::new(),
@@ -1454,7 +1445,9 @@ impl Frame {
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
             viewport_size: Size::default(),
-            generation: 0,
+            retained: crate::fast::retained::RetainedSubtrees::default(),
+            caught_prepaints: Vec::new(),
+            next_caught_prepaint: 0,
         }
     }
 
@@ -1464,14 +1457,19 @@ impl Frame {
         self.mouse_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
+        crate::fast::composition::SurfaceStarts::clear(&mut self.fast_composition_starts);
         self.input_handlers.clear();
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
         self.hitboxes.clear();
         self.drag_preview_hitboxes = 0..0;
+        crate::fast::composition::SurfaceInput::clear(&mut self.fast_composition_input);
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
+        crate::fast::retained::RetainedSubtrees::clear(&mut self.retained);
+        self.caught_prepaints.clear();
+        self.next_caught_prepaint = 0;
         self.focus = None;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -1503,6 +1501,9 @@ impl Frame {
     }
 
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
+        if let Some(hit_test) = crate::fast::composition::hit_test(self, position) {
+            return hit_test;
+        }
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
         for (index, hitbox) in self.hitboxes.iter().enumerate().rev() {
@@ -1599,26 +1600,36 @@ pub struct Window {
     pub(crate) handle: AnyWindowHandle,
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
+    pub(crate) icon_generation: u64,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     pub(crate) display_id: Option<DisplayId>,
     pub(crate) display_observers: SingleSubscriberSet<AnyObserver>,
     is_resizable: bool,
     is_minimizable: bool,
     last_window_bounds: WindowBounds,
-    sprite_atlas: Arc<dyn PlatformAtlas>,
-    text_system: Rc<WindowTextSystem>,
+    pub(crate) sprite_atlas: Arc<dyn PlatformAtlas>,
+    pub(crate) text_system: Rc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
     ///
     /// This is used by `with_rem_size` to allow rendering an element tree with
     /// a given rem size.
-    rem_size_override_stack: SmallVec<[Pixels; 8]>,
+    pub(crate) rem_size_override_stack: SmallVec<[Pixels; 8]>,
     pub(crate) viewport_size: Size<Pixels>,
-    layout_engine: Option<TaffyLayoutEngine>,
+    pub(crate) layout_engine: Option<TaffyLayoutEngine>,
+    pub(crate) fast_layout: crate::fast::layout_key::WindowLayout,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
-    pub(crate) text_style_stack: Vec<TextStyleRefinement>,
+    pub(crate) global_ids: crate::fast::global_id::GlobalIdCache,
+    pub(crate) retained_state: crate::fast::retained::RetainedState,
+    pub(crate) text_style_stack: crate::fast::text_style::TextStyleStack,
+    pub(crate) fast_glyph_bounds: crate::fast::glyphs::GlyphBoundsCache,
+    pub(crate) fast_glyph_transformation: crate::fast::glyph_transform::GlyphTransformation,
+    pub(crate) fast_layers: crate::fast::layers::WindowLayers,
+    pub(crate) fast_composition: crate::fast::composition::WindowCompositionHandle,
+    pub(crate) fast_popups: crate::fast::beyond_window::WindowPopups,
+    foreign_window_shades: Vec<ForeignWindowShade>,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
@@ -1642,16 +1653,23 @@ pub struct Window {
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
-    pub(crate) cached_view_stack: Vec<Vec<GlobalElementId>>,
+    pub(crate) guard_stack: Vec<Rc<std::cell::Cell<bool>>>,
+    pub(crate) deferred_paint_stack: Vec<DeferredPaintHook>,
+    pub(crate) active_deferred_priority: Option<usize>,
+    active_deferred_depth: usize,
     pub(crate) scene_replay_drift: Vec<(usize, isize)>,
     pub(crate) view_cache_hits: FxHashSet<EntityId>,
     pub(crate) view_cache_hit_log: Vec<(EntityId, bool)>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
-    default_prevented: bool,
-    mouse_position: Point<Pixels>,
-    mouse_hit_test: HitTest,
+    pub(crate) default_prevented: bool,
+    pub(crate) mouse_position: Point<Pixels>,
+    pub(crate) mouse_hit_test: HitTest,
+    pointer_exited: bool,
+    press_mark: Option<PressMark>,
+    pointer_exits: u64,
+    last_drag_move: Option<(Point<Pixels>, MouseButton, Modifiers)>,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -1659,7 +1677,7 @@ pub struct Window {
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) button_layout_observers: SingleSubscriberSet<AnyObserver>,
-    active: Rc<Cell<bool>>,
+    pub(crate) active: Rc<Cell<bool>>,
     visibility: WindowVisibility,
     pub(crate) visibility_observers:
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
@@ -1668,7 +1686,7 @@ pub struct Window {
     input_latency_wired: Cell<bool>,
     draw_phases: Option<(Instant, DrawPhases)>,
     unpresented_frame: Option<DrawnFrame>,
-    hovered: Rc<Cell<bool>>,
+    pub(crate) hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
@@ -1684,6 +1702,9 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
+    pub(crate) view_cache_disabled: usize,
+    force_render_epoch: u64,
+    pending_asset_loads: u64,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -1698,9 +1719,9 @@ pub struct Window {
     pub(crate) client_inset: Option<Pixels>,
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
-    captured_hitbox: Option<HitboxId>,
+    pub(crate) captured_hitbox: Option<HitboxId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
-    inspector: Option<Entity<Inspector>>,
+    pub(crate) inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
     pub(crate) a11y: A11y,
@@ -1714,16 +1735,22 @@ struct ModifierState {
 
 /// Tracks input event timestamps to determine if input is arriving at a high rate.
 /// Used for selective VRR (Variable Refresh Rate) optimization.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct InputRateTracker {
     timestamps: Vec<Instant>,
     window: Duration,
     inputs_per_second: u32,
     sustain_until: Instant,
     sustain_duration: Duration,
+    interactive_until: Option<Instant>,
+    interactive_clock: Rc<dyn Fn() -> Instant>,
 }
 
 const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
+
+const INTERACTIVE_MOTION_HOLD: Duration = Duration::from_millis(100);
+
+const INTERACTIVE_INPUT_HOLD: Duration = Duration::from_millis(250);
 
 const MIN_PAINT_SCALE: f32 = 1e-3;
 
@@ -1785,6 +1812,7 @@ impl FramePacer {
 fn minimum_frame_interval(
     should_throttle: bool,
     inactive_without_high_rate_input: bool,
+    interactive: bool,
     inactive_frame_interval: Option<Duration>,
     low_power_frame_interval: Option<Duration>,
     thermal_frame_interval: Option<Duration>,
@@ -1796,8 +1824,9 @@ fn minimum_frame_interval(
     }
 
     [
-        inactive_frame_interval.filter(|_| inactive_without_high_rate_input),
-        low_power_frame_interval.filter(|_| power_mode == crate::PowerMode::LowPower),
+        inactive_frame_interval.filter(|_| inactive_without_high_rate_input && !interactive),
+        low_power_frame_interval
+            .filter(|_| power_mode == crate::PowerMode::LowPower && !interactive),
         thermal_frame_interval.filter(|_| {
             matches!(
                 thermal_state,
@@ -1810,6 +1839,22 @@ fn minimum_frame_interval(
     .max()
 }
 
+fn drives_interactive_motion(event: &PlatformInput) -> bool {
+    match event {
+        PlatformInput::Scroll(_)
+        | PlatformInput::Pinch(_)
+        | PlatformInput::TouchDrag(_)
+        | PlatformInput::Touch(_) => true,
+        PlatformInput::MouseMove(event) => event.pressed_button.is_some(),
+        PlatformInput::FileDrop(
+            FileDropEvent::Entered { .. }
+            | FileDropEvent::ItemsEntered { .. }
+            | FileDropEvent::Pending { .. },
+        ) => true,
+        _ => false,
+    }
+}
+
 impl Default for InputRateTracker {
     fn default() -> Self {
         Self {
@@ -1818,6 +1863,8 @@ impl Default for InputRateTracker {
             inputs_per_second: 60,
             sustain_until: Instant::now(),
             sustain_duration: Duration::from_secs(1),
+            interactive_until: None,
+            interactive_clock: Rc::new(Instant::now),
         }
     }
 }
@@ -1836,6 +1883,32 @@ impl InputRateTracker {
 
     pub fn is_high_rate(&self) -> bool {
         Instant::now() < self.sustain_until
+    }
+
+    pub(crate) fn hold_interactive(&mut self, until: Instant) {
+        if self.interactive_until.is_none_or(|held| held < until) {
+            self.interactive_until = Some(until);
+        }
+    }
+
+    pub(crate) fn is_interactive_at(&self, now: Instant) -> bool {
+        self.interactive_until.is_some_and(|until| now < until)
+    }
+
+    pub(crate) fn with_interactive_clock(clock: Rc<dyn Fn() -> Instant>) -> Self {
+        Self {
+            interactive_clock: clock,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn hold_interactive_for(&mut self, hold: Duration) {
+        let until = (self.interactive_clock)() + hold;
+        self.hold_interactive(until);
+    }
+
+    pub(crate) fn is_interactive(&self) -> bool {
+        self.is_interactive_at((self.interactive_clock)())
     }
 
     fn prune_old_timestamps(&mut self, now: Instant) {
@@ -2071,10 +2144,6 @@ impl Window {
             app_id,
             window_min_size,
             window_decorations,
-            #[cfg_attr(
-                not(any(target_os = "linux", target_os = "freebsd")),
-                allow(unused_variables)
-            )]
             icon,
             #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
             tabbing_identifier,
@@ -2124,7 +2193,7 @@ impl Window {
                 display_id,
                 window_min_size,
                 app_id: app_id.clone(),
-                icon,
+                icon: icon.or_else(|| cx.window_icon.clone()),
                 #[cfg(target_os = "macos")]
                 tabbing_identifier,
                 #[cfg(target_os = "macos")]
@@ -2162,7 +2231,10 @@ impl Window {
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
-        let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
+        let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::with_interactive_clock({
+            let executor = cx.background_executor().clone();
+            Rc::new(move || executor.now())
+        })));
 
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
@@ -2246,58 +2318,52 @@ impl Window {
             // default empty `TreeUpdate`.
             //
             // So we force a new frame, which will then send a correct `TreeUpdate`.
-            let mut async_cx = cx.to_async();
-            cx.foreground_executor()
-                .spawn(async move {
-                    while activation_receiver.recv().await.is_ok() {
-                        handle
-                            .update(&mut async_cx, |_, window, _| window.refresh())
-                            .with_context(|| {
-                                format!(
-                                    "handling accessibility activation for window {:?}",
-                                    handle.window_id()
-                                )
-                            })
-                            .log_err();
-                    }
-                })
-                .detach();
+            cx.spawn(async move |cx| {
+                while activation_receiver.recv().await.is_ok() {
+                    handle
+                        .update(cx, |_, window, _| window.refresh())
+                        .with_context(|| {
+                            format!(
+                                "handling accessibility activation for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err();
+                }
+            })
+            .detach();
 
-            let mut async_cx = cx.to_async();
-            cx.foreground_executor()
-                .spawn(async move {
-                    while deactivation_receiver.recv().await.is_ok() {
-                        handle
-                            .update(&mut async_cx, |_, window, _| window.refresh())
-                            .with_context(|| {
-                                format!(
-                                    "handling accessibility deactivation for window {:?}",
-                                    handle.window_id()
-                                )
-                            })
-                            .log_err();
-                    }
-                })
-                .detach();
+            cx.spawn(async move |cx| {
+                while deactivation_receiver.recv().await.is_ok() {
+                    handle
+                        .update(cx, |_, window, _| window.refresh())
+                        .with_context(|| {
+                            format!(
+                                "handling accessibility deactivation for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err();
+                }
+            })
+            .detach();
 
-            let mut async_cx = cx.to_async();
-            cx.foreground_executor()
-                .spawn(async move {
-                    while let Ok(request) = action_receiver.recv().await {
-                        handle
-                            .update(&mut async_cx, |_, window, cx| {
-                                window.handle_a11y_action(request, cx);
-                            })
-                            .with_context(|| {
-                                format!(
-                                    "handling accessibility action for window {:?}",
-                                    handle.window_id()
-                                )
-                            })
-                            .log_err();
-                    }
-                })
-                .detach();
+            cx.spawn(async move |cx| {
+                while let Ok(request) = action_receiver.recv().await {
+                    handle
+                        .update(cx, |_, window, cx| {
+                            window.handle_a11y_action(request, cx);
+                        })
+                        .with_context(|| {
+                            format!(
+                                "handling accessibility action for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err();
+                }
+            })
+            .detach();
         }
 
         platform_window.on_close(Box::new({
@@ -2359,7 +2425,7 @@ impl Window {
                 // but calling it would hit the App borrow panic above, and this
                 // branch is unreachable there in practice: only Windows pumps
                 // platform events (and thus requests frames) mid-draw.
-                if draw_in_progress() {
+                if crate::fast::misc::reentrant_window::defer_frame_request(handle, &cx) {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
                     #[cfg(feature = "profiler")]
@@ -2390,7 +2456,10 @@ impl Window {
 
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
-                let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
+                let (high_rate_input, interactive_motion) = {
+                    let tracker = input_rate_tracker.borrow();
+                    (tracker.is_high_rate(), tracker.is_interactive())
+                };
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
                 let has_demand_besides_animation = invalidator.is_dirty()
                     || force_render
@@ -2412,6 +2481,7 @@ impl Window {
                 let min_frame_interval = minimum_frame_interval(
                     should_throttle,
                     inactive_without_high_rate_input,
+                    interactive_motion,
                     inactive_frame_interval,
                     low_power_frame_interval,
                     thermal_frame_interval,
@@ -2461,10 +2531,12 @@ impl Window {
                         {
                             profiler::journal::FrameSkipReason::AnimationFrameRateLimit
                         } else if inactive_without_high_rate_input
+                            && !interactive_motion
                             && inactive_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::InactiveFrameRateLimit
                         } else if power_mode == crate::PowerMode::LowPower
+                            && !interactive_motion
                             && low_power_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::LowPowerFrameRateLimit
@@ -2508,6 +2580,8 @@ impl Window {
                                 if force_render {
                                     // Bypass cached view reuse so we don't replay stale
                                     // atlas tile references after a GPU device recovery.
+                                    window.force_render_epoch =
+                                        window.force_render_epoch.wrapping_add(1);
                                     window.refresh();
                                 }
                                 let arena_clear_needed = window.draw(cx);
@@ -2624,48 +2698,23 @@ impl Window {
                     .log_err();
             }
         }));
-        platform_window.on_resize(Box::new({
-            let mut cx = cx.to_async();
-            move |_, _| {
-                handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .with_context(|| format!("handling resize for window {:?}", handle.window_id()))
-                    .log_err();
-            }
-        }));
-        platform_window.on_moved(Box::new({
-            let mut cx = cx.to_async();
-            move || {
-                handle
-                    .update(&mut cx, |_, window, cx| window.bounds_changed(cx))
-                    .with_context(|| format!("handling move for window {:?}", handle.window_id()))
-                    .log_err();
-            }
-        }));
-        platform_window.on_display_changed(Box::new({
-            let cx = cx.to_async();
-            move || cx.update(|cx| Window::display_changed(handle, cx))
-        }));
         platform_window.on_appearance_changed(Box::new({
             let cx = cx.to_async();
-            let foreground_executor = cx.foreground_executor().clone();
             move || {
-                let mut cx = cx.clone();
                 // Defer the update because changing the AppKit appearance may
                 // synchronously invoke this callback while App is already borrowed.
-                foreground_executor
-                    .spawn(async move {
-                        handle
-                            .update(&mut cx, |_, window, cx| window.appearance_changed(cx))
-                            .with_context(|| {
-                                format!(
-                                    "handling appearance change for window {:?}",
-                                    handle.window_id()
-                                )
-                            })
-                            .log_err();
-                    })
-                    .detach();
+                cx.spawn(async move |cx| {
+                    handle
+                        .update(cx, |_, window, cx| window.appearance_changed(cx))
+                        .with_context(|| {
+                            format!(
+                                "handling appearance change for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err();
+                })
+                .detach();
             }
         }));
         platform_window.on_button_layout_changed(Box::new({
@@ -2742,48 +2791,29 @@ impl Window {
                     .log_err();
             }
         }));
-        platform_window.on_input({
-            let mut cx = cx.to_async();
-            let invalidator = invalidator.clone();
-            let input_rate_tracker = input_rate_tracker.clone();
-            Box::new(move |event| {
-                let frame_demand_before = invalidator.frame_demand();
-                let mut result = handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
-                    .with_context(|| {
-                        format!("dispatching input for window {:?}", handle.window_id())
-                    })
-                    .log_err()
-                    .unwrap_or(DispatchEventResult::default());
-                if !result.invalidated && invalidator.frame_demand() != frame_demand_before {
-                    result.invalidated = true;
-                    input_rate_tracker.borrow_mut().record_input();
-                }
-                result
-            })
-        });
-        platform_window.on_hit_test_window_control({
-            let mut cx = cx.to_async();
-            Box::new(move || {
-                handle
-                    .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(&hitbox.id) {
-                                return Some(*area);
-                            }
+        crate::fast::misc::reentrant_window::register(
+            &*platform_window,
+            handle,
+            cx.to_async(),
+            Rc::new({
+                let invalidator = invalidator.clone();
+                let input_rate_tracker = input_rate_tracker.clone();
+                move |event, dispatch: &mut dyn FnMut(PlatformInput) -> DispatchEventResult| {
+                    let frame_demand_before = invalidator.frame_demand();
+                    let interactive_input = drives_interactive_motion(&event);
+                    let mut result = dispatch(event);
+                    if !result.invalidated && invalidator.frame_demand() != frame_demand_before {
+                        result.invalidated = true;
+                        let mut tracker = input_rate_tracker.borrow_mut();
+                        tracker.record_input();
+                        if interactive_input {
+                            tracker.hold_interactive_for(INTERACTIVE_INPUT_HOLD);
                         }
-                        None
-                    })
-                    .with_context(|| {
-                        format!(
-                            "hit-testing window controls for window {:?}",
-                            handle.window_id()
-                        )
-                    })
-                    .log_err()
-                    .unwrap_or(None)
-            })
-        });
+                    }
+                    result
+                }
+            }),
+        );
         platform_window.on_hit_test_native_view({
             let mut cx = cx.to_async();
             Box::new(move |position| {
@@ -2898,6 +2928,7 @@ impl Window {
             handle,
             invalidator,
             removed: false,
+            icon_generation: cx.window_icon_generation,
             platform_window,
             display_id,
             display_observers: SingleSubscriberSet::new(),
@@ -2911,9 +2942,24 @@ impl Window {
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
+            fast_layout: crate::fast::layout_key::WindowLayout::default(),
             root: None,
             element_id_stack: ElementIdStack::default(),
-            text_style_stack: Vec::new(),
+            global_ids: crate::fast::global_id::GlobalIdCache::default(),
+            retained_state: crate::fast::retained::RetainedState::new(cx),
+            text_style_stack: crate::fast::text_style::TextStyleStack::default(),
+            fast_glyph_bounds: crate::fast::glyphs::GlyphBoundsCache::default(),
+            fast_glyph_transformation: crate::fast::glyph_transform::GlyphTransformation::default(),
+            fast_layers: {
+                let mut layers = crate::fast::layers::WindowLayers::default();
+                if cx.is_test() {
+                    layers.hover_freeze.disable();
+                }
+                layers
+            },
+            fast_composition: crate::fast::composition::WindowCompositionHandle::default(),
+            fast_popups: Default::default(),
+            foreign_window_shades: Vec::new(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
@@ -2931,7 +2977,10 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
-            cached_view_stack: Vec::new(),
+            guard_stack: Vec::new(),
+            deferred_paint_stack: Vec::new(),
+            active_deferred_priority: None,
+            active_deferred_depth: 0,
             scene_replay_drift: Vec::new(),
             view_cache_hits: FxHashSet::default(),
             view_cache_hit_log: Vec::new(),
@@ -2941,6 +2990,10 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            pointer_exited: false,
+            press_mark: None,
+            pointer_exits: 0,
+            last_drag_move: None,
             modifiers,
             capslock,
             scale_factor,
@@ -2972,6 +3025,9 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            view_cache_disabled: 0,
+            force_render_epoch: 0,
+            pending_asset_loads: 0,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -3379,6 +3435,31 @@ impl Window {
         }
     }
 
+    pub fn focus_next_in(&mut self, scope: &FocusHandle, cx: &mut App) {
+        self.focus_in_scope(scope, false, cx)
+    }
+
+    pub fn focus_prev_in(&mut self, scope: &FocusHandle, cx: &mut App) {
+        self.focus_in_scope(scope, true, cx)
+    }
+
+    fn focus_in_scope(&mut self, scope: &FocusHandle, back: bool, cx: &mut App) {
+        if !self.focus_enabled {
+            return;
+        }
+        let frame = &mut self.rendered_frame;
+        let tree = &frame.dispatch_tree;
+        let inside = |handle: &FocusHandle| tree.focus_contains(scope.id, handle.id);
+        let target = if back {
+            frame.tab_stops.prev_where(self.focus.as_ref(), inside)
+        } else {
+            frame.tab_stops.next_where(self.focus.as_ref(), inside)
+        };
+        if let Some(handle) = target {
+            self.focus(&handle, cx)
+        }
+    }
+
     /// Accessor for the text system.
     pub fn text_system(&self) -> &Rc<WindowTextSystem> {
         &self.text_system
@@ -3386,11 +3467,7 @@ impl Window {
 
     /// The current text style. Which is composed of all the style refinements provided to `with_text_style`.
     pub fn text_style(&self) -> TextStyle {
-        let mut style = TextStyle::default();
-        for refinement in &self.text_style_stack {
-            style.refine(refinement);
-        }
-        style
+        (*crate::fast::text_style::text_style(self)).clone()
     }
 
     /// Check if the platform window is maximized.
@@ -3502,6 +3579,7 @@ impl Window {
                     input_preference,
                     action: action.map(|action| action.boxed_clone()),
                     context_stack: context_stack.clone(),
+                    is_held: false,
                 },
                 self,
                 cx,
@@ -3514,6 +3592,7 @@ impl Window {
         keystroke: &Keystroke,
         input_preference: InputPreference,
         context_stack: Vec<KeyContext>,
+        is_held: bool,
         cx: &mut App,
     ) {
         cx.keystroke_interceptors.clone().retain(move |callback| {
@@ -3523,6 +3602,7 @@ impl Window {
                     input_preference,
                     action: None,
                     context_stack: context_stack.clone(),
+                    is_held,
                 },
                 self,
                 cx,
@@ -3661,6 +3741,41 @@ impl Window {
         self.platform_window.draw_with_next_commit();
     }
 
+    #[allow(missing_docs)]
+    pub fn native_view_placements_shown(&self) -> bool {
+        self.platform_window.native_view_placements_shown()
+    }
+
+    #[allow(missing_docs)]
+    pub fn shades_foreign_windows(&self) -> bool {
+        self.platform_window.shades_foreign_windows()
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_foreign_window_shades(&mut self, shades: Vec<ForeignWindowShade>) {
+        if self.foreign_window_shades == shades {
+            return;
+        }
+        self.platform_window.set_foreign_window_shades(&shades);
+        self.foreign_window_shades = shades;
+    }
+
+    #[allow(missing_docs)]
+    pub fn foreign_window_shades(&self) -> &[ForeignWindowShade] {
+        &self.foreign_window_shades
+    }
+
+    #[allow(missing_docs)]
+    pub fn take_native_view_waits_gave_up(&self) -> u32 {
+        self.platform_window.take_native_view_waits_gave_up()
+    }
+
+    #[allow(missing_docs)]
+    pub fn wake_native_view_behind(&self, view: &NativeView, behind: &NativeView) -> bool {
+        self.platform_window
+            .wake_native_view_behind(view.id(), behind.id())
+    }
+
     /// Schedule a frame to be drawn on the next animation frame.
     ///
     /// This is useful for elements that need to animate continuously, such as a video player or an animated GIF.
@@ -3676,7 +3791,22 @@ impl Window {
     #[track_caller]
     pub fn request_animation_frame(&self) {
         let entity = self.current_view();
+        crate::fast::layers::invalidate::note_animation_frame(self, entity);
         self.on_next_frame(move |_, cx| cx.notify(entity));
+    }
+
+    #[allow(missing_docs)]
+    #[track_caller]
+    pub fn request_interactive_frame(&self) {
+        self.hold_interactive_motion();
+        self.request_animation_frame();
+    }
+
+    #[allow(missing_docs)]
+    pub fn hold_interactive_motion(&self) {
+        self.input_rate_tracker
+            .borrow_mut()
+            .hold_interactive_for(INTERACTIVE_MOTION_HOLD);
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
@@ -3775,7 +3905,7 @@ impl Window {
             .retain(|callback| callback(self, cx));
     }
 
-    fn display_changed(handle: AnyWindowHandle, cx: &mut App) {
+    pub(crate) fn display_changed(handle: AnyWindowHandle, cx: &mut App) {
         let moved_to = handle
             .update(cx, |_, window, _| {
                 let display_id = window.platform_window.display().map(|display| display.id());
@@ -3884,6 +4014,18 @@ impl Window {
         &self.rendered_frame.scene
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(missing_docs)]
+    pub fn holds_interactive_motion(&self) -> bool {
+        self.input_rate_tracker.borrow().is_interactive()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(missing_docs)]
+    pub fn end_interactive_motion(&self) {
+        self.input_rate_tracker.borrow_mut().interactive_until = None;
+    }
+
     /// Returns the quads in the most recently rendered frame's scene, so tests can assert on
     /// painted output without rasterizing the frame. Quad bounds are in scaled pixels and are
     /// not clipped; each quad carries the content mask it will be clipped to when drawn. Quads
@@ -3917,7 +4059,11 @@ impl Window {
     }
 
     pub(crate) fn appearance_changed(&mut self, cx: &mut App) {
-        self.appearance = self.platform_window.appearance();
+        let appearance = self.platform_window.appearance();
+        if self.appearance != appearance {
+            self.appearance = appearance;
+            self.refresh();
+        }
 
         self.appearance_observers
             .clone()
@@ -4077,6 +4223,11 @@ impl Window {
         self.platform_window.set_app_id(app_id);
     }
 
+    #[allow(missing_docs)]
+    pub fn set_icon(&mut self, icon: Option<Arc<image::RgbaImage>>) -> bool {
+        self.platform_window.set_icon(icon)
+    }
+
     /// Sets the window background appearance.
     pub fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.platform_window
@@ -4106,6 +4257,11 @@ impl Window {
     #[allow(missing_docs)]
     pub fn set_traffic_light_origin(&self, origin: Point<Pixels>) {
         self.platform_window.set_traffic_light_origin(origin);
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_deep_color(&self, deep_color: bool) {
+        self.platform_window.set_deep_color(deep_color);
     }
 
     /// Mark the window as dirty at the platform level.
@@ -4179,7 +4335,7 @@ impl Window {
         f: impl FnOnce(&GlobalElementId, &mut Self) -> R,
     ) -> R {
         self.with_id(element_id, |this| {
-            let global_id = this.element_id_stack.global_id();
+            let global_id = crate::fast::global_id::current(this);
 
             f(&global_id, this)
         })
@@ -4344,7 +4500,7 @@ impl Window {
     }
 
     #[inline]
-    fn snap_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
+    pub(crate) fn snap_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
         let scale_factor = self.scale_factor();
         let left = round_to_device_pixel(bounds.left().0, scale_factor);
         let top = round_to_device_pixel(bounds.top().0, scale_factor);
@@ -4392,7 +4548,7 @@ impl Window {
     }
 
     #[inline]
-    fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
+    pub(crate) fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
         ContentMask {
             bounds: self.cover_bounds(self.content_mask().bounds),
         }
@@ -4428,7 +4584,63 @@ impl Window {
 
     /// The position of the mouse relative to the window.
     pub fn mouse_position(&self) -> Point<Pixels> {
+        crate::fast::dependencies::read_pointer(self);
         self.mouse_position
+    }
+
+    pub(crate) fn pointer_exited(&self) -> bool {
+        self.pointer_exited
+    }
+
+    pub(crate) fn pointer_exits(&self) -> u64 {
+        self.pointer_exits
+    }
+
+    fn replays_last_drag(&self, event: &PlatformInput) -> bool {
+        let PlatformInput::MouseMove(mouse_move) = event else {
+            return false;
+        };
+        mouse_move.pressed_button.is_some_and(|button| {
+            self.last_drag_move == Some((mouse_move.position, button, mouse_move.modifiers))
+        })
+    }
+
+    fn note_drag_move(&mut self, event: &PlatformInput) {
+        match event {
+            PlatformInput::MouseMove(mouse_move) => {
+                self.last_drag_move = mouse_move
+                    .pressed_button
+                    .map(|button| (mouse_move.position, button, mouse_move.modifiers));
+            }
+            PlatformInput::MouseDown(_) | PlatformInput::MouseUp(_) => self.last_drag_move = None,
+            _ => {}
+        }
+    }
+
+    fn keep_pointer_out(&mut self) {
+        self.pointer_exited = true;
+        self.mouse_hit_test = HitTest::default();
+    }
+
+    fn track_pointer(&mut self, position: Point<Pixels>) {
+        self.mouse_position = position;
+        if self.pointer_exited {
+            self.pointer_exited = false;
+            self.refresh();
+        }
+    }
+
+    fn pointer_hit_test(&self, frame: &Frame) -> HitTest {
+        if self.pointer_exited {
+            HitTest::default()
+        } else {
+            frame.hit_test(self.mouse_position)
+        }
+    }
+
+    fn leave_pointer(&mut self) {
+        self.keep_pointer_out();
+        self.refresh();
     }
 
     /// Captures the pointer for the given hitbox. While captured, all mouse move and mouse up
@@ -4467,7 +4679,23 @@ impl Window {
 
     /// The current state of the keyboard's modifiers
     pub fn modifiers(&self) -> Modifiers {
+        crate::fast::dependencies::read_keys(self);
         self.modifiers
+    }
+
+    #[allow(missing_docs)]
+    pub fn mouse_down_serial(&self) -> u64 {
+        MOUSE_DOWN_SERIAL.with(Cell::get)
+    }
+
+    #[allow(missing_docs)]
+    pub fn mark_press(&mut self, target: &'static str, clicks: usize) -> Option<PressMark> {
+        let mark = PressMark {
+            serial: self.mouse_down_serial(),
+            clicks,
+            target,
+        };
+        self.press_mark.replace(mark)
     }
 
     /// Returns true if the last input event was keyboard-based (key press, tab navigation, etc.)
@@ -4483,6 +4711,7 @@ impl Window {
 
     /// The current state of the keyboard's capslock
     pub fn capslock(&self) -> Capslock {
+        crate::fast::dependencies::read_keys(self);
         self.capslock
     }
 
@@ -4509,11 +4738,6 @@ impl Window {
         self.invalidate_entities();
         self.view_cache_hits.clear();
         self.view_cache_hit_log.clear();
-        self.cached_view_stack.clear();
-        self.next_frame.generation = match self.rendered_frame.generation.wrapping_add(1) {
-            crate::view::NEVER_DRAWN => crate::view::NEVER_DRAWN + 1,
-            generation => generation,
-        };
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
@@ -4524,6 +4748,7 @@ impl Window {
         // cached paint_range indices in reuse_paint find the handler at the
         // expected position.
         if let Some(input_handler) = self.platform_window.take_input_handler() {
+            crate::fast::retained::note_restored_input_handler(self, &input_handler);
             if let Some(slot) = self
                 .rendered_frame
                 .input_handlers
@@ -4569,6 +4794,7 @@ impl Window {
             .find_map(|h| h.take())
         {
             let accepts_text_input = input_handler.accepts_text_input(self, cx);
+            crate::fast::retained::note_installed_input_handler(self, &input_handler);
             self.platform_window.set_input_handler(input_handler);
             self.focus.filter(|_| accepts_text_input)
         } else {
@@ -4586,7 +4812,10 @@ impl Window {
         }
 
         self.layout_engine.as_mut().unwrap().clear();
+        crate::fast::layout_key::WindowLayout::end_frame(&mut self.fast_layout);
         self.text_system().finish_frame();
+        crate::fast::global_id::GlobalIdCache::finish_frame(&mut self.global_ids);
+        crate::fast::retained::finish_retained_frame(self);
         self.next_frame.finish(&mut self.rendered_frame);
 
         self.invalidator.set_phase(DrawPhase::Focus);
@@ -4638,6 +4867,7 @@ impl Window {
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
+        crate::fast::layers::hover_freeze::release_unhovered(self, cx);
         // Focus listeners may move focus (e.g. a dock forwarding focus to its active
         // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
         // schedule another frame here to render the new focus state and dispatch the
@@ -4689,6 +4919,7 @@ impl Window {
 
     fn invalidate_entities(&mut self) {
         let mut views = self.invalidator.take_views();
+        crate::fast::retained::RetainedState::note_notified(&mut self.retained_state, &views);
         for entity in views.drain() {
             self.mark_view_dirty(entity);
         }
@@ -4701,7 +4932,11 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
-        let submitted = self.platform_window.draw(&self.rendered_frame.scene);
+        if self.platform_window.routes_native_view_input() {
+            self.platform_window
+                .set_native_view_input(&self.native_view_input_steps());
+        }
+        let submitted = crate::fast::composition::present(self);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
@@ -4711,8 +4946,10 @@ impl Window {
                 || self.scene_animation_interval.get().is_some(),
             self.scene_animation_interval.get().is_some(),
         );
-        self.needs_present
-            .set(!submitted && self.platform_window.awaits_presentation());
+        self.needs_present.set(
+            (!submitted && self.platform_window.awaits_presentation())
+                || (submitted && self.platform_window.presented_stale_format()),
+        );
         profiling::finish_frame!();
         submitted
     }
@@ -4787,6 +5024,7 @@ impl Window {
     }
 
     fn draw_roots(&mut self, cx: &mut App) {
+        crate::fast::retained::begin_frame(self, cx);
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
         self.next_frame.viewport_size = self.viewport_size;
@@ -4822,16 +5060,19 @@ impl Window {
         let request_layout_start = measures_frames.then(Instant::now);
         let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
         let root_layout_id = root_element.request_layout(self, cx);
+        crate::fast::stats::FramePhaseTimes::end_build(&mut self.fast_layout.phase_times);
         let prepaint_start = measures_frames.then(Instant::now);
         self.layout_engine
             .as_mut()
             .unwrap()
             .stretch_auto_size_to_fill(root_layout_id, root_size, scale_factor);
+        crate::fast::composition::begin_base_prepaint(self);
         root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
 
+        crate::fast::composition::begin_overlay_prepaint(self);
         self.prepaint_deferred_draws(cx);
 
         let mut prompt_element = None;
@@ -4860,28 +5101,43 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
 
-        self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+        crate::fast::stats::FramePhaseTimes::end_prepaint(&mut self.fast_layout.phase_times);
+        crate::fast::composition::finish_input(self);
+        self.mouse_hit_test = self.pointer_hit_test(&self.next_frame);
 
         // Now actually paint the elements.
         let paint_start = measures_frames.then(Instant::now);
         self.invalidator.set_phase(DrawPhase::Paint);
+        crate::fast::composition::begin_base(self);
         root_element.paint(self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector(inspector_element, cx);
 
+        crate::fast::composition::begin_overlay(self);
         self.paint_deferred_draws(cx);
 
         if let Some(mut prompt_element) = prompt_element {
             prompt_element.paint(self, cx);
         } else if let Some(mut drag_element) = active_drag_element {
             drag_element.paint(self, cx);
-        } else if let Some(mut tooltip_element) = tooltip_element {
-            tooltip_element.paint(self, cx);
+        } else if let Some(mut prepared) = tooltip_element {
+            if self
+                .next_frame
+                .tooltip_requests
+                .get(prepared.request_index)
+                .is_some_and(Option::is_some)
+            {
+                prepared.element.paint(self, cx);
+            } else {
+                self.discard_prepainted(prepared.prepaint);
+                self.tooltip_bounds = None;
+            }
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
+        crate::fast::stats::FramePhaseTimes::end_paint(&mut self.fast_layout.phase_times);
 
         if let (Some(request_layout_start), Some(prepaint_start), Some(paint_start)) =
             (request_layout_start, prepaint_start, paint_start)
@@ -4909,7 +5165,6 @@ impl Window {
             let frame_info = crate::window::a11y::debug::FrameDebugInfo {
                 viewport_size: self.viewport_size,
                 scale_factor: self.scale_factor,
-                tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
             };
             // clear the builder state regardless
             let tree_update = self.a11y.end_frame(frame_info);
@@ -4924,7 +5179,7 @@ impl Window {
         }
     }
 
-    fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<AnyElement> {
+    fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<PreparedTooltip> {
         // Use indexing instead of iteration to avoid borrowing self for the duration of the loop.
         for tooltip_request_index in (0..self.next_frame.tooltip_requests.len()).rev() {
             let Some(Some(tooltip_request)) = self
@@ -4980,15 +5235,27 @@ impl Window {
                 continue;
             }
 
+            let start = self.prepaint_index();
+            let a11y_start = self.a11y.finished_node_count();
             self.with_absolute_element_offset(tooltip_bounds.origin, |window| {
                 element.prepaint(window, cx)
             });
+            let end = self.prepaint_index();
+            let a11y_ids = self.a11y.finished_ids_since(a11y_start);
 
             self.tooltip_bounds = Some(TooltipBounds {
                 id: tooltip_request.id,
                 bounds: tooltip_bounds,
             });
-            return Some(element);
+            return Some(PreparedTooltip {
+                request_index: tooltip_request_index,
+                prepaint: CaughtPrepaint {
+                    token: CaughtPrepaintToken(usize::MAX),
+                    range: start..end,
+                    a11y_ids,
+                },
+                element,
+            });
         }
         None
     }
@@ -5013,9 +5280,26 @@ impl Window {
             if round_start == round_end {
                 break;
             }
-            // Limit maximum nesting depth to prevent infinite loops.
-            assert!(depth < 10, "Exceeded maximum (10) deferred depth");
+            if depth >= 10 {
+                let all_guarded = (round_start..round_end)
+                    .all(|ix| self.next_frame.deferred_draws[ix].guard.is_some());
+                if all_guarded {
+                    for ix in round_start..round_end {
+                        let deferred_draw = &mut self.next_frame.deferred_draws[ix];
+                        if let Some(flag) = deferred_draw.guard.as_ref() {
+                            flag.set(true);
+                        }
+                        deferred_draw.element = None;
+                        deferred_draw.a11y_ids.clear();
+                        deferred_draw.caught_token = None;
+                        deferred_draw.paint_hook = None;
+                    }
+                    break;
+                }
+                assert!(depth < 10, "Exceeded maximum (10) deferred depth");
+            }
             depth += 1;
+            self.active_deferred_depth = depth;
 
             // Sort this round by priority.
             let mut traversal_order = (round_start..round_end).collect::<SmallVec<[usize; 8]>>();
@@ -5043,34 +5327,98 @@ impl Window {
                     .push(self.next_frame.deferred_draws[deferred_draw_ix].hitbox_parent);
 
                 let prepaint_start = self.prepaint_index();
-                if let Some(mut element) = element {
+                let a11y_start = self.a11y.finished_node_count();
+                let guard = self.next_frame.deferred_draws[deferred_draw_ix]
+                    .guard
+                    .clone();
+                let paint_hook = self.next_frame.deferred_draws[deferred_draw_ix]
+                    .paint_hook
+                    .clone();
+                let records = crate::fast::retained::DeferredRecording::start(self);
+                if guard.as_ref().is_some_and(|flag| flag.get()) {
+                    let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
+                    deferred_draw.element = None;
+                    deferred_draw.a11y_ids.clear();
+                    deferred_draw.caught_token = None;
+                    deferred_draw.paint_hook = None;
+                    deferred_draw.retained_records = Default::default();
+                } else if let Some(mut element) = element {
                     let content_mask =
                         self.next_frame.deferred_draws[deferred_draw_ix].content_mask;
                     let paint_transform =
                         self.next_frame.deferred_draws[deferred_draw_ix].paint_transform;
-                    self.cached_view_stack.push(Vec::new());
-                    let rems_outside = crate::geometry::take_rems_read();
-                    let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                        self.with_rendered_view(current_view, |window| {
-                            window.with_rem_size(Some(rem_size), |window| {
-                                window.with_absolute_element_offset(absolute_offset, |window| {
-                                    window.with_paint_transform(paint_transform, |window| {
-                                        window.with_content_mask(content_mask, |window| {
-                                            element.prepaint(window, cx);
-                                        });
-                                    });
+                    let recording =
+                        crate::fast::retained::begin_deferred_prepaint(self, deferred_draw_ix, cx);
+                    let previous_hooks = self.deferred_paint_stack.len();
+                    if let Some(hook) = paint_hook {
+                        self.deferred_paint_stack.push(hook);
+                    }
+                    let mut run_prepaint = |window: &mut Window, cx: &mut App| {
+                        let rems_outside = crate::geometry::take_rems_read();
+                        let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                            window.with_rendered_view(current_view, |window| {
+                                window.with_rem_size(Some(rem_size), |window| {
+                                    window.with_absolute_element_offset(
+                                        absolute_offset,
+                                        |window| {
+                                            window.with_paint_transform(
+                                                paint_transform,
+                                                |window| {
+                                                    window.with_content_mask(
+                                                        content_mask,
+                                                        |window| {
+                                                            element.prepaint(window, cx);
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
                                 });
                             });
                         });
-                    });
-                    let rem_dependent = crate::geometry::take_rems_read();
-                    crate::geometry::restore_rems_read(rems_outside);
-                    let cached_views = self.cached_view_stack.pop().unwrap_or_default();
-                    let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
-                    deferred_draw.accessed_entities = accessed_entities;
-                    deferred_draw.element = Some(element);
-                    deferred_draw.cached_views = cached_views.into();
-                    deferred_draw.rem_dependent = rem_dependent;
+                        let rem_dependent = crate::geometry::take_rems_read();
+                        crate::geometry::restore_rems_read(rems_outside);
+                        (accessed_entities, rem_dependent)
+                    };
+                    let outcome = match guard {
+                        Some(flag) => {
+                            let previous_priority = self.active_deferred_priority;
+                            let draw_priority =
+                                self.next_frame.deferred_draws[deferred_draw_ix].priority;
+                            self.active_deferred_priority = Some(
+                                previous_priority
+                                    .map_or(draw_priority, |prev| prev.max(draw_priority)),
+                            );
+                            let outcome = self.catch_prepaint_guarded(Some(flag), cx, run_prepaint);
+                            self.active_deferred_priority = previous_priority;
+                            outcome
+                        }
+                        None => Some((run_prepaint(self, cx), None)),
+                    };
+                    self.deferred_paint_stack.truncate(previous_hooks);
+                    if let Some(((accessed_entities, rem_dependent), token)) = outcome {
+                        crate::fast::retained::note_deferred_rems(
+                            self,
+                            deferred_draw_ix,
+                            rem_dependent,
+                        );
+                        crate::fast::retained::finish_deferred(self, recording, cx);
+                        let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
+                        deferred_draw.accessed_entities = accessed_entities;
+                        deferred_draw.element = Some(element);
+                        deferred_draw.rem_dependent = rem_dependent;
+                        deferred_draw.a11y_ids = self.a11y.finished_ids_since(a11y_start);
+                        deferred_draw.caught_token = token;
+                    } else {
+                        crate::fast::retained::finish_deferred(self, recording, cx);
+                        let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
+                        deferred_draw.element = None;
+                        deferred_draw.a11y_ids.clear();
+                        deferred_draw.caught_token = None;
+                        deferred_draw.paint_hook = None;
+                        deferred_draw.retained_records = Default::default();
+                    }
                 } else {
                     cx.entities.extend_accessed(
                         self.next_frame.deferred_draws[deferred_draw_ix]
@@ -5078,18 +5426,29 @@ impl Window {
                             .iter()
                             .copied(),
                     );
-                    let cached_views = self.next_frame.deferred_draws[deferred_draw_ix]
-                        .cached_views
-                        .clone();
-                    self.reuse_prepaint(prepaint_range.clone());
-                    let reused = prepaint_start.clone()..self.prepaint_index();
-                    crate::view::rebase_cached_views(
-                        self,
-                        &cached_views,
-                        Some((&prepaint_range, &reused)),
-                        None,
+                    crate::geometry::restore_rems_read(
+                        self.next_frame.deferred_draws[deferred_draw_ix].rem_dependent,
                     );
+                    let previous_priority = self.active_deferred_priority;
+                    let previous_guards = self.guard_stack.len();
+                    let previous_hooks = self.deferred_paint_stack.len();
+                    if let Some(flag) = guard {
+                        let draw_priority =
+                            self.next_frame.deferred_draws[deferred_draw_ix].priority;
+                        self.guard_stack.push(flag);
+                        self.active_deferred_priority = Some(
+                            previous_priority.map_or(draw_priority, |prev| prev.max(draw_priority)),
+                        );
+                    }
+                    if let Some(hook) = paint_hook {
+                        self.deferred_paint_stack.push(hook);
+                    }
+                    self.reuse_prepaint(prepaint_range);
+                    self.active_deferred_priority = previous_priority;
+                    self.guard_stack.truncate(previous_guards);
+                    self.deferred_paint_stack.truncate(previous_hooks);
                 }
+                crate::fast::retained::end_deferred_records(records, self, deferred_draw_ix, cx);
                 drop(hitbox_owner);
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
@@ -5100,6 +5459,7 @@ impl Window {
             self.text_style_stack.clear();
             round_start = round_end;
         }
+        self.active_deferred_depth = 0;
     }
 
     fn paint_deferred_draws(&mut self, cx: &mut App) {
@@ -5112,50 +5472,122 @@ impl Window {
         }
 
         let traversal_order = self.deferred_draw_traversal_order();
-        let mut deferred_draws = mem::take(&mut self.next_frame.deferred_draws);
         for deferred_draw_ix in traversal_order {
-            let deferred_draw = &mut deferred_draws[deferred_draw_ix];
-            self.element_id_stack
-                .clone_from(&deferred_draw.element_id_stack);
-            self.next_frame
-                .dispatch_tree
-                .set_active_node(deferred_draw.parent_node);
+            let (parent_node, content_mask, paint_transform, guard, paint_hook) = {
+                let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
+                self.element_id_stack
+                    .clone_from(&deferred_draw.element_id_stack);
+                (
+                    deferred_draw.parent_node,
+                    deferred_draw.content_mask,
+                    deferred_draw.paint_transform,
+                    deferred_draw.guard.clone(),
+                    deferred_draw.paint_hook.clone(),
+                )
+            };
+            self.next_frame.dispatch_tree.set_active_node(parent_node);
 
             let paint_start = self.paint_index();
-            let content_mask = deferred_draw.content_mask;
-            let paint_transform = deferred_draw.paint_transform;
-            if let Some(element) = deferred_draw.element.as_mut() {
-                let rems_outside = crate::geometry::take_rems_read();
-                let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                    self.with_rendered_view(deferred_draw.current_view, |window| {
-                        window.with_paint_transform(paint_transform, |window| {
-                            window.with_content_mask(content_mask, |window| {
-                                window.with_rem_size(Some(deferred_draw.rem_size), |window| {
-                                    element.paint(window, cx);
-                                });
+            let painted_start = self.painted_count();
+            if guard.as_ref().is_some_and(|flag| flag.get()) {
+                let (a11y_ids, token) = {
+                    let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
+                    deferred_draw.element = None;
+                    deferred_draw.paint_range = PaintIndex::default()..PaintIndex::default();
+                    deferred_draw.paint_hook = None;
+                    deferred_draw.retained_records = Default::default();
+                    (
+                        mem::take(&mut deferred_draw.a11y_ids),
+                        deferred_draw.caught_token.take(),
+                    )
+                };
+                self.a11y.discard_finished_ids(&a11y_ids);
+                if let Some(token) = token
+                    && let Some(caught) = self.take_caught_prepaint(token)
+                {
+                    let _ = self.discard_prepainted(caught);
+                }
+                continue;
+            }
+            let (
+                element,
+                current_view,
+                rem_size,
+                token,
+                paint_range,
+                enclosing_retained,
+                fast_beyond_window,
+            ) = {
+                let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
+                (
+                    deferred_draw.element.take(),
+                    deferred_draw.current_view,
+                    deferred_draw.rem_size,
+                    deferred_draw.caught_token.take(),
+                    deferred_draw.paint_range.clone(),
+                    deferred_draw.enclosing_retained.clone(),
+                    deferred_draw.fast_beyond_window,
+                )
+            };
+            if let Some(mut element) = element {
+                crate::fast::beyond_window::begin_paint(self, fast_beyond_window);
+                let recording =
+                    crate::fast::retained::begin_deferred_paint(self, &enclosing_retained, cx);
+                let mut run_paint = |window: &mut Window, cx: &mut App| {
+                    let rems_outside = crate::geometry::take_rems_read();
+                    let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                        window.with_rendered_view(current_view, |window| {
+                            window.with_paint_transform(paint_transform, |window| {
+                                window.with_content_mask(content_mask, |window| {
+                                    window.with_rem_size(Some(rem_size), |window| {
+                                        element.paint(window, cx);
+                                    });
+                                })
                             })
                         })
-                    })
-                });
-                deferred_draw.rem_dependent |= crate::geometry::take_rems_read();
-                crate::geometry::restore_rems_read(rems_outside);
-                deferred_draw.accessed_entities.extend(accessed_entities);
-            } else {
-                self.reuse_paint(deferred_draw.paint_range.clone());
-                let reused = paint_start.clone()..self.paint_index();
-                let drift = mem::take(&mut self.scene_replay_drift);
-                crate::view::rebase_cached_views(
+                    });
+                    let rem_dependent = crate::geometry::take_rems_read();
+                    crate::geometry::restore_rems_read(rems_outside);
+                    (rem_dependent, accessed_entities)
+                };
+                let painted = match &guard {
+                    Some(_) => self.catch_paint(token, cx, run_paint),
+                    None => Some(run_paint(self, cx)),
+                };
+                let Some((rem_dependent, accessed_entities)) = painted else {
+                    crate::fast::retained::finish_deferred(self, recording, cx);
+                    if let Some(flag) = &guard {
+                        flag.set(true);
+                    }
+                    let a11y_ids = {
+                        let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
+                        deferred_draw.paint_range = PaintIndex::default()..PaintIndex::default();
+                        deferred_draw.retained_records = Default::default();
+                        mem::take(&mut deferred_draw.a11y_ids)
+                    };
+                    self.a11y.discard_finished_ids(&a11y_ids);
+                    continue;
+                };
+                crate::fast::retained::note_enclosing_rems(
                     self,
-                    &deferred_draw.cached_views,
-                    None,
-                    Some((&deferred_draw.paint_range, &reused, &drift)),
+                    &enclosing_retained,
+                    rem_dependent,
                 );
-                self.scene_replay_drift = drift;
+                crate::fast::retained::finish_deferred(self, recording, cx);
+                let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
+                deferred_draw.rem_dependent |= rem_dependent;
+                deferred_draw.accessed_entities.extend(accessed_entities);
+                deferred_draw.element = Some(element);
+            } else {
+                self.reuse_paint(paint_range);
+                crate::fast::retained::reuse_deferred_paint(self, deferred_draw_ix, &paint_start);
             }
             let paint_end = self.paint_index();
-            deferred_draw.paint_range = paint_start..paint_end;
+            self.next_frame.deferred_draws[deferred_draw_ix].paint_range = paint_start..paint_end;
+            if let Some(hook) = paint_hook {
+                hook(self, painted_start);
+            }
         }
-        self.next_frame.deferred_draws = deferred_draws;
         self.element_id_stack.clear();
     }
 
@@ -5174,10 +5606,13 @@ impl Window {
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
+            fast_a11y_index: crate::fast::a11y::ops_index(self),
         }
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        crate::fast::a11y::reuse_prepaint(self, &range);
+        crate::fast::beyond_window::bands::reuse_prepaint(self, &range);
         let reused_hitboxes =
             &self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index];
         let reused_ids = reused_hitboxes
@@ -5232,7 +5667,11 @@ impl Window {
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     content_mask: deferred_draw.content_mask,
                     rem_size: deferred_draw.rem_size,
-                    priority: deferred_draw.priority,
+                    priority: self
+                        .active_deferred_priority
+                        .map_or(deferred_draw.priority, |min| {
+                            deferred_draw.priority.max(min)
+                        }),
                     element: None,
                     absolute_offset: deferred_draw.absolute_offset,
                     paint_transform: deferred_draw.paint_transform,
@@ -5240,10 +5679,345 @@ impl Window {
                     prepaint_range: deferred_draw.prepaint_range.clone(),
                     paint_range: deferred_draw.paint_range.clone(),
                     accessed_entities: deferred_draw.accessed_entities.clone(),
-                    cached_views: deferred_draw.cached_views.clone(),
                     rem_dependent: deferred_draw.rem_dependent,
+                    enclosing_retained: crate::fast::retained::EnclosingRetained::default(),
+                    retained_records: deferred_draw.retained_records.clone(),
+                    fast_beyond_window: deferred_draw.fast_beyond_window,
+                    a11y_ids: Vec::new(),
+                    guard: self
+                        .guard_stack
+                        .last()
+                        .cloned()
+                        .or_else(|| deferred_draw.guard.clone()),
+                    caught_token: None,
+                    paint_hook: self
+                        .deferred_paint_stack
+                        .last()
+                        .cloned()
+                        .or_else(|| deferred_draw.paint_hook.clone()),
                 }),
         );
+    }
+
+    #[allow(missing_docs)]
+    pub fn catch_panic<R>(
+        &mut self,
+        cx: &mut App,
+        f: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> Option<R> {
+        let checkpoint = self.draw_checkpoint(cx);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, cx))) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                self.roll_back_to(checkpoint, None, cx);
+                None
+            }
+        }
+    }
+
+    #[allow(missing_docs)]
+    pub fn catch_prepaint_guarded<R>(
+        &mut self,
+        guard: Option<Rc<std::cell::Cell<bool>>>,
+        cx: &mut App,
+        f: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> Option<(R, Option<CaughtPrepaintToken>)> {
+        let checkpoint = self.draw_checkpoint(cx);
+        if let Some(flag) = guard.clone() {
+            self.guard_stack.push(flag);
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, cx))) {
+            Ok(value) => {
+                self.guard_stack.truncate(checkpoint.guards);
+                let token = self.note_caught_prepaint(&checkpoint);
+                Some((value, token))
+            }
+            Err(_) => {
+                if let Some(flag) = guard {
+                    flag.set(true);
+                }
+                self.roll_back_to(checkpoint, None, cx);
+                None
+            }
+        }
+    }
+
+    #[allow(missing_docs)]
+    pub fn catch_paint<R>(
+        &mut self,
+        token: Option<CaughtPrepaintToken>,
+        cx: &mut App,
+        f: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> Option<R> {
+        let checkpoint = self.draw_checkpoint(cx);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, cx))) {
+            Ok(value) => {
+                if let Some(token) = token {
+                    self.take_caught_prepaint(token);
+                }
+                Some(value)
+            }
+            Err(_) => {
+                let _ = self.roll_back_to(checkpoint, token, cx);
+                None
+            }
+        }
+    }
+
+    fn draw_checkpoint(&self, cx: &mut App) -> DrawCheckpoint {
+        DrawCheckpoint {
+            prepaint: self.prepaint_index(),
+            paint: self.paint_index(),
+            scene: self.next_frame.scene.mark(),
+            dispatch: self.next_frame.dispatch_tree.mark(),
+            a11y: self.a11y.mark(),
+            a11y_finished: self.a11y.finished_node_count(),
+            retained: crate::fast::retained::checkpoint(self),
+            retained_subtrees: self.retained_state.subtree_stack.len(),
+            retained_open_paints: self.retained_state.open_paints.len(),
+            fast_layout: self.fast_layout.checkpoint(),
+            hitbox_owners: self.hitbox_owners.snapshot(),
+            caught_prepaints: self.next_frame.caught_prepaints.len(),
+            guards: self.guard_stack.len(),
+            deferred_paint_hooks: self.deferred_paint_stack.len(),
+            active_deferred_priority: self.active_deferred_priority,
+            active_deferred_depth: self.active_deferred_depth,
+            focus: self.next_frame.focus,
+            rem_sizes: self.rem_size_override_stack.len(),
+            element_ids: self.element_id_stack.ids.len(),
+            text_styles: self.text_style_stack.len(),
+            rendered: self.rendered_entity_stack.len(),
+            offsets: self.element_offset_stack.len(),
+            opacity: self.element_opacity,
+            masks: self.content_mask_stack.len(),
+            image_caches: self.image_cache_stack.len(),
+            refreshing: self.refreshing,
+            view_cache_disabled: self.view_cache_disabled,
+            access: cx.entities.access_depth(),
+        }
+    }
+
+    fn note_caught_prepaint(&mut self, checkpoint: &DrawCheckpoint) -> Option<CaughtPrepaintToken> {
+        let end = self.prepaint_index();
+        let start = &checkpoint.prepaint;
+        let a11y_ids = self.a11y.finished_ids_since(checkpoint.a11y_finished);
+        let prepainted = end.hitboxes_index > start.hitboxes_index
+            || end.tooltips_index > start.tooltips_index
+            || end.deferred_draws_index > start.deferred_draws_index
+            || end.dispatch_tree_index > start.dispatch_tree_index
+            || !a11y_ids.is_empty();
+        if !prepainted || self.invalidator.is_painting() {
+            return None;
+        }
+        let token = CaughtPrepaintToken(self.next_frame.next_caught_prepaint);
+        self.next_frame.next_caught_prepaint += 1;
+        self.next_frame.caught_prepaints.push(CaughtPrepaint {
+            token,
+            range: start.clone()..end,
+            a11y_ids,
+        });
+        Some(token)
+    }
+
+    fn take_caught_prepaint(&mut self, token: CaughtPrepaintToken) -> Option<CaughtPrepaint> {
+        let at = self
+            .next_frame
+            .caught_prepaints
+            .iter()
+            .position(|caught| caught.token == token)?;
+        Some(self.next_frame.caught_prepaints.swap_remove(at))
+    }
+
+    fn roll_back_to(
+        &mut self,
+        checkpoint: DrawCheckpoint,
+        token: Option<CaughtPrepaintToken>,
+        cx: &mut App,
+    ) -> FxHashSet<usize> {
+        let DrawCheckpoint {
+            prepaint,
+            paint,
+            scene,
+            dispatch,
+            a11y,
+            retained,
+            retained_subtrees,
+            retained_open_paints,
+            fast_layout,
+            hitbox_owners,
+            caught_prepaints,
+            guards,
+            deferred_paint_hooks,
+            active_deferred_priority,
+            active_deferred_depth,
+            focus,
+            rem_sizes,
+            element_ids,
+            text_styles,
+            rendered,
+            offsets,
+            opacity,
+            masks,
+            image_caches,
+            refreshing,
+            view_cache_disabled,
+            access,
+            ..
+        } = checkpoint;
+        self.rem_size_override_stack.truncate(rem_sizes);
+        self.element_id_stack.ids.truncate(element_ids);
+        self.element_id_stack.hashes.truncate(element_ids);
+        self.text_style_stack.truncate(text_styles);
+        self.rendered_entity_stack.truncate(rendered);
+        self.element_offset_stack.truncate(offsets);
+        self.element_opacity = opacity;
+        self.content_mask_stack.truncate(masks);
+        self.image_cache_stack.truncate(image_caches);
+        self.guard_stack.truncate(guards);
+        self.deferred_paint_stack.truncate(deferred_paint_hooks);
+        self.active_deferred_priority = active_deferred_priority;
+        self.active_deferred_depth = active_deferred_depth;
+        self.refreshing = refreshing;
+        self.view_cache_disabled = view_cache_disabled;
+        cx.entities.close_access_scopes_to(access);
+
+        let frame = &mut self.next_frame;
+        frame.hitboxes.truncate(prepaint.hitboxes_index);
+        frame.tooltip_requests.truncate(prepaint.tooltips_index);
+        frame.deferred_draws.truncate(prepaint.deferred_draws_index);
+        frame.accessed_element_states.truncate(
+            prepaint
+                .accessed_element_states_index
+                .min(paint.accessed_element_states_index),
+        );
+        frame.mouse_listeners.truncate(paint.mouse_listeners_index);
+        frame.input_handlers.truncate(paint.input_handlers_index);
+        frame.cursor_styles.truncate(paint.cursor_styles_index);
+        frame
+            .window_control_hitboxes
+            .truncate(paint.fast.window_control_hitboxes);
+        frame.tab_stops.truncate(paint.tab_handle_index);
+        #[cfg(any(test, feature = "test-support"))]
+        frame.truncate_debug_bounds(paint.debug_bounds_index);
+        frame.dispatch_tree.rollback(&dispatch);
+        frame.scene.rollback(&scene);
+        frame.focus = focus;
+        if !self.invalidator.is_painting() {
+            frame.caught_prepaints.truncate(caught_prepaints);
+        }
+        crate::fast::retained::rollback(self, retained);
+        self.retained_state
+            .subtree_stack
+            .truncate(retained_subtrees);
+        self.retained_state
+            .open_paints
+            .truncate(retained_open_paints);
+        self.fast_layout.restore(fast_layout);
+        self.hitbox_owners.restore(hitbox_owners);
+        self.a11y.rollback(&a11y);
+        crate::fast::a11y::truncate_logs(self, prepaint.fast_a11y_index, paint.fast.a11y_actions);
+        self.text_system.truncate_layouts(paint.line_layout_index);
+
+        if self.invalidator.is_painting()
+            && let Some(token) = token
+            && let Some(caught) = self.take_caught_prepaint(token)
+        {
+            return self.discard_prepainted(caught);
+        }
+        FxHashSet::default()
+    }
+
+    fn discard_prepainted(&mut self, caught: CaughtPrepaint) -> FxHashSet<usize> {
+        let mut a11y_ids = caught.a11y_ids;
+        let mut drop_tokens = Vec::new();
+        let frame = &mut self.next_frame;
+        let mut pending = vec![caught.range];
+        let mut discarded_draws = FxHashSet::default();
+        while let Some(range) = pending.pop() {
+            let hitboxes =
+                range.start.hitboxes_index..range.end.hitboxes_index.min(frame.hitboxes.len());
+            if let Some(hitboxes) = frame.hitboxes.get_mut(hitboxes) {
+                for hitbox in hitboxes {
+                    hitbox.bounds = Bounds::default();
+                    hitbox.content_mask = ContentMask::default();
+                }
+            }
+            let tooltips = range.start.tooltips_index
+                ..range.end.tooltips_index.min(frame.tooltip_requests.len());
+            if let Some(requests) = frame.tooltip_requests.get_mut(tooltips) {
+                requests.fill_with(|| None);
+            }
+            frame
+                .dispatch_tree
+                .discard_listeners(range.start.dispatch_tree_index..range.end.dispatch_tree_index);
+            let draws = range.start.deferred_draws_index
+                ..range
+                    .end
+                    .deferred_draws_index
+                    .min(frame.deferred_draws.len());
+            for index in draws {
+                if !discarded_draws.insert(index) {
+                    continue;
+                }
+                let draw = &mut frame.deferred_draws[index];
+                draw.element = None;
+                if let Some(token) = draw.caught_token.take() {
+                    drop_tokens.push(token);
+                }
+                draw.paint_range = PaintIndex::default()..PaintIndex::default();
+                draw.paint_hook = None;
+                draw.retained_records = Default::default();
+                a11y_ids.extend(draw.a11y_ids.drain(..));
+                pending.push(draw.prepaint_range.clone());
+            }
+        }
+        for token in drop_tokens {
+            let _ = self.take_caught_prepaint(token);
+        }
+        self.a11y.discard_finished_ids(&a11y_ids);
+        if self.invalidator.is_painting() {
+            self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+        }
+        discarded_draws
+    }
+
+    #[allow(missing_docs)]
+    pub fn with_deferred_paint_hook<R>(
+        &mut self,
+        hook: Rc<dyn Fn(&Window, usize)>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.deferred_paint_stack.push(hook);
+        let result = f(self);
+        self.deferred_paint_stack.pop();
+        result
+    }
+
+    #[allow(missing_docs)]
+    pub fn painted_count(&self) -> usize {
+        self.next_frame.scene.len()
+    }
+
+    #[allow(missing_docs)]
+    pub fn painted_surfaces_since(&self, start: usize) -> Vec<(Bounds<Pixels>, Pixels)> {
+        let scale = self.scale_factor();
+        self.next_frame
+            .scene
+            .painted_surfaces_since(start)
+            .into_iter()
+            .map(|(bounds, radius)| {
+                (
+                    Bounds {
+                        origin: point(px(bounds.origin.x.0 / scale), px(bounds.origin.y.0 / scale)),
+                        size: size(
+                            px(bounds.size.width.0 / scale),
+                            px(bounds.size.height.0 / scale),
+                        ),
+                    },
+                    px(radius.0 / scale),
+                )
+            })
+            .collect()
     }
 
     pub(crate) fn paint_index(&self) -> PaintIndex {
@@ -5251,10 +6025,10 @@ impl Window {
             scene_index: self.next_frame.scene.len(),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
+            fast: crate::fast::retained::FastPaintIndex::new(self),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
-            window_controls_index: self.next_frame.window_control_hitboxes.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
@@ -5262,6 +6036,8 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        crate::fast::retained::reuse_paint_records(self, &range);
+        crate::fast::composition::reuse_starts(self, &range);
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
@@ -5273,12 +6049,6 @@ impl Window {
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
-                .iter()
-                .cloned(),
-        );
-        self.next_frame.window_control_hitboxes.extend(
-            self.rendered_frame.window_control_hitboxes
-                [range.start.window_controls_index..range.end.window_controls_index]
                 .iter()
                 .cloned(),
         );
@@ -5607,6 +6377,19 @@ impl Window {
         result
     }
 
+    #[allow(missing_docs)]
+    pub fn local_content_mask_from_window_bounds(
+        &self,
+        bounds: Bounds<Pixels>,
+    ) -> ContentMask<Pixels> {
+        match self.next_frame.scene.paint_transform() {
+            Some(transform) => ContentMask {
+                bounds: transform.inverse_logical_bounds(bounds, self.scale_factor()),
+            },
+            None => ContentMask { bounds },
+        }
+    }
+
     fn window_content_mask(&self) -> ContentMask<Pixels> {
         let mask = self.content_mask();
         match self.next_frame.scene.paint_transform() {
@@ -5624,6 +6407,270 @@ impl Window {
         let result = f(self);
         self.pop_transform(pushed);
         result
+    }
+
+    pub(crate) fn is_view_caching_disabled(&self) -> bool {
+        self.view_cache_disabled > 0
+    }
+
+    #[allow(missing_docs)]
+    pub fn scene_snapshot_epoch(&self) -> (u64, u64) {
+        (
+            self.force_render_epoch,
+            self.sprite_atlas.eviction_generation(),
+        )
+    }
+
+    #[allow(missing_docs)]
+    pub fn pending_asset_loads(&self) -> u64 {
+        self.pending_asset_loads
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(missing_docs)]
+    pub fn debug_bounds(&self, selector: &str) -> Option<Bounds<Pixels>> {
+        self.rendered_frame.debug_bounds.get(selector).copied()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(missing_docs)]
+    pub fn debug_bounds_count(&self, selector: &str) -> usize {
+        self.rendered_frame
+            .debug_bounds_records
+            .iter()
+            .filter(|(name, _)| name == selector)
+            .count()
+    }
+
+    #[allow(missing_docs)]
+    pub fn capture_debug_bounds<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> (R, Vec<(String, Bounds<Pixels>)>) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            struct Guard<'a> {
+                window: &'a mut Window,
+                saved_bounds: FxHashMap<String, Bounds<Pixels>>,
+                saved_records: Vec<(String, Bounds<Pixels>)>,
+            }
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    std::mem::swap(
+                        &mut self.window.next_frame.debug_bounds,
+                        &mut self.saved_bounds,
+                    );
+                    std::mem::swap(
+                        &mut self.window.next_frame.debug_bounds_records,
+                        &mut self.saved_records,
+                    );
+                }
+            }
+            let mut saved_bounds = FxHashMap::default();
+            let mut saved_records = Vec::new();
+            std::mem::swap(&mut self.next_frame.debug_bounds, &mut saved_bounds);
+            std::mem::swap(
+                &mut self.next_frame.debug_bounds_records,
+                &mut saved_records,
+            );
+            let guard = Guard {
+                window: self,
+                saved_bounds,
+                saved_records,
+            };
+            let result = f(guard.window);
+            let captured = std::mem::take(&mut guard.window.next_frame.debug_bounds_records);
+            drop(guard);
+            (result, captured)
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            (f(self), Vec::new())
+        }
+    }
+
+    #[allow(missing_docs)]
+    pub fn replay_debug_bounds_translated(
+        &mut self,
+        records: &[(String, Bounds<Pixels>)],
+        offset: Point<Pixels>,
+    ) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            for (selector, bounds) in records {
+                let translated = Bounds {
+                    origin: bounds.origin + offset,
+                    size: bounds.size,
+                };
+                self.next_frame
+                    .record_debug_bounds(selector.clone(), translated);
+            }
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            let _ = (records, offset);
+        }
+    }
+
+    #[allow(missing_docs)]
+    pub fn prepaint_inert_for_snapshot<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> (R, bool) {
+        self.invalidator.debug_assert_prepaint();
+        struct Guard<'a> {
+            window: &'a mut Window,
+            saved_transform: Option<crate::PaintTransform>,
+            saved_tab_stops: TabStopMap,
+            hitboxes_len: usize,
+            window_controls_len: usize,
+            tooltips_len: usize,
+            cursor_styles_len: usize,
+            deferred_draws_len: usize,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.window.next_frame.hitboxes.truncate(self.hitboxes_len);
+                self.window
+                    .next_frame
+                    .window_control_hitboxes
+                    .truncate(self.window_controls_len);
+                self.window
+                    .next_frame
+                    .tooltip_requests
+                    .truncate(self.tooltips_len);
+                self.window
+                    .next_frame
+                    .cursor_styles
+                    .truncate(self.cursor_styles_len);
+                self.window
+                    .next_frame
+                    .deferred_draws
+                    .truncate(self.deferred_draws_len);
+                std::mem::swap(
+                    &mut self.window.next_frame.tab_stops,
+                    &mut self.saved_tab_stops,
+                );
+                self.window
+                    .next_frame
+                    .scene
+                    .set_paint_transform(self.saved_transform);
+                self.window.content_mask_stack.pop();
+                self.window.view_cache_disabled -= 1;
+            }
+        }
+        let hitboxes_len = self.next_frame.hitboxes.len();
+        let window_controls_len = self.next_frame.window_control_hitboxes.len();
+        let tooltips_len = self.next_frame.tooltip_requests.len();
+        let cursor_styles_len = self.next_frame.cursor_styles.len();
+        let deferred_draws_len = self.next_frame.deferred_draws.len();
+        let saved_transform = self.next_frame.scene.set_paint_transform(None);
+        let mut saved_tab_stops = TabStopMap::default();
+        std::mem::swap(&mut self.next_frame.tab_stops, &mut saved_tab_stops);
+        self.view_cache_disabled += 1;
+        self.content_mask_stack.push(ContentMask { bounds });
+        let guard = Guard {
+            window: self,
+            saved_transform,
+            saved_tab_stops,
+            hitboxes_len,
+            window_controls_len,
+            tooltips_len,
+            cursor_styles_len,
+            deferred_draws_len,
+        };
+        let result = f(guard.window);
+        let dropped_deferred =
+            guard.window.next_frame.deferred_draws.len() > guard.deferred_draws_len;
+        drop(guard);
+        (result, dropped_deferred)
+    }
+
+    #[allow(missing_docs)]
+    pub fn capture_scene_snapshot(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        f: impl FnOnce(&mut Self),
+    ) -> crate::SceneSnapshot {
+        self.invalidator.debug_assert_paint();
+        struct Guard<'a> {
+            window: &'a mut Window,
+            saved_scene: Scene,
+            saved_tab_stops: TabStopMap,
+            mouse_listeners_len: usize,
+            input_handlers_len: usize,
+            cursor_styles_len: usize,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.window
+                    .next_frame
+                    .mouse_listeners
+                    .truncate(self.mouse_listeners_len);
+                self.window
+                    .next_frame
+                    .input_handlers
+                    .truncate(self.input_handlers_len);
+                self.window
+                    .next_frame
+                    .cursor_styles
+                    .truncate(self.cursor_styles_len);
+                std::mem::swap(
+                    &mut self.window.next_frame.tab_stops,
+                    &mut self.saved_tab_stops,
+                );
+                self.window.content_mask_stack.pop();
+                std::mem::swap(&mut self.window.next_frame.scene, &mut self.saved_scene);
+                self.window.view_cache_disabled -= 1;
+            }
+        }
+        let mouse_listeners_len = self.next_frame.mouse_listeners.len();
+        let input_handlers_len = self.next_frame.input_handlers.len();
+        let cursor_styles_len = self.next_frame.cursor_styles.len();
+        let mut saved_scene = Scene::default();
+        let mut saved_tab_stops = TabStopMap::default();
+        self.view_cache_disabled += 1;
+        std::mem::swap(&mut self.next_frame.scene, &mut saved_scene);
+        std::mem::swap(&mut self.next_frame.tab_stops, &mut saved_tab_stops);
+        self.content_mask_stack.push(ContentMask { bounds });
+        let guard = Guard {
+            window: self,
+            saved_scene,
+            saved_tab_stops,
+            mouse_listeners_len,
+            input_handlers_len,
+            cursor_styles_len,
+        };
+        f(guard.window);
+        let captured = std::mem::take(&mut guard.window.next_frame.scene);
+        drop(guard);
+        captured.into_snapshot()
+    }
+
+    #[allow(missing_docs)]
+    pub fn replay_scene_snapshot_translated(
+        &mut self,
+        snapshot: &crate::SceneSnapshot,
+        offset: Point<Pixels>,
+        clip: Bounds<Pixels>,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let scale = self.scale_factor();
+        let offset = offset.scale(scale);
+        let clip = match self.next_frame.scene.paint_transform() {
+            Some(parent) => {
+                parent
+                    .content_mask(ContentMask {
+                        bounds: clip.scale(scale),
+                    })
+                    .bounds
+            }
+            None => clip.scale(scale),
+        };
+        self.next_frame
+            .scene
+            .replay_snapshot_translated(snapshot, offset, clip);
     }
 
     fn push_paint_transform(&mut self, transform: Option<crate::PaintTransform>) -> PushedScale {
@@ -5701,32 +6748,22 @@ impl Window {
     pub fn transact<T, U>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, U>) -> Result<T, U> {
         self.invalidator.debug_assert_prepaint();
         let index = self.prepaint_index();
+        let a11y = crate::fast::a11y::checkpoint(self);
+        let retained = crate::fast::retained::checkpoint(self);
         let hitbox_owners = self.hitbox_owners.snapshot();
         let hit_log_len = self.view_cache_hit_log.len();
-        let cached_views = self
-            .cached_view_stack
-            .last()
-            .map(|cached_views| (self.cached_view_stack.len(), cached_views.len()));
         let rems_read = crate::geometry::rems_read();
         let result = f(self);
         if result.is_err() {
+            crate::fast::a11y::rollback(self, a11y, index.fast_a11y_index);
+            crate::fast::retained::rollback(self, retained);
             crate::geometry::set_rems_read(rems_read);
             self.hitbox_owners.restore(hitbox_owners);
-            if let Some((depth, len)) = cached_views {
-                self.cached_view_stack.truncate(depth);
-                if let Some(cached_views) = self.cached_view_stack.last_mut() {
-                    cached_views.truncate(len);
-                }
-            }
             for (view, first_hit) in self.view_cache_hit_log.drain(hit_log_len..).rev() {
                 if first_hit {
                     self.view_cache_hits.remove(&view);
                 }
             }
-            let touched = self.next_frame.accessed_element_states
-                [index.accessed_element_states_index..]
-                .to_vec();
-            crate::view::invalidate_view_states(self, &touched);
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
             self.next_frame
                 .tooltip_requests
@@ -5768,7 +6805,11 @@ impl Window {
     /// Note that the multiple calls to this method will only result in one `Asset::load` call at a
     /// time.
     pub fn use_asset<A: Asset>(&mut self, source: &A::Source, cx: &mut App) -> Option<A::Output> {
-        cx.asset_entry::<A>(source).use_by(self.current_view())
+        let output = cx.asset_entry::<A>(source).use_by(self.current_view());
+        if output.is_none() {
+            self.pending_asset_loads = self.pending_asset_loads.wrapping_add(1);
+        }
+        output
     }
 
     /// Asynchronously load an asset, if the asset hasn't finished loading or doesn't exist this will return None.
@@ -5777,7 +6818,11 @@ impl Window {
     /// Note that the multiple calls to this method will only result in one `Asset::load` call at a
     /// time.
     pub fn get_asset<A: Asset>(&mut self, source: &A::Source, cx: &mut App) -> Option<A::Output> {
-        cx.fetch_asset::<A>(source)
+        let output = cx.fetch_asset::<A>(source);
+        if output.is_none() {
+            self.pending_asset_loads = self.pending_asset_loads.wrapping_add(1);
+        }
+        output
     }
     /// Obtain the current element offset. This method should only be called during the
     /// prepaint phase of element drawing.
@@ -5999,6 +7044,13 @@ impl Window {
         content_mask: Option<ContentMask<Pixels>>,
     ) {
         self.invalidator.debug_assert_prepaint();
+        if self.active_deferred_depth >= 10 && !self.guard_stack.is_empty() {
+            panic!("Exceeded maximum (10) deferred depth");
+        }
+        let priority = match self.active_deferred_priority {
+            Some(min_priority) => priority.max(min_priority),
+            None => priority,
+        };
         let parent_node = self.next_frame.dispatch_tree.active_node_id().unwrap();
         self.next_frame.deferred_draws.push(DeferredDraw {
             current_view: self.current_view(),
@@ -6015,8 +7067,14 @@ impl Window {
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
             paint_range: PaintIndex::default()..PaintIndex::default(),
             accessed_entities: FxHashSet::default(),
-            cached_views: Rc::from([]),
             rem_dependent: false,
+            enclosing_retained: crate::fast::retained::enclosing_retained(self),
+            retained_records: crate::fast::retained::DeferredRecords::default(),
+            fast_beyond_window: Default::default(),
+            a11y_ids: Vec::new(),
+            guard: self.guard_stack.last().cloned(),
+            caught_token: None,
+            paint_hook: self.deferred_paint_stack.last().cloned(),
         });
     }
 
@@ -6028,13 +7086,12 @@ impl Window {
     /// what `f` paints after them.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
-    pub fn paint_layer<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+    pub fn paint_layer<R>(&mut self, bounds: Bounds<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R {
+        // Upstream's layer has no bounds; crate::fast::layers records scroll layers by them.
         self.invalidator.debug_assert_paint();
-
-        self.next_frame.scene.push_layer();
-        let result = f(self);
-        self.next_frame.scene.pop_layer();
-        result
+        let clipped = bounds.intersect(&self.content_mask().bounds);
+        let cover = (!clipped.is_empty()).then(|| self.cover_bounds(clipped));
+        crate::fast::layers::paint_layer(self, cover, f)
     }
 
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
@@ -6216,15 +7273,17 @@ impl Window {
         let opacity = self.element_opacity();
         let snapped_bounds = self.snap_bounds(quad.bounds);
         let snapped_border_widths = self.snap_border_widths(quad.border_widths);
+        let (corner_radii, border_style) =
+            continuous_corners(quad.bounds.size, quad.corner_radii, quad.border_style);
         let quad = Quad {
             order: 0,
             bounds: snapped_bounds,
             content_mask: self.snapped_content_mask(),
             background: quad.background.opacity(opacity),
             border_color: quad.border_color.opacity(opacity),
-            corner_radii: quad.corner_radii.scale(self.scale_factor()),
+            corner_radii: corner_radii.scale(self.scale_factor()),
             border_widths: snapped_border_widths,
-            border_style: quad.border_style,
+            border_style,
         };
         self.insert_quad(quad);
     }
@@ -6261,6 +7320,8 @@ impl Window {
         } else {
             Self::largest_border_interior(&quad)
         };
+        // fast: on a grid, so a quad moved into a scroll layer splits as it would where it is.
+        let inner_bounds = crate::fast::layers::paint::snap_inside(inner_bounds);
 
         // A plain border's strips can be plain rectangles of the border color.
         // Otherwise, each strip is the whole quad masked to the strip, so the
@@ -6280,6 +7341,7 @@ impl Window {
             return;
         }
 
+        crate::fast::scene::begin_quad_pieces(&mut self.next_frame.scene);
         if has_background {
             self.next_frame.scene.insert_primitive(Quad {
                 content_mask: ContentMask {
@@ -6322,6 +7384,7 @@ impl Window {
                 ..strip_quad
             });
         }
+        crate::fast::scene::end_quad_pieces(&mut self.next_frame.scene);
     }
 
     /// Paint the given `Path` into the scene for the next frame at the current z-index.
@@ -6423,18 +7486,8 @@ impl Window {
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
 
-        let quantized_origin = Point::new(
-            round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
-                / SUBPIXEL_VARIANTS_X as f32,
-            round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
-                / SUBPIXEL_VARIANTS_Y as f32,
-        );
-        let subpixel_variant = Point::new(
-            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
-            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
-        );
-        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
-        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
+        let (integer_origin, subpixel_variant) = crate::fast::glyphs::quantize_origin(glyph_origin);
+        let subpixel_rendering = crate::fast::glyph_transform::subpixel(self, font_id, font_size);
         let dilation = self.text_system().glyph_dilation_for_color(color);
         let params = RenderGlyphParams {
             font_id,
@@ -6470,7 +7523,7 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: crate::fast::glyph_transform::current(self),
                 });
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
@@ -6480,14 +7533,14 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: crate::fast::glyph_transform::current(self),
                 });
             }
         }
         Ok(())
     }
 
-    fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
+    pub(crate) fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
         // Checked first because it's cheap, while some platforms lock the window to read its
         // background appearance, and this runs for every glyph.
         if !self.platform_window.is_subpixel_rendering_supported() {
@@ -6527,7 +7580,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
-        let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
+        let integer_origin = crate::fast::glyphs::quantize_emoji_origin(glyph_origin);
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
@@ -6937,9 +7990,9 @@ impl Window {
         let rem_size = self.current_rem_size();
         let scale_factor = self.scale_factor();
 
-        let scope = self.element_id_stack.hash();
+        let fast_key = crate::fast::layout_key::layout_key(self);
         self.layout_engine.as_mut().unwrap().request_layout(
-            scope,
+            fast_key,
             &style,
             rem_size,
             scale_factor,
@@ -7027,9 +8080,9 @@ impl Window {
 
         let rem_size = self.current_rem_size();
         let scale_factor = self.scale_factor();
-        let scope = self.element_id_stack.hash();
+        let fast_key = crate::fast::layout_key::layout_key(self);
         self.layout_engine.as_mut().unwrap().request_keyed_measure(
-            scope,
+            fast_key,
             style,
             rem_size,
             scale_factor,
@@ -7044,11 +8097,6 @@ impl Window {
     #[cfg(test)]
     pub(crate) fn clear_layout_cache(&mut self) {
         self.layout_engine.as_mut().unwrap().clear_layout_cache();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn layout_node_count(&self) -> usize {
-        self.layout_engine.as_ref().unwrap().node_count()
     }
 
     /// Compute the layout for the given id within the given available space.
@@ -7096,7 +8144,8 @@ impl Window {
     pub fn insert_hitbox(&mut self, bounds: Bounds<Pixels>, behavior: HitboxBehavior) -> Hitbox {
         self.invalidator.debug_assert_prepaint();
 
-        let (bounds, content_mask) = self.hitbox_geometry(bounds);
+        let content_mask = crate::fast::layers::input::hitbox_mask(self);
+        let (bounds, content_mask) = self.hitbox_geometry(bounds, content_mask);
         let id = self.next_hitbox_id;
         self.next_hitbox_id = self.next_hitbox_id.next();
         let hitbox = Hitbox {
@@ -7108,6 +8157,7 @@ impl Window {
         };
         self.hitbox_owners.claim(id);
         self.next_frame.hitboxes.push(hitbox.clone());
+        crate::fast::composition::record_input(self, id);
         hitbox
     }
 
@@ -7129,26 +8179,15 @@ impl Window {
         }
     }
 
-    pub(crate) fn deferred_draws_use_rems(&self, range: Range<usize>) -> bool {
-        self.rendered_frame
-            .deferred_draws
-            .get(range)
-            .is_none_or(|deferred_draws| {
-                deferred_draws.iter().any(|deferred| {
-                    deferred.rem_dependent
-                        || self.deferred_draws_use_rems(PrepaintStateIndex::deferred_draws(
-                            &deferred.prepaint_range,
-                        ))
-                })
-            })
-    }
-
     fn hitbox_parent(&self) -> Option<HitboxId> {
         self.hitbox_owners.parent()
     }
 
-    fn hitbox_geometry(&self, bounds: Bounds<Pixels>) -> (Bounds<Pixels>, ContentMask<Pixels>) {
-        let content_mask = self.content_mask();
+    fn hitbox_geometry(
+        &self,
+        bounds: Bounds<Pixels>,
+        content_mask: ContentMask<Pixels>,
+    ) -> (Bounds<Pixels>, ContentMask<Pixels>) {
         match self.next_frame.scene.paint_transform() {
             Some(transform) => {
                 let scale_factor = self.scale_factor();
@@ -7467,9 +8506,17 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        if matches!(event, PlatformInput::MouseDown(_)) {
+            MOUSE_DOWN_SERIAL.with(|serial| serial.set(serial.get().wrapping_add(1)));
+        }
+        if let Some(result) = crate::fast::beyond_window::outside_press::dispatch(self, &event, cx)
+        {
+            return result;
+        }
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let frame_demand_before = self.invalidator.frame_demand();
+        let interactive_input = drives_interactive_motion(&event);
         // Track input modality for focus-visible styling and hover suppression.
         // Hover is suppressed during keyboard modality so that keyboard navigation
         // doesn't show hover highlights on the item under the mouse cursor.
@@ -7484,34 +8531,43 @@ impl Window {
             self.refresh();
         }
 
+        let ambient = crate::fast::dependencies::AmbientInput::of(self);
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
 
+        let replayed_drag = self.pointer_exited && self.replays_last_drag(&event);
+        self.note_drag_move(&event);
+
         let event = match event {
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
             PlatformInput::MouseMove(mouse_move) => {
-                self.mouse_position = mouse_move.position;
+                if !replayed_drag {
+                    self.track_pointer(mouse_move.position);
+                }
                 self.modifiers = mouse_move.modifiers;
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
-                self.mouse_position = mouse_down.position;
+                self.track_pointer(mouse_down.position);
                 self.modifiers = mouse_down.modifiers;
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
-                self.mouse_position = mouse_up.position;
+                self.track_pointer(mouse_up.position);
                 self.modifiers = mouse_up.modifiers;
                 PlatformInput::MouseUp(mouse_up)
             }
             PlatformInput::MousePressure(mouse_pressure) => {
+                self.track_pointer(mouse_pressure.position);
+                self.modifiers = mouse_pressure.modifiers;
                 PlatformInput::MousePressure(mouse_pressure)
             }
             PlatformInput::MouseExited(mouse_exited) => {
                 self.modifiers = mouse_exited.modifiers;
+                self.pointer_exits = self.pointer_exits.wrapping_add(1);
                 PlatformInput::MouseExited(mouse_exited)
             }
             PlatformInput::ModifiersChanged(modifiers_changed) => {
@@ -7520,12 +8576,12 @@ impl Window {
                 PlatformInput::ModifiersChanged(modifiers_changed)
             }
             PlatformInput::Scroll(scroll_wheel) => {
-                self.mouse_position = scroll_wheel.position;
+                self.track_pointer(scroll_wheel.position);
                 self.modifiers = scroll_wheel.modifiers;
                 PlatformInput::Scroll(scroll_wheel)
             }
             PlatformInput::Pinch(pinch) => {
-                self.mouse_position = pinch.position;
+                self.track_pointer(pinch.position);
                 self.modifiers = pinch.modifiers;
                 PlatformInput::Pinch(pinch)
             }
@@ -7533,7 +8589,7 @@ impl Window {
             // to internal drag and drop events.
             PlatformInput::FileDrop(file_drop) => match file_drop {
                 FileDropEvent::Entered { position, paths } => {
-                    self.mouse_position = position;
+                    self.track_pointer(position);
                     let source_window = self.handle.window_id();
                     if !cx.restore_platform_drag(source_window) && cx.active_drag.is_none() {
                         cx.active_drag = Some(AnyDrag {
@@ -7542,6 +8598,7 @@ impl Window {
                             cursor_offset: position,
                             cursor_style: None,
                             external_payload_source: None,
+                            external_payload_over_native_views: false,
                         });
                     }
                     PlatformInput::MouseMove(MouseMoveEvent {
@@ -7551,7 +8608,7 @@ impl Window {
                     })
                 }
                 FileDropEvent::ItemsEntered { position, items } => {
-                    self.mouse_position = position;
+                    self.track_pointer(position);
                     let source_window = self.handle.window_id();
                     if !cx.restore_platform_drag(source_window) && cx.active_drag.is_none() {
                         cx.active_drag = Some(items.into_drag(position, cx));
@@ -7563,7 +8620,7 @@ impl Window {
                     })
                 }
                 FileDropEvent::Pending { position } => {
-                    self.mouse_position = position;
+                    self.track_pointer(position);
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
                         pressed_button: Some(MouseButton::Left),
@@ -7572,7 +8629,7 @@ impl Window {
                 }
                 FileDropEvent::Submit { position } => {
                     cx.activate(true);
-                    self.mouse_position = position;
+                    self.track_pointer(position);
                     PlatformInput::MouseUp(MouseUpEvent {
                         button: MouseButton::Left,
                         position,
@@ -7595,32 +8652,38 @@ impl Window {
             },
             PlatformInput::Touch(touch) => PlatformInput::Touch(touch),
             PlatformInput::LongPress(long_press) => {
-                self.mouse_position = if long_press.phase == crate::TouchPhase::Started {
+                self.track_pointer(if long_press.phase == crate::TouchPhase::Started {
                     long_press.start_position
                 } else {
                     long_press.position
-                };
+                });
                 if long_press.phase == crate::TouchPhase::Started {
                     self.long_press_capture = None;
                 }
                 PlatformInput::LongPress(long_press)
             }
             PlatformInput::TouchDrag(touch_drag) => {
-                self.mouse_position = touch_drag.start_position;
+                self.track_pointer(touch_drag.start_position);
                 PlatformInput::TouchDrag(touch_drag)
             }
             PlatformInput::BackGesture(back) => {
-                self.mouse_position = back.start_position;
+                self.track_pointer(back.start_position);
                 PlatformInput::BackGesture(back)
             }
             PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
         };
+        crate::fast::dependencies::AmbientInput::stamp_changes(ambient, self, cx);
+        crate::fast::layers::input::before_dispatch(self, cx, &event);
 
+        let native_target = crate::fast::composition::event_target(self, &event);
         if let Some(any_mouse_event) = event.mouse_event() {
             if any_mouse_event.is::<crate::MouseDownEvent>() {
                 self.last_key_down_held = None;
             }
             self.dispatch_mouse_event(any_mouse_event, cx);
+            if any_mouse_event.is::<crate::MouseExitEvent>() {
+                self.leave_pointer();
+            }
         } else if let Some(any_key_event) = event.keyboard_event() {
             if let Some(key_down) = any_key_event.downcast_ref::<KeyDownEvent>() {
                 self.last_key_down_held = Some(key_down.is_held);
@@ -7629,6 +8692,13 @@ impl Window {
         } else if let Some(touch_event) = event.touch_event() {
             self.dispatch_touch_event(touch_event, cx);
         }
+        crate::fast::composition::dispatch_native(
+            self,
+            &event,
+            native_target,
+            &mut cx.propagate_event,
+        );
+        crate::fast::layers::wheel::end_dispatch(self, cx);
         if let PlatformInput::LongPress(long_press) = &event {
             match long_press.phase {
                 crate::TouchPhase::Started if !self.default_prevented => {
@@ -7647,7 +8717,11 @@ impl Window {
 
         let caused_invalidation = self.invalidator.frame_demand() != frame_demand_before;
         if caused_invalidation {
-            self.input_rate_tracker.borrow_mut().record_input();
+            let mut tracker = self.input_rate_tracker.borrow_mut();
+            tracker.record_input();
+            if interactive_input {
+                tracker.hold_interactive_for(INTERACTIVE_INPUT_HOLD);
+            }
         }
         #[cfg(feature = "profiler")]
         self.window_profiler.end_input(caused_invalidation);
@@ -7666,13 +8740,37 @@ impl Window {
         if mouse_move.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        if Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position) {
+        self.offer_drag_to_platform_at(mouse_move.position, cx);
+    }
+
+    /// Offers the active drag to the platform again where the pointer is now, as a mouse move
+    /// there would. A drag registered with
+    /// [`crate::Interactivity::external_file_drag_payload`] whose files weren't ready when the
+    /// pointer left the window or reached a native view calls this once they are, so it is handed
+    /// over without waiting for the pointer to move.
+    pub fn offer_active_drag_to_platform(&mut self, cx: &mut App) {
+        let position = self.mouse_position();
+        self.offer_drag_to_platform_at(position, cx);
+    }
+
+    fn offer_drag_to_platform_at(&mut self, position: Point<Pixels>, cx: &mut App) {
+        let Some(drag) = cx
+            .active_drag
+            .as_ref()
+            .filter(|drag| drag.external_payload_source.is_some())
+        else {
             return;
-        }
+        };
+        let leaves_over_native_views = drag.external_payload_over_native_views;
         if !self.platform_window.can_start_external_drag() {
             return;
         }
-        let Some(payload_source) = cx
+        if Bounds::new(Point::default(), self.viewport_size).contains(&position)
+            && !(leaves_over_native_views && self.hit_test_native_view(position).is_some())
+        {
+            return;
+        }
+        let Some(mut payload_source) = cx
             .active_drag
             .as_mut()
             .and_then(|drag| drag.external_payload_source.take())
@@ -7680,6 +8778,9 @@ impl Window {
             return;
         };
         let Some(payload) = payload_source(self, cx) else {
+            if leaves_over_native_views && let Some(drag) = cx.active_drag.as_mut() {
+                drag.external_payload_source = Some(payload_source);
+            }
             return;
         };
         if self.platform_window.start_external_drag(&payload)
@@ -7745,22 +8846,30 @@ impl Window {
         }
     }
 
+    fn dispatch_momentum_gesture(&mut self, gesture: RecognizedTouchGesture, cx: &mut App) {
+        let stays_out = self.pointer_exited;
+        self.dispatch_recognized_touch_gesture(gesture, cx);
+        if stays_out {
+            self.keep_pointer_out();
+        }
+    }
+
     fn dispatch_recognized_touch_gesture(&mut self, gesture: RecognizedTouchGesture, cx: &mut App) {
         match gesture {
             RecognizedTouchGesture::Scroll(scroll_wheel) => {
-                self.mouse_position = scroll_wheel.position;
+                self.track_pointer(scroll_wheel.position);
                 cx.propagate_event = true;
                 self.dispatch_mouse_event(&scroll_wheel, cx);
             }
             RecognizedTouchGesture::Tap { down, up } => {
-                self.mouse_position = up.position;
+                self.track_pointer(up.position);
                 cx.propagate_event = true;
                 self.dispatch_mouse_event(&down, cx);
                 cx.propagate_event = true;
                 self.dispatch_mouse_event(&up, cx);
             }
             RecognizedTouchGesture::TouchDrag(touch_drag) => {
-                self.mouse_position = touch_drag.start_position;
+                self.track_pointer(touch_drag.start_position);
                 cx.propagate_event = true;
                 self.default_prevented = false;
                 let started = touch_drag.phase == crate::TouchPhase::Started;
@@ -7771,11 +8880,11 @@ impl Window {
                 }
             }
             RecognizedTouchGesture::LongPress(long_press) => {
-                self.mouse_position = if long_press.phase == crate::TouchPhase::Started {
+                self.track_pointer(if long_press.phase == crate::TouchPhase::Started {
                     long_press.start_position
                 } else {
                     long_press.position
-                };
+                });
                 cx.propagate_event = true;
                 self.default_prevented = false;
                 let started = long_press.phase == crate::TouchPhase::Started;
@@ -7824,7 +8933,7 @@ impl Window {
     fn schedule_touch_momentum_tick(&mut self) {
         self.on_next_frame(|window, cx| {
             if let Some(gesture) = window.touch_gestures.tick_momentum() {
-                window.dispatch_recognized_touch_gesture(gesture, cx);
+                window.dispatch_momentum_gesture(gesture, cx);
             }
             if window.touch_gestures.has_momentum() {
                 window.schedule_touch_momentum_tick();
@@ -7833,7 +8942,8 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        crate::fast::dependencies::read_pointer(self);
+        self.mouse_hit_test = self.pointer_hit_test(&self.rendered_frame);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -7856,7 +8966,7 @@ impl Window {
         }
 
         // Bubble phase, where most normal handlers do their work.
-        if cx.propagate_event {
+        if crate::fast::composition::bubble_mouse(self, event, cx) {
             for listener in mouse_listeners.iter_mut().rev() {
                 let listener = listener.as_mut().unwrap();
                 listener(event, DispatchPhase::Bubble, self, cx);
@@ -7945,6 +9055,7 @@ impl Window {
                         key: key.to_string(),
                         key_char: None,
                         modifiers: Modifiers::default(),
+                        shift_consumed: false,
                     });
                 }
             }
@@ -7984,11 +9095,15 @@ impl Window {
 
         let input_preference = self.input_preference(event, cx);
 
+        let is_held = event
+            .downcast_ref::<KeyDownEvent>()
+            .is_some_and(|key_down| key_down.is_held);
         cx.propagate_event = true;
         self.dispatch_keystroke_interceptors(
             &keystroke,
             input_preference,
             self.context_stack(),
+            is_held,
             cx,
         );
         if !cx.propagate_event {
@@ -8532,7 +9647,8 @@ impl Window {
         f: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Subscription {
         let window_handle = self.handle;
-        let (subscription, activate) = cx.global_observers.insert_pending(
+        let subscription = crate::fast::observers::observe_global(
+            cx,
             TypeId::of::<G>(),
             Box::new(move |cx| {
                 window_handle
@@ -8540,13 +9656,21 @@ impl Window {
                     .is_ok()
             }),
         );
-        cx.defer(move |_| activate());
         subscription
     }
 
     /// Focus the current window and bring it to the foreground at the platform level.
     pub fn activate_window(&self) {
         self.platform_window.activate();
+    }
+
+    #[allow(missing_docs)]
+    pub fn activate_window_with_token(&self, token: Option<&str>) {
+        if let Some(token) = token {
+            self.platform_window.activate_with_token(token);
+        } else {
+            self.activate_window();
+        }
     }
 
     /// Requests that the operating system draw attention to this window.
@@ -8647,6 +9771,25 @@ impl Window {
     /// [`App::set_prompt_builder`]), not for platform-native prompt dialogs.
     pub fn has_active_prompt(&self) -> bool {
         self.prompt.is_some()
+    }
+
+    #[allow(missing_docs)]
+    pub fn active_prompt_id(&self) -> Option<EntityId> {
+        self.prompt
+            .as_ref()
+            .map(|prompt| prompt.view.any_view().entity_id())
+    }
+
+    #[allow(missing_docs)]
+    pub fn dismiss_prompt(&mut self, id: EntityId, cx: &mut App) {
+        if self.active_prompt_id() == Some(id)
+            && let Some(prompt) = self.prompt.take()
+        {
+            if let Some(previous) = prompt.previous_focus {
+                self.focus(&previous, cx);
+            }
+            self.refresh();
+        }
     }
 
     /// Returns the current context stack.
@@ -8932,7 +10075,7 @@ impl Window {
 
     /// Debug representation of the last frame's accessibility information.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
-        self.a11y.debug_tree_json()
+        crate::fast::a11y::debug_tree_json(self)
     }
 
     /// Turns the accessibility tree on for this window as if assistive
@@ -8986,6 +10129,7 @@ impl Window {
         action: accesskit::Action,
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
+        crate::fast::a11y::A11yLog::action(&mut self.a11y.nodes.fast, node_id, action);
         self.a11y
             .action_listeners
             .entry(node_id)
@@ -9028,8 +10172,7 @@ impl Window {
         // Fall back to built-in action handling.
         match request.action {
             accesskit::Action::Click => {
-                if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
-                    let center = bounds.center();
+                if let Some(center) = crate::fast::a11y::click_position(self, request.target_node) {
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
                         button: MouseButton::Left,
                         position: center,
@@ -9783,6 +10926,22 @@ impl PaintQuad {
     }
 }
 
+pub(crate) fn continuous_corners(
+    size: Size<Pixels>,
+    radii: Corners<Pixels>,
+    style: BorderStyle,
+) -> (Corners<Pixels>, BorderStyle) {
+    if style != BorderStyle::Continuous {
+        return (radii, style);
+    }
+    if !cfg!(target_vendor = "apple") {
+        return (radii, BorderStyle::Solid);
+    }
+    let room = size.width.min(size.height) / 2.;
+    let extended = radii.map(|radius| (*radius * BorderStyle::CONTINUOUS_EXTENT).min(room));
+    (extended, style)
+}
+
 /// Creates a quad with the given parameters.
 pub fn quad(
     bounds: Bounds<Pixels>,
@@ -9846,30 +11005,6 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
 #[cfg(test)]
 mod tests {
 
-    #[test]
-    fn nested_ranges_find_their_replay_drift_without_scanning_every_group() {
-        let drift = (0..20_000usize)
-            .flat_map(|group| [(group * 10 + 4, 1), (group * 10 + 5, 0)])
-            .collect::<Vec<(usize, isize)>>();
-        let at = |scene_index: usize| super::PaintIndex {
-            scene_index,
-            ..super::PaintIndex::default()
-        };
-        let started = std::time::Instant::now();
-        for child in 0..200_000usize {
-            let start = at(child);
-            let rebased = start
-                .rebased_through_replay(&at(0), &at(100), &drift)
-                .expect("a rebased index");
-            let transient = child % 10 == 4;
-            assert_eq!(rebased.scene_index, child + 100 + usize::from(transient));
-        }
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(250),
-            "200000 nested ranges took {:?} to find their drift among 40000 points",
-            started.elapsed()
-        );
-    }
     use std::{
         cell::{Cell, RefCell},
         path::PathBuf,
@@ -9881,13 +11016,52 @@ mod tests {
         AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
         Context, CursorStyle, DispatchPhase, DragMoveEvent, Empty, ExternalDragPayload,
         ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle, InputEvent as _,
-        InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, LongPressEvent, MouseButton,
-        MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point,
-        Render, RequestFrameOptions, ScaledPixels, StatefulInteractiveElement as _, Styled,
-        TestAppContext, ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline,
-        UnderlineStyle, Window, WindowAppearance, WindowOptions, canvas, div, hsla, point, px,
-        size,
+        InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, LongPressEvent, Modifiers,
+        ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+        ParentElement, PinchEvent, Pixels, PlatformInput, Point, Render, RequestFrameOptions,
+        ScaledPixels, ScrollEvent, StatefulInteractiveElement as _, Styled, TestAppContext,
+        ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle,
+        Window, WindowAppearance, WindowOptions, canvas, div, hsla, point, px, size,
     };
+
+    #[gpui::test]
+    fn fallback_prompts_dismiss_by_identity_and_escape_selects_cancel(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_prompt_builder(crate::fallback_prompt_renderer));
+        let handle = cx.add_window(|_, _| Empty);
+        let mut answer = cx
+            .update_window(handle.into(), |_, window, cx| {
+                let buttons = [
+                    crate::PromptButton::new("Allow"),
+                    crate::PromptButton::cancel("Cancel"),
+                ];
+                let _old = window.prompt(crate::PromptLevel::Warning, "old", None, &buttons, cx);
+                let old_id = window.active_prompt_id().unwrap();
+                let answer = window.prompt(crate::PromptLevel::Warning, "new", None, &buttons, cx);
+                let new_id = window.active_prompt_id().unwrap();
+                window.dismiss_prompt(old_id, cx);
+                assert_eq!(window.active_prompt_id(), Some(new_id));
+                window.draw(cx).clear(cx);
+                answer
+            })
+            .unwrap();
+
+        cx.simulate_keystrokes(handle.into(), "escape");
+        assert_eq!(answer.try_recv().unwrap(), Some(1));
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(!window.has_active_prompt());
+            let _answer = window.prompt(
+                crate::PromptLevel::Warning,
+                "dismiss",
+                None,
+                &[crate::PromptButton::cancel("Cancel")],
+                cx,
+            );
+            let id = window.active_prompt_id().unwrap();
+            window.dismiss_prompt(id, cx);
+            assert!(!window.has_active_prompt());
+        })
+        .unwrap();
+    }
 
     #[gpui::test]
     async fn test_focus_handle_release(cx: &mut TestAppContext) {
@@ -10888,6 +12062,7 @@ mod tests {
                 super::minimum_frame_interval(
                     true,
                     false,
+                    false,
                     options.inactive_frame_interval,
                     options.low_power_frame_interval,
                     options.thermal_frame_interval,
@@ -10899,6 +12074,7 @@ mod tests {
             assert_eq!(
                 super::minimum_frame_interval(
                     true,
+                    false,
                     false,
                     options.inactive_frame_interval,
                     options.low_power_frame_interval,
@@ -10928,6 +12104,7 @@ mod tests {
                 super::minimum_frame_interval(
                     true,
                     true,
+                    false,
                     inactive,
                     low_power,
                     thermal,
@@ -10941,6 +12118,7 @@ mod tests {
             super::minimum_frame_interval(
                 false,
                 true,
+                false,
                 long,
                 long,
                 long,
@@ -10948,6 +12126,479 @@ mod tests {
                 crate::PowerMode::LowPower,
             ),
             None,
+        );
+    }
+
+    #[test]
+    fn interactive_motion_lifts_the_inactive_and_low_power_limits_but_not_the_thermal_one() {
+        let options = WindowOptions::default();
+        let limit = |inactive: bool, interactive: bool, thermal_state, power_mode| {
+            super::minimum_frame_interval(
+                true,
+                inactive,
+                interactive,
+                options.inactive_frame_interval,
+                options.low_power_frame_interval,
+                options.thermal_frame_interval,
+                thermal_state,
+                power_mode,
+            )
+        };
+        let low_power = crate::PowerMode::LowPower;
+        let balanced = crate::PowerMode::Balanced;
+        assert_eq!(
+            limit(false, false, ThermalState::Nominal, low_power),
+            options.low_power_frame_interval
+        );
+        assert_eq!(limit(false, true, ThermalState::Nominal, low_power), None);
+        assert_eq!(
+            limit(true, false, ThermalState::Nominal, balanced),
+            options.inactive_frame_interval
+        );
+        assert_eq!(limit(true, true, ThermalState::Nominal, balanced), None);
+        assert_eq!(limit(true, true, ThermalState::Nominal, low_power), None);
+        assert_eq!(
+            limit(true, true, ThermalState::Serious, low_power),
+            options.thermal_frame_interval
+        );
+        assert_eq!(
+            limit(false, true, ThermalState::Critical, balanced),
+            options.thermal_frame_interval
+        );
+    }
+
+    #[test]
+    fn an_interactive_hold_lasts_until_its_latest_deadline() {
+        let mut tracker = super::InputRateTracker::default();
+        let start = super::Instant::now();
+        assert!(!tracker.is_interactive_at(start));
+        tracker.hold_interactive(start + Duration::from_millis(250));
+        tracker.hold_interactive(start + Duration::from_millis(100));
+        assert!(tracker.is_interactive_at(start + Duration::from_millis(249)));
+        assert!(!tracker.is_interactive_at(start + Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn scrolls_drags_and_pinches_drive_interactive_motion_and_plain_pointer_moves_do_not() {
+        let moved = |pressed_button| {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(1.), px(1.)),
+                pressed_button,
+                modifiers: Modifiers::default(),
+            })
+        };
+        assert!(super::drives_interactive_motion(&PlatformInput::Scroll(
+            ScrollEvent::default()
+        )));
+        assert!(super::drives_interactive_motion(&PlatformInput::Pinch(
+            PinchEvent::default()
+        )));
+        assert!(super::drives_interactive_motion(&moved(Some(
+            MouseButton::Left
+        ))));
+        assert!(super::drives_interactive_motion(&PlatformInput::FileDrop(
+            FileDropEvent::Pending {
+                position: point(px(1.), px(1.)),
+            }
+        )));
+        assert!(!super::drives_interactive_motion(&moved(None)));
+        assert!(!super::drives_interactive_motion(
+            &PlatformInput::ModifiersChanged(ModifiersChangedEvent::default())
+        ));
+    }
+
+    struct AnimatesWhileRendering {
+        interactive: bool,
+    }
+
+    impl Render for AnimatesWhileRendering {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            if self.interactive {
+                window.request_interactive_frame();
+            } else {
+                window.request_animation_frame();
+            }
+            div()
+        }
+    }
+
+    fn animation_frames_presented(
+        cx: &mut TestAppContext,
+        interactive: bool,
+        active: bool,
+        power_mode: crate::PowerMode,
+    ) -> usize {
+        animation_frames_presented_after(cx, interactive, active, power_mode, 0)
+    }
+
+    fn animation_frames_presented_after(
+        cx: &mut TestAppContext,
+        interactive: bool,
+        active: bool,
+        power_mode: crate::PowerMode,
+        inputs_before: usize,
+    ) -> usize {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        cx.app.borrow_mut().set_power_mode_for_tests(power_mode);
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window(
+                WindowOptions {
+                    inactive_frame_interval: Some(Duration::from_secs(3600)),
+                    low_power_frame_interval: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| AnimatesWhileRendering { interactive }),
+            )
+            .expect("open animating test window");
+        let platform_window = cx.test_window(window.into());
+        platform_window.simulate_active_status_change(active);
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        let frames = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = window
+            .update(cx, |_, window, _| {
+                let frames = frames.clone();
+                window.on_frame_presented(move |timing, _, _| frames.borrow_mut().push(*timing))
+            })
+            .expect("window");
+        window
+            .update(cx, |_, window, _| {
+                for _ in 0..inputs_before {
+                    window.input_rate_tracker.borrow_mut().record_input();
+                }
+            })
+            .expect("window");
+        for _ in 0..3 {
+            platform_window.simulate_frame_request(RequestFrameOptions::default());
+        }
+        cx.app
+            .borrow_mut()
+            .set_power_mode_for_tests(crate::PowerMode::Unknown);
+        frames.borrow().len()
+    }
+
+    #[gpui::test]
+    fn test_interactive_motion_draws_every_frame_in_an_inactive_window(cx: &mut TestAppContext) {
+        let balanced = crate::PowerMode::Balanced;
+        assert_eq!(
+            animation_frames_presented(cx, false, false, balanced),
+            0,
+            "an ambient animation in an inactive window waits out its frame interval"
+        );
+        assert_eq!(
+            animation_frames_presented(cx, true, false, balanced),
+            3,
+            "interactive motion in an inactive window presents every frame"
+        );
+    }
+
+    #[gpui::test]
+    fn test_high_rate_input_keeps_the_low_power_limit_on_ambient_animation(
+        cx: &mut TestAppContext,
+    ) {
+        assert_eq!(
+            animation_frames_presented_after(cx, false, true, crate::PowerMode::LowPower, 12),
+            0,
+            "pointer input alone does not lift the Low Power limit from an ambient animation"
+        );
+    }
+
+    struct DefersRefreshOnScroll;
+
+    impl Render for DefersRefreshOnScroll {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("scrolls")
+                .size_full()
+                .on_scroll_wheel(|_, window, cx| window.defer(cx, |window, _| window.refresh()))
+        }
+    }
+
+    struct ScrollsList {
+        content_height: Pixels,
+        handle: crate::ScrollHandle,
+    }
+
+    impl Render for ScrollsList {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("list")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.handle)
+                .child(div().w_full().h(self.content_height))
+        }
+    }
+
+    fn scroll_list(platform_window: &mut crate::TestWindow, dy: f32) -> crate::DispatchEventResult {
+        let result = platform_window
+            .simulate_dispatch(PlatformInput::Scroll(ScrollEvent {
+                position: point(px(10.), px(10.)),
+                delta: crate::ScrollDelta::Pixels(point(px(0.), px(dy))),
+                ..Default::default()
+            }))
+            .expect("dispatch scroll");
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        result
+    }
+
+    fn holds_interactive_motion(
+        cx: &mut TestAppContext,
+        window: crate::WindowHandle<ScrollsList>,
+    ) -> bool {
+        window
+            .update(cx, |_, window, _| {
+                window.input_rate_tracker.borrow().is_interactive()
+            })
+            .expect("window")
+    }
+
+    fn end_interactive_hold(cx: &mut TestAppContext, window: crate::WindowHandle<ScrollsList>) {
+        window
+            .update(cx, |_, window, _| {
+                window.input_rate_tracker.borrow_mut().interactive_until = None
+            })
+            .expect("window");
+    }
+
+    fn open_list(
+        cx: &mut TestAppContext,
+        content_height: Pixels,
+    ) -> (crate::WindowHandle<ScrollsList>, crate::TestWindow) {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window(WindowOptions::default(), |_, cx| {
+                cx.new(|_| ScrollsList {
+                    content_height,
+                    handle: crate::ScrollHandle::new(),
+                })
+            })
+            .expect("open list window");
+        let platform_window = cx.test_window(window.into());
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        (window, platform_window)
+    }
+
+    fn list_handle(
+        cx: &mut TestAppContext,
+        window: crate::WindowHandle<ScrollsList>,
+    ) -> crate::ScrollHandle {
+        window
+            .update(cx, |list, _, _| list.handle.clone())
+            .expect("window")
+    }
+
+    fn set_content(
+        cx: &mut TestAppContext,
+        window: crate::WindowHandle<ScrollsList>,
+        content_height: Pixels,
+        relayout: Option<&crate::TestWindow>,
+    ) {
+        window
+            .update(cx, |list, _, cx| {
+                list.content_height = content_height;
+                if relayout.is_some() {
+                    cx.notify();
+                }
+            })
+            .expect("window");
+        if let Some(platform_window) = relayout {
+            platform_window.simulate_frame_request(RequestFrameOptions {
+                require_presentation: true,
+                ..Default::default()
+            });
+        }
+    }
+
+    fn list_scrolling_past(
+        cx: &mut TestAppContext,
+        range: Pixels,
+    ) -> (
+        crate::WindowHandle<ScrollsList>,
+        crate::TestWindow,
+        crate::ScrollHandle,
+        Pixels,
+    ) {
+        let (window, platform_window) = open_list(cx, px(100_000.));
+        let handle = list_handle(cx, window);
+        let viewport = handle.bounds().size.height;
+        set_content(cx, window, viewport + range, Some(&platform_window));
+        assert_eq!(handle.max_offset().y, range);
+        (window, platform_window, handle, viewport)
+    }
+
+    #[gpui::test]
+    fn test_a_scroll_that_moves_nothing_neither_redraws_nor_holds_interactive_motion(
+        cx: &mut TestAppContext,
+    ) {
+        let (fitting, mut fitting_window) = open_list(cx, px(10.));
+        let result = scroll_list(&mut fitting_window, -40.);
+        assert!(
+            !result.invalidated,
+            "a scroll over a list that fits redraws nothing"
+        );
+        assert!(
+            !holds_interactive_motion(cx, fitting),
+            "a scroll over a list that fits holds no interactive motion"
+        );
+
+        let (long, mut long_window) = open_list(cx, px(100_000.));
+        let moved = scroll_list(&mut long_window, -40.);
+        assert!(moved.invalidated, "a scroll that moves the list redraws it");
+        assert!(
+            holds_interactive_motion(cx, long),
+            "a scroll that moves the list holds interactive motion"
+        );
+        scroll_list(&mut long_window, -1_000_000.);
+        end_interactive_hold(cx, long);
+        let pinned = scroll_list(&mut long_window, -40.);
+        assert!(
+            !pinned.invalidated,
+            "a scroll past the end of a list pinned there redraws nothing"
+        );
+        assert!(
+            !holds_interactive_motion(cx, long),
+            "a scroll past the end of a list pinned there holds no interactive motion"
+        );
+        let back = scroll_list(&mut long_window, 40.);
+        assert!(
+            back.invalidated,
+            "a scroll back from the end moves the list at once"
+        );
+    }
+
+    #[gpui::test]
+    fn test_a_saved_offset_set_before_its_layout_survives_a_scroll_in_the_same_frame(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, mut platform_window, handle, viewport) = list_scrolling_past(cx, px(100.));
+        set_content(cx, window, viewport + px(1_000.), None);
+        handle.set_offset(point(px(0.), px(-600.)));
+        let result = scroll_list(&mut platform_window, -10.);
+        assert!(result.invalidated);
+        assert_eq!(
+            handle.offset().y,
+            px(-610.),
+            "a pane's restored offset outside the last layout's range keeps the scroll on top of it"
+        );
+    }
+
+    #[gpui::test]
+    fn test_a_programmatic_scroll_and_a_wheel_event_in_one_frame_both_land(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, mut platform_window, handle, _) = list_scrolling_past(cx, px(1_000.));
+        handle.set_offset(point(px(0.), px(-50.)));
+        let result = scroll_list(&mut platform_window, -10.);
+        assert!(result.invalidated);
+        assert_eq!(handle.offset().y, px(-60.));
+    }
+
+    #[gpui::test]
+    fn test_a_pinned_list_with_a_queued_layout_keeps_the_first_wheel_event(
+        cx: &mut TestAppContext,
+    ) {
+        let mut offsets = Vec::new();
+        for range in [px(100.), px(300.)] {
+            for next_frame in [false, true] {
+                let (window, mut platform_window, handle, viewport) =
+                    list_scrolling_past(cx, px(100.));
+                scroll_list(&mut platform_window, -1_000.);
+                assert_eq!(handle.offset().y, px(-100.));
+                end_interactive_hold(cx, window);
+                let settled = window
+                    .update(cx, |_, window, _| window.pending_frame_demand())
+                    .expect("window");
+                assert!(!settled.dirty);
+                assert_eq!(settled.next_frame_callbacks, 0);
+                set_content(cx, window, viewport + range, None);
+                window
+                    .update(cx, |_, window, cx| {
+                        if next_frame {
+                            let entity = cx.entity().entity_id();
+                            window.on_next_frame(move |_, cx| cx.notify(entity));
+                        } else {
+                            cx.notify();
+                        }
+                    })
+                    .expect("queue layout");
+                let pending = window
+                    .update(cx, |_, window, _| window.pending_frame_demand())
+                    .expect("window");
+                assert_eq!(pending.dirty, !next_frame);
+                assert_eq!(pending.next_frame_callbacks, usize::from(next_frame));
+                platform_window
+                    .simulate_dispatch(PlatformInput::Scroll(ScrollEvent {
+                        position: point(px(10.), px(10.)),
+                        delta: crate::ScrollDelta::Pixels(point(px(0.), px(-10.))),
+                        ..Default::default()
+                    }))
+                    .expect("one wheel event before layout");
+                platform_window.simulate_frame_request(RequestFrameOptions {
+                    require_presentation: true,
+                    ..Default::default()
+                });
+                assert_eq!(handle.max_offset().y, range);
+                offsets.push(handle.offset().y);
+            }
+        }
+        assert_eq!(
+            offsets,
+            vec![px(-100.), px(-100.), px(-110.), px(-110.)],
+            "queued layouts preserve one wheel event within the new range and clamp it when the range stays pinned"
+        );
+    }
+
+    #[gpui::test]
+    fn test_a_scroll_whose_redraw_is_deferred_still_holds_interactive_motion(
+        cx: &mut TestAppContext,
+    ) {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window(WindowOptions::default(), |_, cx| {
+                cx.new(|_| DefersRefreshOnScroll)
+            })
+            .expect("open scrolling test window");
+        let mut platform_window = cx.test_window(window.into());
+        platform_window.simulate_frame_request(RequestFrameOptions::default());
+        let result = platform_window
+            .simulate_dispatch(PlatformInput::Scroll(ScrollEvent {
+                position: point(px(10.), px(10.)),
+                ..Default::default()
+            }))
+            .expect("dispatch scroll");
+        assert!(
+            result.invalidated,
+            "the deferred refresh counts as the scroll's redraw"
+        );
+        let held = window
+            .update(cx, |_, window, _| {
+                window.input_rate_tracker.borrow().is_interactive()
+            })
+            .expect("window");
+        assert!(
+            held,
+            "a scroll that redraws through a deferred refresh holds interactive motion"
+        );
+    }
+
+    #[gpui::test]
+    fn test_interactive_motion_draws_every_frame_in_low_power_mode(cx: &mut TestAppContext) {
+        let low_power = crate::PowerMode::LowPower;
+        assert_eq!(
+            animation_frames_presented(cx, false, true, low_power),
+            0,
+            "an ambient animation in Low Power Mode waits out its frame interval"
+        );
+        assert_eq!(
+            animation_frames_presented(cx, true, true, low_power),
+            3,
+            "interactive motion in Low Power Mode presents every frame"
         );
     }
 
@@ -11230,6 +12881,89 @@ mod tests {
         cx.run_until_parked();
 
         assert_eq!(observed_appearance.get(), Some(WindowAppearance::Dark));
+    }
+
+    #[gpui::test]
+    fn appearance_change_redraws_only_when_the_appearance_differs(cx: &mut TestAppContext) {
+        struct CountsRenders(Rc<Cell<usize>>);
+
+        impl Render for CountsRenders {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div()
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let renders = renders.clone();
+            move |_, _| CountsRenders(renders)
+        });
+        let notices = Rc::new(Cell::new(0));
+        let _subscription = window
+            .update(cx, {
+                let notices = notices.clone();
+                move |_, window, _| {
+                    window.observe_window_appearance(move |_, _| notices.set(notices.get() + 1))
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let test_window = cx.test_window(window.into());
+        let change_to = |appearance, cx: &mut TestAppContext| {
+            let before = renders.get();
+            cx.update(|_| test_window.simulate_appearance_change(appearance));
+            cx.run_until_parked();
+            renders.get() - before
+        };
+
+        assert_eq!(change_to(WindowAppearance::Dark, cx), 1);
+        assert_eq!(change_to(WindowAppearance::Dark, cx), 0);
+        assert_eq!(change_to(WindowAppearance::Light, cx), 1);
+        assert_eq!(notices.get(), 3);
+        assert_eq!(
+            window.update(cx, |_, window, _| window.appearance()).unwrap(),
+            WindowAppearance::Light
+        );
+    }
+
+    #[gpui::test]
+    fn resize_inside_app_update_reaches_the_window_once_after_it(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let bounds_changes = Rc::new(Cell::new(0));
+        let _subscription = window
+            .update(cx, {
+                let bounds_changes = bounds_changes.clone();
+                move |_, window, cx| {
+                    cx.observe_window_bounds(window, move |_, _, _| {
+                        bounds_changes.set(bounds_changes.get() + 1);
+                    })
+                }
+            })
+            .unwrap();
+        let mut test_window = cx.test_window(window.into());
+        let viewport = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, _| window.viewport_size())
+                .unwrap()
+        };
+
+        cx.update(|_| {
+            test_window.simulate_resize(size(px(1000.), px(700.)));
+            test_window.simulate_scale_factor_change(1.);
+            test_window.simulate_resize(size(px(800.), px(600.)));
+            assert_eq!(bounds_changes.get(), 0);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(bounds_changes.get(), 1);
+        assert_eq!(viewport(cx), size(px(800.), px(600.)));
+
+        test_window.simulate_resize(size(px(1200.), px(900.)));
+        assert_eq!(bounds_changes.get(), 2);
+        assert_eq!(viewport(cx), size(px(1200.), px(900.)));
+        cx.run_until_parked();
+        assert_eq!(bounds_changes.get(), 2);
     }
 
     #[gpui::test]
@@ -13099,5 +14833,390 @@ mod inspector_tests {
             }
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
+    }
+}
+
+#[cfg(test)]
+mod pointer_exit_tests {
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    use crate::{
+        AnyWindowHandle, AppContext as _, Bounds, Context, DispatchPhase, ExternalPaths,
+        FileDropEvent, InputEvent as _, InteractiveElement as _, IntoElement, Modifiers,
+        MouseButton, MouseDownEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
+        ParentElement, PinchEvent, Pixels, PlatformInput, Point, Render, ScrollEvent,
+        StatefulInteractiveElement as _, Styled, TestAppContext, Window, canvas, div,
+        gestures::RecognizedTouchGesture, point, px, size,
+    };
+
+    #[derive(Clone, Default)]
+    struct Leaving {
+        transitions: Rc<RefCell<Vec<bool>>>,
+        exits: Rc<Cell<usize>>,
+        moves: Rc<Cell<usize>>,
+        scrolls: Rc<Cell<usize>>,
+        hitbox: Rc<RefCell<Option<super::Hitbox>>>,
+    }
+
+    impl Leaving {
+        fn hitbox(&self) -> super::Hitbox {
+            self.hitbox
+                .borrow()
+                .clone()
+                .expect("the canvas painted its hitbox")
+        }
+
+        fn hovered(&self, window: &Window) -> bool {
+            self.hitbox().id.is_hovered_ignoring_last_input(window)
+        }
+    }
+
+    struct LeavesWindowView(Leaving);
+
+    impl Render for LeavesWindowView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let Leaving {
+                transitions,
+                exits,
+                moves,
+                scrolls,
+                hitbox,
+            } = self.0.clone();
+            div().size_full().child(
+                div()
+                    .id("left-behind")
+                    .size(px(40.))
+                    .on_hover(move |hovered, _, _| transitions.borrow_mut().push(*hovered))
+                    .on_mouse_exit(move |_, _, _| exits.set(exits.get() + 1))
+                    .on_scroll_wheel(move |_, _, _| scrolls.set(scrolls.get() + 1))
+                    .child(
+                        canvas(
+                            |bounds, window, _| {
+                                window.insert_hitbox(bounds, super::HitboxBehavior::Normal)
+                            },
+                            move |_, inserted, window, _| {
+                                *hitbox.borrow_mut() = Some(inserted);
+                                let moves = moves.clone();
+                                window.on_mouse_event(move |_: &MouseMoveEvent, phase, _, _| {
+                                    if phase == DispatchPhase::Bubble {
+                                        moves.set(moves.get() + 1);
+                                    }
+                                });
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+        }
+    }
+
+    fn leaves_window(cx: &mut TestAppContext) -> (AnyWindowHandle, Leaving) {
+        let leaving = Leaving::default();
+        let window = cx.add_window({
+            let leaving = leaving.clone();
+            move |_, _| LeavesWindowView(leaving)
+        });
+        (window.into(), leaving)
+    }
+
+    fn leave_at(position: Point<Pixels>) -> PlatformInput {
+        crate::MouseExitEvent {
+            position,
+            ..Default::default()
+        }
+        .to_platform_input()
+    }
+
+    fn drag_to(position: Point<Pixels>) -> PlatformInput {
+        MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::none(),
+        }
+        .to_platform_input()
+    }
+
+    fn tooltip_over(position: Point<Pixels>, window: &mut Window) -> super::TooltipId {
+        let id = super::TooltipId(7);
+        window.tooltip_bounds = Some(super::TooltipBounds {
+            id,
+            bounds: Bounds::new(position - point(px(1.), px(1.)), size(px(4.), px(4.))),
+        });
+        id
+    }
+
+    #[gpui::test]
+    fn hover_stays_off_across_paints_after_the_pointer_leaves_the_window(cx: &mut TestAppContext) {
+        let (handle, leaving) = leaves_window(cx);
+        let inside = point(px(10.), px(10.));
+        let hovered = |window: &Window| {
+            let hitbox = leaving.hitbox();
+            (
+                hitbox.is_hovered(window),
+                hitbox.id.is_hovered_ignoring_last_input(window),
+                hitbox.should_handle_scroll(window),
+            )
+        };
+
+        cx.update_window(handle, |_, window, cx| {
+            window.simulate_mouse_move(inside, cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(hovered(window), (true, true, true));
+            assert!(tooltip_over(inside, window).is_hovered(window));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(*leaving.transitions.borrow(), [true]);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_event(leave_at(inside), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            leaving.exits.get(),
+            1,
+            "the element under the pointer hears it leave"
+        );
+        assert_eq!(*leaving.transitions.borrow(), [true, false]);
+
+        for _ in 0..3 {
+            cx.update_window(handle, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                assert_eq!(hovered(window), (false, false, false));
+                assert!(!tooltip_over(inside, window).is_hovered(window));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            *leaving.transitions.borrow(),
+            [true, false],
+            "a paint after the pointer left must not hover the element under its last position"
+        );
+
+        cx.update_window(handle, |_, window, cx| {
+            window.simulate_mouse_move(inside, cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(hovered(window), (true, true, true));
+            assert!(tooltip_over(inside, window).is_hovered(window));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            *leaving.transitions.borrow(),
+            [true, false, true],
+            "moving again over the same pixel hovers it again"
+        );
+    }
+
+    #[gpui::test]
+    fn pointer_events_that_carry_a_position_bring_hover_back_after_the_pointer_left(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, leaving) = leaves_window(cx);
+        let inside = point(px(10.), px(10.));
+        let returns: [(&str, PlatformInput); 6] = [
+            (
+                "mouse down",
+                MouseDownEvent {
+                    position: inside,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+            ),
+            (
+                "mouse up",
+                MouseUpEvent {
+                    position: inside,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+            ),
+            (
+                "mouse pressure",
+                MousePressureEvent {
+                    position: inside,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+            ),
+            (
+                "scroll",
+                ScrollEvent {
+                    position: inside,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+            ),
+            (
+                "pinch",
+                PinchEvent {
+                    position: inside,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+            ),
+            (
+                "file drag entering",
+                PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: inside,
+                    paths: ExternalPaths(Default::default()),
+                }),
+            ),
+        ];
+        for (name, event) in returns {
+            cx.update_window(handle, |_, window, cx| {
+                window.simulate_mouse_move(inside, cx);
+                window.draw(cx).clear(cx);
+                window.dispatch_event(leave_at(inside), cx);
+                window.draw(cx).clear(cx);
+                assert!(!leaving.hovered(window), "{name}");
+                window.dispatch_event(event, cx);
+                window.draw(cx).clear(cx);
+                assert!(leaving.hovered(window), "{name}");
+                window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Exited), cx);
+                cx.active_drag = None;
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn a_replayed_drag_move_reaches_listeners_without_bringing_hover_back(cx: &mut TestAppContext) {
+        let (handle, leaving) = leaves_window(cx);
+        let held = point(px(12.), px(10.));
+        cx.update_window(handle, |_, window, cx| {
+            window.simulate_mouse_move(point(px(10.), px(10.)), cx);
+            window.dispatch_event(drag_to(held), cx);
+            window.draw(cx).clear(cx);
+            assert!(leaving.hovered(window));
+            window.dispatch_event(leave_at(held), cx);
+            window.draw(cx).clear(cx);
+            assert!(!leaving.hovered(window));
+
+            let moves = leaving.moves.get();
+            for _ in 0..3 {
+                window.dispatch_event(drag_to(held), cx);
+                window.draw(cx).clear(cx);
+                assert!(
+                    !leaving.hovered(window),
+                    "a replay of the last drag move is not the pointer coming back"
+                );
+            }
+            assert_eq!(
+                leaving.moves.get(),
+                moves + 3,
+                "replays still reach move listeners"
+            );
+
+            window.dispatch_event(drag_to(point(px(13.), px(10.))), cx);
+            window.draw(cx).clear(cx);
+            assert!(leaving.hovered(window), "a real drag move comes back");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn touch_momentum_scrolls_without_bringing_hover_back(cx: &mut TestAppContext) {
+        let (handle, leaving) = leaves_window(cx);
+        let inside = point(px(10.), px(10.));
+        cx.update_window(handle, |_, window, cx| {
+            window.simulate_mouse_move(inside, cx);
+            window.draw(cx).clear(cx);
+            window.dispatch_event(leave_at(inside), cx);
+            window.draw(cx).clear(cx);
+
+            let scrolls = leaving.scrolls.get();
+            window.dispatch_momentum_gesture(
+                RecognizedTouchGesture::Scroll(ScrollEvent {
+                    position: inside,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            assert_eq!(
+                leaving.scrolls.get(),
+                scrolls + 1,
+                "momentum keeps scrolling"
+            );
+            window.draw(cx).clear(cx);
+            assert!(
+                !leaving.hovered(window),
+                "a momentum step is not the pointer coming back"
+            );
+
+            window.dispatch_event(
+                ScrollEvent {
+                    position: inside,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+            assert!(leaving.hovered(window), "a real scroll comes back");
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_pointer_coming_back_repaints_without_another_event(cx: &mut TestAppContext) {
+        let (handle, _) = leaves_window(cx);
+        let inside = point(px(10.), px(10.));
+        let pinch = || {
+            PinchEvent {
+                position: inside,
+                ..Default::default()
+            }
+            .to_platform_input()
+        };
+        cx.update_window(handle, |_, window, cx| {
+            window.simulate_mouse_move(inside, cx);
+            window.draw(cx).clear(cx);
+            window.dispatch_event(pinch(), cx);
+            assert!(
+                !window.invalidator.is_dirty(),
+                "an ordinary pinch nobody handles leaves the frame alone"
+            );
+            window.dispatch_event(leave_at(inside), cx);
+            window.draw(cx).clear(cx);
+            window.dispatch_event(pinch(), cx);
+            assert!(
+                window.invalidator.is_dirty(),
+                "the pointer coming back asks for a paint so hover returns"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_captured_hitbox_stays_hovered_after_the_pointer_leaves_the_window(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, leaving) = leaves_window(cx);
+        let inside = point(px(10.), px(10.));
+        cx.update_window(handle, |_, window, cx| {
+            window.simulate_mouse_move(inside, cx);
+            window.draw(cx).clear(cx);
+            let hitbox = leaving.hitbox();
+            window.capture_pointer(hitbox.id);
+            window.dispatch_event(leave_at(inside), cx);
+            window.draw(cx).clear(cx);
+            assert!(hitbox.is_hovered(window), "the drag keeps its pointer");
+            window.release_pointer();
+            assert!(!hitbox.is_hovered(window));
+        })
+        .unwrap();
     }
 }

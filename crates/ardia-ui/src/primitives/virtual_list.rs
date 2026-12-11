@@ -244,14 +244,31 @@ struct Memory {
     tops: HashMap<SharedString, f32>,
     previous_tops: HashMap<SharedString, f32>,
     painted_all: bool,
+    viewport_hint: Option<f32>,
     scope: Option<SharedString>,
     rendered_at: Option<std::time::Instant>,
+    #[cfg(test)]
+    sync_builds: usize,
 }
 
 thread_local! {
     static LISTS: RefCell<HashMap<SharedString, Memory>> = RefCell::new(HashMap::new());
     static HANDLES: RefCell<HashMap<SharedString, ScrollHandle>> = RefCell::new(HashMap::new());
     static OWNERS: RefCell<HashMap<SharedString, SharedString>> = RefCell::new(HashMap::new());
+    static SETTLE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+pub fn next_revision() -> u64 {
+    REVISION.with(|r| {
+        let next = r.get();
+        r.set(next.wrapping_add(1));
+        next
+    })
+}
+
+pub fn settle_generation() -> u64 {
+    SETTLE_GENERATION.with(std::cell::Cell::get)
 }
 
 fn with_memory<R>(key: &SharedString, f: impl FnOnce(&mut Memory) -> R) -> R {
@@ -272,6 +289,19 @@ pub fn owned_scroll_handle(key: impl Into<SharedString>, owner: &str) -> ScrollH
         }
     });
     scroll_handle(key)
+}
+
+pub fn remembered_with_prefix(prefix: &str) -> Vec<SharedString> {
+    let mut keys: Vec<SharedString> = HANDLES.with(|handles| {
+        handles
+            .borrow()
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect()
+    });
+    keys.sort();
+    keys
 }
 
 pub fn forget(key: &str) {
@@ -323,6 +353,33 @@ pub(crate) fn forget_window(window: &str) {
 pub(crate) fn keeps_key(matches: impl Fn(&str) -> bool) -> bool {
     LISTS.with(|lists| lists.borrow().keys().any(|key| matches(key)))
         || HANDLES.with(|handles| handles.borrow().keys().any(|key| matches(key)))
+}
+
+#[cfg(test)]
+pub(crate) fn sync_builds(key: &str) -> usize {
+    LISTS.with(|lists| lists.borrow().get(key).map_or(0, |m| m.sync_builds))
+}
+
+#[cfg(test)]
+pub(crate) fn item_keys(key: &str) -> Vec<SharedString> {
+    LISTS.with(|lists| {
+        lists
+            .borrow()
+            .get(key)
+            .map(|m| m.items.iter().map(|i| i.key.clone()).collect())
+            .unwrap_or_default()
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn item_heights(key: &str) -> Vec<f32> {
+    LISTS.with(|lists| {
+        lists
+            .borrow()
+            .get(key)
+            .map(|m| m.items.iter().map(|i| i.height).collect())
+            .unwrap_or_default()
+    })
 }
 
 #[cfg(test)]
@@ -421,10 +478,13 @@ pub fn band(key: &str, item: &str) -> Option<(f32, f32)> {
         let ix = *m.index.get(item)?;
         let top = m.plan.rows[m.plan.row_of(ix)?].top;
         let viewport = points(handle.bounds().size.height);
-        if viewport <= 0.0 {
-            return None;
-        }
-        let view_top = -points(handle.offset().y) - m.content_top?;
+        let viewport = if viewport > 0.0 {
+            viewport
+        } else {
+            m.viewport_hint.filter(|&h| h > 0.0)?
+        };
+        let content_top = m.content_top?;
+        let view_top = -points(handle.offset().y) - content_top;
         Some((
             view_top - top - OVERSCAN,
             view_top + viewport - top + OVERSCAN,
@@ -522,6 +582,7 @@ pub struct VirtualList<'a> {
     keep: HashSet<SharedString>,
     render_all: bool,
     small_list_rows: usize,
+    viewport_hint: Option<f32>,
     scope: Option<SharedString>,
     empty: Option<Empty<'a>>,
 }
@@ -537,6 +598,7 @@ pub fn virtual_list<'a>(key: impl Into<SharedString>, scroll: &ScrollHandle) -> 
         keep: HashSet::new(),
         render_all: false,
         small_list_rows: SMALL_LIST_ROWS,
+        viewport_hint: None,
         scope: None,
         empty: None,
     }
@@ -599,6 +661,11 @@ impl<'a> VirtualList<'a> {
         self
     }
 
+    pub fn viewport_hint(mut self, height: f32) -> Self {
+        self.viewport_hint = (height > 0.0).then_some(height);
+        self
+    }
+
     pub fn scope(mut self, scope: impl Into<SharedString>) -> Self {
         self.scope = Some(scope.into());
         self
@@ -620,6 +687,7 @@ impl<'a> VirtualList<'a> {
             keep,
             render_all,
             small_list_rows,
+            viewport_hint,
             scope,
             empty,
         } = self;
@@ -627,6 +695,7 @@ impl<'a> VirtualList<'a> {
         sync_items(&mut memory, items, items_with, shape);
         let m = &mut memory;
         m.scroll = Some(scroll.clone());
+        m.viewport_hint = viewport_hint;
         m.scope = scope;
         m.rendered_at = Some(std::time::Instant::now());
         if m.items.is_empty() {
@@ -642,7 +711,7 @@ impl<'a> VirtualList<'a> {
         let viewport = if viewport > 0.0 {
             viewport
         } else {
-            UNKNOWN_VIEWPORT
+            viewport_hint.unwrap_or(UNKNOWN_VIEWPORT)
         };
         let everything = render_all
             || (m.plan.rows.len() <= small_list_rows && m.plan.total <= viewport + 2.0 * overscan);
@@ -805,6 +874,7 @@ impl<'a> VirtualList<'a> {
                     }
                 });
                 if settle {
+                    SETTLE_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
                     window.on_next_frame(move |window, cx| redraw.run(window, cx));
                 }
             })
@@ -820,6 +890,10 @@ fn sync_items(
 ) {
     let fresh = match (items, items_with) {
         (Some(items), _) => {
+            #[cfg(test)]
+            {
+                m.sync_builds += 1;
+            }
             m.revision = None;
             (items != m.items).then_some(items)
         }
@@ -827,6 +901,10 @@ fn sync_items(
             if m.revision == Some(revision) && m.items.len() == count {
                 None
             } else {
+                #[cfg(test)]
+                {
+                    m.sync_builds += 1;
+                }
                 m.revision = Some(revision);
                 let items: Vec<VirtualItem> = (0..count).map(item).collect();
                 (items != m.items).then_some(items)

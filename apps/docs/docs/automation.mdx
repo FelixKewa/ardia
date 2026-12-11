@@ -100,7 +100,7 @@ Under the hood, the `ardia` command talks to Ardia over a Unix socket, `ArdiaCon
 
 Ardia answers with `{"id": 1, "result": …}` or `{"id": 1, "error": {"code": "…", "message": "…"}}`.
 
-On macOS, a program that isn't the bundled `ardia` must be allowed first: Ardia asks "A program wants to control Ardia" and you choose **Allow Once**, **Allow for 30 Minutes**, **Always Allow** or **Don't Allow**. Manage them in **Settings › Advanced › Programs you let in**.
+On macOS, a program that isn't the bundled `ardia` must be allowed first: Ardia asks "A program wants to control Ardia" and you choose **Allow Once**, **Allow for 30 Minutes**, **Always Allow** or **Don't Allow**. A program that runs or forwards what it is given (a shell, an interpreter such as `python3` or `node`, a debugger or emulator, or a relay such as `nc`, `socat` or `ssh`) only gets **Allow Once**, because anything it runs or forwards would get in under the same approval. Manage them in **Settings › Advanced › Programs you let in**.
 
 <Callout type="info">
   Most scripts don't need the socket directly. `ardia call <method> --json` sends any method and prints the answer, and `ardia methods` lists what your version of Ardia offers.

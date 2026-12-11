@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::{Mutex, RwLock};
@@ -18,6 +18,7 @@ thread_local! {
 pub struct Scope {
     id: u64,
     pub(crate) period: RwLock<Option<Consent>>,
+    pub(crate) period_since_ms: AtomicI64,
     pub(crate) client: RwLock<Option<Arc<Client>>>,
     pub(crate) journeys: Mutex<Option<crate::journeys::Book>>,
 }
@@ -27,6 +28,7 @@ impl Scope {
         Scope {
             id,
             period: RwLock::new(None),
+            period_since_ms: AtomicI64::new(0),
             client: RwLock::new(None),
             journeys: Mutex::new(None),
         }
@@ -42,7 +44,12 @@ pub struct Carried(Option<Arc<Scope>>);
 
 impl Carried {
     pub fn here() -> Self {
-        Carried(ENTERED.with(|entered| entered.borrow().clone()))
+        Carried(
+            ENTERED
+                .try_with(|entered| entered.borrow().clone())
+                .ok()
+                .flatten(),
+        )
     }
 
     pub fn run<R>(&self, job: impl FnOnce() -> R) -> R {
@@ -52,7 +59,10 @@ impl Carried {
 
     fn enter(&self) -> Entered {
         Entered {
-            previous: ENTERED.with(|entered| entered.replace(self.0.clone())),
+            previous: ENTERED
+                .try_with(|entered| entered.replace(self.0.clone()))
+                .ok()
+                .flatten(),
         }
     }
 
@@ -87,7 +97,10 @@ pub fn isolated() -> Entered {
 }
 
 pub(crate) fn here<R>(run: impl FnOnce(&Scope) -> R) -> R {
-    let entered = ENTERED.with(|entered| entered.borrow().clone());
+    let entered = ENTERED
+        .try_with(|entered| entered.borrow().clone())
+        .ok()
+        .flatten();
     match entered {
         Some(scope) => run(&scope),
         None => run(&PROCESS),
@@ -101,6 +114,11 @@ pub(crate) fn live_periods() -> Vec<Consent> {
         periods.extend(scope.period.read_recursive().iter().cloned());
     }
     periods
+}
+
+#[cfg(test)]
+pub(crate) fn entered_destroyed_for_test() -> bool {
+    ENTERED.try_with(|_| ()).is_err()
 }
 
 #[cfg(test)]

@@ -377,7 +377,11 @@ mod mac {
                     } else {
                         8.0
                     };
-                    let _: () = msg_send![&*icon, setFrame: NSRect::new(NSPoint::new(8.0, y), NSSize::new(16.0, 16.0))];
+                    let target = NSRect::new(NSPoint::new(8.0, y), NSSize::new(16.0, 16.0));
+                    let current: NSRect = msg_send![&*icon, frame];
+                    if current != target {
+                        let _: () = msg_send![&*icon, setFrame: target];
+                    }
                 }
                 if !enabled {
                     let _: () = msg_send![self, setNeedsDisplay: Bool::YES];
@@ -393,12 +397,20 @@ mod mac {
                     } else {
                         4.0
                     };
-                    let _: () = msg_send![&*title, setFrame: NSRect::new(NSPoint::new(left, y), NSSize::new(width, 16.0))];
+                    let target = NSRect::new(NSPoint::new(left, y), NSSize::new(width, 16.0));
+                    let current: NSRect = msg_send![&*title, frame];
+                    if current != target {
+                        let _: () = msg_send![&*title, setFrame: target];
+                    }
                 }
                 if let Some(detail) = detail
                     && !detail_hidden
                 {
-                    let _: () = msg_send![&*detail, setFrame: NSRect::new(NSPoint::new(left, 20.0), NSSize::new(width, 13.0))];
+                    let target = NSRect::new(NSPoint::new(left, 20.0), NSSize::new(width, 13.0));
+                    let current: NSRect = msg_send![&*detail, frame];
+                    if current != target {
+                        let _: () = msg_send![&*detail, setFrame: target];
+                    }
                 }
             }
         }

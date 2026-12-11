@@ -103,9 +103,15 @@ fn the_empty_tabs_sidebar_field_shows_pinned_extensions_and_counts_presses(
     browser.redraw(cx);
     assert!(
         browser.bounds(cx, "sidebar-field-extensions").is_none(),
-        "hover mode hides them until the field is pointed at"
+        "hover mode hides them until the trailing edge is pointed at"
     );
     point_at(&browser, cx, "arc-address");
+    assert!(
+        browser.bounds(cx, "sidebar-field-extensions").is_none(),
+        "pointing at the placeholder text keeps extensions tucked away"
+    );
+    assert!(browser.bounds(cx, "field-actions-hint").is_some());
+    point_at(&browser, cx, "arc-address-actions");
     assert!(browser.bounds(cx, "sidebar-field-extensions").is_some());
     let _ = sharing.taken();
     browser.click(cx, "sidebar-field-extensions");
@@ -125,4 +131,92 @@ fn a_pages_sidebar_field_shows_them_too_without_counting_empty_tab_presses(
     let _ = sharing.taken();
     browser.click(cx, "sidebar-field-extensions");
     assert_eq!(sharing.take_one("empty_tab_sidebar_extension_presses"), 0);
+}
+
+#[gpui::test]
+fn sidebar_address_field_keeps_url_clickable_on_left_and_reveals_capped_actions_on_right(
+    cx: &mut TestAppContext,
+) {
+    let extensions: Vec<ExtensionItem> = ["a", "b", "c", "d"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| ExtensionItem {
+            id: id.into(),
+            name: id.into(),
+            enabled: true,
+            pinned: true,
+            pinned_index: Some(index as u32),
+            has_action: true,
+            ..ExtensionItem::default()
+        })
+        .collect();
+    let browser = Browser::open_with(cx, |host| host.set_extensions(extensions));
+    setting(&browser, cx, "addressBar", "sidebar");
+    setting(&browser, cx, "addressBarButtons", "hover");
+    browser.new_tab(cx, "https://github.com/ardia-browser/ardia");
+    browser.redraw(cx);
+
+    let field = browser.bounds(cx, "arc-address").expect("arc-address");
+    let url_left = gpui::point(field.origin.x + gpui::px(24.0), field.center().y);
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_move(url_left, None, Modifiers::none());
+    visual.run_until_parked();
+    browser.redraw(cx);
+
+    assert!(
+        browser.bounds(cx, "field-actions-hint").is_some(),
+        "hovering the URL side shows the quiet trailing hint"
+    );
+    assert!(
+        browser.bounds(cx, "field-site-trailing").is_none(),
+        "hovering the URL side must not spawn action buttons under the pointer"
+    );
+    assert!(
+        browser.bounds(cx, "sidebar-field-extensions").is_none(),
+        "hovering the URL side must not spawn extension buttons under the pointer"
+    );
+
+    visual.simulate_click(url_left, Modifiers::none());
+    visual.run_until_parked();
+    browser.redraw(cx);
+    assert!(
+        browser
+            .state()
+            .window(browser.window.as_str())
+            .is_some_and(|w| w.chrome.command_bar.open),
+        "clicking the URL side opens the command bar"
+    );
+
+    let _ = browser.handle.update(cx, |view, window, cx| {
+        view.handle(crate::msg::Msg::CloseOverlays, window, cx)
+    });
+    browser.redraw(cx);
+
+    point_at(&browser, cx, "arc-address-actions");
+    assert!(browser.bounds(cx, "field-site-trailing").is_some());
+    assert!(
+        browser.bounds(cx, "toolbar-extensions").is_some(),
+        "excess pinned extensions collapse into the single overflow button"
+    );
+    assert!(
+        browser.bounds(cx, "toolbar-action:a").is_none(),
+        "default 190 pt sidebar keeps at most one extension/overflow slot"
+    );
+    let text = browser
+        .bounds(cx, "arc-address-text")
+        .expect("arc-address-text");
+    assert!(
+        f32::from(text.size.width) >= 82.0,
+        "URL text keeps at least the reserved floor even with actions open: got {:?}",
+        text.size.width
+    );
+
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_move(url_left, None, Modifiers::none());
+    visual.run_until_parked();
+    browser.redraw(cx);
+    assert!(
+        browser.bounds(cx, "field-site-trailing").is_none(),
+        "moving back onto the URL text collapses trailing buttons"
+    );
 }

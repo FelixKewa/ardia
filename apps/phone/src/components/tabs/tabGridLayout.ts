@@ -1,45 +1,23 @@
 import type { MotionCurve } from "@ardia/phone-native";
 import { spring } from "../ui/motion";
-import { targetMinimum } from "../ui/targetTokens";
+import { controlSize } from "../ui/tokens";
+import { tabGridCloseCenter, tabGridCloseSlotFor, tabGridCorner, tabGridLayout } from "./tabGridSlot";
 
-export const tabGridLayout = {
-  columnMin: 150,
-  columnMax: 260,
-  columnSpacing: 14,
-  rowSpacing: 18,
-  topFade: 14,
-  belowHeader: 8,
-  sideExtra: 4,
-  cellSpacing: 8,
-  headerSpacing: 6,
-  closePlate: 24,
-  closeHit: { width: 36, height: 30 },
-  closeGlyph: 13.2,
-  selectedEdge: 2.5,
-} as const;
+export { tabGridCloseCenter, tabGridCloseSlotFor, tabGridCorner, tabGridLayout };
 
-const closeReach = (targetMinimum - tabGridLayout.closeHit.height) / 2;
-
-export const tabGridCloseSlot = {
-  side: targetMinimum,
-  reach: closeReach,
-  lead: tabGridLayout.closeHit.width - targetMinimum,
-  cellSpacing: tabGridLayout.cellSpacing - closeReach,
-  rowSpacing: tabGridLayout.rowSpacing - closeReach,
-  topPadding: tabGridLayout.topFade - closeReach,
-} as const;
+export const tabGridCloseSlot = tabGridCloseSlotFor(controlSize.hitTarget);
 
 const crossfade: MotionCurve = { type: "spring", response: 0.18, dampingFraction: 1 };
 const crossfadeReduced: MotionCurve = { type: "timing", durationMs: 150, curve: [0, 0, 0.58, 1] };
 
-export const tabGridMotion = { reflow: spring(0.22, 1), crossfade, crossfadeReduced } as const;
+export const tabGridMotion = { reflow: { ...spring(0.22, 1), overshootClamping: true }, crossfade, crossfadeReduced } as const;
 
 export type TabGridInsets = { top: number; bottom: number; side: number };
 
 export type TabGridColumns = { count: number; width: number };
 
-export function tabGridColumns(available: number): TabGridColumns {
-  const { columnMin, columnMax, columnSpacing } = tabGridLayout;
+export function tabGridColumns(available: number, columnSpacing: number): TabGridColumns {
+  const { columnMin, columnMax } = tabGridLayout;
   const count = Math.max(1, Math.floor((available + columnSpacing) / (columnMin + columnSpacing)));
   const width = Math.min(columnMax, Math.max(0, (available - columnSpacing * (count - 1)) / count));
   return { count, width };
@@ -48,7 +26,7 @@ export function tabGridColumns(available: number): TabGridColumns {
 export const tabGridRowHeight = (columnWidth: number, aspect: number) => tabGridCloseSlot.side + tabGridCloseSlot.cellSpacing + columnWidth / Math.max(aspect, 0.01);
 
 export function tabGridInsets(safeTop: number, chromeBottom: number, height: number, barCenterY: number, barCircle: number, chromeSide: number): TabGridInsets {
-  return { top: safeTop + chromeBottom + tabGridLayout.belowHeader, bottom: height - barCenterY + barCircle, side: chromeSide + tabGridLayout.sideExtra };
+  return { top: safeTop + chromeBottom + tabGridLayout.belowHeader, bottom: height - barCenterY + barCircle, side: chromeSide + tabGridLayout.edge };
 }
 
 export function tabGridStartOffset(index: number, count: number, columns: number, rowHeight: number, viewport: number, bottomInset: number): number {

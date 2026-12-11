@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
 use crate::coordinator::AppCoordinator;
+use crate::premain::Premain;
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -64,6 +65,7 @@ struct Mark {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct LaunchMarks {
+    premain: Option<Premain>,
     main: Option<Mark>,
     engine: Option<Mark>,
     first_window: Option<i64>,
@@ -72,6 +74,7 @@ struct LaunchMarks {
 impl LaunchMarks {
     const fn new() -> Self {
         LaunchMarks {
+            premain: None,
             main: None,
             engine: None,
             first_window: None,
@@ -99,6 +102,7 @@ pub fn resource_usage() -> Option<Usage> {
     {
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
         if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
+            #[allow(clippy::useless_conversion)]
             let ms = |t: libc::timeval| t.tv_sec * 1000 + i64::from(t.tv_usec) / 1000;
             return Some(Usage {
                 page_ins: usage.ru_majflt,
@@ -113,22 +117,25 @@ pub fn resource_usage() -> Option<Usage> {
 pub fn process_start_ms() -> Option<i64> {
     #[cfg(target_os = "macos")]
     {
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let read = unsafe {
-            libc::proc_pidinfo(
-                libc::getpid(),
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&mut info as *mut libc::proc_bsdinfo).cast(),
-                size,
-            )
-        };
-        if read == size && info.pbi_start_tvsec > 0 {
-            return Some(info.pbi_start_tvsec as i64 * 1000 + info.pbi_start_tvusec as i64 / 1000);
-        }
+        crate::premain::process_start_us().map(|us| us / 1000)
     }
-    None
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+pub fn mark_main_entry() {
+    let mut marks = MARKS.lock();
+    if marks.main.is_some() {
+        return;
+    }
+    let usage = resource_usage();
+    marks.premain = crate::premain::sample(usage.map(|u| u.cpu_ms));
+    marks.main = Some(Mark {
+        at: now_ms(),
+        usage,
+    });
 }
 
 pub fn mark_main() {
@@ -391,7 +398,9 @@ pub fn freeze_context(fields: &mut Map<String, Value>) {
         .and_then(Value::as_str)
         .unwrap_or("main")
         .to_owned();
-    fields.insert("signature".into(), json!(format!("none_{thread}")));
+    fields
+        .entry("signature")
+        .or_insert_with(|| json!(format!("none_{thread}")));
 }
 
 pub fn note_sync_status(was: (bool, bool), now: (bool, bool)) {
@@ -566,6 +575,7 @@ pub fn version_age_bucket(since: Option<i64>, at: i64) -> Option<&'static str> {
 
 pub struct LaunchInput {
     pub t0: i64,
+    pub premain: Option<Premain>,
     pub main: Option<(i64, Option<Usage>)>,
     pub engine: Option<(i64, Option<Usage>)>,
     pub first_window: Option<i64>,
@@ -577,6 +587,20 @@ pub struct LaunchInput {
     pub session: ardia_telemetry::ClientSession,
     pub load_1m: Option<f64>,
     pub launched_hidden: bool,
+    pub update_prewarm: Option<PrewarmRecord>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrewarmRecord {
+    pub status: i64,
+    pub at_ms: i64,
+    pub ms: i64,
+}
+
+impl PrewarmRecord {
+    pub fn label(self) -> &'static str {
+        if self.status == 0 { "done" } else { "failed" }
+    }
 }
 
 pub fn launch_mark_ms(t0: i64, at: Option<i64>) -> Option<i64> {
@@ -595,6 +619,9 @@ pub fn launch_properties(input: &LaunchInput) -> Map<String, Value> {
     let mut props = Map::new();
     props.insert("launch_ms".into(), json!(ms(input.first_window)));
     props.insert("main_ms".into(), json!(ms(input.main.map(|m| m.0))));
+    let premain = crate::premain::fields(input.premain);
+    props.insert("premain_ms".into(), json!(premain.premain_ms));
+    props.insert("premain_offcpu_ms".into(), json!(premain.premain_offcpu_ms));
     props.insert("engine_ms".into(), json!(ms(input.engine.map(|m| m.0))));
     props.insert("tabs".into(), json!(input.tabs));
     props.insert("windows".into(), json!(input.windows.min(10)));
@@ -646,9 +673,21 @@ pub fn launch_properties(input: &LaunchInput) -> Map<String, Value> {
     );
     props.insert(
         "update_prewarm".into(),
-        json!(session.first_of_version.then_some("none")),
+        json!(
+            session
+                .first_of_version
+                .then(|| { input.update_prewarm.map_or("none", PrewarmRecord::label) })
+        ),
     );
-    props.insert("update_prewarm_ago".into(), Value::Null);
+    props.insert(
+        "update_prewarm_ago".into(),
+        json!(
+            input
+                .update_prewarm
+                .filter(|record| session.first_of_version && record.at_ms > 0 && record.at_ms <= t0)
+                .map(|record| ago(t0 - record.at_ms))
+        ),
+    );
     let since_quit = match (session.last_quit_at, session.last_launch_at) {
         (Some(quit), last) if last.is_none_or(|last| quit >= last) => ago(t0 - quit),
         (_, Some(_)) => "unclean",
@@ -744,6 +783,7 @@ fn send_launch(consent: Option<&Consent>) -> bool {
     let (history, oldest_visit) = state.as_deref().map(history_shape).unwrap_or_default();
     let input = LaunchInput {
         t0,
+        premain: marks.premain,
         main: marks.main.map(|m| (m.at, m.usage)),
         engine: marks.engine.map(|m| (m.at, m.usage)),
         first_window: marks.first_window,
@@ -755,6 +795,10 @@ fn send_launch(consent: Option<&Consent>) -> bool {
         session,
         load_1m: load_average(),
         launched_hidden: coordinator.as_ref().is_some_and(|c| c.config().background),
+        #[cfg(target_os = "macos")]
+        update_prewarm: crate::update_prewarm::last_run_for_current_build(),
+        #[cfg(not(target_os = "macos"))]
+        update_prewarm: None,
     };
     let mut props = launch_properties(&input);
     props.extend(crate::launch_journey::launch_mark_properties(
@@ -1169,15 +1213,11 @@ fn list_tasks(coordinator: &AppCoordinator, consent: Option<Consent>, warm_up: b
             .map(|reply| tasks_of(&reply))
             .unwrap_or_default();
         if warm_up {
-            let _ = std::thread::Builder::new()
-                .name("ardia-memory-sample".into())
-                .spawn(move || {
-                    std::thread::sleep(Duration::from_secs(2));
-                    if let Some(coordinator) = me.upgrade() {
-                        coordinator
-                            .post(move |coordinator| list_tasks(coordinator, consent, false));
-                    }
-                });
+            crate::counted::schedule_under("memory-sample", Duration::from_secs(2), move || {
+                if let Some(coordinator) = me.upgrade() {
+                    coordinator.post(move |coordinator| list_tasks(coordinator, consent, false));
+                }
+            });
             return;
         }
         send_memory(&tasks, tabs, consent.as_ref());
@@ -1401,6 +1441,42 @@ pub fn hang_bucket(ms: i64) -> &'static str {
         .map_or("renderer_unresponsive_over_2m", |(_, field)| field)
 }
 
+const ENGINE_COUNTS: [(&str, &str); 4] = [
+    ("keptFramesHeld", "kept_frames_held"),
+    ("keptFramesReleasedAtLimit", "kept_frames_released_at_limit"),
+    (
+        "keptFramesReleasedUnderPressure",
+        "kept_frames_released_under_pressure",
+    ),
+    ("memorySaverKeptPageRearms", "memory_saver_kept_tab_rearms"),
+];
+
+const MOST_PER_ENGINE_COUNT: u64 = 10_000;
+
+pub(crate) fn note_engine_counts(payload: &Value) {
+    let Some(counts) = payload.get("counts").and_then(Value::as_object) else {
+        return;
+    };
+    let Some(at) = payload
+        .get("at")
+        .and_then(Value::as_f64)
+        .filter(|at| at.is_finite())
+    else {
+        return;
+    };
+    let Some(consent) = ardia_telemetry::consent::consent_for_engine_count(at) else {
+        return;
+    };
+    if ardia_telemetry::counts::consent_in_scope().as_ref() != Some(&consent) {
+        return;
+    }
+    for (key, field) in ENGINE_COUNTS {
+        if let Some(by) = counts.get(key).and_then(Value::as_u64) {
+            ardia_telemetry::counts::add_for(Some(&consent), field, by.min(MOST_PER_ENGINE_COUNT));
+        }
+    }
+}
+
 fn close_hang(tab: &str, exited: bool, consent: Option<&Consent>) {
     let mut hangs = HANGS.lock();
     let Some((at, epoch)) = hangs.open.as_mut().and_then(|open| open.remove(tab)) else {
@@ -1536,6 +1612,10 @@ mod tests {
         let t0 = 100 * DAY_MS;
         let props = launch_properties(&LaunchInput {
             t0,
+            premain: Some(Premain {
+                wall_ms: 1_900,
+                cpu_ms: Some(120),
+            }),
             main: Some((
                 t0 + 40,
                 Some(Usage {
@@ -1554,8 +1634,11 @@ mod tests {
             session: session(),
             load_1m: Some(1.25),
             launched_hidden: true,
+            update_prewarm: None,
         });
         assert_eq!(props["main_ms"], 40);
+        assert_eq!(props["premain_ms"], 1_900);
+        assert_eq!(props["premain_offcpu_ms"], 1_780);
         assert_eq!(props["engine_ms"], 400);
         assert_eq!(props["launch_ms"], Value::Null);
         assert_eq!(props["windows"], 10);
@@ -1577,6 +1660,7 @@ mod tests {
         let t0 = 100 * DAY_MS;
         let mut props = launch_properties(&LaunchInput {
             t0,
+            premain: None,
             main: Some((t0 + 40, None)),
             engine: Some((t0 + 400, None)),
             first_window: Some(t0 + 900),
@@ -1588,7 +1672,62 @@ mod tests {
             session: session(),
             load_1m: None,
             launched_hidden: false,
+            update_prewarm: Some(PrewarmRecord {
+                status: 0,
+                at_ms: t0 - 30_000,
+                ms: 1_200,
+            }),
         });
+        assert_eq!(props["update_prewarm"], "done");
+        assert_eq!(props["update_prewarm_ago"], "<1m");
+        assert_eq!(props["premain_ms"], Value::Null);
+        assert_eq!(props["premain_offcpu_ms"], Value::Null);
+        let future = launch_properties(&LaunchInput {
+            t0,
+            premain: None,
+            main: None,
+            engine: None,
+            first_window: None,
+            tabs: 1,
+            windows: 1,
+            history: 0,
+            oldest_visit: None,
+            boot_time: None,
+            session: session(),
+            load_1m: None,
+            launched_hidden: false,
+            update_prewarm: Some(PrewarmRecord {
+                status: 0,
+                at_ms: t0 + 1_000,
+                ms: 1_200,
+            }),
+        });
+        assert_eq!(future["update_prewarm_ago"], Value::Null);
+        let repeat = launch_properties(&LaunchInput {
+            t0,
+            premain: None,
+            main: None,
+            engine: None,
+            first_window: None,
+            tabs: 1,
+            windows: 1,
+            history: 0,
+            oldest_visit: None,
+            boot_time: None,
+            session: ClientSession {
+                first_of_version: false,
+                ..session()
+            },
+            load_1m: None,
+            launched_hidden: false,
+            update_prewarm: Some(PrewarmRecord {
+                status: 0,
+                at_ms: t0 - 30_000,
+                ms: 1_200,
+            }),
+        });
+        assert_eq!(repeat["update_prewarm"], Value::Null);
+        assert_eq!(repeat["update_prewarm_ago"], Value::Null);
         let journey = crate::launch_journey::LaunchJourney::default();
         props.extend(crate::launch_journey::launch_mark_properties(
             &journey,
@@ -1687,6 +1826,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn freeze_and_suggest_mappings_match_the_old_tables() {
         assert_eq!(tabs_floor(0), 0);
         assert_eq!(tabs_floor(24), 10);
@@ -1697,6 +1837,19 @@ mod tests {
         assert_eq!(suggest_outcome(429, true), 1);
         assert_eq!(suggest_outcome(500, false), 2);
         assert!(running_image_uuid().is_some_and(|id| id.len() == 36));
+    }
+
+    #[test]
+    fn a_freeze_keeps_the_signature_its_stack_gave_and_names_none_without_one() {
+        let mut sampled = Map::from_iter([
+            ("freeze_thread".to_owned(), json!("main")),
+            ("signature".to_owned(), json!("sig_0123abcd")),
+        ]);
+        freeze_context(&mut sampled);
+        assert_eq!(sampled["signature"], "sig_0123abcd");
+        let mut unsampled = Map::from_iter([("freeze_thread".to_owned(), json!("main"))]);
+        freeze_context(&mut unsampled);
+        assert_eq!(unsampled["signature"], "none_main");
     }
 
     #[test]

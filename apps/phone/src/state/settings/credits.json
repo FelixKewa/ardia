@@ -1,5 +1,5 @@
 {
-  "inputs": "22f0a1f9a33a1ad6e81b489454ccea026a9e6796292ca7e19813c0be5c1a7134",
+  "inputs": "e72275695b0b77bfd74bc31e3f1f4cd5ab80987ebea584788b268d6aec26ed41",
   "packages": [
     {
       "name": "@babel/runtime",
@@ -88,12 +88,6 @@
     {
       "name": "expo-constants",
       "version": "58.0.16",
-      "license": "MIT",
-      "url": "https://github.com/expo/expo"
-    },
-    {
-      "name": "expo-haptics",
-      "version": "58.0.8",
       "license": "MIT",
       "url": "https://github.com/expo/expo"
     },
@@ -250,6 +244,8 @@
         "androidx.activity:activity",
         "androidx.core:core",
         "androidx.webkit:webkit",
+        "androidx.media3:media3-session",
+        "androidx.media3:media3-common",
         "androidx.work:work-runtime-ktx",
         "androidx.browser:browser",
         "androidx.camera:camera-core",
@@ -263,6 +259,14 @@
       ],
       "license": "Apache-2.0",
       "url": "https://developer.android.com/jetpack/androidx"
+    },
+    {
+      "name": "Google Identity Services",
+      "artifacts": [
+        "com.google.android.gms:play-services-auth"
+      ],
+      "license": "Android SDK License",
+      "url": "https://developer.android.com/studio/terms.html"
     },
     {
       "name": "Google ML Kit GenAI Prompt API",

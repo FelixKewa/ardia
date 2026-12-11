@@ -15,6 +15,16 @@ use crate::primitives::tokens::{
     THICK_HAIRLINE, Tween, empty_state as empty, line_height, radius, space, type_size,
 };
 
+pub fn wrapped_step(at: Option<usize>, count: usize, delta: i32) -> Option<usize> {
+    let count = count as i64;
+    match at {
+        _ if count == 0 => None,
+        Some(at) => Some((at as i64 + i64::from(delta)).rem_euclid(count) as usize),
+        None if delta > 0 => Some(0),
+        None => Some(count as usize - 1),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ListRowState {
     pub hovered: bool,
@@ -273,7 +283,7 @@ impl Row {
             div()
                 .text_size(px(type_size::body()))
                 .text_color(self.p.text)
-                .child(title.into())
+                .child(crate::i18n::shared(title.into()))
                 .into_any_element(),
         );
         self
@@ -325,7 +335,7 @@ pub fn row_description(text: impl Into<SharedString>, p: &Palette) -> gpui::Div 
         .text_size(px(type_size::caption()))
         .line_height(px(line_height::caption()))
         .text_color(p.text_secondary)
-        .child(text.into())
+        .child(crate::i18n::shared(text.into()))
 }
 
 pub fn row_padding(native: bool) -> (f32, f32, f32) {

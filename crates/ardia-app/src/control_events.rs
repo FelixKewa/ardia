@@ -56,6 +56,8 @@ pub const EVENTS: &[&str] = &[
     "permission.prompted",
     "password.prompted",
     "menu.opened",
+    "challenge.shown",
+    "challenge.cleared",
 ];
 
 const NAMED_ONLY: &[&str] = &[
@@ -67,6 +69,8 @@ const NAMED_ONLY: &[&str] = &[
     "system.wake",
     "user.idle",
     "user.active",
+    "challenge.shown",
+    "challenge.cleared",
 ];
 
 const MIN_IDLE_SECONDS: i64 = 60;
@@ -369,14 +373,10 @@ const SYSTEM_SIGNALS: &[&str] = &[
 ];
 
 pub fn stop_all() {
-    let plugin = crate::plugins::service::is_plugin_connection;
     let watching = with_book(|book| {
-        book.subs.retain(|c, _| plugin(*c));
-        book.queues.retain(|c, _| plugin(*c));
-        book.pending_replay.retain(|(c, _), _| plugin(*c));
-        if !book.subs.is_empty() {
-            return None;
-        }
+        book.subs.clear();
+        book.queues.clear();
+        book.pending_replay.clear();
         book.idle.clear();
         book.prev = None;
         book.watching.take()
@@ -435,17 +435,21 @@ pub fn event_line(name: &str, time: i64, data: &Value) -> String {
     json!({ "event": name, "time": time, "data": { "truncated": true } }).to_string()
 }
 
+fn minimized_url(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or_default().to_owned()
+}
+
 pub fn redacted(data: &Value) -> Value {
     let mut out = data.clone();
     if let Some(fields) = out.as_object_mut() {
         if let Some(Value::String(url)) = fields.get("url") {
-            let short = crate::plugins::workspace::minimized_url(url);
+            let short = minimized_url(url);
             fields.insert("url".into(), Value::String(short));
         }
         if let Some(Value::Array(urls)) = fields.get_mut("urls") {
             for url in urls.iter_mut() {
                 if let Value::String(text) = url {
-                    *text = crate::plugins::workspace::minimized_url(text);
+                    *text = minimized_url(text);
                 }
             }
         }
@@ -511,14 +515,6 @@ fn deliver_to(book: &mut Book, connection: u64, name: &'static str, data: &Value
     } else {
         event_line(name, time, &redacted(data))
     };
-    if crate::plugins::service::is_plugin_connection(connection) {
-        if let Some((writer, permit)) = book.writers.get(&connection)
-            && permit()
-        {
-            let _ = writeln!(writer.lock(), "{line}");
-        }
-        return;
-    }
     let Some(queue) = queue_for(book, connection) else {
         return;
     };
@@ -542,6 +538,22 @@ fn broadcast(book: &mut Book, events: Vec<(&'static str, Value)>) {
             deliver_to(book, *connection, name, data, time);
         }
     }
+}
+
+pub fn note_challenge(tab: &TabId, name: &'static str, extra: Value) {
+    with_book(|book| {
+        if !wants(book, name) {
+            return;
+        }
+        let Some(state) = book.prev.clone() else {
+            return;
+        };
+        if !eligible_tab(&state, tab.as_str()) {
+            return;
+        }
+        let data = merged(tab_data(&state, tab.as_str()), extra);
+        broadcast(book, vec![(name, data)]);
+    });
 }
 
 pub fn emit(name: &'static str, data: Value) {
@@ -1787,6 +1799,7 @@ impl AppCoordinator {
         if with_book(|book| !book.idle.is_empty()) {
             start_idle_thread(self);
         }
+        crate::control_ops::challenge::watch(self);
         if SYSTEM_SIGNALS.iter().any(|name| sub.events.contains(name)) {
             crate::control_signals::start();
         }
@@ -1951,6 +1964,9 @@ impl AppCoordinator {
                 }
             }
             EngineEvent::DocumentCommitted { tab } => {
+                if let Some(state_tab) = self.state_tab(*tab) {
+                    crate::control_ops::challenge::navigated(&state_tab);
+                }
                 if !wanted("tab.navigated") && !wanted("page.error") {
                     return;
                 }
@@ -2297,6 +2313,8 @@ mod tests {
                 ..crate::coordinator::CoordinatorConfig::default()
             },
         );
+        let held = Instant::now();
+        app.set_clock(move || held);
         app.set_waker(|| {});
         app.start();
         for _ in 0..12 {
@@ -2399,6 +2417,168 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    fn a_link_waiting_on_a_hook_stays_incognito_after_its_window_closes(
+        on: &str,
+        no_opinion: Value,
+        connection: u64,
+    ) {
+        use ardia_state::actions::Action;
+        use ardia_state::windows::WindowKind;
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let hooks = json!({"hooks": [
+            {"name": "Ask", "on": on, "match": ["*://private.test/*"], "run": ["/bin/cat"]}
+        ]});
+        let (app, buffer, data) = hooked_app(&format!("private-{on}"), &hooks, connection);
+        let private = app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::Incognito,
+                profile: None,
+                url: None,
+                frame: None,
+            })
+            .expect("private window")
+            .window
+            .expect("window id");
+        app.open_url("https://private.test/page");
+        let lines = wait_for(&buffer, &app, |l| {
+            l.iter().any(|v| v.get("decide").is_some())
+        });
+        let decide = lines
+            .iter()
+            .find(|v| v.get("decide").is_some())
+            .cloned()
+            .expect("asked");
+        app.dispatch_action(Action::CloseWindow { window: private })
+            .expect("closed");
+        for _ in 0..8 {
+            if app.pump().rounds == 0 {
+                break;
+            }
+        }
+        crate::control_decide::answer(
+            connection,
+            &json!({"decide": decide["decide"], "answer": no_opinion}),
+        )
+        .expect("answered");
+        let _ = wait_for(&buffer, &app, |_| false);
+        let state = app.store().snapshot();
+        let opened: Vec<_> = state
+            .tabs
+            .values()
+            .filter(|t| t.url == "https://private.test/page")
+            .collect();
+        assert_eq!(opened.len(), 1, "{on}");
+        let tab = opened[0];
+        assert_eq!(
+            state.windows[&tab.window_id].kind,
+            WindowKind::Incognito,
+            "{on}"
+        );
+        assert_eq!(
+            tab.profile_id.incognito_original(),
+            ardia_state::ProfileId::default_profile(),
+            "{on}"
+        );
+        assert_eq!(little_ardia_windows(&app), 0, "{on}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_batch_waiting_on_a_hook_shares_one_new_incognito_window_after_its_window_closes() {
+        use ardia_state::actions::Action;
+        use ardia_state::windows::WindowKind;
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let hooks = json!({"hooks": [
+            {"name": "Ask", "on": "tab.opening", "match": ["*://ask.test/*"], "run": ["/bin/cat"]}
+        ]});
+        let connection = 4_122_013;
+        let (app, buffer, data) = hooked_app("private-batch", &hooks, connection);
+        let private = app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::Incognito,
+                profile: None,
+                url: None,
+                frame: None,
+            })
+            .expect("private window")
+            .window
+            .expect("window id");
+        app.queue_urls(
+            [
+                "https://ask.test/first",
+                "https://free.test/second",
+                "https://free.test/third",
+            ]
+            .map(str::to_owned),
+        );
+        let lines = wait_for(&buffer, &app, |l| {
+            l.iter().any(|v| v.get("decide").is_some())
+        });
+        let decide = lines
+            .iter()
+            .find(|v| v.get("decide").is_some())
+            .cloned()
+            .expect("asked");
+        app.dispatch_action(Action::CloseWindow {
+            window: private.clone(),
+        })
+        .expect("closed");
+        for _ in 0..8 {
+            if app.pump().rounds == 0 {
+                break;
+            }
+        }
+        crate::control_decide::answer(
+            connection,
+            &json!({"decide": decide["decide"], "answer": {}}),
+        )
+        .expect("answered");
+        let _ = wait_for(&buffer, &app, |_| false);
+        let state = app.store().snapshot();
+        let private_windows: Vec<_> = state
+            .windows
+            .values()
+            .filter(|w| w.kind == WindowKind::Incognito)
+            .collect();
+        assert_eq!(private_windows.len(), 1, "one Incognito window takes over");
+        let replacement = private_windows[0];
+        assert_ne!(replacement.id, private);
+        let urls: Vec<&str> = replacement
+            .tab_ids
+            .iter()
+            .map(|t| state.tabs[t].url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://ask.test/first",
+                "https://free.test/second",
+                "https://free.test/third"
+            ]
+        );
+        assert_eq!(little_ardia_windows(&app), 0);
+        assert_eq!(opened_urls(&app).len(), 3, "{:?}", opened_urls(&app));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_link_waiting_on_tab_opening_stays_incognito_after_its_window_closes() {
+        a_link_waiting_on_a_hook_stays_incognito_after_its_window_closes(
+            "tab.opening",
+            json!({}),
+            4_122_011,
+        );
+    }
+
+    #[test]
+    fn a_link_waiting_on_link_opening_stays_incognito_after_its_window_closes() {
+        a_link_waiting_on_a_hook_stays_incognito_after_its_window_closes(
+            "link.opening",
+            Value::Null,
+            4_122_012,
+        );
+    }
+
     #[test]
     fn a_batch_waiting_on_a_hook_still_opens_in_its_order() {
         let _scope = crate::control_scope::ControlScope::isolated();
@@ -2441,6 +2621,8 @@ mod tests {
                 ..crate::coordinator::CoordinatorConfig::default()
             },
         );
+        let held = Instant::now();
+        app.set_clock(move || held);
         app.set_waker(|| {});
         app.start();
         for _ in 0..12 {
@@ -2541,6 +2723,8 @@ mod tests {
                 ..crate::coordinator::CoordinatorConfig::default()
             },
         );
+        let held = Instant::now();
+        app.set_clock(move || held);
         app.set_waker(|| {});
         app.start();
         for _ in 0..12 {

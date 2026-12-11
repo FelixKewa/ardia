@@ -210,7 +210,7 @@ mod mac {
         }
     }
 
-    fn json_of(body: &AnyObject) -> Option<Value> {
+    pub fn message_json(body: &AnyObject) -> Option<Value> {
         if let Some(text) = body.downcast_ref::<NSString>() {
             let text = text.to_string();
             if text.len() > MAX_MESSAGE {
@@ -259,7 +259,7 @@ mod mac {
             return false;
         };
         let body = unsafe { message.body() };
-        let Some(value) = json_of(&body) else {
+        let Some(value) = message_json(&body) else {
             return autofill;
         };
         let Some((kind, data, frame)) = parse_body(&value) else {
@@ -373,10 +373,20 @@ mod mac {
                 if let Some(text) = v.downcast_ref::<NSString>() {
                     return Some(Value::String(text.to_string()));
                 }
-                let number: Option<f64> = v
-                    .downcast_ref::<objc2_foundation::NSNumber>()
-                    .map(|n| n.as_f64());
-                number.map(Value::from)
+                if let Some(number) = v.downcast_ref::<objc2_foundation::NSNumber>() {
+                    unsafe extern "C" {
+                        fn CFGetTypeID(cf: *const std::ffi::c_void) -> usize;
+                        fn CFBooleanGetTypeID() -> usize;
+                    }
+                    let is_bool = unsafe {
+                        CFGetTypeID((v as *const AnyObject).cast()) == CFBooleanGetTypeID()
+                    };
+                    if is_bool {
+                        return Some(Value::Bool(number.as_bool()));
+                    }
+                    return Some(Value::from(number.as_f64()));
+                }
+                None
             });
             done(value);
         });
@@ -444,13 +454,30 @@ mod mac {
                 })
         })
     }
+
+    pub fn is_main_frame(tab: &TabId, key: &str) -> bool {
+        if key.is_empty() {
+            return true;
+        }
+        FRAMES.with(|frames| {
+            frames
+                .borrow()
+                .get(&(tab.clone(), key.to_owned()))
+                .is_some_and(|info| unsafe { info.isMainFrame() })
+        })
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    forget_frames, frame_count, frame_is_secure, install, page_loading, page_secure, page_url,
-    route, run, web_rect,
+    forget_frames, frame_count, frame_is_secure, install, is_main_frame, message_json,
+    page_loading, page_secure, page_url, route, run, web_rect,
 };
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_main_frame(_: &TabId, key: &str) -> bool {
+    key.is_empty()
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn forget_frames(_: &TabId) {}
@@ -625,16 +652,30 @@ mod tests {
 
     #[test]
     fn the_page_scripts_streaming_list_matches_the_apps() {
-        let start = super::WORLD_SCRIPT
-            .find("const mediaFaultSites = [")
+        assert_eq!(
+            streaming_sites_in(super::WORLD_SCRIPT, "const mediaFaultSites = ["),
+            ardia_state::engines::PROTECTED_VIDEO_SITES
+        );
+    }
+
+    #[test]
+    fn the_page_media_scripts_streaming_list_matches_the_apps() {
+        assert_eq!(
+            streaming_sites_in(super::PAGE_MEDIA_SCRIPT, "const sites = ["),
+            ardia_state::engines::PROTECTED_VIDEO_SITES
+        );
+    }
+
+    fn streaming_sites_in<'a>(script: &'a str, marker: &str) -> Vec<&'a str> {
+        let start = script
+            .find(marker)
             .expect("the page script lists streaming sites");
-        let listed = &super::WORLD_SCRIPT[start..];
+        let listed = &script[start..];
         let listed = &listed[listed.find('[').unwrap() + 1..listed.find(']').unwrap()];
-        let sites: Vec<&str> = listed
+        listed
             .split(',')
             .map(|site| site.trim().trim_matches('"'))
-            .collect();
-        assert_eq!(sites, ardia_state::engines::PROTECTED_VIDEO_SITES);
+            .collect()
     }
 
     #[test]

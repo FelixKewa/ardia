@@ -10,6 +10,7 @@ pub struct PageUpdate {
     pub can_go_back: Option<bool>,
     pub can_go_forward: Option<bool>,
     pub audible: Option<bool>,
+    pub discarded: Option<bool>,
     pub theme_color: Option<Option<RgbaColor>>,
     pub icon_theme: Option<Option<IconTheme>>,
     pub security: Option<SecurityState>,
@@ -49,9 +50,14 @@ pub struct NewTab {
     pub opener: Option<TabId>,
     pub background: bool,
     pub index: Option<usize>,
+    pub after: Option<TabId>,
     pub pin: Option<TabPin>,
+    pub pinned_url: Option<String>,
     pub snapshot: Option<Box<TabSnapshot>>,
     pub require_profile: Option<ProfileId>,
+    pub opens_split: bool,
+    pub container: Option<ContainerId>,
+    pub by_page: bool,
 }
 
 impl NewTab {
@@ -71,6 +77,13 @@ pub enum ProfileLane {
     List(Option<GroupId>),
     Row,
     Tile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupPlace {
+    pub before: Option<TabId>,
+    pub pinned: bool,
+    pub parent: Option<GroupId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +127,10 @@ pub enum Action {
         window: Option<WindowId>,
         layout: TabLayout,
     },
+    Dock {
+        window: WindowId,
+        op: crate::docks::DockOp,
+    },
     SwitchProfile {
         window: WindowId,
         profile: ProfileId,
@@ -143,8 +160,15 @@ pub enum Action {
     CloseSyncedTabs {
         tabs: Vec<TabId>,
     },
+    CloseTabsClosedElsewhere {
+        tabs: Vec<TabId>,
+    },
     ForgetTabs {
         tabs: Vec<TabId>,
+    },
+    CancelFreshTab {
+        tab: TabId,
+        previous: TabId,
     },
     ReopenClosed {
         window: Option<WindowId>,
@@ -169,6 +193,10 @@ pub enum Action {
     SetPin {
         tab: TabId,
         pin: Option<TabPin>,
+    },
+    DropPinnedRows {
+        tabs: Vec<TabId>,
+        before: Option<TabId>,
     },
     PinTabs {
         tabs: Vec<TabId>,
@@ -253,6 +281,7 @@ pub enum Action {
     },
     DuplicateTab {
         tab: TabId,
+        background: bool,
     },
     SelectTabs {
         window: WindowId,
@@ -277,6 +306,7 @@ pub enum Action {
     ArrangeTabs {
         window: WindowId,
         tabs: Vec<TabId>,
+        moved: Vec<TabId>,
     },
     CleanUpTabs {
         tabs: Vec<TabId>,
@@ -290,6 +320,10 @@ pub enum Action {
     },
     UntidyTabs {
         tidied: crate::tidy::Tidied,
+    },
+    Rearrange {
+        from: Box<crate::arrangement::Arrangement>,
+        to: Box<crate::arrangement::Arrangement>,
     },
     UndoClear {
         window: WindowId,
@@ -344,6 +378,7 @@ pub enum Action {
         group: GroupId,
         profile: ProfileId,
         background: bool,
+        place: Option<GroupPlace>,
     },
     SplitTabs {
         tabs: Vec<TabId>,
@@ -391,6 +426,10 @@ pub enum Action {
         anchor: TabId,
         side: SplitSide,
     },
+    SplitLinkTab {
+        tab: TabId,
+        page: TabId,
+    },
     MoveGroup {
         group: GroupId,
         before: Option<TabId>,
@@ -414,6 +453,10 @@ pub enum Action {
         pane: TabId,
         tab: TabId,
     },
+    PutTabInPane {
+        pane: TabId,
+        tab: TabId,
+    },
     RemoveEmptySplitPane {
         tab: TabId,
     },
@@ -431,6 +474,13 @@ pub enum Action {
     SetSyncMark {
         mark: String,
     },
+    RememberFolderLooks {
+        looks: Vec<(BookmarkId, FolderLook)>,
+    },
+    ForgetFolderLooks {
+        engine: String,
+        folders: Vec<BookmarkId>,
+    },
     ForgetSyncRetired {
         profiles: Vec<String>,
     },
@@ -444,6 +494,34 @@ pub enum Action {
     },
     DeleteProfile {
         profile: ProfileId,
+    },
+    CreateContainer {
+        profile: ProfileId,
+        name: String,
+        color: ColorChoice,
+        icon: Option<String>,
+    },
+    UpdateContainer {
+        profile: ProfileId,
+        container: ContainerId,
+        name: String,
+        color: ColorChoice,
+        icon: Option<String>,
+    },
+    DeleteContainer {
+        profile: ProfileId,
+        container: ContainerId,
+    },
+    OpenInContainer {
+        profile: ProfileId,
+        container: Option<ContainerId>,
+        window: Option<WindowId>,
+        url: Option<String>,
+        new_window: bool,
+    },
+    MoveTabToContainer {
+        tab: TabId,
+        container: Option<ContainerId>,
     },
     ReorderProfiles {
         order: Vec<ProfileId>,
@@ -489,6 +567,9 @@ pub enum Action {
         click_px: [f32; 2],
     },
     PromotePeek {
+        window: WindowId,
+    },
+    PromotePeekBehind {
         window: WindowId,
     },
     PushToast {

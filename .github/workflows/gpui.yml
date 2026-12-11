@@ -10,7 +10,6 @@ on:
       - "packages/core-rs/crates/ardia-import-core/**"
       - "packages/core-rs/crates/ardia-update-core/**"
       - "packages/core-rs/crates/ardia-shell-migration/**"
-      - "packages/plugin-broker/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -26,7 +25,13 @@ on:
       - "**/*.xcassets/**"
       - "clippy.toml"
       - ".github/workflows/agent-check.yml"
+      - ".github/actions/rust-env/**"
+      - ".github/actions/rust-cache-save/**"
       - "scripts/gpui-checks.sh"
+      - "scripts/lib/runtime-shaders.sh"
+      - "scripts/lint-patterns.sh"
+      - "sgconfig.yml"
+      - "tools/lint-rules/**"
       - "scripts/agent/deadline"
       - "scripts/ci/metal-toolchain.sh"
       - "scripts/ci/gpui-tests.py"
@@ -36,9 +41,6 @@ on:
       - "engine/ardiacore/src/ardia/core/**"
       - "engine/patches/build/env.sh"
       - "apps/browser/official-plugins.json"
-      - "apps/browser/src/state/settings/configAllowlist.ts"
-      - "apps/browser/src/state/**"
-      - "scripts/telemetry/old-app-fields.mjs"
       - ".github/workflows/gpui.yml"
   push:
     branches: [main]
@@ -54,7 +56,7 @@ concurrency:
 jobs:
   gate:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -79,23 +81,26 @@ jobs:
     name: GPUI test scope
     needs: gate
     if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      native: ${{ steps.scope.outputs.native }}
-      portable: ${{ steps.scope.outputs.portable }}
-      has_portable: ${{ steps.scope.outputs.has_portable }}
-      bundle: ${{ steps.scope.outputs.bundle }}
-      plugin_host: ${{ steps.scope.outputs.plugin_host }}
+      crates: ${{ steps.scope.outputs.crates }}
+      crates_csv: ${{ steps.scope.outputs.crates_csv }}
+      linux_crates_csv: ${{ steps.scope.outputs.linux_crates_csv }}
+      windows_crates_csv: ${{ steps.scope.outputs.windows_crates_csv }}
+      macos_crates_csv: ${{ steps.scope.outputs.macos_crates_csv }}
+      full: ${{ steps.scope.outputs.full }}
       desktop: ${{ steps.scope.outputs.desktop }}
-      lanes: ${{ steps.scope.outputs.lanes }}
+      bundle: ${{ steps.scope.outputs.bundle }}
+      macos_visual: ${{ steps.scope.outputs.macos_visual }}
+      macos_attached: ${{ steps.scope.outputs.macos_attached }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           fetch-depth: 2
       - id: scope
-        name: Select tests
+        name: Select crates
         run: |
           rustup toolchain install --profile minimal
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
@@ -105,60 +110,143 @@ jobs:
             python3 -I scripts/ci/gpui-plan.py --full
           fi
 
-  native:
-    name: GPUI macOS (${{ matrix.lane }})
+  lint:
+    name: GPUI lint (Linux)
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.native) }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
-    env: &test-env
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 20
+    env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      GPUI_CRATES: ${{ needs.plan.outputs.crates_csv }}
     steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - &xcode
-        id: xcode
-        if: runner.os == 'macOS'
-        run: scripts/ci/xcode-cache-build.sh
-      - &test-cache
-        id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - id: env
+        uses: ./.github/actions/rust-env
         with:
-          path: &rust-cache |
+          cache_prefix: gpui-lint-linux-v1
+          lock_hash: ${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          components: clippy rustfmt
+          linux_packages: "true"
+      - name: Rustfmt
+        run: scripts/gpui-checks.sh fmt
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+      - name: Pattern lint
+        run: |
+          npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/ast-grep" @ast-grep/cli@0.51.3
+          PATH="$RUNNER_TEMP/ast-grep/node_modules/.bin:$PATH" scripts/gpui-checks.sh lint
+      - name: Check workspace
+        if: needs.plan.outputs.full == 'true'
+        run: scripts/gpui-checks.sh check
+      - name: Clippy
+        run: scripts/gpui-checks.sh --crates "$GPUI_CRATES" clippy
+      - uses: ./.github/actions/rust-cache-save
+        with:
+          key_prefix: ${{ steps.env.outputs.key_prefix }}
+          lock: ${{ steps.env.outputs.lock }}
+          save: ${{ steps.env.outputs.save }}
+          main_scope: ${{ steps.env.outputs.main_scope }}
+
+  linux:
+    name: GPUI Linux (x64)
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop == 'true' }}
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "0"
+      GPUI_CRATES: ${{ needs.plan.outputs.linux_crates_csv }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: env
+        uses: ./.github/actions/rust-env
+        with:
+          cache_prefix: gpui-linux-v3
+          lock_hash: ${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          cache_path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: &test-cache-key gpui-v3-${{ matrix.cache }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}-${{ github.sha }}
-          restore-keys: |
-            gpui-v3-${{ matrix.cache }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}-
-            gpui-v3-${{ matrix.cache }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-main-
-      - &rust
-        name: Rust toolchain
+          nextest: "true"
+          linux_packages: "true"
+          use_lld: "true"
+      - name: Portable tests and harnesses
+        env:
+          REFUSAL_DIALOG_SHOT: ${{ runner.temp }}/refusal-dialog.png
         run: |
-          command -v rustup >/dev/null || { curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"; }
-          rustup toolchain install --profile minimal
-          rustc --version
-      - &metal
-        name: Metal toolchain
-        if: runner.os == 'macOS'
-        run: scripts/ci/metal-toolchain.sh
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+          exec dbus-run-session -- bash -c 'printf ardia-ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null && exec python3 -I scripts/ci/gpui-tests.py linux "$RUNNER_TEMP/linux.json" --crates "$GPUI_CRATES" --harnesses'
+      - name: Linux shadow knockout
+        if: needs.plan.outputs.full == 'true'
+        run: |
+          cargo test --locked -p gpui_linux --test shadow_knockout 2>&1 | tee "$RUNNER_TEMP/linux-shadow-knockout.log"
+          grep -q "test result: ok. 2 passed" "$RUNNER_TEMP/linux-shadow-knockout.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          python-version: '3.12'
-      - &warm-checkout
-        name: Reuse Cargo artifacts for unchanged sources
-        run: python3 -I scripts/ci/gpui-cache-times.py restore "$GITHUB_SHA" target/gpui-source-times.json
+          name: gpui-report-linux
+          path: ${{ runner.temp }}/linux.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: refusal-dialog-linux
+          path: ${{ runner.temp }}/refusal-dialog.png
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: ./.github/actions/rust-cache-save
+        with:
+          key_prefix: ${{ steps.env.outputs.key_prefix }}
+          lock: ${{ steps.env.outputs.lock }}
+          save: ${{ steps.env.outputs.save }}
+          main_scope: ${{ steps.env.outputs.main_scope }}
+          cache_path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+
+  macos:
+    name: GPUI macOS (native)
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: blacksmith-12vcpu-macos-27
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+      GPUI_CRATES: ${{ needs.plan.outputs.macos_crates_csv }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: env
+        uses: ./.github/actions/rust-env
+        with:
+          cache_prefix: gpui-macos-v2
+          lock_hash: ${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          components: clippy
+          nextest: "true"
+          metal: "true"
+          restore_times: "false"
       - name: Install film tools
-        if: matrix.lane == 'attached'
+        if: needs.plan.outputs.macos_attached == 'true'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
@@ -167,98 +255,47 @@ jobs:
           fi
           /opt/homebrew/bin/ffmpeg -version >/dev/null
           /opt/homebrew/bin/ffprobe -version >/dev/null
-      - &run-tests
-        name: Tests
-        env:
-          GPUI_LANE: ${{ matrix.lane }}
-          GPUI_CRATES: ${{ matrix.crates }}
-        run: python3 -I scripts/ci/gpui-tests.py run "$GPUI_LANE" "$RUNNER_TEMP/$GPUI_LANE.json" --crates "$GPUI_CRATES"
-      - name: Build macOS plugin host
-        if: matrix.lane == 'attached' && needs.plan.outputs.plugin_host == 'true'
-        run: cargo build --locked --manifest-path packages/plugin-broker/Cargo.toml --target-dir target -p ardia-plugin-host
-      - &test-report
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          name: gpui-tests-${{ matrix.lane }}
-          path: ${{ runner.temp }}/${{ matrix.lane }}.json
+          path: ${{ runner.temp }}/clippy-target
+          key: ${{ steps.env.outputs.key_prefix }}-clippy-${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, steps.env.outputs.lock) || steps.env.outputs.main_scope }}
+          restore-keys: |
+            ${{ steps.env.outputs.key_prefix }}-clippy-main-${{ steps.env.outputs.lock }}-
+            ${{ steps.env.outputs.key_prefix }}-clippy-main-
+      - name: Reuse Cargo artifacts for sources both target dirs built
+        run: python3 -I scripts/ci/gpui-cache-times.py restore "$GITHUB_SHA" target/gpui-source-times.json "$RUNNER_TEMP/clippy-target/gpui-source-times.json"
+      - name: Clippy and native tests
+        env:
+          ALL_TESTS: ${{ needs.plan.outputs.desktop == 'false' && '--all-tests' || '' }}
+          VISUAL: ${{ needs.plan.outputs.macos_visual == 'true' && '--visual' || '' }}
+          ATTACHED: ${{ needs.plan.outputs.macos_attached == 'true' && '--attached' || '' }}
+        run: |
+          args=(macos "$RUNNER_TEMP/macos.json" --crates "$GPUI_CRATES" --clippy-target-dir "$RUNNER_TEMP/clippy-target")
+          [ -n "$ALL_TESTS" ] && args+=("$ALL_TESTS")
+          [ -n "$VISUAL" ] && args+=("$VISUAL")
+          [ -n "$ATTACHED" ] && args+=("$ATTACHED")
+          python3 -I scripts/ci/gpui-tests.py "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gpui-report-macos
+          path: ${{ runner.temp }}/macos.json
           if-no-files-found: error
           overwrite: true
           retention-days: 7
-      - &record-checkout
-        name: Record cached source timestamps
-        if: ${{ success() && matrix.cache == matrix.lane && steps.cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        run: python3 -I scripts/ci/gpui-cache-times.py record "$GITHUB_SHA" target/gpui-source-times.json
-      - &save-test-cache
-        if: ${{ success() && matrix.cache == matrix.lane && steps.cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      - uses: ./.github/actions/rust-cache-save
+        with:
+          key_prefix: ${{ steps.env.outputs.key_prefix }}
+          lock: ${{ steps.env.outputs.lock }}
+          save: ${{ steps.env.outputs.save }}
+          main_scope: ${{ steps.env.outputs.main_scope }}
+          crates: ${{ env.GPUI_CRATES }}
+      - if: steps.env.outputs.save == 'true'
+        run: python3 -I scripts/ci/gpui-cache-times.py record "$GITHUB_SHA" "$RUNNER_TEMP/clippy-target/gpui-source-times.json" --crates "$GPUI_CRATES"
+      - if: steps.env.outputs.save == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          path: *rust-cache
-          key: *test-cache-key
-
-  portable:
-    name: GPUI Ubuntu (${{ matrix.lane }})
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.has_portable == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.portable) }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
-    env: *test-env
-    steps:
-      - *checkout
-      - *xcode
-      - *test-cache
-      - *rust
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
-        with:
-          tool: cargo-nextest@0.9.114
-      - *warm-checkout
-      - *run-tests
-      - *test-report
-      - *record-checkout
-      - *save-test-cache
-
-  lint:
-    name: GPUI Clippy (${{ matrix.platform }})
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macOS
-            runner: blacksmith-12vcpu-macos-27
-          - platform: Ubuntu
-            runner: blacksmith-8vcpu-ubuntu-2404
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    env:
-      CARGO_TERM_COLOR: never
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - *checkout
-      - *xcode
-      - id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: *rust-cache
-          key: ${{ runner.os == 'macOS' && format('gpui-crates-{0}-{1}', steps.xcode.outputs.build, hashFiles('rust-toolchain.toml', 'Cargo.lock')) || format('gpui-lint-linux-{0}', hashFiles('rust-toolchain.toml', 'Cargo.lock')) }}
-          restore-keys: ${{ runner.os == 'macOS' && format('gpui-crates-{0}-', steps.xcode.outputs.build) || 'gpui-lint-linux-' }}
-      - *rust
-      - *metal
-      - name: Clippy
-        run: |
-          if [ "$RUNNER_OS" = macOS ]; then
-            scripts/gpui-checks.sh clippy
-          else
-            cargo clippy --locked --no-deps -p ardia-state -p ardia-theme -p ardia-telemetry --all-targets -- -D warnings
-          fi
-      - if: ${{ success() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: *rust-cache
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+          path: ${{ runner.temp }}/clippy-target
+          key: ${{ steps.env.outputs.key_prefix }}-clippy-${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, steps.env.outputs.lock) || steps.env.outputs.main_scope }}
 
   bundle:
     name: GPUI macOS bundle
@@ -270,181 +307,214 @@ jobs:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
     steps:
-      - *checkout
-      - *xcode
-      - id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: *rust-cache
-          key: gpui-visuals-${{ steps.xcode.outputs.build }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: |
-            gpui-visuals-${{ steps.xcode.outputs.build }}-
-            gpui-crates-${{ steps.xcode.outputs.build }}-
-      - *rust
-      - *metal
-      - run: GPUI_CHECKS_OUT="$RUNNER_TEMP/gpui-app" scripts/gpui-checks.sh bundle
-      - if: ${{ success() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: *rust-cache
-          key: ${{ steps.cache.outputs.cache-primary-key }}
-
-  portable-checks:
-    name: GPUI format and schema
-    needs: gate
-    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 10
-    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Rustfmt
-        run: |
-          rustup toolchain install --profile minimal --component rustfmt
-          scripts/gpui-checks.sh fmt
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - id: env
+        uses: ./.github/actions/rust-env
         with:
-          node-version: 24
-      - name: Old app telemetry schema
-        run: |
-          npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/typescript" typescript@5.9.3
-          TYPESCRIPT_DIR="$RUNNER_TEMP/typescript/node_modules/typescript" scripts/gpui-checks.sh schema
-
-  coverage:
-    name: GPUI crates
-    needs: [plan, native, portable, lint, portable-checks, bundle]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.native.result == 'success' && needs.lint.result == 'success' && needs.portable-checks.result == 'success' && (needs.portable.result == 'success' || needs.plan.outputs.has_portable == 'false') && (needs.bundle.result == 'success' || needs.plan.outputs.bundle == 'false') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 5
-    steps:
-      - *checkout
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+          cache_prefix: gpui-bundle-macos-v2
+          lock_hash: ${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          metal: "true"
+      - run: GPUI_CHECKS_OUT="$RUNNER_TEMP/gpui-app" scripts/gpui-checks.sh bundle
+      - uses: ./.github/actions/rust-cache-save
         with:
-          pattern: gpui-tests-*
-          path: ${{ runner.temp }}/gpui-reports
-          merge-multiple: true
-      - name: Account for every selected test
-        env:
-          GPUI_LANES: ${{ needs.plan.outputs.lanes }}
-        run: |
-          python3 -IB scripts/ci/gpui-tests.test.py
-          python3 -I scripts/ci/gpui-tests.py verify "$RUNNER_TEMP/gpui-reports" --lanes "$GPUI_LANES"
+          key_prefix: ${{ steps.env.outputs.key_prefix }}
+          lock: ${{ steps.env.outputs.lock }}
+          save: ${{ steps.env.outputs.save }}
+          main_scope: ${{ steps.env.outputs.main_scope }}
 
-  attached-linux:
-    name: GPUI attached (Linux x64)
+  windows-lint:
+    name: GPUI lint (Windows)
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop == 'true' }}
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 60
+    runs-on: windows-latest
+    timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      GPUI_CRATES: ${{ needs.plan.outputs.crates_csv }}
     defaults:
       run:
         shell: bash
     steps:
+      - name: Line endings as committed
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - id: env
+        uses: ./.github/actions/rust-env
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: &linux-attachment-cache-key gpui-attachment-v2-linux-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}-${{ github.sha }}
-          restore-keys: |
-            gpui-attachment-v2-linux-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}-
-            gpui-attachment-v2-linux-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-main-
-            gpui-attached-linux-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - id: packages
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+          cache_prefix: gpui-lint-windows-v1
+          lock_hash: ${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          components: clippy
+          use_lld: "true"
+      - name: Check workspace
+        if: needs.plan.outputs.full == 'true'
+        run: scripts/gpui-checks.sh check
+      - name: Clippy
+        run: scripts/gpui-checks.sh --crates "$GPUI_CRATES" clippy
+      - uses: ./.github/actions/rust-cache-save
         with:
-          path: ${{ runner.temp }}/gpui-apt/*.deb
-          key: &linux-package-cache-key gpui-ubuntu-2404-dev-packages-${{ runner.arch }}-${{ hashFiles('scripts/ci/gpui-linux-dev-packages.sh') }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}
-          restore-keys: gpui-ubuntu-2404-dev-packages-${{ runner.arch }}-${{ hashFiles('scripts/ci/gpui-linux-dev-packages.sh') }}-main
-      - name: System packages
-        run: scripts/ci/gpui-linux-dev-packages.sh "$RUNNER_TEMP/gpui-apt"
-      - if: ${{ success() && steps.packages.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ${{ runner.temp }}/gpui-apt/*.deb
-          key: *linux-package-cache-key
-      - name: Toolchain
-        run: |
-          command -v rustup >/dev/null || { curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"; }
-          rustup toolchain install
-          rustc --version && cargo --version
-      - name: Reuse Cargo artifacts for unchanged sources
-        run: python3 -I scripts/ci/gpui-cache-times.py restore "$GITHUB_SHA" target/gpui-source-times.json
-      - name: Attached harness
-        run: scripts/gpui-checks.sh attached
-      - name: Record cached source timestamps
-        if: ${{ success() && steps.cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        run: python3 -I scripts/ci/gpui-cache-times.py record "$GITHUB_SHA" target/gpui-source-times.json
-      - if: ${{ success() && steps.cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: *rust-cache
-          key: *linux-attachment-cache-key
+          key_prefix: ${{ steps.env.outputs.key_prefix }}
+          lock: ${{ steps.env.outputs.lock }}
+          save: ${{ steps.env.outputs.save }}
+          main_scope: ${{ steps.env.outputs.main_scope }}
 
-  attached-windows:
-    name: GPUI attached (Windows x64)
+  windows:
+    name: GPUI Windows (x64) shard ${{ matrix.shard }}
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "0"
+      GPUI_CRATES: ${{ needs.plan.outputs.windows_crates_csv }}
     defaults:
       run:
         shell: bash
     steps:
+      - name: Line endings as committed
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - id: env
+        uses: ./.github/actions/rust-env
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: &windows-attachment-cache-key gpui-attachment-v2-windows-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}-${{ github.sha }}
-          restore-keys: |
-            gpui-attachment-v2-windows-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}-
-            gpui-attachment-v2-windows-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-main-
-            gpui-attached-windows-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - name: Toolchain
-        run: |
-          rustup toolchain install
-          rustc --version && cargo --version
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with:
-          python-version: '3.12'
-      - name: Reuse Cargo artifacts for unchanged sources
-        run: python -I scripts/ci/gpui-cache-times.py restore "$GITHUB_SHA" target/gpui-source-times.json
-      - name: Attached harness
+          cache_prefix: gpui-windows-v3
+          lock_hash: ${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          use_lld: "true"
+      - name: Tests and harnesses
         env:
           GPUI_ATTACHED_CAPTURE_DIR: ${{ runner.temp }}/gpui-attached-captures
-        run: scripts/gpui-checks.sh attached
-      - if: ${{ always() }}
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          REPORT: ${{ runner.temp }}/windows-${{ matrix.shard }}.json
+        run: python -I scripts/ci/gpui-tests.py windows "$REPORT" --crates "$GPUI_CRATES" --harnesses --shard "$SHARD"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gpui-windows-report-${{ matrix.shard }}
+          path: ${{ runner.temp }}/windows-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+      - name: Windows window icon
+        if: needs.plan.outputs.full == 'true' && matrix.shard == 1
+        run: |
+          cargo test --locked -p gpui_windows --lib window_icon:: 2>&1 | tee "$RUNNER_TEMP/window-icon.log"
+          grep -q "test result: ok. 7 passed" "$RUNNER_TEMP/window-icon.log"
+      - name: Windows foreign window shade
+        if: needs.plan.outputs.full == 'true' && matrix.shard == 1
+        run: |
+          cargo test --locked -p gpui_windows --lib foreign_window_shade:: -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/foreign-window-shade.log"
+          grep -q "test result: ok. 11 passed" "$RUNNER_TEMP/foreign-window-shade.log"
+      - name: Windows window frame
+        if: needs.plan.outputs.full == 'true' && matrix.shard == 1
+        run: |
+          cargo test --locked -p gpui_windows --lib window_frame:: -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/window-frame.log"
+          grep -q "test result: ok. 6 passed" "$RUNNER_TEMP/window-frame.log"
+      - name: Windows file dialogs
+        if: needs.plan.outputs.full == 'true' && matrix.shard == 1
+        run: |
+          cargo test --locked -p gpui_windows --lib dialog::tests:: -- --include-ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/file-dialogs.log"
+          grep -q "test result: ok. 13 passed" "$RUNNER_TEMP/file-dialogs.log"
+      - name: Windows shadow knockout
+        if: needs.plan.outputs.full == 'true' && matrix.shard == 1
+        run: |
+          cargo test --locked -p gpui_windows --lib fast::layers::tests::a_knocked_out_shadow 2>&1 | tee "$RUNNER_TEMP/shadow-knockout.log"
+          grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/shadow-knockout.log"
+      - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: gpui-attached-windows-captures
           path: ${{ runner.temp }}/gpui-attached-captures
           if-no-files-found: ignore
           retention-days: 14
-      - name: Record cached source timestamps
-        if: ${{ success() && steps.cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        run: python -I scripts/ci/gpui-cache-times.py record "$GITHUB_SHA" target/gpui-source-times.json
-      - if: ${{ success() && steps.cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: ./.github/actions/rust-cache-save
         with:
-          path: *rust-cache
-          key: *windows-attachment-cache-key
+          key_prefix: ${{ steps.env.outputs.key_prefix }}
+          lock: ${{ steps.env.outputs.lock }}
+          save: ${{ steps.env.outputs.save == 'true' && matrix.shard == 1 }}
+          main_scope: ${{ steps.env.outputs.main_scope }}
+
+  windows-shards:
+    name: GPUI Windows shards
+    needs: [plan, windows]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every shard succeeded
+        env:
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+        run: |
+          [ "$WINDOWS_RESULT" = success ] || { echo "::error::GPUI Windows shards ended $WINDOWS_RESULT"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: gpui-windows-report-*
+          path: ${{ runner.temp }}/gpui-windows-reports
+          merge-multiple: true
+      - name: Every listed test passed on exactly one shard
+        run: python3 -I scripts/ci/gpui-tests.py verify-windows "$RUNNER_TEMP"/gpui-windows-reports/windows-*.json
+
+  coverage:
+    name: GPUI crates
+    needs: [plan, lint, linux, macos, bundle]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Upstream GPUI jobs succeeded
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+          MACOS_RESULT: ${{ needs.macos.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+          BUNDLE_RESULT: ${{ needs.bundle.result }}
+          NEED_LINUX: ${{ needs.plan.outputs.desktop }}
+          NEED_BUNDLE: ${{ needs.plan.outputs.bundle }}
+        run: |
+          set -euo pipefail
+          failed=0
+          [ "$LINT_RESULT" = success ] || { echo "::error::GPUI lint ended $LINT_RESULT"; failed=1; }
+          [ "$MACOS_RESULT" = success ] || { echo "::error::GPUI macOS ended $MACOS_RESULT"; failed=1; }
+          if [ "$NEED_LINUX" = true ] && [ "$LINUX_RESULT" != success ]; then
+            echo "::error::GPUI Linux ended $LINUX_RESULT"
+            failed=1
+          fi
+          if [ "$NEED_BUNDLE" = true ] && [ "$BUNDLE_RESULT" != success ]; then
+            echo "::error::GPUI macOS bundle ended $BUNDLE_RESULT"
+            failed=1
+          fi
+          exit "$failed"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: gpui-report-*
+          path: ${{ runner.temp }}/gpui-reports
+          merge-multiple: true
+      - name: Account for every selected test
+        env:
+          NEED_LINUX: ${{ needs.plan.outputs.desktop }}
+        run: |
+          python3 -IB scripts/ci/gpui-tests.test.py
+          args=(verify --macos "$RUNNER_TEMP/gpui-reports/macos.json")
+          if [ "$NEED_LINUX" = true ]; then
+            args+=(--linux "$RUNNER_TEMP/gpui-reports/linux.json")
+          fi
+          python3 -I scripts/ci/gpui-tests.py "${args[@]}"

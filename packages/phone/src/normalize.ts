@@ -1,6 +1,6 @@
 import type { PageNavigationState, PageState } from "./pageTypes";
 
-type NativeState = Omit<PageNavigationState, "url"> & { url?: string | null } & Partial<Omit<PageState, keyof PageNavigationState>>;
+export type NativeState = Omit<PageNavigationState, "url"> & { url?: string | null } & Partial<Omit<PageState, keyof PageNavigationState>>;
 
 export const normalizeState = (state: NativeState, isPrivate: boolean): PageState => ({
   url: state.url ?? null,

@@ -9,6 +9,8 @@ export type ToastAction = { label: string; run: () => void };
 
 export type ToastTile = { kind: "icon"; icon: ToastIcon };
 
+export type ToastOutcome = "warning" | "error";
+
 export type ToastCard = {
   key?: string;
   title: string;
@@ -20,6 +22,7 @@ export type ToastCard = {
   titleLines?: number;
   stage?: string;
   spoken?: string;
+  outcome?: ToastOutcome | null;
 };
 
 export type Toast = {
@@ -35,6 +38,13 @@ export type Toast = {
   titleLines: number;
   stage: string;
   spoken: string;
+  outcome: ToastOutcome | null;
+};
+
+export const useToastRoom = create<{ room: number }>()(() => ({ room: 0 }));
+
+export const noteToastRoom = (room: number) => {
+  if (useToastRoom.getState().room !== room) useToastRoom.setState({ room });
 };
 
 export const TOAST_DURATION_MS = 2400;
@@ -42,7 +52,24 @@ export const TOAST_LONG_DURATION_MS = 3200;
 export const TOAST_ACTION_DURATION_MS = 5000;
 export const TOAST_TITLE_LINES = 3;
 
+export const useToastHost = create<{ visible: boolean; settingsToken: number | null }>()(() => ({ visible: false, settingsToken: null }));
+
+export const noteToastHostVisible = (visible: boolean) => useToastHost.setState({ visible });
+
+export function noteToastHostSettings(phase: "appear" | "dismiss", token: number) {
+  if (phase === "appear") useToastHost.setState({ settingsToken: token });
+  else if (useToastHost.getState().settingsToken === token) useToastHost.setState({ settingsToken: null });
+}
+
 export const useToasts = create<{ toast: Toast | null; barTopY: number | null; pageBar: PageBarShown; pageBarDark: boolean | null }>()(() => ({ toast: null, barTopY: null, pageBar: "full", pageBarDark: null }));
+
+export function watchToastOutcomes(onOutcome: (outcome: ToastOutcome) => void) {
+  const initial = useToasts.getState().toast?.outcome;
+  if (initial) onOutcome(initial);
+  return useToasts.subscribe(({ toast }, previous) => {
+    if (toast !== previous.toast && toast?.outcome) onOutcome(toast.outcome);
+  });
+}
 
 export const notePageBarDark = (pageBarDark: boolean | null) => {
   if (useToasts.getState().pageBarDark !== pageBarDark) useToasts.setState({ pageBarDark });
@@ -64,6 +91,7 @@ export function watchDeckBar(measure: (() => void) | null) {
 }
 
 let next = 0;
+let expiredId: number | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 
 export const TOAST_RELEASE_MS = 1200;
@@ -75,7 +103,10 @@ function scheduleDismissal(id: number, durationMs: number) {
   timer = null;
   if (held) return;
   timer = setTimeout(() => {
-    if (useToasts.getState().toast?.id === id) useToasts.setState({ toast: null });
+    if (useToasts.getState().toast?.id === id) {
+      expiredId = id;
+      useToasts.setState({ toast: null });
+    }
   }, durationMs);
 }
 
@@ -105,20 +136,22 @@ export function toastFromCard(card: ToastCard, id: number): Toast {
     titleLines,
     stage: card.stage ?? "",
     spoken: card.spoken ?? spokenText(card.title, detail),
+    outcome: card.outcome ?? null,
   };
 }
 
-export function showToast(card: ToastCard): void;
-export function showToast(message: string, icon: ToastIcon, durationMs?: number, action?: ToastAction | null): void;
-export function showToast(messageOrCard: string | ToastCard, icon: ToastIcon = "checkmark", durationMs?: number, action: ToastAction | null = null) {
+export function showToast(card: ToastCard): number;
+export function showToast(message: string, icon: ToastIcon, durationMs?: number, action?: ToastAction | null): number;
+export function showToast(messageOrCard: string | ToastCard, icon: ToastIcon = "checkmark", durationMs?: number, action: ToastAction | null = null): number {
   const card: ToastCard = typeof messageOrCard === "string" ? { title: messageOrCard, icon, tile: { kind: "icon", icon }, durationMs, action } : messageOrCard;
+  expiredId = null;
   const showing = useToasts.getState().toast;
   const key = card.key ?? card.title;
   if (showing && showing.key === key) {
     const updated = toastFromCard(card, showing.id);
     useToasts.setState({ toast: updated });
     scheduleDismissal(showing.id, updated.durationMs);
-    return;
+    return showing.id;
   }
   next += 1;
   const id = next;
@@ -126,6 +159,25 @@ export function showToast(messageOrCard: string | ToastCard, icon: ToastIcon = "
   const made = toastFromCard(card, id);
   useToasts.setState({ toast: made });
   scheduleDismissal(id, made.durationMs);
+  return id;
+}
+
+export function updateToast(id: number, card: ToastCard): boolean {
+  const showing = useToasts.getState().toast;
+  if (showing) {
+    if (showing.id !== id) return false;
+    const updated = toastFromCard(card, showing.id);
+    useToasts.setState({ toast: updated });
+    scheduleDismissal(showing.id, updated.durationMs);
+    return true;
+  }
+  if (expiredId !== id) return false;
+  expiredId = null;
+  measureDeckBar?.();
+  const updated = toastFromCard(card, id);
+  useToasts.setState({ toast: updated });
+  scheduleDismissal(id, updated.durationMs);
+  return true;
 }
 
 export function holdToast(holding: boolean) {
@@ -140,12 +192,14 @@ export function holdToast(holding: boolean) {
 
 export function tapToast() {
   const toast = useToasts.getState().toast;
+  expiredId = null;
   useToasts.setState({ toast: null });
   toast?.action?.run();
 }
 
 export const dismissToast = () => {
   held = false;
+  expiredId = null;
   if (timer) clearTimeout(timer);
   timer = null;
   useToasts.setState({ toast: null });

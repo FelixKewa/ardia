@@ -9,12 +9,13 @@
   };
   let muted = false;
   const mutedByUs = new WeakSet();
-  const mediaEvents = ["play", "playing", "pause", "ended", "volumechange", "emptied", "loadedmetadata", "seeked", "ratechange"];
+  const mediaEvents = ["play", "playing", "pause", "ended", "volumechange", "emptied", "loadedmetadata", "loadeddata", "seeked", "ratechange"];
   const detached = new Set();
   const listened = new WeakSet();
   const heard = new WeakSet();
   let lastMedia = null;
   let lastHeard = null;
+  let lastPipVideo = null;
   let pageActions = [];
   let pagePosition = null;
   const handlers = Object.create(null);
@@ -25,6 +26,17 @@
   };
   const playing = (m) => !m.paused && !m.ended;
   const audible = (m) => playing(m) && !m.muted && m.volume > 0;
+  const hasAudibleAudio = (list) => list.some((el) => el.tagName === "AUDIO" && audible(el));
+  const autoPipVideo = (videos, list) => {
+    const known = lastPipVideo && videos.includes(lastPipVideo) ? lastPipVideo : null;
+    if (known && audible(known)) return known;
+    const direct = videos.find(audible);
+    if (direct) return direct;
+    if (!hasAudibleAudio(list)) return null;
+    if (known && !known.ended) return playing(known) ? known : null;
+    const activeVideos = videos.filter(playing);
+    return activeVideos.length === 1 ? activeVideos[0] : null;
+  };
   const applyMute = (m) => {
     if (muted && !m.muted) {
       m.muted = true;
@@ -57,33 +69,86 @@
     pagePosition.position = Math.max(0, pagePosition.duration > 0 ? Math.min(to, pagePosition.duration) : to);
     pagePosition.at = Date.now();
   };
+  const ARTWORK_URL_MAX_LENGTH = 2048;
+  const isFetchableArt = (src) => typeof src === "string" && src.length <= ARTWORK_URL_MAX_LENGTH && /^https?:/i.test(src);
+  const isSizeGap = (c) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
+  const largestSide = (sizes) => {
+    const text = typeof sizes === "string" ? sizes : "";
+    let best = 0;
+    let side = 0;
+    let leading = true;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (isSizeGap(c)) {
+        side = 0;
+        leading = true;
+      } else if (leading && c >= "0" && c <= "9") {
+        side = side > 100000 ? side : side * 10 + +c;
+        if (side > best) best = side;
+      } else {
+        leading = false;
+      }
+    }
+    return best;
+  };
+  const isBlank = (text) => {
+    for (let i = 0; i < text.length; i++) if (text[i] > " ") return false;
+    return true;
+  };
+  const posterOf = (m) => {
+    if (m.tagName !== "VIDEO" || !isFetchableArt(m.poster)) return null;
+    const named = typeof m.getAttribute === "function" ? m.getAttribute("poster") : null;
+    return typeof named === "string" && isBlank(named) ? null : m.poster;
+  };
+  const rankedArt = (artwork) => Array.from(artwork).filter(Boolean).sort((a, b) => largestSide(b.sizes) - largestSide(a.sizes)).map((a) => a.src);
+  const volumeOf = (m) => {
+    if (m.muted && !mutedByUs.has(m)) return 0;
+    const level = m.volume;
+    return typeof level === "number" && isFinite(level) && level >= 0 && level <= 1 ? ((level * 100 + 0.5) | 0) / 100 : null;
+  };
+  const setVolume = (m, level) => {
+    if (!m || typeof level !== "number" || !isFinite(level) || level < 0 || level > 1) return;
+    m.volume = level;
+    if (level > 0 && m.muted && !mutedByUs.has(m)) m.muted = false;
+  };
   let queued = false;
   const report = () => {
     queued = false;
     const list = allMedia();
-    post("media", { playing: list.some(audible), muted });
     const m = active(list);
     const session = navigator.mediaSession;
     const fromSession = sessionState();
-    if (!m || (m.paused && !m.currentTime && fromSession === "none")) return post("nowPlaying", null);
-    const meta = session && session.metadata;
-    const art = meta && meta.artwork && meta.artwork.length ? meta.artwork[meta.artwork.length - 1].src : null;
-    const state = fromSession !== "none" ? fromSession : playing(m) ? "playing" : "paused";
-    const duration = pagePosition && pagePosition.duration > 0 ? pagePosition.duration : m.duration;
-    post("nowPlaying", {
-      title: (meta && meta.title) || document.title || "",
-      artist: (meta && meta.artist) || "",
-      album: (meta && meta.album) || "",
-      artwork: art,
-      playbackState: state,
-      position: positionOf(m, state),
-      duration: isFinite(duration) ? duration : null,
-      playbackRate: pagePosition ? pagePosition.playbackRate : m.playbackRate || 1,
-      timestamp: Date.now(),
-      hasVideo: m.tagName === "VIDEO" && m.videoWidth > 0,
-      actions: pageActions,
-      controllable: fromSession !== "none" || !(m.duration > 0 && m.duration <= 5),
-      loop: !pagePosition && m.loop,
+    if (!m || (m.paused && !m.currentTime && fromSession === "none")) {
+      post("nowPlaying", null);
+    } else {
+      const meta = session && session.metadata;
+      const poster = posterOf(m);
+      const named = meta && meta.artwork && meta.artwork.length ? rankedArt(meta.artwork) : [];
+      const art = named.find(isFetchableArt) || poster || (named.length ? named[0] : null);
+      const state = fromSession !== "none" ? fromSession : playing(m) ? "playing" : "paused";
+      const duration = pagePosition && pagePosition.duration > 0 ? pagePosition.duration : m.duration;
+      post("nowPlaying", {
+        title: (meta && meta.title) || document.title || "",
+        artist: (meta && meta.artist) || "",
+        album: (meta && meta.album) || "",
+        artwork: art,
+        playbackState: state,
+        position: positionOf(m, state),
+        duration: isFinite(duration) ? duration : null,
+        playbackRate: pagePosition ? pagePosition.playbackRate : m.playbackRate || 1,
+        timestamp: Date.now(),
+        hasVideo: m.tagName === "VIDEO" && m.videoWidth > 0,
+        actions: pageActions,
+        controllable: fromSession !== "none" || !(m.duration > 0 && m.duration <= 5),
+        loop: !pagePosition && m.loop,
+        volume: volumeOf(m),
+      });
+    }
+    const videos = list.filter((el) => el.tagName === "VIDEO");
+    post("media", {
+      playing: list.some(audible),
+      hasVideo: Boolean(autoPipVideo(videos, list)),
+      muted,
     });
   };
   const schedule = () => {
@@ -132,7 +197,7 @@
     },
     true,
   );
-  const mediaFaultSites = ["netflix.com","disneyplus.com","max.com","hbomax.com","primevideo.com","hulu.com","tv.apple.com","music.apple.com","open.spotify.com","peacocktv.com","paramountplus.com","crunchyroll.com","hotstar.com","jiohotstar.com","v.qq.com","audible.com","audible.co.uk","audible.ca","audible.com.au","audible.de","audible.fr","audible.it","audible.es","audible.co.jp","audible.in","audible.com.br","canalplus.com","mycanal.fr","tv.youtube.com","osnplus.com","anghami.com"];
+  const mediaFaultSites = ["netflix.com","disneyplus.com","max.com","hbomax.com","primevideo.com","hulu.com","hulu.jp","tv.apple.com","music.apple.com","open.spotify.com","peacocktv.com","paramountplus.com","crunchyroll.com","hotstar.com","jiohotstar.com","v.qq.com","audible.com","audible.co.uk","audible.ca","audible.com.au","audible.de","audible.fr","audible.it","audible.es","audible.co.jp","audible.in","audible.com.br","canalplus.com","mycanal.fr","tv.youtube.com","osnplus.com","anghami.com","unext.jp"];
   if (location.protocol === "https:" && mediaFaultSites.some((site) => location.hostname === site || location.hostname.endsWith("." + site))) {
     let faultsRelayed = 0;
     document.addEventListener(
@@ -186,13 +251,48 @@
       true,
     );
   let pipVideo = null;
+  let pipEnded = false;
+  let pipEndedPending = false;
+  let pipSrc = "";
+  const srcOf = (v) => (v && (v.currentSrc || v.src)) || "";
+  const inPip = (v) =>
+    !!v &&
+    (document.pictureInPictureElement === v ||
+      (typeof v.webkitPresentationMode === "string" && v.webkitPresentationMode === "picture-in-picture"));
   const pip = (video, on) => {
     if (on ? pipVideo === video : pipVideo !== video) return;
     pipVideo = on ? video : null;
-    post("pip", { active: on });
+    if (on) {
+      lastPipVideo = video;
+      pipEnded = false;
+      pipEndedPending = false;
+      pipSrc = srcOf(video);
+      post("pip", { active: true });
+      return;
+    }
+    const nextSrc = srcOf(video);
+    const srcChanged = !!(pipSrc && nextSrc && nextSrc !== pipSrc);
+    const ended = pipEnded || srcChanged || !!(video && (video.ended || !video.isConnected || video.readyState === 0));
+    pipEnded = false;
+    pipEndedPending = ended;
+    pipSrc = "";
+    post("pip", { active: false, ended });
+    if (ended) schedule();
   };
   document.addEventListener("enterpictureinpicture", (e) => e.isTrusted && pip(e.target, true), true);
   document.addEventListener("leavepictureinpicture", (e) => e.isTrusted && pip(e.target, false), true);
+  document.addEventListener("ended", (e) => e.isTrusted && e.target === pipVideo && (pipEnded = true), true);
+  document.addEventListener("emptied", (e) => e.isTrusted && e.target === pipVideo && (pipEnded = true), true);
+  document.addEventListener(
+    "playing",
+    (e) => {
+      if (!e.isTrusted || e.target !== pipVideo) return;
+      if (!inPip(e.target)) return;
+      pipEnded = false;
+      pipSrc = srcOf(e.target);
+    },
+    true,
+  );
   document.addEventListener(
     "webkitpresentationmodechanged",
     (e) => e.isTrusted && e.target instanceof HTMLVideoElement && pip(e.target, e.target.webkitPresentationMode === "picture-in-picture"),
@@ -200,8 +300,12 @@
   );
   addEventListener("pagehide", (e) => {
     if (!e.isTrusted) return;
-    if (pipVideo) {
+    lastPipVideo = null;
+    if (pipVideo || pipEndedPending) {
       pipVideo = null;
+      pipEnded = false;
+      pipEndedPending = false;
+      pipSrc = "";
       post("pip", { active: false, unloaded: true });
     }
     if (isTop) return;
@@ -470,15 +574,19 @@
     let pageThemeQueued = false;
     const PAGE_THEME_GAP_MS = 100;
     const themeTouched = (records) => {
-      let page = false;
+      let touched = null;
       for (const r of records) {
         if (r.type === "childList") {
-          for (const n of r.addedNodes) if (n.nodeName === "META") return "meta";
-          for (const n of r.removedNodes) if (n.nodeName === "META") return "meta";
-        } else if (r.target.nodeName === "META") return "meta";
-        else if ((r.target === document.documentElement || r.target === document.body) && r.oldValue !== r.target.getAttribute(r.attributeName)) page = true;
+          if (r.target === document.documentElement) {
+            for (const nodes of [r.addedNodes, r.removedNodes])
+              for (const n of nodes) if (n.nodeName === "HEAD" || n.nodeName === "BODY") return "roots";
+          }
+          for (const n of r.addedNodes) if (n.nodeName === "META") touched = "meta";
+          for (const n of r.removedNodes) if (n.nodeName === "META") touched = "meta";
+        } else if (r.target.nodeName === "META") touched = "meta";
+        else if (!touched && (r.target === document.documentElement || r.target === document.body) && r.oldValue !== r.target.getAttribute(r.attributeName)) touched = "page";
       }
-      return page ? "page" : null;
+      return touched;
     };
     const queueTheme = () => {
       if (themeQueued) return;
@@ -497,25 +605,33 @@
       pageThemeQueued = true;
       after(() => {
         pageThemeQueued = false;
-        queueTheme();
+        scheduleTheme();
       }, PAGE_THEME_GAP_MS);
     };
-    const themeChanged = (records) => {
-      const touched = themeTouched(records);
-      if (touched === "meta") scheduleTheme();
-      else if (touched === "page") queuePageTheme();
-    };
-    const startTheme = () => {
-      reportTheme();
-      const observer = new NativeMutationObserver(themeChanged);
-      observer.observe(document.head || document.documentElement, {
+    let themeObserver;
+    const watchThemeRoots = () => {
+      themeObserver.disconnect();
+      if (document.head) themeObserver.observe(document.head, {
         childList: true,
         subtree: true,
         attributes: true,
         attributeFilter: ["content", "media", "name"],
       });
       for (const el of [document.documentElement, document.body])
-        if (el) observer.observe(el, { attributes: true, attributeOldValue: true, attributeFilter: ["class", "style", "data-theme"] });
+        if (el) themeObserver.observe(el, { childList: el === document.documentElement, attributes: true, attributeOldValue: true, attributeFilter: ["class", "style", "data-theme"] });
+    };
+    const themeChanged = (records) => {
+      const touched = themeTouched(records);
+      if (touched === "roots") {
+        watchThemeRoots();
+        scheduleTheme();
+      } else if (touched === "meta") scheduleTheme();
+      else if (touched === "page") queuePageTheme();
+    };
+    const startTheme = () => {
+      reportTheme();
+      themeObserver = new NativeMutationObserver(themeChanged);
+      watchThemeRoots();
       for (const ms of [300, 1000, 3000]) after(scheduleTheme, ms);
     };
     onReady(startTheme);
@@ -1379,7 +1495,7 @@
       } else if (action === "seekTo" && !call("seekto", { seekTime: seconds }) && m) {
         m.currentTime = Math.max(0, seconds);
         movePagePosition(m, isPlaying ? "playing" : "paused", seconds);
-      }
+      } else if (action === "volume") setVolume(m, seconds);
       schedule();
       return !!m || pageActions.length > 0;
     },
@@ -1398,17 +1514,32 @@
         }
       };
       if (!on) {
-        if (document.pictureInPictureElement) document.exitPictureInPicture();
-        for (const v of document.querySelectorAll("video")) if (v.webkitPresentationMode === "picture-in-picture") v.webkitSetPresentationMode("inline");
-        return true;
+        let exited = false;
+        for (const v of document.querySelectorAll("video")) {
+          if (v.webkitPresentationMode === "picture-in-picture") {
+            v.webkitSetPresentationMode("inline");
+            exited = true;
+          }
+        }
+        if (!exited && document.pictureInPictureElement) {
+          document.exitPictureInPicture();
+          exited = true;
+        }
+        return exited;
       }
       const videos = Array.from(document.querySelectorAll("video"));
       const largest = () => videos.sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0];
-      const v = videos.find(playing) || (automatic ? null : largest());
+      const v = automatic ? autoPipVideo(videos, allMedia()) : videos.find(playing) || largest();
       if (!v) return automatic ? "nothingPlaying" : false;
       if (automatic && !overFullScreen && shownFullScreen()) return false;
-      if (v.webkitSupportsPresentationMode && v.webkitSupportsPresentationMode("picture-in-picture")) v.webkitSetPresentationMode("picture-in-picture");
-      else if (v.requestPictureInPicture) v.requestPictureInPicture();
+      if (v.webkitSupportsPresentationMode) {
+        if (v.webkitSupportsPresentationMode("picture-in-picture")) {
+          v.webkitSetPresentationMode("picture-in-picture");
+          return true;
+        }
+        return automatic && v.readyState < 2 ? "notReady" : false;
+      }
+      if (v.requestPictureInPicture) v.requestPictureInPicture();
       else return false;
       return true;
     },

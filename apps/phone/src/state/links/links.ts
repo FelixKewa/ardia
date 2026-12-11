@@ -1,10 +1,13 @@
 import { AppState, Platform } from "react-native";
+import { downloads } from "../../platform/downloads";
 import { addLinkListener, initialLink, type SystemLink } from "../../platform/links";
 import { forgetTabFromAnotherApp, openPage, openPageFromAnotherApp, openSpaces, openTab, reopenArchived, searchFor, showDeck, useBrowse } from "../browse/store";
 import { readPreferences, writePreference } from "../store/browserDatabase";
 import { browserDatabase } from "../store/database";
+import { closeLibrary } from "../library/store";
 import { useOnboarding } from "../onboarding/store";
 import { closeFind, closePageMenu, closeReader } from "../page/actions";
+import { openDownloadsAlone } from "../page/pageDownloads";
 import { settled } from "../pages/store";
 import { dismissSearch, presentSearch, searchState } from "../search/store";
 import { closeSettings, openSettings } from "../settings/nav";
@@ -14,7 +17,7 @@ import { canSearchByVoice, closeVoiceSearch, presentVoiceSearch } from "../voice
 import { archivedTabById, currentTabs, setIncognito, useTabs } from "../tabs/store";
 import { findTab } from "../tabs/tabsState";
 import { serialQueue } from "../../lib/serialQueue";
-import { countUsage } from "../telemetry/telemetry";
+import { countPublicUsage } from "../telemetry/telemetry";
 import { heldLinks, holdLink, takeHeldLinks } from "./heldLinks";
 import { useBoot } from "../app/bootState";
 import { ALL_COVERS, coversToClose, heldAfterOnboarding, keptLinks, linkAction, restoredLinks, replayed, type Cover, type IncomingLink } from "./linkRules";
@@ -26,6 +29,7 @@ const CLOSE: Record<Cover, () => void> = {
   voice: closeVoiceSearch,
   sheet: () => useBrowse.setState({ sheet: null }),
   settings: closeSettings,
+  library: closeLibrary,
   pageMenu: closePageMenu,
   reader: closeReader,
   find: closeFind,
@@ -40,6 +44,7 @@ async function run(link: IncomingLink, expired: () => boolean = () => false) {
     onboarding: useOnboarding.getState().showing,
     syncEnabled: syncData().status.isEnabled,
     canSearchByVoice: canSearchByVoice(),
+    incognito: useTabs.getState().incognito,
     sharesAsShare: Platform.OS === "ios",
     tabKind: (id) => {
       const open = findTab(currentTabs(), id);
@@ -47,13 +52,14 @@ async function run(link: IncomingLink, expired: () => boolean = () => false) {
       return archivedTabById(id) ? "archived" : null;
     },
   });
+  if (action.kind !== "hold" && link.source === "system") countPublicUsage("system_links_untrusted");
+  if (action.kind === "none") countPublicUsage("system_links_rejected");
   close(coversToClose(action));
   switch (action.kind) {
     case "hold":
       holdLink(link);
       return;
     case "openUrl":
-      setIncognito(false);
       if (action.fromAnotherApp) openPageFromAnotherApp(action.url, action.origin);
       else openPage(action.url, action.origin);
       return;
@@ -62,7 +68,7 @@ async function run(link: IncomingLink, expired: () => boolean = () => false) {
       return;
     case "tray": {
       const was = useTabs.getState().incognito;
-      if (!setIncognito(action.incognito)) return;
+      if (action.incognito !== undefined && !setIncognito(action.incognito)) return;
       presentSearch(useBrowse.getState().surface === "start" ? "start" : "page", action.query, was);
       return;
     }
@@ -94,6 +100,9 @@ async function run(link: IncomingLink, expired: () => boolean = () => false) {
       void showDeck();
       return;
     }
+    case "previewFile":
+      if (!(await settled(() => downloads.openNotified(action.id), false)) && !expired()) openDownloadsAlone();
+      return;
     case "none":
       return;
   }
@@ -101,7 +110,7 @@ async function run(link: IncomingLink, expired: () => boolean = () => false) {
 
 const LINK_DEADLINE_MS = 8_000;
 
-const inOrder = serialQueue(LINK_DEADLINE_MS, () => countUsage("links_given_up"));
+const inOrder = serialQueue(LINK_DEADLINE_MS, () => countPublicUsage("links_given_up"));
 
 let handOffEpoch = 0;
 

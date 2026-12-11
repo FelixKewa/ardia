@@ -5,11 +5,26 @@ use ardia_state::{Action, DownloadId};
 use gpui::{Bounds, Pixels, TestAppContext, px};
 
 use super::support::Browser;
-use crate::host::PendingUpdate;
+use crate::host::{PendingUpdate, UpdateCommand};
 use crate::mock::HostCall;
 
 const WINDOWED_TILE_TOP: f32 = 54.0;
 const FULL_SCREEN_TILE_TOP: f32 = 17.0;
+
+struct DrawnAsMac;
+
+impl DrawnAsMac {
+    fn new() -> Self {
+        crate::window::caption_buttons::draw_as(Some(ardia_state::shortcuts::Platform::Mac));
+        DrawnAsMac
+    }
+}
+
+impl Drop for DrawnAsMac {
+    fn drop(&mut self) {
+        crate::window::caption_buttons::draw_as(None);
+    }
+}
 
 fn finished_download() -> Download {
     Download {
@@ -91,6 +106,7 @@ fn assert_in_the_footer(browser: &Browser, cx: &mut TestAppContext, selector: &'
 
 #[gpui::test]
 fn full_screen_moves_the_pinned_tiles_up_and_downloads_to_the_footer(cx: &mut TestAppContext) {
+    let _mac = DrawnAsMac::new();
     let (browser, tile) = pinned_browser(cx);
     rest(&browser, cx);
     assert_eq!(shown(&browser, cx, tile).origin.y, px(WINDOWED_TILE_TOP));
@@ -121,6 +137,7 @@ fn full_screen_moves_the_pinned_tiles_up_and_downloads_to_the_footer(cx: &mut Te
 fn an_update_that_arrives_in_full_screen_joins_downloads_without_moving_the_tiles(
     cx: &mut TestAppContext,
 ) {
+    let _mac = DrawnAsMac::new();
     let (browser, tile) = pinned_browser(cx);
     toggle_window_full_screen(&browser, cx);
     browser.host.set_pending_update(Some(PendingUpdate {
@@ -138,7 +155,12 @@ fn an_update_that_arrives_in_full_screen_joins_downloads_without_moving_the_tile
         "{update:?} sits beside {downloads:?}"
     );
     browser.click(cx, "update-button");
-    assert!(browser.host.calls().contains(&HostCall::InstallUpdate));
+    assert!(
+        browser
+            .host
+            .calls()
+            .contains(&HostCall::Update(UpdateCommand::Install))
+    );
 
     toggle_window_full_screen(&browser, cx);
     assert!(shown(&browser, cx, "update-button").bottom() <= px(WINDOWED_TILE_TOP));
@@ -146,6 +168,7 @@ fn an_update_that_arrives_in_full_screen_joins_downloads_without_moving_the_tile
 
 #[gpui::test]
 fn full_screen_keeps_a_header_that_shows_the_profile(cx: &mut TestAppContext) {
+    let _mac = DrawnAsMac::new();
     let (browser, tile) = pinned_browser(cx);
     browser.act(
         cx,

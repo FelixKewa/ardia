@@ -28,6 +28,7 @@ impl Global for NativeOwners {}
 pub struct NativeViews {
     slots: HashMap<(TabId, bool), usize>,
     retired_seen: u64,
+    refused: std::collections::HashSet<usize>,
 }
 
 const RETIRED_KEPT: usize = 1024;
@@ -72,9 +73,16 @@ fn key_of(handle: NativeViewHandle) -> usize {
     handle.as_ptr() as usize
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HeldRelease {
+    #[default]
+    None,
+    Deferred(Option<ardia_telemetry::Consent>),
+}
+
 #[derive(Default)]
 struct Held {
-    deferred: Option<Option<ardia_telemetry::Consent>>,
+    deferred: HeldRelease,
     wake: Option<(WindowId, futures::channel::oneshot::Sender<()>)>,
 }
 
@@ -87,17 +95,16 @@ fn with_held<R>(run: impl FnOnce(&mut HashMap<usize, Held>) -> R) -> R {
     run(held.get_or_insert_with(HashMap::new))
 }
 
-pub fn set_held_elsewhere(
-    handle: NativeViewHandle,
-    held: bool,
-) -> Option<Option<ardia_telemetry::Consent>> {
+pub fn set_held_elsewhere(handle: NativeViewHandle, held: bool) -> HeldRelease {
     let pointer = key_of(handle);
     with_held(|views| {
         if held {
             views.entry(pointer).or_default();
-            None
+            HeldRelease::None
         } else {
-            let released = views.remove(&pointer)?;
+            let Some(released) = views.remove(&pointer) else {
+                return HeldRelease::None;
+            };
             if let Some((_, wake)) = released.wake {
                 let _ = wake.send(());
             }
@@ -107,35 +114,50 @@ pub fn set_held_elsewhere(
 }
 
 fn defers_attach(pointer: usize, window: &Window, cx: &App) -> bool {
+    enum AttachWait {
+        NotHeld,
+        Watching,
+        Wake(futures::channel::oneshot::Receiver<()>),
+    }
     let me = window.window_handle().window_id();
     let waiting = with_held(|views| {
-        let held = views.get_mut(&pointer)?;
-        held.deferred
-            .get_or_insert_with(ardia_telemetry::counts::consent_in_scope);
+        let Some(held) = views.get_mut(&pointer) else {
+            return AttachWait::NotHeld;
+        };
+        if matches!(held.deferred, HeldRelease::None) {
+            held.deferred = HeldRelease::Deferred(ardia_telemetry::counts::consent_in_scope());
+        }
         let watched = held
             .wake
             .as_ref()
             .is_some_and(|(owner, wake)| *owner == me && !wake.is_canceled());
         if watched {
-            return Some(None);
+            return AttachWait::Watching;
         }
         let (wake, woken) = futures::channel::oneshot::channel();
         held.wake = Some((me, wake));
-        Some(Some(woken))
+        AttachWait::Wake(woken)
     });
-    let Some(woken) = waiting else {
-        return false;
-    };
-    if let Some(woken) = woken {
-        window
-            .spawn(cx, async move |cx| {
-                if woken.await.is_ok() {
-                    let _ = cx.update(|window, _| window.refresh());
-                }
-            })
-            .detach();
+    match waiting {
+        AttachWait::NotHeld => return false,
+        AttachWait::Watching => {}
+        AttachWait::Wake(woken) => {
+            window
+                .spawn(cx, async move |cx| {
+                    if woken.await.is_ok() {
+                        let _ = cx.update(|window, _| window.refresh());
+                    }
+                })
+                .detach();
+        }
     }
     true
+}
+
+fn view_holds_focus(pointer: usize, window: &Window, cx: &App) -> bool {
+    cx.try_global::<NativeOwners>()
+        .and_then(|owners| owners.views.get(&pointer))
+        .is_some_and(|owned| owned.view.focus_handle(cx).is_focused(window))
 }
 
 fn release(pointer: usize, owner: WindowId, cx: &mut App) -> bool {
@@ -200,10 +222,14 @@ impl NativeViews {
         let view = match unsafe { NativeView::new(raw, window, cx) } {
             Ok(view) => view,
             Err(error) => {
-                log::debug!("tab {tab} has no native view here: {error}");
+                if self.refused.insert(pointer) {
+                    log::debug!("tab {tab} has no native view here: {error}");
+                    ardia_telemetry::counts::count("page_views_refused_by_window");
+                }
                 return None;
             }
         };
+        self.refused.remove(&pointer);
         view.reserve_action::<RunReservedCommand>();
         view.set_background(background, cx);
         cx.default_global::<NativeOwners>().views.insert(
@@ -290,16 +316,28 @@ impl NativeViews {
             .map(|owned| owned.view.focus_handle(cx))
     }
 
+    pub fn shows_page(&self, tab: &TabId, page: Option<NativeViewHandle>) -> bool {
+        page.filter(|page| !page.is_null())
+            .is_some_and(|page| self.slots.get(&(tab.clone(), false)) == Some(&key_of(page)))
+    }
+
+    pub fn page_holds_focus(&self, window: &Window, cx: &App) -> bool {
+        self.slots
+            .iter()
+            .any(|((_, devtools), &pointer)| !devtools && view_holds_focus(pointer, window, cx))
+    }
+
+    pub fn focused_slot(&self, window: &Window, cx: &App) -> Option<(TabId, bool)> {
+        self.slots
+            .iter()
+            .find(|&(_, &pointer)| view_holds_focus(pointer, window, cx))
+            .map(|((tab, devtools), _)| (tab.clone(), *devtools))
+    }
+
     pub fn holds_focus(&self, window: &Window, cx: &App) -> bool {
-        let Some(owners) = cx.try_global::<NativeOwners>() else {
-            return false;
-        };
-        self.slots.values().any(|pointer| {
-            owners
-                .views
-                .get(pointer)
-                .is_some_and(|owned| owned.view.focus_handle(cx).is_focused(window))
-        })
+        self.slots
+            .values()
+            .any(|&pointer| view_holds_focus(pointer, window, cx))
     }
 
     pub fn focus(&self, tab: &TabId, window: &mut Window, cx: &mut App) -> bool {
@@ -312,7 +350,12 @@ impl NativeViews {
         }
     }
 
-    pub fn retain(&mut self, owner: WindowId, keep: impl Fn(&TabId) -> bool, cx: &mut App) {
+    pub fn retain(
+        &mut self,
+        owner: WindowId,
+        keep: impl Fn(&TabId) -> bool,
+        cx: &mut App,
+    ) -> Vec<usize> {
         let gone: Vec<usize> = self
             .slots
             .iter()
@@ -320,9 +363,30 @@ impl NativeViews {
             .map(|(_, pointer)| *pointer)
             .collect();
         self.slots.retain(|(tab, _), _| keep(tab));
-        for pointer in gone {
-            release(pointer, owner, cx);
+        for pointer in &gone {
+            release(*pointer, owner, cx);
         }
+        gone
+    }
+
+    pub fn retain_handing_focus_to(
+        &mut self,
+        owner: WindowId,
+        keep: impl Fn(&TabId) -> bool,
+        fallback: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let released_held_focus = self
+            .slots
+            .iter()
+            .filter(|((tab, _), _)| !keep(tab))
+            .any(|(_, &pointer)| view_holds_focus(pointer, window, cx));
+        if released_held_focus {
+            window.focus(fallback, cx);
+        }
+        self.retain(owner, keep, cx);
+        released_held_focus
     }
 
     pub fn release_retired(&mut self, owner: WindowId, cx: &mut App) -> Vec<usize> {
@@ -331,6 +395,7 @@ impl NativeViews {
         if retired.is_empty() {
             return Vec::new();
         }
+        self.refused.retain(|pointer| !retired.contains(pointer));
         let gone: Vec<usize> = self
             .slots
             .values()

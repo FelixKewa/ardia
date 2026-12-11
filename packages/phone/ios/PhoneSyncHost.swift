@@ -9,8 +9,8 @@ import PhoneSync
 public final class PhoneSyncHost {
   public static let shared = PhoneSyncHost()
 
-  static var folder: URL { URL.applicationSupportDirectory.appending(path: "PhoneSync", directoryHint: .isDirectory) }
-  static var database: URL { URL.documentsDirectory.appending(path: "SQLite/browser.db") }
+  nonisolated static var folder: URL { URL.applicationSupportDirectory.appending(path: "PhoneSync", directoryHint: .isDirectory) }
+  static var database: URL? { BrowserDatabaseLocation.settledFile }
 
   public static var legacyGate: LegacyImportGate { LegacyPaths.gate }
 
@@ -19,9 +19,11 @@ public final class PhoneSyncHost {
     case view
     case incoming
     case inbox(Int)
+    case shareFailed
   }
 
-  let inbox: PhoneInbox
+  nonisolated static let inboxStore = PhoneInbox(file: folder.appending(path: "inbox.json"))
+  var inbox: PhoneInbox { Self.inboxStore }
   private let source: PhoneBrowsingSource
   private(set) var service: SyncService
   private(set) var isDemo = false
@@ -31,8 +33,7 @@ public final class PhoneSyncHost {
   private var announced = Set<String>()
   private(set) var incoming: [ReceivedTab] = []
   private let exporter = WidgetExporter()
-  private var sharesInFlight = Set<UUID>()
-  static let shareSyncWait: Duration = .seconds(20)
+  private(set) lazy var outbox = ShareOutbox { PhoneSyncHost.shared }
 
   var widgetColorChoice: String? {
     didSet { if widgetColorChoice != oldValue { exportWidget() } }
@@ -58,10 +59,17 @@ public final class PhoneSyncHost {
     var values = URLResourceValues()
     values.isExcludedFromBackup = true
     try? folder.setResourceValues(values)
-    inbox = PhoneInbox(file: Self.folder.appending(path: "inbox.json"))
-    source = PhoneBrowsingSource(database: Self.database, inbox: inbox, engine: .expoSQLite, isReady: { !PhoneSyncHost.legacyGate.holdsSync })
+    let database = Self.database
+    source = PhoneBrowsingSource(
+      database: database ?? BrowserDatabaseLocation.app.privateFolder.appending(path: BrowserDatabaseLocation.fileName),
+      inbox: Self.inboxStore,
+      engine: .expoSQLite,
+      location: BrowserDatabaseLocation.app,
+      isReady: { database != nil && !PhoneSyncHost.legacyGate.holdsSync }
+    )
     service = SyncService()
     service.source = source
+    service.afterBackgroundRefresh = { [weak self] in await self?.drainOutbox() }
     source.onReceived = { [weak self] tabs in self?.announce(tabs) }
     inbox.onChange = { [weak self] count in
       Task { @MainActor in self?.listener?(.inbox(count)) }
@@ -76,17 +84,36 @@ public final class PhoneSyncHost {
     launched = true
     LegacySettings.applyAtLaunch()
     SyncService.registerBackgroundRefresh()
+    ShareOutbox.registerProcessingTask()
+    outbox.observeSignal()
     inbox.load()
     service.start()
+    scheduleShareProcessing()
     track()
   }
 
   public func sceneBecameActive() {
     service.appBecameActive()
+    PhoneLogins.shared.refresh()
+    Task { await drainOutbox() }
   }
 
   public func sceneWillResignActive() {
     service.appWillResignActive()
+    scheduleShareProcessing()
+  }
+
+  func scheduleShareProcessing() {
+    guard !PhoneTestBuild.isDemo, !isDemo, service.isEnabled || SystemStore.shared?.hasPendingSends == true else { return }
+    ShareOutbox.scheduleProcessing()
+  }
+
+  func drainOutbox() async {
+    await outbox.drain()
+  }
+
+  func shareFailuresChanged() {
+    listener?(.shareFailed)
   }
 
   func ready() async -> SyncService {
@@ -126,11 +153,22 @@ public final class PhoneSyncHost {
     Task { await service.syncNow() }
   }
 
-  func stopSyncing() async {
-    await ready().stopSyncing()
+  @discardableResult
+  func stopSyncing() async -> Bool {
+    let loginsRevoked = await ready().stopSyncing()
     announced = []
     incoming = []
     listener?(.incoming)
+    if !loginsRevoked { NSLog("Stop Syncing couldn't delete the AutoFill items; fills stay denied and every pass retries") }
+    return loginsRevoked
+  }
+
+  func profileSavingLogins(forPage pageID: String) -> String? {
+    switch try? source.tabProfile(pageID) {
+    case .profile(let syncId)?: syncId
+    case .unassigned?: service.selectedProfile?.syncId
+    case nil: nil
+    }
   }
 
   func clearIncoming() {
@@ -149,10 +187,55 @@ public final class PhoneSyncHost {
     let current = generation
     trackStatus(current)
     trackView(current)
+    if isDemo { PhoneLogins.shared.drive(nil) } else { PhoneLogins.shared.drive(service) }
+    scheduleLabStop()
+  }
+
+  private var labScheduled = false
+
+  private func scheduleLabStop() {
+    guard !isDemo, !labScheduled else { return }
+    labScheduled = true
+    let seconds: (String) -> Double? = { key in
+      let value = PhoneTestBuild.launchArguments[key]
+      return ((value as? String).flatMap(Double.init) ?? (value as? Double)).flatMap { $0.isFinite && $0 > 0 && $0 <= 3600 ? $0 : nil }
+    }
+    if let slow = seconds("ArdiaLabSlowFolderCheck") {
+      service.labFolderCheckDelay = .seconds(slow)
+      NSLog("PAGELAB lab folder checks wait %.0f s", slow)
+    }
+    let scheduledFor = ObjectIdentifier(service)
+    if let after = seconds("ArdiaLabStopSyncingAfter") {
+      DispatchQueue.main.asyncAfter(deadline: .now() + after) { [weak self] in
+        Task { @MainActor [weak self] in
+          guard let self, !self.isDemo, ObjectIdentifier(self.service) == scheduledFor else {
+            NSLog("PAGELAB lab stop syncing skipped: the service changed")
+            return
+          }
+          NSLog("PAGELAB lab stop syncing begins")
+          let removed = await self.stopSyncing()
+          NSLog("PAGELAB lab stop syncing done removed=%@", removed ? "yes" : "no")
+        }
+      }
+    }
+    if let after = seconds("ArdiaLabSyncNowAfter") {
+      DispatchQueue.main.asyncAfter(deadline: .now() + after) { [weak self] in
+        Task { @MainActor [weak self] in
+          guard let self, !self.isDemo, ObjectIdentifier(self.service) == scheduledFor else {
+            NSLog("PAGELAB lab sync now skipped: the service changed")
+            return
+          }
+          NSLog("PAGELAB lab sync now begins")
+          await self.service.syncNow()
+          NSLog("PAGELAB lab sync now done")
+        }
+      }
+    }
   }
 
   private func trackStatus(_ current: Int) {
     let service = service
+    let lastSynced = service.lastSynced
     withObservationTracking {
       _ = (service.phase, service.isEnabled, service.pendingDownloads, service.lastSynced, service.folderName, service.deviceName, service.selectedProfileId)
     } onChange: { [weak self] in
@@ -160,6 +243,9 @@ public final class PhoneSyncHost {
         guard let self, self.generation == current else { return }
         self.listener?(.status)
         self.trackStatus(current)
+        if !self.outbox.draining, service.lastSynced != lastSynced, SystemStore.shared?.hasPendingSends == true {
+          await self.drainOutbox()
+        }
       }
     }
   }
@@ -176,34 +262,11 @@ public final class PhoneSyncHost {
         self.trackView(current)
       }
     }
-    if !isDemo, let store = SystemStore.shared { exporter.export(widget, into: store) }
+    if let store = SystemStore.shared { exporter.export(widget, into: store) }
   }
 
   private func exportWidget() {
-    guard !isDemo, let store = SystemStore.shared else { return }
+    guard let store = SystemStore.shared else { return }
     exporter.export(WidgetExporter.snapshot(sync: service, colorChoice: widgetColorChoice), into: store)
   }
-
-  func sendFromShareSheet(_ item: SystemInboxItem, to target: SystemDevice, store: SystemStore) {
-    guard !isDemo, !sharesInFlight.contains(item.id) else { return }
-    guard let url = item.url.flatMap(URL.init(string:)) else { return store.removeFromInbox(item.id) }
-    sharesInFlight.insert(item.id)
-    Task { @MainActor in
-      defer { sharesInFlight.remove(item.id) }
-      let deadline = ContinuousClock.now + Self.shareSyncWait
-      while !canAnswerShare(for: target), ContinuousClock.now < deadline {
-        try? await Task.sleep(for: .milliseconds(250))
-      }
-      guard canAnswerShare(for: target) else { return }
-      guard service.isEnabled, let device = service.snapshot.devices.first(where: { $0.id == target.id }) else {
-        return store.removeFromInbox(item.id)
-      }
-      if await service.send(url: url, title: item.title, to: device, key: item.id) { store.removeFromInbox(item.id) }
-    }
-  }
-
-  private func canAnswerShare(for target: SystemDevice) -> Bool {
-    !service.isEnabled || service.phase == .updated || service.snapshot.devices.contains { $0.id == target.id }
-  }
 }
-

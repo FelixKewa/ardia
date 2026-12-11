@@ -22,12 +22,14 @@ pub enum SightAction {
 pub struct Reported {
     pub close_again: bool,
     pub held_now: bool,
+    pub reopened_next_video: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PipReport {
     pub active: bool,
     pub unloaded: bool,
+    pub ended: bool,
 }
 
 pub fn pip_report(data: &Value) -> Option<PipReport> {
@@ -36,7 +38,34 @@ pub fn pip_report(data: &Value) -> Option<PipReport> {
         None => false,
         Some(flag) => flag.as_bool()?,
     };
-    Some(PipReport { active, unloaded })
+    let ended = match data.get("ended") {
+        None => false,
+        Some(flag) => flag.as_bool()?,
+    };
+    Some(PipReport {
+        active,
+        unloaded,
+        ended,
+    })
+}
+
+pub const PIP_RETURN_POLL_MS: u64 = 16;
+pub const PIP_RETURN_MAX_RETRIES: u8 = 15;
+pub const NOT_READY_RETRY_MS: u64 = 250;
+pub const NOT_READY_MAX_RETRIES: u8 = 8;
+
+pub fn should_defer_pip_close(
+    shown_in_window: Option<bool>,
+    held_in_full_screen: Option<bool>,
+    view_seen: bool,
+    pip_open: bool,
+    retries: u8,
+) -> bool {
+    shown_in_window == Some(true)
+        && held_in_full_screen.is_none()
+        && !view_seen
+        && pip_open
+        && retries < PIP_RETURN_MAX_RETRIES
 }
 
 pub fn full_screen_on(state: isize) -> bool {
@@ -82,6 +111,61 @@ impl WindowSights {
 
 pub const PICTURE_IN_PICTURE_FRAME_LIMIT: usize = 8;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipClose {
+    Dismissed,
+    Ended,
+    Unloaded,
+}
+
+pub fn pick_pip_frame(
+    automatic: bool,
+    selected: Option<&str>,
+    awaiting_frame: Option<&str>,
+    last_playing_video: Option<&str>,
+    playing_videos: &HashSet<String>,
+) -> Option<String> {
+    if !automatic {
+        return selected.map(str::to_owned);
+    }
+    if let Some(frame) = awaiting_frame
+        .filter(|frame| !frame.is_empty())
+        .filter(|frame| playing_videos.contains(*frame))
+    {
+        return Some(frame.to_owned());
+    }
+    if let Some(frame) = selected.filter(|frame| playing_videos.contains(*frame)) {
+        return Some(frame.to_owned());
+    }
+    if let Some(frame) = last_playing_video.filter(|frame| playing_videos.contains(*frame)) {
+        return Some(frame.to_owned());
+    }
+    if let Some(frame) = playing_videos.iter().next() {
+        return Some(frame.clone());
+    }
+    selected.map(str::to_owned)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AutoPipAnswer {
+    Opened,
+    NotReady,
+    NothingPlaying,
+    Failed,
+}
+
+fn auto_pip_answer(answer: Option<&Value>) -> AutoPipAnswer {
+    if answer_opened(answer) {
+        AutoPipAnswer::Opened
+    } else if answer.and_then(Value::as_str) == Some("notReady") {
+        AutoPipAnswer::NotReady
+    } else if answer.and_then(Value::as_str) == Some("nothingPlaying") {
+        AutoPipAnswer::NothingPlaying
+    } else {
+        AutoPipAnswer::Failed
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoPip {
     seen: bool,
@@ -92,6 +176,10 @@ pub struct AutoPip {
     seen_in_full_screen: bool,
     open_requests: u64,
     held_until_back: bool,
+    awaiting_next_play_frame: Option<String>,
+    awaiting_next_video_after_end: bool,
+    pending_next_video_reopen_request: Option<u64>,
+    not_ready_retries: u8,
     close_asked: bool,
     held_while_away: bool,
     cancelled_request: Option<u64>,
@@ -110,6 +198,10 @@ impl Default for AutoPip {
             seen_in_full_screen: false,
             open_requests: 0,
             held_until_back: false,
+            awaiting_next_play_frame: None,
+            awaiting_next_video_after_end: false,
+            pending_next_video_reopen_request: None,
+            not_ready_retries: 0,
             close_asked: false,
             held_while_away: false,
             cancelled_request: None,
@@ -132,6 +224,20 @@ impl AutoPip {
         self.held_until_back
     }
 
+    pub fn awaiting_next_play(&self) -> bool {
+        self.awaiting_next_play_frame.is_some()
+    }
+
+    pub fn awaiting_next_play_frame(&self) -> Option<&str> {
+        self.awaiting_next_play_frame
+            .as_deref()
+            .filter(|frame| !frame.is_empty())
+    }
+
+    pub fn active_or_opening(&self) -> bool {
+        self.reported_active || self.auto_opened
+    }
+
     pub fn reported_active(&self) -> bool {
         self.reported_active
     }
@@ -140,10 +246,47 @@ impl AutoPip {
         self.picture_in_picture_frames.len()
     }
 
+    pub fn picture_in_picture_frames(&self) -> impl Iterator<Item = &str> {
+        self.picture_in_picture_frames.iter().map(String::as_str)
+    }
+
+    pub fn committed(&mut self) {
+        self.auto_opened = false;
+        self.cancelled_request = None;
+        self.awaiting_next_play_frame = None;
+        self.awaiting_next_video_after_end = false;
+        self.pending_next_video_reopen_request = None;
+        self.not_ready_retries = 0;
+    }
+
+    pub fn clear_pending_reopen_for_frame(&mut self, frame: &str) -> bool {
+        if self.awaiting_next_play_frame.as_deref() == Some(frame) {
+            self.awaiting_next_play_frame = None;
+            self.awaiting_next_video_after_end = false;
+            self.pending_next_video_reopen_request = None;
+            self.not_ready_retries = 0;
+            return true;
+        }
+        false
+    }
+
     pub fn report(&mut self, data: &Value, frame: &str) -> Option<(bool, Reported)> {
         let report = pip_report(data)?;
+        if !report.active && report.unloaded {
+            self.clear_pending_reopen_for_frame(frame);
+        }
         let active = self.picture_in_picture(frame, report.active)?;
-        Some((active, self.reported(active, !report.unloaded)))
+        let close = if report.unloaded {
+            PipClose::Unloaded
+        } else if report.ended {
+            PipClose::Ended
+        } else {
+            PipClose::Dismissed
+        };
+        Some((
+            active,
+            self.reported_close_in_frame(active, close, Some(frame)),
+        ))
     }
 
     pub fn page_full_screen(&mut self, on: bool, tab: &TabId) {
@@ -153,21 +296,79 @@ impl AutoPip {
         } else if on == self.full_screen {
             return;
         } else {
-            self.settling_from_full_screen =
-                !on && (self.full_screen || self.settling_from_full_screen);
+            self.settling_from_full_screen = !on
+                && (self.full_screen || self.settling_from_full_screen)
+                && !self.auto_opened
+                && !self.reported_active;
         }
         self.full_screen = on;
         self.seen_in_full_screen = false;
     }
 
     pub fn answered(&mut self, request: u64, opened: bool) {
-        if request != self.open_requests || opened {
-            return;
+        self.answered_with_retry(request, opened, false);
+    }
+
+    pub fn answered_with_retry(&mut self, request: u64, opened: bool, not_ready: bool) -> bool {
+        self.answered_with_retry_in_frame(request, opened, not_ready, None)
+    }
+
+    pub fn answered_with_retry_in_frame(
+        &mut self,
+        request: u64,
+        opened: bool,
+        not_ready: bool,
+        frame: Option<&str>,
+    ) -> bool {
+        let answer = if opened {
+            AutoPipAnswer::Opened
+        } else if not_ready {
+            AutoPipAnswer::NotReady
+        } else {
+            AutoPipAnswer::Failed
+        };
+        self.answered_open_in_frame(request, answer, frame)
+    }
+
+    pub fn answered_open_in_frame(
+        &mut self,
+        request: u64,
+        answer: AutoPipAnswer,
+        frame: Option<&str>,
+    ) -> bool {
+        if request != self.open_requests {
+            return false;
+        }
+        if answer == AutoPipAnswer::Opened {
+            self.not_ready_retries = 0;
+            return false;
         }
         self.auto_opened = false;
         if self.cancelled_request == Some(request) {
             self.cancelled_request = None;
+            return false;
         }
+        let still_away = !self.seen && !self.reported_active && !self.held_until_back;
+        if answer == AutoPipAnswer::NotReady && still_away {
+            self.awaiting_next_play_frame = Some(frame.unwrap_or_default().to_owned());
+            if self.not_ready_retries < NOT_READY_MAX_RETRIES {
+                self.not_ready_retries += 1;
+                return true;
+            }
+            return false;
+        }
+        if self.pending_next_video_reopen_request == Some(request) {
+            self.pending_next_video_reopen_request = None;
+            if answer == AutoPipAnswer::NothingPlaying
+                && still_away
+                && self.awaiting_next_video_after_end
+            {
+                self.awaiting_next_play_frame = Some(frame.unwrap_or_default().to_owned());
+                return false;
+            }
+            self.awaiting_next_video_after_end = false;
+        }
+        false
     }
 
     pub fn sight(
@@ -216,7 +417,28 @@ impl AutoPip {
     }
 
     fn follow(&mut self, now_seen: bool, enabled: bool, playing: bool) -> SightAction {
+        if now_seen {
+            self.awaiting_next_play_frame = None;
+            self.awaiting_next_video_after_end = false;
+            self.pending_next_video_reopen_request = None;
+            self.not_ready_retries = 0;
+        }
         if now_seen == self.seen {
+            if !now_seen
+                && self.awaiting_next_play_frame.is_some()
+                && enabled
+                && playing
+                && !self.reported_active
+                && !self.auto_opened
+            {
+                self.awaiting_next_play_frame = None;
+                self.auto_opened = true;
+                self.open_requests += 1;
+                self.pending_next_video_reopen_request = self
+                    .awaiting_next_video_after_end
+                    .then_some(self.open_requests);
+                return SightAction::Open;
+            }
             return SightAction::None;
         }
         self.seen = now_seen;
@@ -224,6 +446,9 @@ impl AutoPip {
             if !enabled || !playing || self.reported_active {
                 return SightAction::None;
             }
+            self.awaiting_next_play_frame = None;
+            self.awaiting_next_video_after_end = false;
+            self.pending_next_video_reopen_request = None;
             self.auto_opened = true;
             self.open_requests += 1;
             return SightAction::Open;
@@ -266,13 +491,59 @@ impl AutoPip {
     }
 
     pub fn reported(&mut self, active: bool, dismissed: bool) -> Reported {
+        self.reported_close(
+            active,
+            if dismissed {
+                PipClose::Dismissed
+            } else {
+                PipClose::Unloaded
+            },
+        )
+    }
+
+    pub fn reported_close(&mut self, active: bool, close: PipClose) -> Reported {
+        self.reported_close_in_frame(active, close, None)
+    }
+
+    pub fn reported_close_in_frame(
+        &mut self,
+        active: bool,
+        close: PipClose,
+        frame: Option<&str>,
+    ) -> Reported {
         let mut result = Reported::default();
+        if active {
+            self.awaiting_next_play_frame = None;
+            self.awaiting_next_video_after_end = false;
+            self.not_ready_retries = 0;
+            if self.pending_next_video_reopen_request.take().is_some() {
+                result.reopened_next_video = true;
+            }
+        }
         if !active && self.reported_active {
             self.auto_opened = false;
             self.cancelled_request = None;
-            if dismissed && !self.close_asked && !self.seen && !self.held_until_back {
-                self.held_until_back = true;
-                result.held_now = true;
+            if !self.close_asked && !self.seen && !self.held_until_back {
+                match close {
+                    PipClose::Dismissed => {
+                        self.held_until_back = true;
+                        self.awaiting_next_play_frame = None;
+                        self.awaiting_next_video_after_end = false;
+                        self.pending_next_video_reopen_request = None;
+                        result.held_now = true;
+                    }
+                    PipClose::Ended => {
+                        self.awaiting_next_play_frame = Some(frame.unwrap_or_default().to_owned());
+                        self.awaiting_next_video_after_end = true;
+                        self.pending_next_video_reopen_request = None;
+                    }
+                    PipClose::Unloaded => {
+                        self.awaiting_next_play_frame = None;
+                        self.awaiting_next_video_after_end = false;
+                        self.pending_next_video_reopen_request = None;
+                        self.not_ready_retries = 0;
+                    }
+                }
             }
         }
         if active
@@ -292,6 +563,10 @@ impl AutoPip {
         self.picture_in_picture_frames.clear();
         self.reported_active = false;
         self.auto_opened = false;
+        self.awaiting_next_play_frame = None;
+        self.awaiting_next_video_after_end = false;
+        self.pending_next_video_reopen_request = None;
+        self.not_ready_retries = 0;
         self.close_asked = false;
         was_active
     }
@@ -300,10 +575,16 @@ impl AutoPip {
 #[derive(Default)]
 struct TabMedia {
     playing: HashSet<String>,
+    playing_videos: HashSet<String>,
+    last_playing_video_frame: Option<String>,
     rule: AutoPip,
     held_in_sight: bool,
     full_screen_state: isize,
     kept_shown_counted: bool,
+    pip_return_retries: u8,
+    pip_return_scheduled: bool,
+    not_ready_scheduled: bool,
+    document_generation: u64,
 }
 
 #[derive(Default)]
@@ -409,15 +690,17 @@ mod sight {
         !unsafe { ardia_pip_user_in_another_app() }
     }
 
+    type SightChanged = std::rc::Rc<dyn Fn(bool)>;
+
     thread_local! {
         static SIGHTS: RefCell<super::WindowSights> = RefCell::new(super::WindowSights::default());
-        static CHANGED: RefCell<Option<std::rc::Rc<dyn Fn()>>> = const { RefCell::new(None) };
+        static CHANGED: RefCell<Option<SightChanged>> = const { RefCell::new(None) };
     }
 
     pub fn full_screen_changed() {
         let changed = CHANGED.with(|changed| changed.borrow().clone());
         if let Some(changed) = changed {
-            changed();
+            changed(false);
         }
     }
 
@@ -477,9 +760,9 @@ mod sight {
         Some(SIGHTS.with(|sights| sights.borrow().seen(window as usize)))
     }
 
-    pub fn watch(changed: impl Fn() + 'static) {
+    pub fn watch(changed: impl Fn(bool) + 'static) {
         static ONCE: Once = Once::new();
-        let changed: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(changed);
+        let changed: SightChanged = std::rc::Rc::new(changed);
         CHANGED.with(|slot| {
             slot.borrow_mut().get_or_insert_with(|| changed.clone());
         });
@@ -497,7 +780,10 @@ mod sight {
                     ("NSApplicationDidHideNotification", Scope::App),
                     ("NSApplicationDidUnhideNotification", Scope::App),
                     ("NSApplicationDidResignActiveNotification", Scope::App),
-                    ("NSApplicationDidBecomeActiveNotification", Scope::App),
+                    (
+                        "NSApplicationDidBecomeActiveNotification",
+                        Scope::BecameActive,
+                    ),
                 ] {
                     let changed = changed.clone();
                     let block = RcBlock::new(move |note: *mut AnyObject| {
@@ -511,9 +797,9 @@ mod sight {
                             Scope::Closing => {
                                 SIGHTS.with(|sights| sights.borrow_mut().forget(object as usize))
                             }
-                            Scope::App => note_every_window(),
+                            Scope::App | Scope::BecameActive => note_every_window(),
                         }
-                        changed()
+                        changed(matches!(scope, Scope::BecameActive))
                     });
                     let observer: Option<Retained<AnyObject>> = msg_send![
                         &*center,
@@ -533,6 +819,7 @@ mod sight {
         Window,
         Closing,
         App,
+        BecameActive,
     }
 }
 
@@ -562,7 +849,7 @@ mod sight {
         None
     }
 
-    pub fn watch(_: impl Fn() + 'static) {}
+    pub fn watch(_: impl Fn(bool) + 'static) {}
 }
 
 pub fn page_full_screen_changed() {
@@ -583,6 +870,9 @@ fn answer_opened(answer: Option<&Value>) -> bool {
 
 impl AppCoordinator {
     pub(crate) fn webkit_media_message(&self, tab: &TabId, message: &PageMessage) {
+        if !self.media_tab_is_live(tab) {
+            return;
+        }
         match message.kind.as_str() {
             "nowPlaying" => {
                 let page = ardia_engine::PageMessage {
@@ -596,6 +886,11 @@ impl AppCoordinator {
             }
             "media" => {
                 let playing = message.data.get("playing").and_then(Value::as_bool) == Some(true);
+                let has_video = message
+                    .data
+                    .get("hasVideo")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(playing);
                 with_book(|book| {
                     let media = book.tabs.entry(tab.clone()).or_default();
                     if playing {
@@ -603,20 +898,53 @@ impl AppCoordinator {
                     } else {
                         media.playing.remove(&message.frame);
                     }
+                    if playing && has_video {
+                        media.playing_videos.insert(message.frame.clone());
+                        media.last_playing_video_frame = Some(message.frame.clone());
+                    } else {
+                        media.playing_videos.remove(&message.frame);
+                        if media.last_playing_video_frame.as_deref() == Some(message.frame.as_str())
+                        {
+                            media.last_playing_video_frame =
+                                media.playing_videos.iter().next().cloned();
+                        }
+                    }
                 });
                 self.webkit_watch_sight();
                 self.webkit_update_sight(tab);
             }
             "pip" => {
                 let (was_held, reported) = with_book(|book| {
-                    let rule = &mut book.tabs.entry(tab.clone()).or_default().rule;
-                    let was_held = rule.held_until_back();
-                    let reported = rule.report(&message.data, &message.frame);
-                    (was_held && !rule.held_until_back(), reported)
+                    let media = book.tabs.entry(tab.clone()).or_default();
+                    let was_held = media.rule.held_until_back();
+                    let was_awaiting_this_frame =
+                        media.rule.awaiting_next_play_frame() == Some(message.frame.as_str());
+                    let reported = media.rule.report(&message.data, &message.frame);
+                    if was_awaiting_this_frame && media.rule.awaiting_next_play_frame().is_none() {
+                        media.document_generation = media.document_generation.wrapping_add(1);
+                        media.not_ready_scheduled = false;
+                        media.pip_return_scheduled = false;
+                        media.pip_return_retries = 0;
+                    }
+                    if reported.is_some_and(|(active, _)| !active)
+                        && media.rule.awaiting_next_play()
+                    {
+                        media.playing.remove(&message.frame);
+                        media.playing_videos.remove(&message.frame);
+                        if media.last_playing_video_frame.as_deref() == Some(message.frame.as_str())
+                        {
+                            media.last_playing_video_frame =
+                                media.playing_videos.iter().next().cloned();
+                        }
+                    }
+                    (was_held && !media.rule.held_until_back(), reported)
                 });
                 let Some((active, reported)) = reported else {
                     return;
                 };
+                if reported.reopened_next_video {
+                    ardia_telemetry::counts::count("webkit_auto_pip_reopened_next_video");
+                }
                 if reported.close_again {
                     self.webkit_close_pip(tab, None);
                 }
@@ -628,6 +956,7 @@ impl AppCoordinator {
                 let changed = self.bridge.lock().media.book.set_pip(tab, active);
                 if changed {
                     self.signal.emit(HostTopics::PAGE);
+                    self.wake_lifecycle();
                 }
             }
             _ => {}
@@ -659,7 +988,7 @@ impl AppCoordinator {
             return false;
         }
         if on {
-            self.webkit_open_pip(tab, automatic, false);
+            self.webkit_open_pip(tab, automatic, false, None);
             return true;
         }
         with_book(|book| {
@@ -683,17 +1012,46 @@ impl AppCoordinator {
         true
     }
 
-    fn webkit_open_pip(&self, tab: &TabId, automatic: bool, over_full_screen: bool) {
+    fn webkit_pip_target_frame(
+        &self,
+        tab: &TabId,
+        automatic: bool,
+        awaiting_frame: Option<&str>,
+    ) -> Option<String> {
+        let selected = self.webkit_selected_frame(tab);
+        with_book(|book| {
+            let Some(media) = book.tabs.get(tab) else {
+                return selected;
+            };
+            pick_pip_frame(
+                automatic,
+                selected.as_deref(),
+                awaiting_frame,
+                media.last_playing_video_frame.as_deref(),
+                &media.playing_videos,
+            )
+        })
+    }
+
+    fn webkit_open_pip(
+        &self,
+        tab: &TabId,
+        automatic: bool,
+        over_full_screen: bool,
+        preferred_frame: Option<&str>,
+    ) {
         let code = pip_script(true, automatic, over_full_screen);
-        let frame = self.webkit_selected_frame(tab);
+        let frame = self.webkit_pip_target_frame(tab, automatic, preferred_frame);
         let consent = ardia_telemetry::counts::consent_in_scope();
-        let request = with_book(|book| {
+        let (request, doc_gen) = with_book(|book| {
             book.tabs
                 .get(tab)
-                .map(|media| media.rule.open_requests())
+                .map(|media| (media.rule.open_requests(), media.document_generation))
                 .unwrap_or_default()
         });
         let tab_again = tab.clone();
+        let target_frame = frame.clone();
+        let me = self.weak();
         services::run(
             tab,
             frame.as_deref(),
@@ -702,13 +1060,45 @@ impl AppCoordinator {
                 if !automatic {
                     return;
                 }
-                let opened = answer_opened(answer.as_ref());
-                with_book(|book| {
-                    if let Some(media) = book.tabs.get_mut(&tab_again) {
-                        media.rule.answered(request, opened);
-                    }
+                let reply = auto_pip_answer(answer.as_ref());
+                let schedule_retry = with_book(|book| {
+                    book.tabs.get_mut(&tab_again).is_some_and(|media| {
+                        if media.document_generation != doc_gen {
+                            return false;
+                        }
+                        let retry = media.rule.answered_open_in_frame(
+                            request,
+                            reply,
+                            target_frame.as_deref(),
+                        );
+                        if reply == AutoPipAnswer::Opened {
+                            media.not_ready_scheduled = false;
+                        }
+                        retry && !std::mem::replace(&mut media.not_ready_scheduled, true)
+                    })
                 });
-                if answer.as_ref().and_then(Value::as_str) == Some("nothingPlaying") {
+                if schedule_retry && let Some(c) = me.upgrade() {
+                    let tab_later = tab_again.clone();
+                    services::later(
+                        &c,
+                        std::time::Duration::from_millis(NOT_READY_RETRY_MS),
+                        move |c| {
+                            let still_same_doc = with_book(|book| {
+                                book.tabs.get_mut(&tab_later).is_some_and(|media| {
+                                    if media.document_generation != doc_gen {
+                                        return false;
+                                    }
+                                    media.not_ready_scheduled = false;
+                                    true
+                                })
+                            });
+                            if still_same_doc {
+                                c.webkit_update_sight(&tab_later);
+                            }
+                        },
+                    );
+                }
+                if reply == AutoPipAnswer::NothingPlaying {
                     ardia_telemetry::counts::add_for(
                         consent.as_ref(),
                         "auto_pip_nothing_playing",
@@ -721,28 +1111,99 @@ impl AppCoordinator {
 
     fn webkit_close_pip(&self, tab: &TabId, answered: Option<Box<dyn FnOnce(Option<Value>)>>) {
         let code = pip_script(false, false, false);
-        let frames: Vec<String> = with_book(|book| {
+        let subframes: Vec<String> = with_book(|book| {
             book.tabs
                 .get(tab)
-                .map(|media| media.playing.iter().cloned().collect())
+                .map(|media| {
+                    let mut targets: HashSet<String> = media.playing.iter().cloned().collect();
+                    for frame in media.rule.picture_in_picture_frames() {
+                        targets.insert(frame.to_owned());
+                    }
+                    targets
+                        .into_iter()
+                        .filter(|frame| !services::is_main_frame(tab, frame))
+                        .collect()
+                })
                 .unwrap_or_default()
         });
-        for frame in frames {
-            services::run(tab, Some(&frame), &code, None);
+        if let Some(answered) = answered {
+            struct CloseAggregate {
+                remaining: usize,
+                any_closed: bool,
+                answered: Option<Box<dyn FnOnce(Option<Value>)>>,
+            }
+            let total = subframes.len() + 1;
+            let state = std::rc::Rc::new(std::cell::RefCell::new(CloseAggregate {
+                remaining: total,
+                any_closed: false,
+                answered: Some(answered),
+            }));
+            let make_cb = || {
+                let state = state.clone();
+                Box::new(move |value: Option<Value>| {
+                    let done = {
+                        let mut guard = state.borrow_mut();
+                        if answer_opened(value.as_ref()) {
+                            guard.any_closed = true;
+                        }
+                        guard.remaining = guard.remaining.saturating_sub(1);
+                        if guard.remaining == 0 {
+                            guard.answered.take().map(|cb| (cb, guard.any_closed))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((cb, any_closed)) = done {
+                        cb(Some(Value::Bool(any_closed)));
+                    }
+                }) as Box<dyn FnOnce(Option<Value>)>
+            };
+            for frame in subframes {
+                services::run(tab, Some(&frame), &code, Some(make_cb()));
+            }
+            services::run(tab, None, &code, Some(make_cb()));
+        } else {
+            for frame in subframes {
+                services::run(tab, Some(&frame), &code, None);
+            }
+            services::run(tab, None, &code, None);
         }
-        services::run(tab, None, &code, answered);
         if self.bridge.lock().media.book.set_pip(tab, false) {
             self.signal.emit(HostTopics::PAGE);
+            self.wake_lifecycle();
         }
     }
 
-    fn webkit_watch_sight(&self) {
+    pub(crate) fn webkit_watch_sight(&self) {
         let me = self.weak();
-        sight::watch(move || {
+        sight::watch(move |became_active| {
             if let Some(c) = me.upgrade() {
+                if became_active {
+                    services::later(&c, std::time::Duration::ZERO, |c| {
+                        c.webkit_reconsider_sight();
+                    });
+                }
                 c.webkit_reconsider_sight();
             }
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn webkit_focus_held_full_screen(&self, pip_key_window: Option<usize>) -> bool {
+        let state = self.store().snapshot();
+        let Some(window_id) = crate::menu_bridge::focused_window(&state) else {
+            return false;
+        };
+        let Some(window) = state.window(window_id.as_str()) else {
+            return false;
+        };
+        let owner = self
+            .engine_window(&window.id)
+            .and_then(|engine_window| self.hosted_native_window(engine_window))
+            .map(|native| native.handle());
+        crate::reconcile::shown_tabs(&state, window)
+            .iter()
+            .any(|tab| crate::webkit::page::focus_fullscreen_window(tab, owner, pip_key_window))
     }
 
     pub(crate) fn webkit_reconsider_sight(&self) {
@@ -781,9 +1242,63 @@ impl AppCoordinator {
         ) else {
             return;
         };
-        let (action, held, kept_shown, over_full_screen) = with_book(|book| {
+        let (defer, schedule_retry, timed_out, doc_gen) = with_book(|book| {
             let media = book.tabs.entry(tab.clone()).or_default();
-            let playing = !media.playing.is_empty();
+            let doc_gen = media.document_generation;
+            if seen
+                && should_defer_pip_close(
+                    shown_in_window,
+                    held_in_full_screen,
+                    view_seen,
+                    media.rule.active_or_opening(),
+                    media.pip_return_retries,
+                )
+            {
+                if media.pip_return_scheduled {
+                    (true, false, false, doc_gen)
+                } else {
+                    media.pip_return_retries = media.pip_return_retries.saturating_add(1);
+                    media.pip_return_scheduled = true;
+                    (true, true, false, doc_gen)
+                }
+            } else {
+                let timed_out = seen
+                    && shown_in_window == Some(true)
+                    && held_in_full_screen.is_none()
+                    && !view_seen
+                    && media.rule.active_or_opening()
+                    && media.pip_return_retries >= PIP_RETURN_MAX_RETRIES;
+                media.pip_return_retries = 0;
+                if seen {
+                    media.not_ready_scheduled = false;
+                }
+                (false, false, timed_out, doc_gen)
+            }
+        });
+        if timed_out {
+            ardia_telemetry::counts::count("webkit_pip_return_wait_timeouts");
+        }
+        if defer {
+            if schedule_retry {
+                let tab_again = tab.clone();
+                services::later(
+                    self,
+                    std::time::Duration::from_millis(PIP_RETURN_POLL_MS),
+                    move |c| {
+                        c.webkit_retry_pip_return(&tab_again, doc_gen);
+                    },
+                );
+            }
+            return;
+        }
+        let (action, held, kept_shown, over_full_screen, preferred_frame) = with_book(|book| {
+            let media = book.tabs.entry(tab.clone()).or_default();
+            let preferred_frame = media.rule.awaiting_next_play_frame().map(str::to_owned);
+            let playing = if let Some(expected) = preferred_frame.as_deref() {
+                media.playing_videos.contains(expected)
+            } else {
+                !media.playing.is_empty()
+            };
             if full_screen_state != media.full_screen_state {
                 if full_screen_state == 1 {
                     media.kept_shown_counted = false;
@@ -813,6 +1328,7 @@ impl AppCoordinator {
                 held,
                 kept_shown,
                 media.rule.opens_over_full_screen(),
+                preferred_frame,
             )
         });
         if held {
@@ -822,7 +1338,9 @@ impl AppCoordinator {
             crate::webkit::telemetry::note_webkit_count("fullscreenKeptShown");
         }
         match action {
-            SightAction::Open => self.webkit_open_pip(tab, true, over_full_screen),
+            SightAction::Open => {
+                self.webkit_open_pip(tab, true, over_full_screen, preferred_frame.as_deref())
+            }
             SightAction::Close => self.webkit_close_pip(tab, None),
             SightAction::HeldForFullScreen => {
                 crate::webkit::telemetry::note_webkit_count("autoPictureInPictureFullscreenHold");
@@ -835,10 +1353,32 @@ impl AppCoordinator {
         }
     }
 
+    fn webkit_retry_pip_return(&self, tab: &TabId, doc_gen: u64) {
+        let still_same_doc = with_book(|book| {
+            book.tabs.get_mut(tab).is_some_and(|media| {
+                if media.document_generation != doc_gen {
+                    return false;
+                }
+                media.pip_return_scheduled = false;
+                true
+            })
+        });
+        if still_same_doc {
+            self.webkit_update_sight(tab);
+        }
+    }
+
     pub(crate) fn webkit_media_committed(&self, tab: &TabId) {
         with_book(|book| {
             if let Some(media) = book.tabs.get_mut(tab) {
                 media.playing.clear();
+                media.playing_videos.clear();
+                media.last_playing_video_frame = None;
+                media.not_ready_scheduled = false;
+                media.pip_return_retries = 0;
+                media.pip_return_scheduled = false;
+                media.document_generation = media.document_generation.wrapping_add(1);
+                media.rule.committed();
             }
         });
         self.reset_page_media(tab);
@@ -846,6 +1386,7 @@ impl AppCoordinator {
 
     pub(crate) fn webkit_media_closed(&self, tab: &TabId) {
         with_book(|book| book.tabs.remove(tab));
+        self.clear_page_media(tab);
     }
 }
 
@@ -853,709 +1394,881 @@ impl AppCoordinator {
 mod tests {
     use super::*;
 
-    use SightAction::{CloseHeldForFullScreen, HeldForFullScreen, None as Nothing, Open};
+    use std::sync::Arc;
 
-    fn tab(n: u32) -> TabId {
-        TabId::new(format!("tab-{n}"))
-    }
+    use ardia_state::actions::Action;
+    use ardia_state::ids::IdGen;
+    use ardia_state::persistence::session::{LoadOptions, SessionData};
+    use ardia_state::windows::WindowKind;
+    use ardia_state::{BrowserState, BrowserStore};
+    use serde_json::json;
 
-    fn away(rule: &mut AutoPip, seen: bool, user_in: bool) -> SightAction {
-        rule.sight(seen, user_in, true, true, true)
-    }
+    use SightAction::{
+        Close, CloseHeldForFullScreen as CloseHeld, HeldForFullScreen as HeldFs, None as Nothing,
+        Open,
+    };
 
-    fn look(rule: &mut AutoPip, seen: bool, enabled: bool, playing: bool) -> SightAction {
-        rule.sight(seen, true, true, enabled, playing)
-    }
+    #[derive(Default)]
+    struct Pip(AutoPip);
 
-    fn inline(rule: &mut AutoPip, seen: bool, inline: bool) -> SightAction {
-        rule.sight(seen, true, inline, true, true)
-    }
-
-    fn report(rule: &mut AutoPip, active: bool) -> Reported {
-        rule.reported(active, true)
-    }
-
-    #[test]
-    fn leaving_a_playing_tab_opens_once_and_returning_closes_once() {
-        let mut rule = AutoPip::default();
-        assert_eq!(away(&mut rule, false, true), Open);
-        assert_eq!(away(&mut rule, false, true), Nothing);
-        assert_eq!(away(&mut rule, true, true), SightAction::Close);
-        assert_eq!(away(&mut rule, true, true), Nothing);
-    }
-
-    #[test]
-    fn nothing_opens_with_the_setting_off_or_nothing_playing() {
-        let mut off = AutoPip::default();
-        assert_eq!(look(&mut off, false, false, true), Nothing);
-        assert_eq!(look(&mut off, true, false, true), Nothing);
-        let mut idle = AutoPip::default();
-        assert_eq!(look(&mut idle, false, true, false), Nothing);
-        assert_eq!(look(&mut idle, true, true, false), Nothing);
-    }
-
-    #[test]
-    fn a_picture_in_picture_the_person_closed_doesnt_reopen_while_away() {
-        let mut rule = AutoPip::default();
-        assert_eq!(away(&mut rule, false, false), Open);
-        report(&mut rule, true);
-        assert!(report(&mut rule, false).held_now);
-        assert_eq!(away(&mut rule, false, false), Nothing);
-        assert_eq!(away(&mut rule, true, true), Nothing);
-        assert_eq!(away(&mut rule, false, false), Open);
-    }
-
-    #[test]
-    fn a_glimpse_of_the_window_after_the_person_closed_it_while_away_doesnt_reopen_it() {
-        let mut rule = AutoPip::default();
-        assert_eq!(away(&mut rule, false, false), Open);
-        report(&mut rule, true);
-        assert!(report(&mut rule, false).held_now);
-        assert!(rule.held_until_back());
-        for _ in 0..3 {
-            assert_eq!(away(&mut rule, true, false), Nothing);
-            assert_eq!(away(&mut rule, false, false), Nothing);
+    impl Pip {
+        fn open_away() -> Self {
+            let mut p = Self::default();
+            p.aways(&[(false, false, Open)]).rep(true);
+            p
         }
-        assert_eq!(away(&mut rule, true, true), Nothing);
-        assert!(!rule.held_until_back());
-        assert_eq!(away(&mut rule, false, false), Open);
+
+        fn open_frame(frame: &str) -> Self {
+            let mut p = Self::default();
+            p.aways(&[(false, false, Open)])
+                .pips(&[(frame, true, Some(true))])
+                .rep(true);
+            p
+        }
+
+        fn fs_on() -> Self {
+            let mut p = Self::default();
+            p.fs(true, 1);
+            p
+        }
+
+        fn fs_cancel(pre_ans: Option<bool>) -> Self {
+            let mut p = Self::default();
+            p.sees(&[(false, Open)]);
+            if let Some(ok) = pre_ans {
+                p.ans(ok);
+            }
+            p.fs(true, 1).sees(&[(false, CloseHeld)]);
+            p
+        }
+
+        fn active_away(frame: &str) -> Self {
+            let mut p = Self::default();
+            p.aways(&[(false, false, Open)])
+                .rep_ok(frame, json!({"active": true}), true);
+            p
+        }
+
+        fn ended_away(frame: &str) -> Self {
+            let mut p = Self::active_away(frame);
+            p.rep_ok(frame, json!({"active": false, "ended": true}), false);
+            p
+        }
+
+        fn aways(&mut self, steps: &[(bool, bool, SightAction)]) -> &mut Self {
+            for &(seen, user_in, exp) in steps {
+                assert_eq!(self.0.sight(seen, user_in, true, true, true), exp);
+            }
+            self
+        }
+
+        fn sees(&mut self, steps: &[(bool, SightAction)]) -> &mut Self {
+            for &(seen, exp) in steps {
+                assert_eq!(self.0.sight(seen, true, true, true, true), exp);
+            }
+            self
+        }
+
+        fn looks(&mut self, steps: &[(bool, bool, bool, SightAction)]) -> &mut Self {
+            for &(seen, en, pl, exp) in steps {
+                assert_eq!(self.0.sight(seen, true, true, en, pl), exp);
+            }
+            self
+        }
+
+        fn rep(&mut self, active: bool) -> &mut Self {
+            self.0.reported(active, true);
+            self
+        }
+
+        fn held(&mut self, active: bool, exp: bool) -> &mut Self {
+            assert_eq!(self.0.reported(active, true).held_now, exp);
+            self
+        }
+
+        fn again(&mut self, active: bool, exp: bool) -> &mut Self {
+            assert_eq!(self.0.reported(active, true).close_again, exp);
+            self
+        }
+
+        fn fs(&mut self, on: bool, n: u32) -> &mut Self {
+            self.0.page_full_screen(on, &TabId::new(format!("tab-{n}")));
+            self
+        }
+
+        fn ans(&mut self, ok: bool) -> &mut Self {
+            self.0.answered(self.0.open_requests(), ok);
+            self
+        }
+
+        fn pips(&mut self, steps: &[(&str, bool, Option<bool>)]) -> &mut Self {
+            for &(frame, active, exp) in steps {
+                assert_eq!(self.0.picture_in_picture(frame, active), exp);
+            }
+            self
+        }
+
+        fn rep_ok(&mut self, frame: &str, data: Value, active: bool) -> &mut Self {
+            assert_eq!(
+                self.0.report(&data, frame),
+                Some((active, Reported::default()))
+            );
+            self
+        }
+
+        fn rep_none(&mut self, frame: &str, data: Value) -> &mut Self {
+            assert_eq!(self.0.report(&data, frame), None);
+            self
+        }
+
+        fn reopened(&mut self, frame: &str) -> bool {
+            let (_, r) = self.0.report(&json!({"active": true}), frame).unwrap();
+            r.reopened_next_video
+        }
+
+        fn retry_in(&mut self, frame: &str) -> bool {
+            self.0
+                .answered_with_retry_in_frame(self.0.open_requests(), false, true, Some(frame))
+        }
+
+        fn answer_in(&mut self, answer: AutoPipAnswer, frame: &str) -> bool {
+            self.0
+                .answered_open_in_frame(self.0.open_requests(), answer, Some(frame))
+        }
     }
 
-    #[test]
-    fn one_the_app_closed_on_a_glimpse_still_reopens_when_the_window_is_covered_again() {
-        let mut rule = AutoPip::default();
-        assert_eq!(away(&mut rule, false, false), Open);
-        report(&mut rule, true);
-        assert_eq!(away(&mut rule, true, false), SightAction::Close);
-        assert!(!report(&mut rule, false).held_now);
-        assert!(!rule.held_until_back());
-        assert_eq!(away(&mut rule, false, false), Open);
+    fn pip() -> Pip {
+        Pip::default()
     }
 
-    #[test]
-    fn one_the_person_closed_while_on_the_tab_holds_nothing() {
-        let mut rule = AutoPip::default();
-        assert_eq!(away(&mut rule, true, true), Nothing);
-        report(&mut rule, true);
-        assert!(!report(&mut rule, false).held_now);
-        assert!(!rule.held_until_back());
-        assert_eq!(away(&mut rule, false, false), Open);
-    }
-
-    #[test]
-    fn one_that_ends_while_the_window_shows_holds_nothing_even_with_another_app_in_front() {
-        let mut rule = AutoPip::default();
-        assert_eq!(away(&mut rule, false, false), Open);
-        report(&mut rule, true);
-        assert_eq!(away(&mut rule, true, false), SightAction::Close);
-        report(&mut rule, true);
-        assert!(!report(&mut rule, false).held_now);
-        assert_eq!(away(&mut rule, false, false), Open);
-    }
-
-    #[test]
-    fn coming_back_still_ends_one_the_page_opened_again_while_held() {
-        let mut rule = AutoPip::default();
-        assert_eq!(away(&mut rule, false, false), Open);
-        report(&mut rule, true);
-        assert!(report(&mut rule, false).held_now);
-        report(&mut rule, true);
-        assert_eq!(away(&mut rule, true, false), Nothing);
-        assert_eq!(away(&mut rule, true, true), SightAction::Close);
-    }
-
-    #[test]
-    fn returning_ends_one_the_page_reports_open_even_with_the_setting_off() {
-        let mut rule = AutoPip::default();
-        report(&mut rule, true);
-        assert_eq!(rule.sight(false, false, true, false, true), Nothing);
-        assert_eq!(
-            rule.sight(true, true, true, false, true),
-            SightAction::Close
+    fn send_pip(app: &AppCoordinator, tab: &TabId, frame: &str, main_frame: bool, data: Value) {
+        let origin = if main_frame {
+            "https://example.test"
+        } else {
+            "https://embed.test"
+        };
+        app.webkit_media_message(
+            tab,
+            &PageMessage {
+                kind: "pip".into(),
+                data,
+                frame: frame.into(),
+                main_frame,
+                origin: Some(origin.into()),
+                autofill: false,
+                page_url: Some("https://example.test/watch".into()),
+            },
         );
     }
 
     #[test]
-    fn leave_and_return_before_the_page_reports_still_pair_up() {
-        let mut rule = AutoPip::default();
-        assert_eq!(away(&mut rule, false, false), Open);
-        assert_eq!(away(&mut rule, true, true), SightAction::Close);
-        report(&mut rule, false);
-        assert_eq!(away(&mut rule, false, false), Open);
+    fn leave_return_hold_glimpse_and_manual_close_transitions() {
+        pip().aways(&[
+            (false, true, Open),
+            (false, true, Nothing),
+            (true, true, Close),
+            (true, true, Nothing),
+        ]);
+        for (en, pl) in [(false, true), (true, false)] {
+            pip().looks(&[(false, en, pl, Nothing), (true, en, pl, Nothing)]);
+        }
+        Pip::open_away().held(false, true).aways(&[
+            (false, false, Nothing),
+            (true, true, Nothing),
+            (false, false, Open),
+        ]);
+
+        let mut p = Pip::open_away();
+        p.held(false, true);
+        assert!(p.0.held_until_back());
+        for _ in 0..3 {
+            p.aways(&[(true, false, Nothing), (false, false, Nothing)]);
+        }
+        p.aways(&[(true, true, Nothing)]);
+        assert!(!p.0.held_until_back());
+        p.aways(&[(false, false, Open)]);
+
+        let mut p = Pip::open_away();
+        p.aways(&[(true, false, Close)]).held(false, false);
+        assert!(!p.0.held_until_back());
+        p.aways(&[(false, false, Open)]);
+
+        let mut p = pip();
+        p.aways(&[(true, true, Nothing)])
+            .rep(true)
+            .held(false, false);
+        assert!(!p.0.held_until_back());
+        p.aways(&[(false, false, Open)]);
+
+        Pip::open_away()
+            .aways(&[(true, false, Close)])
+            .rep(true)
+            .held(false, false)
+            .aways(&[(false, false, Open)]);
+        Pip::open_away()
+            .held(false, true)
+            .rep(true)
+            .aways(&[(true, false, Nothing), (true, true, Close)]);
+
+        let mut p = pip();
+        p.rep(true);
+        assert_eq!(p.0.sight(false, false, true, false, true), Nothing);
+        assert_eq!(p.0.sight(true, true, true, false, true), Close);
+
+        pip()
+            .aways(&[(false, false, Open), (true, true, Close)])
+            .rep(false)
+            .aways(&[(false, false, Open)]);
+
+        let mut p = Pip::open_away();
+        p.0.note_requested_close();
+        assert!(p.0.close_asked);
+        p.held(false, false);
+        assert!(!p.0.held_until_back());
+        p.0.note_requested_close();
+        assert!(!p.0.close_asked);
+        p.rep(true);
+        p.0.note_requested_close();
+        p.0.requested_close_failed();
+        assert!(!p.0.close_asked);
+        p.held(false, true);
     }
 
     #[test]
-    fn picture_in_picture_handed_from_one_frame_to_another_stays_open_and_never_holds_the_tab() {
-        let mut rule = AutoPip::default();
-        assert_eq!(away(&mut rule, false, false), Open);
-        assert_eq!(rule.picture_in_picture("old", true), Some(true));
-        report(&mut rule, true);
-        assert_eq!(rule.picture_in_picture("new", true), Some(true));
-        report(&mut rule, true);
-        assert_eq!(rule.picture_in_picture("old", false), None);
-        assert!(!rule.held_until_back());
-        assert!(rule.reported_active());
-        assert_eq!(rule.picture_in_picture("new", false), Some(false));
-        assert!(report(&mut rule, false).held_now);
-    }
+    fn multi_frame_handoff_unload_process_death_and_frame_cap() {
+        let mut p = Pip::open_frame("old");
+        p.pips(&[("new", true, Some(true))])
+            .rep(true)
+            .pips(&[("old", false, None)]);
+        assert!(!p.0.held_until_back() && p.0.reported_active());
+        p.pips(&[("new", false, Some(false))]).held(false, true);
 
-    #[test]
-    fn a_close_from_a_frame_that_never_popped_out_is_ignored() {
-        let mut rule = AutoPip::default();
-        assert_eq!(rule.picture_in_picture("stray", false), None);
-        assert_eq!(rule.picture_in_picture("frame", true), Some(true));
-        assert_eq!(rule.picture_in_picture("frame", true), Some(true));
-        assert_eq!(rule.picture_in_picture("frame", false), Some(false));
-        assert_eq!(rule.picture_in_picture("frame", false), None);
-    }
+        pip().pips(&[
+            ("stray", false, None),
+            ("frame", true, Some(true)),
+            ("frame", true, Some(true)),
+            ("frame", false, Some(false)),
+            ("frame", false, None),
+        ]);
 
-    #[test]
-    fn a_hand_off_where_the_old_frame_closes_first_leaves_the_tab_free_once_the_new_frame_opens() {
-        let mut rule = AutoPip::default();
-        assert_eq!(away(&mut rule, false, false), Open);
-        assert_eq!(rule.picture_in_picture("old", true), Some(true));
-        report(&mut rule, true);
-        assert_eq!(rule.picture_in_picture("old", false), Some(false));
-        report(&mut rule, false);
-        assert!(rule.held_until_back());
-        assert_eq!(rule.picture_in_picture("new", true), Some(true));
-        assert!(!rule.held_until_back());
-        report(&mut rule, true);
-        assert!(rule.reported_active());
-    }
+        let mut p = Pip::open_frame("old");
+        p.pips(&[("old", false, Some(false))]).rep(false);
+        assert!(p.0.held_until_back());
+        p.pips(&[("new", true, Some(true))]);
+        assert!(!p.0.held_until_back());
+        p.rep(true);
+        assert!(p.0.reported_active());
 
-    #[test]
-    fn a_frame_unloading_with_its_video_popped_out_while_away_doesnt_hold_the_tab() {
-        let mut rule = AutoPip::default();
-        assert_eq!(away(&mut rule, false, false), Open);
-        assert_eq!(rule.picture_in_picture("frame", true), Some(true));
-        report(&mut rule, true);
-        assert_eq!(rule.picture_in_picture("frame", false), Some(false));
-        assert!(!rule.reported(false, false).held_now);
-        assert!(!rule.held_until_back());
-        assert!(!rule.reported_active());
-    }
+        let mut p = Pip::open_frame("frame");
+        p.pips(&[("frame", false, Some(false))]);
+        assert!(
+            !p.0.reported(false, false).held_now
+                && !p.0.held_until_back()
+                && !p.0.reported_active()
+        );
 
-    #[test]
-    fn a_dead_content_process_forgets_its_frames_so_the_reloaded_pages_own_close_counts_and_holds_nothing()
-     {
-        let mut rule = AutoPip::default();
-        assert_eq!(away(&mut rule, false, false), Open);
-        assert_eq!(rule.picture_in_picture("dead", true), Some(true));
-        report(&mut rule, true);
-        assert!(rule.page_gone());
-        assert!(!rule.held_until_back());
-        assert!(!rule.reported_active());
-        assert_eq!(rule.picture_in_picture_frame_count(), 0);
-        assert_eq!(rule.picture_in_picture("fresh", true), Some(true));
-        assert_eq!(rule.picture_in_picture("fresh", false), Some(false));
-        assert!(!rule.page_gone());
-    }
+        let mut p = Pip::open_frame("dead");
+        assert!(p.0.page_gone() && !p.0.held_until_back() && !p.0.reported_active());
+        assert_eq!(p.0.picture_in_picture_frame_count(), 0);
+        p.pips(&[("fresh", true, Some(true)), ("fresh", false, Some(false))]);
+        assert!(!p.0.page_gone());
 
-    #[test]
-    fn no_more_than_a_handful_of_frames_are_kept() {
-        let mut rule = AutoPip::default();
-        for index in 0..PICTURE_IN_PICTURE_FRAME_LIMIT {
+        let mut p = pip();
+        for i in 0..PICTURE_IN_PICTURE_FRAME_LIMIT {
             assert_eq!(
-                rule.picture_in_picture(&format!("frame{index}"), true),
+                p.0.picture_in_picture(&format!("frame{i}"), true),
                 Some(true)
             );
         }
-        assert_eq!(rule.picture_in_picture("one too many", true), None);
-        assert_eq!(rule.picture_in_picture("frame0", true), Some(true));
+        p.pips(&[("one too many", true, None), ("frame0", true, Some(true))]);
         assert_eq!(
-            rule.picture_in_picture_frame_count(),
+            p.0.picture_in_picture_frame_count(),
             PICTURE_IN_PICTURE_FRAME_LIMIT
         );
-    }
 
-    #[test]
-    fn a_page_entering_its_own_full_screen_keeps_its_video_instead_of_popping_it_out() {
-        let mut rule = AutoPip::default();
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, false, true, true), HeldForFullScreen);
-        assert_eq!(look(&mut rule, false, true, true), Nothing);
-        rule.page_full_screen(false, &tab(1));
-        assert_eq!(look(&mut rule, false, true, true), Nothing);
-        assert_eq!(look(&mut rule, true, true, true), Nothing);
-        assert_eq!(look(&mut rule, false, true, true), Open);
-    }
-
-    #[test]
-    fn leaving_a_full_screen_pages_space_once_it_has_been_seen_there_opens_automatic_picture_in_picture()
-     {
-        let mut rule = AutoPip::default();
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, false, true, true), HeldForFullScreen);
-        assert_eq!(look(&mut rule, true, true, true), Nothing);
-        assert!(rule.seen_in_full_screen);
-        assert_eq!(look(&mut rule, false, true, true), Open);
-        assert_eq!(look(&mut rule, true, true, true), SightAction::Close);
-    }
-
-    #[test]
-    fn a_new_full_screen_holds_again_until_its_own_window_is_seen() {
-        let mut rule = AutoPip::default();
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, true, true, true), Nothing);
-        rule.page_full_screen(false, &tab(1));
-        assert_eq!(look(&mut rule, true, true, true), Nothing);
-        rule.page_full_screen(true, &tab(1));
-        assert!(!rule.seen_in_full_screen);
-        assert_eq!(look(&mut rule, false, true, true), HeldForFullScreen);
-    }
-
-    #[test]
-    fn a_late_pop_out_reported_after_the_full_screen_window_comes_into_sight_is_still_closed() {
-        let mut rule = AutoPip::default();
-        assert_eq!(look(&mut rule, false, true, true), Open);
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, false, true, true), CloseHeldForFullScreen);
-        assert_eq!(look(&mut rule, true, true, true), Nothing);
-        assert!(report(&mut rule, true).close_again);
-    }
-
-    #[test]
-    fn a_pop_out_that_slipped_ahead_of_full_screen_closes_once_the_page_reports_it() {
-        let mut rule = AutoPip::default();
-        assert_eq!(look(&mut rule, false, true, true), Open);
-        rule.answered(rule.open_requests(), true);
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, false, true, true), CloseHeldForFullScreen);
-        assert_eq!(look(&mut rule, false, true, true), Nothing);
-        assert_eq!(look(&mut rule, false, true, false), Nothing);
-    }
-
-    #[test]
-    fn a_picture_in_picture_the_person_opened_before_full_screen_is_left_open_and_not_counted_as_a_held_pop_out()
-     {
-        let mut rule = AutoPip::default();
-        report(&mut rule, true);
-        assert_eq!(look(&mut rule, false, false, true), Nothing);
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, false, false, true), Nothing);
-        assert_eq!(look(&mut rule, false, true, true), Nothing);
-        assert!(rule.reported_active());
-    }
-
-    #[test]
-    fn full_screen_starting_with_automatic_picture_in_picture_off_never_closes_a_manual_one() {
-        let mut rule = AutoPip::default();
-        assert_eq!(look(&mut rule, false, false, true), Nothing);
-        report(&mut rule, true);
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, false, false, true), Nothing);
-        assert!(!rule.close_asked);
-    }
-
-    #[test]
-    fn the_hold_lasts_until_the_window_is_seen_again_after_full_screen_ends() {
-        let mut rule = AutoPip::default();
-        rule.page_full_screen(true, &tab(1));
-        rule.page_full_screen(false, &tab(1));
-        assert!(rule.settling_from_full_screen);
-        assert_eq!(look(&mut rule, false, true, true), HeldForFullScreen);
-        rule.page_full_screen(true, &tab(1));
-        rule.page_full_screen(false, &tab(1));
-        assert_eq!(look(&mut rule, false, true, true), Nothing);
-        assert_eq!(look(&mut rule, true, true, true), Nothing);
-        assert!(!rule.settling_from_full_screen);
-    }
-
-    #[test]
-    fn a_full_screen_hold_counts_only_when_the_pop_out_would_have_happened() {
-        let mut off = AutoPip::default();
-        off.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut off, false, false, true), Nothing);
-        let mut idle = AutoPip::default();
-        idle.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut idle, false, true, false), Nothing);
-        assert_eq!(look(&mut idle, false, true, true), HeldForFullScreen);
-    }
-
-    #[test]
-    fn a_tab_that_was_never_in_full_screen_pops_out_as_before() {
-        let mut rule = AutoPip::default();
-        rule.page_full_screen(false, &tab(1));
-        assert!(!rule.settling_from_full_screen);
-        assert_eq!(look(&mut rule, false, true, true), Open);
-    }
-
-    #[test]
-    fn an_automatic_open_the_page_answered_as_not_opened_is_neither_closed_nor_counted_when_full_screen_follows()
-     {
-        let mut rule = AutoPip::default();
-        assert_eq!(look(&mut rule, false, true, true), Open);
-        rule.answered(rule.open_requests(), false);
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, false, true, false), Nothing);
-        assert_eq!(look(&mut rule, false, true, true), HeldForFullScreen);
-    }
-
-    #[test]
-    fn an_answer_to_an_older_automatic_open_leaves_the_newer_one_alone() {
-        let mut rule = AutoPip::default();
-        assert_eq!(look(&mut rule, false, true, true), Open);
-        let older = rule.open_requests();
-        assert_eq!(look(&mut rule, true, true, true), SightAction::Close);
-        assert_eq!(look(&mut rule, false, true, true), Open);
-        rule.answered(older, false);
-        assert!(rule.auto_opened);
-        assert_eq!(look(&mut rule, true, true, true), SightAction::Close);
-    }
-
-    #[test]
-    fn a_view_adopted_after_its_full_screen_ended_while_parked_starts_without_the_hold() {
-        let mut rule = AutoPip::default();
-        rule.page_full_screen(true, &tab(1));
-        rule.page_full_screen(false, &tab(1));
-        assert!(rule.settling_from_full_screen);
-        rule.page_full_screen(false, &tab(2));
-        assert!(!rule.settling_from_full_screen);
-        assert_eq!(look(&mut rule, false, true, true), Open);
-    }
-
-    #[test]
-    fn a_view_adopted_while_still_in_full_screen_keeps_the_hold() {
-        let mut rule = AutoPip::default();
-        rule.page_full_screen(true, &tab(1));
-        rule.page_full_screen(true, &tab(2));
-        assert!(rule.full_screen);
-        assert_eq!(look(&mut rule, false, true, true), HeldForFullScreen);
-        rule.page_full_screen(false, &tab(2));
-        assert!(rule.settling_from_full_screen);
-    }
-
-    #[test]
-    fn a_pop_out_the_page_reports_open_after_full_screen_cancelled_it_is_closed_again_once() {
-        let mut rule = AutoPip::default();
-        assert_eq!(look(&mut rule, false, true, true), Open);
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, false, true, true), CloseHeldForFullScreen);
-        rule.answered(rule.open_requests(), true);
-        assert!(report(&mut rule, true).close_again);
-        assert!(!report(&mut rule, true).close_again);
-    }
-
-    #[test]
-    fn a_picture_in_picture_the_person_opens_in_full_screen_after_the_cancelled_one_ended_stays_open()
-     {
-        let mut rule = AutoPip::default();
-        assert_eq!(look(&mut rule, false, true, true), Open);
-        rule.answered(rule.open_requests(), true);
-        assert!(!report(&mut rule, true).close_again);
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, false, true, true), CloseHeldForFullScreen);
-        assert!(!report(&mut rule, false).close_again);
-        assert!(!report(&mut rule, true).close_again);
-    }
-
-    #[test]
-    fn a_cancelled_pop_out_the_page_never_opened_doesnt_close_a_later_one() {
-        let mut rule = AutoPip::default();
-        assert_eq!(look(&mut rule, false, true, true), Open);
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, false, true, true), CloseHeldForFullScreen);
-        rule.answered(rule.open_requests(), false);
-        assert!(!report(&mut rule, true).close_again);
-    }
-
-    #[test]
-    fn a_late_report_after_the_person_is_back_or_once_full_screen_is_over_and_seen_is_left_alone() {
-        let mut rule = AutoPip::default();
-        assert_eq!(look(&mut rule, false, true, true), Open);
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, false, true, true), CloseHeldForFullScreen);
-        rule.page_full_screen(false, &tab(1));
-        assert_eq!(look(&mut rule, true, true, true), Nothing);
-        assert!(!report(&mut rule, true).close_again);
-    }
-
-    #[test]
-    fn leaving_the_space_of_a_full_screen_the_page_was_seen_in_opens_over_it() {
-        let mut rule = AutoPip::default();
-        rule.page_full_screen(true, &tab(1));
-        assert!(!rule.opens_over_full_screen());
-        assert_eq!(look(&mut rule, true, true, true), Nothing);
-        assert_eq!(look(&mut rule, false, true, true), Open);
-        assert!(rule.opens_over_full_screen());
-    }
-
-    #[test]
-    fn a_sight_change_while_webkit_is_leaving_full_screen_holds_even_after_the_full_screen_was_seen()
-     {
-        let mut rule = AutoPip::default();
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, true, true, true), Nothing);
-        rule.page_full_screen(false, &tab(1));
-        assert!(!rule.seen_in_full_screen);
-        assert!(!rule.opens_over_full_screen());
-        assert_eq!(look(&mut rule, false, true, true), HeldForFullScreen);
-        rule.page_full_screen(false, &tab(1));
-        assert_eq!(look(&mut rule, false, true, true), Nothing);
-        assert_eq!(look(&mut rule, true, true, true), Nothing);
-        assert_eq!(look(&mut rule, false, true, true), Open);
-    }
-
-    #[test]
-    fn the_exit_hold_outlasts_the_departing_full_screen_window_and_ends_only_when_the_inline_tab_is_seen()
-     {
-        let mut rule = AutoPip::default();
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(inline(&mut rule, true, false), Nothing);
-        rule.page_full_screen(false, &tab(1));
-        assert_eq!(inline(&mut rule, true, false), Nothing);
-        assert!(rule.settling_from_full_screen);
-        assert_eq!(inline(&mut rule, false, true), HeldForFullScreen);
-        assert_eq!(inline(&mut rule, true, true), Nothing);
-        assert!(!rule.settling_from_full_screen);
-        assert_eq!(inline(&mut rule, false, true), Open);
-    }
-
-    #[test]
-    fn a_picture_in_picture_the_person_already_has_open_is_never_taken_for_an_automatic_one() {
-        let mut rule = AutoPip::default();
-        report(&mut rule, true);
-        assert_eq!(look(&mut rule, false, true, true), Nothing);
-        assert!(!rule.auto_opened);
-        rule.page_full_screen(true, &tab(1));
-        assert_eq!(look(&mut rule, false, true, true), Nothing);
-        assert_eq!(look(&mut rule, false, true, true), Nothing);
-        assert!(rule.reported_active());
-    }
-
-    #[test]
-    fn a_close_the_tab_asked_for_while_unseen_never_holds_the_tab_and_a_failed_or_idle_request_doesnt_linger()
-     {
-        let mut rule = AutoPip::default();
-        assert_eq!(away(&mut rule, false, false), Open);
-        report(&mut rule, true);
-        rule.note_requested_close();
-        assert!(rule.close_asked);
-        assert!(!report(&mut rule, false).held_now);
-        assert!(!rule.held_until_back());
-        rule.note_requested_close();
-        assert!(!rule.close_asked);
-        report(&mut rule, true);
-        rule.note_requested_close();
-        rule.requested_close_failed();
-        assert!(!rule.close_asked);
-        assert!(report(&mut rule, false).held_now);
-    }
-
-    #[test]
-    fn a_pip_report_takes_only_real_booleans_and_rejects_anything_else_whole() {
-        let mut rule = AutoPip::default();
+        let mut p = pip();
+        p.pips(&[("embed-iframe", true, Some(true))]);
         assert_eq!(
-            pip_report(&serde_json::json!({"active": true})),
-            Some(PipReport {
-                active: true,
-                unloaded: false
-            })
+            p.0.picture_in_picture_frames().collect::<Vec<_>>(),
+            ["embed-iframe"]
         );
-        assert_eq!(
-            pip_report(&serde_json::json!({"active": false, "unloaded": true})),
-            Some(PipReport {
-                active: false,
-                unloaded: true
-            })
-        );
+    }
+
+    #[test]
+    fn full_screen_hold_space_leave_exit_settling_and_adoption() {
+        Pip::fs_on()
+            .sees(&[(false, HeldFs), (false, Nothing)])
+            .fs(false, 1)
+            .sees(&[(false, Nothing), (true, Nothing), (false, Open)]);
+
+        let mut p = Pip::fs_on();
+        assert!(!p.0.opens_over_full_screen());
+        p.sees(&[(false, HeldFs), (true, Nothing)]);
+        assert!(p.0.seen_in_full_screen);
+        p.sees(&[(false, Open)]);
+        assert!(p.0.opens_over_full_screen());
+        p.sees(&[(true, Close)]);
+
+        Pip::fs_on()
+            .sees(&[(false, HeldFs), (true, Nothing)])
+            .aways(&[(false, false, Open)])
+            .fs(false, 1)
+            .aways(&[(false, false, Nothing)])
+            .again(true, false)
+            .aways(&[(true, true, Close)]);
+
+        let mut p = Pip::fs_on();
+        p.sees(&[(true, Nothing)]).fs(false, 1);
+        assert!(!p.0.seen_in_full_screen && !p.0.opens_over_full_screen());
+        p.sees(&[(false, HeldFs)]).fs(false, 1).sees(&[
+            (false, Nothing),
+            (true, Nothing),
+            (false, Open),
+        ]);
+
+        let mut p = Pip::fs_on();
+        p.sees(&[(true, Nothing)])
+            .fs(false, 1)
+            .sees(&[(true, Nothing)])
+            .fs(true, 1);
+        assert!(!p.0.seen_in_full_screen);
+        p.sees(&[(false, HeldFs)]);
+
+        let mut p = Pip::fs_on();
+        p.fs(false, 1);
+        assert!(p.0.settling_from_full_screen);
+        p.sees(&[(false, HeldFs)])
+            .fs(true, 1)
+            .fs(false, 1)
+            .sees(&[(false, Nothing), (true, Nothing)]);
+        assert!(!p.0.settling_from_full_screen);
+
+        Pip::fs_on().looks(&[(false, false, true, Nothing)]);
+        Pip::fs_on().looks(&[(false, true, false, Nothing), (false, true, true, HeldFs)]);
+
+        let mut never = pip();
+        never.fs(false, 1);
+        assert!(!never.0.settling_from_full_screen);
+        never.sees(&[(false, Open)]);
+
+        let mut parked = Pip::fs_on();
+        parked.fs(false, 1);
+        assert!(parked.0.settling_from_full_screen);
+        parked.fs(false, 2);
+        assert!(!parked.0.settling_from_full_screen);
+        parked.sees(&[(false, Open)]);
+
+        let mut adopted = Pip::fs_on();
+        adopted.fs(true, 2);
+        assert!(adopted.0.full_screen);
+        adopted.sees(&[(false, HeldFs)]).fs(false, 2);
+        assert!(adopted.0.settling_from_full_screen);
+
+        let mut exit = Pip::fs_on();
+        assert_eq!(exit.0.sight(true, true, false, true, true), Nothing);
+        exit.fs(false, 1);
+        assert_eq!(exit.0.sight(true, true, false, true, true), Nothing);
+        assert!(exit.0.settling_from_full_screen);
+        exit.sees(&[(false, HeldFs), (true, Nothing)]);
+        assert!(!exit.0.settling_from_full_screen);
+        exit.sees(&[(false, Open)]);
+    }
+
+    #[test]
+    fn full_screen_cancellation_late_reports_answers_and_manual_pip() {
+        Pip::fs_cancel(None)
+            .sees(&[(true, Nothing)])
+            .again(true, true);
+        Pip::fs_cancel(Some(true))
+            .looks(&[(false, true, true, Nothing), (false, true, false, Nothing)]);
+        pip()
+            .sees(&[(false, Open)])
+            .ans(false)
+            .fs(true, 1)
+            .looks(&[(false, true, false, Nothing), (false, true, true, HeldFs)]);
+        Pip::fs_cancel(None)
+            .ans(true)
+            .again(true, true)
+            .again(true, false);
+        pip()
+            .sees(&[(false, Open)])
+            .ans(true)
+            .again(true, false)
+            .fs(true, 1)
+            .sees(&[(false, CloseHeld)])
+            .again(false, false)
+            .again(true, false);
+        Pip::fs_cancel(None).ans(false).again(true, false);
+        Pip::fs_cancel(None)
+            .fs(false, 1)
+            .sees(&[(true, Nothing)])
+            .again(true, false);
+
+        let mut p = pip();
+        p.sees(&[(false, Open)]);
+        let older = p.0.open_requests();
+        p.sees(&[(true, Close), (false, Open)]);
+        p.0.answered(older, false);
+        assert!(p.0.auto_opened);
+        p.sees(&[(true, Close)]);
+
+        for before_en in [false, true] {
+            let mut p = pip();
+            p.rep(true).looks(&[(false, before_en, true, Nothing)]);
+            assert!(!p.0.auto_opened);
+            p.fs(true, 1).looks(&[
+                (false, before_en, true, Nothing),
+                (false, true, true, Nothing),
+            ]);
+            assert!(p.0.reported_active());
+        }
+
+        let mut p = pip();
+        p.looks(&[(false, false, true, Nothing)])
+            .rep(true)
+            .fs(true, 1)
+            .looks(&[(false, false, true, Nothing)]);
+        assert!(!p.0.close_asked);
+    }
+
+    #[test]
+    fn pure_predicates_report_parsing_and_bridge_scripts() {
+        let mut rule = AutoPip::default();
+        for (s, active, unloaded, ended) in [
+            (r#"{"active":true}"#, true, false, false),
+            (r#"{"active":false,"unloaded":true}"#, false, true, false),
+            (r#"{"active":false,"ended":true}"#, false, false, true),
+            (r#"{"active":false,"ended":false}"#, false, false, false),
+        ] {
+            let v: Value = serde_json::from_str(s).unwrap();
+            assert_eq!(
+                pip_report(&v),
+                Some(PipReport {
+                    active,
+                    unloaded,
+                    ended
+                })
+            );
+        }
         for hostile in [
-            serde_json::json!({"active": 1}),
-            serde_json::json!({"active": "true"}),
-            serde_json::json!({"active": true, "unloaded": 1}),
-            serde_json::json!({"active": true, "unloaded": null}),
-            serde_json::json!(null),
-            serde_json::json!([true]),
+            json!({"active": 1}),
+            json!({"active": "true"}),
+            json!({"active": true, "unloaded": 1}),
+            json!({"active": true, "unloaded": null}),
+            json!({"active": false, "ended": "yes"}),
+            json!(null),
+            json!([true]),
         ] {
             assert_eq!(pip_report(&hostile), None, "{hostile}");
             assert_eq!(rule.report(&hostile, "frame"), None, "{hostile}");
         }
         assert_eq!(rule.picture_in_picture_frame_count(), 0);
         assert_eq!(
-            rule.report(&serde_json::json!({"active": true}), "frame"),
+            rule.report(&json!({"active": true}), "frame"),
             Some((true, Reported::default()))
         );
-    }
 
-    #[test]
-    fn only_entering_and_in_full_screen_count_as_on_so_leaving_starts_the_exit_hold() {
-        assert!(!full_screen_on(0));
-        assert!(full_screen_on(1));
-        assert!(full_screen_on(2));
-        assert!(!full_screen_on(3));
-    }
+        for (state, on) in [(0, false), (1, true), (2, true), (3, false)] {
+            assert_eq!(full_screen_on(state), on);
+        }
 
-    #[test]
-    fn a_page_held_in_full_screen_is_seen_while_its_full_screen_window_is_whatever_the_tab_shows() {
-        assert_eq!(
-            tab_in_sight(Some(false), Some(true), true, Some(true), || false),
-            Some(true)
-        );
-        assert_eq!(
-            tab_in_sight(Some(true), Some(false), true, Some(true), || true),
-            Some(false)
-        );
-        assert_eq!(
-            tab_in_sight(None, Some(true), true, None, || false),
-            Some(true)
-        );
-        assert_eq!(
-            tab_in_sight(Some(false), None, true, Some(true), || true),
-            Some(false)
-        );
-        assert_eq!(
-            tab_in_sight(Some(true), None, true, Some(true), || false),
-            Some(true)
-        );
-    }
+        for (shown, held, hosted, win, view, exp) in [
+            (Some(false), Some(true), true, Some(true), false, Some(true)),
+            (Some(true), Some(false), true, Some(true), true, Some(false)),
+            (None, Some(true), true, None, false, Some(true)),
+            (Some(false), None, true, Some(true), true, Some(false)),
+            (Some(true), None, true, Some(true), false, Some(true)),
+            (Some(true), Some(true), true, Some(false), false, Some(true)),
+            (Some(true), None, true, Some(false), true, Some(false)),
+            (None, None, true, None, true, Some(true)),
+            (Some(true), None, false, None, false, Some(false)),
+            (Some(true), None, true, None, false, None),
+        ] {
+            assert_eq!(tab_in_sight(shown, held, hosted, win, || view), exp);
+        }
 
-    #[test]
-    fn leaving_full_screen_in_a_moved_window_keeps_the_tab_in_sight() {
-        let mut rule = AutoPip::default();
-        let view_left_behind = || false;
-        let exiting = tab_in_sight(Some(true), Some(true), true, Some(false), view_left_behind);
-        assert_eq!(exiting, Some(true));
-        assert_eq!(look(&mut rule, true, true, true), SightAction::None);
-        let put_back = tab_in_sight(Some(true), None, true, Some(true), view_left_behind);
-        assert_eq!(put_back, Some(true));
-        assert_eq!(look(&mut rule, true, true, true), SightAction::None);
-        let switched_away = tab_in_sight(Some(false), None, true, Some(true), || true);
-        assert_eq!(switched_away, Some(false));
-        assert_eq!(look(&mut rule, false, true, true), SightAction::Open);
-        assert_eq!(
-            tab_in_sight(Some(true), None, true, Some(false), || true),
-            Some(false)
-        );
-        assert_eq!(tab_in_sight(None, None, true, None, || true), Some(true));
-        assert_eq!(
-            tab_in_sight(Some(true), None, false, None, || false),
-            Some(false)
-        );
-    }
+        let max = PIP_RETURN_MAX_RETRIES;
+        for (shown, held, view, pip, retries, defer) in [
+            (Some(true), None, false, true, 0, true),
+            (Some(true), None, false, true, max - 1, true),
+            (Some(true), None, false, true, max, false),
+            (Some(true), None, true, true, 0, false),
+            (Some(true), None, false, false, 0, false),
+            (Some(true), Some(false), false, true, 0, false),
+            (Some(false), None, false, true, 0, false),
+        ] {
+            assert_eq!(
+                should_defer_pip_close(shown, held, view, pip, retries),
+                defer
+            );
+        }
 
-    #[test]
-    fn moving_a_playing_tab_to_a_new_window_never_opens_picture_in_picture() {
-        let mut rule = AutoPip::default();
+        let mut playing = HashSet::new();
+        let vf = Some("v");
+        for (frames, auto, a, b, c, exp) in [
+            (&["v"][..], false, Some("p"), None, vf, Some("p")),
+            (&["v"], true, Some("a"), vf, None, vf),
+            (&["v"], true, Some("old"), None, vf, vf),
+            (&["v", "old"], true, Some("old"), None, vf, Some("old")),
+            (&[], false, Some("m"), None, None, Some("m")),
+        ] {
+            playing.clear();
+            playing.extend(frames.iter().map(|&f| f.to_owned()));
+            assert_eq!(pick_pip_frame(auto, a, b, c, &playing).as_deref(), exp);
+        }
+
+        Pip::default().sees(&[(true, Nothing), (true, Nothing), (false, Open)]);
+
+        let mut p = Pip::default();
         let mut sights = WindowSights::default();
-        let new_window = 0x7000;
-        let mid_move = tab_in_sight(Some(true), None, true, None, || false);
+        let w = 0x7000;
         assert_eq!(
-            mid_move, None,
-            "while the new window has no native window yet there's nothing to decide"
+            tab_in_sight(Some(true), None, true, Some(sights.seen(w)), || false),
+            Some(true)
         );
-        let first_look = tab_in_sight(
-            Some(true),
-            None,
-            true,
-            Some(sights.seen(new_window)),
-            || false,
-        );
+        p.sees(&[(true, Nothing)]);
+        sights.note(w, false);
+        assert!(!sights.seen(w));
+        p.sees(&[(false, Open)]);
+        sights.note(w, true);
+        p.sees(&[(sights.seen(w), Close)]);
+        sights.forget(w);
+        assert!(sights.seen(w));
+
         assert_eq!(
-            first_look,
-            Some(true),
-            "a window counts as seen until macOS says it's covered"
+            media_script("seek", 3.5),
+            "window.__ardia && window.__ardia.media(\"seek\", 3.5)"
         );
-        assert_eq!(look(&mut rule, true, true, true), SightAction::None);
-        sights.note(new_window, false);
-        assert!(!sights.seen(new_window));
-        assert_eq!(look(&mut rule, false, true, true), SightAction::Open);
-        sights.note(new_window, true);
-        assert_eq!(
-            look(&mut rule, sights.seen(new_window), true, true),
-            SightAction::Close
-        );
-        sights.forget(new_window);
-        assert!(sights.seen(new_window));
+        assert!(media_script("play", f64::NAN).ends_with(", 0)"));
+        for (auto, over) in [(false, false), (true, true)] {
+            assert_eq!(
+                pip_script(true, auto, over),
+                format!(
+                    "window.__ardia ? window.__ardia.pictureInPicture(true, {auto}, {over}) : false"
+                )
+            );
+        }
     }
 
     const PAGE_SCRIPT_HARNESS: &str = r#"
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 const source = readFileSync(process.argv[1], "utf8");
-class VideoElement {}
-function pageWithVideos(videos, shown = {}, parent = null) {
-  const noop = () => {};
-  const listeners = {};
-  const posted = [];
-  const document = { readyState: "complete", addEventListener: (name, run) => (listeners[name] = run), removeEventListener: noop, querySelectorAll: (s) => (s === "video" ? videos.slice() : []), dispatchEvent: () => true, pictureInPictureElement: null, body: null, documentElement: {}, ...shown };
-  const windowListeners = {};
-  const window = { document, addEventListener: (name, run) => (windowListeners[name] ??= []).push(run), location: { protocol: "https:", hostname: "example.test", origin: "https://example.test" }, navigator: {}, performance: { now: () => 0 }, setTimeout: noop, requestAnimationFrame: noop, EventTarget: class { addEventListener() {} }, HTMLVideoElement: VideoElement, webkit: { messageHandlers: { ardia: { postMessage: (m) => posted.push(m) } } } };
+class VideoElement { addEventListener() {} }
+function pageWithVideos(videos, shown = {}, parent = null, audios = []) {
+  const noop = () => {}, timers = [], listenerLists = {}, windowListeners = {}, posted = [];
+  const listeners = new Proxy({}, { get: (_, name) => (event) => { for (const fn of listenerLists[name] || []) fn(event); } });
+  const document = { readyState: "complete", addEventListener: (name, run) => (listenerLists[name] ??= []).push(run), removeEventListener: noop, querySelectorAll: (s) => (s === "video" ? videos.slice() : s === "video, audio" ? videos.concat(audios) : []), dispatchEvent: () => true, pictureInPictureElement: null, body: null, documentElement: {}, ...shown };
+  const window = { document, addEventListener: (name, run) => (windowListeners[name] ??= []).push(run), location: { protocol: "https:", hostname: "example.test", origin: "https://example.test" }, navigator: {}, performance: { now: () => 0 }, setTimeout: (fn) => timers.push(fn), requestAnimationFrame: noop, EventTarget: class { addEventListener() {} }, HTMLMediaElement: VideoElement, HTMLVideoElement: VideoElement, webkit: { messageHandlers: { ardia: { postMessage: (m) => posted.push(m) } } } };
   window.window = window;
   window.parent = parent ?? window;
   window.top = parent ? (parent.top ?? parent) : window;
   runInNewContext(source, window);
   const pips = () => posted.filter((m) => m.kind === "pip").map((m) => m.data);
-  return { ardia: window.__ardia, listeners, windowListeners, pips };
+  const media = () => posted.filter((m) => m.kind === "media").map((m) => m.data);
+  const flush = () => { while (timers.length) timers.shift()(); };
+  const emit = (name, target, isTrusted = true) => listeners[name]?.({ type: name, target, isTrusted });
+  const hide = (isTrusted = true) => { for (const run of windowListeners.pagehide) run({ isTrusted }); };
+  return { ardia: window.__ardia, pips, media, flush, emit, hide };
 }
-function video(name, { paused }) {
-  const v = Object.assign(new VideoElement(), { name, paused, ended: false, clientWidth: 640, clientHeight: 360, webkitPresentationMode: "inline", entered: false });
+function video(name, { paused = false, muted = false, volume = 1, ...extra } = {}) {
+  const v = Object.assign(new VideoElement(), { tagName: "VIDEO", isConnected: true, name, paused, muted, volume, ended: false, clientWidth: 640, clientHeight: 360, webkitPresentationMode: "inline", entered: false }, extra);
   v.webkitSupportsPresentationMode = (mode) => mode === "picture-in-picture";
   v.webkitSetPresentationMode = (mode) => { v.webkitPresentationMode = mode; v.entered = mode === "picture-in-picture"; };
   return v;
 }
+const audio = (name, { paused = false, muted = false, volume = 1 } = {}) =>
+  Object.assign(new VideoElement(), { tagName: "AUDIO", isConnected: true, name, paused, muted, volume, ended: false });
+const srcVid = (name, src, extra = {}) => video(name, { readyState: 4, currentSrc: `https://example.test/${src}`, ...extra });
+const endInPip = (p, v) => { p.emit("enterpictureinpicture", v); v.ended = true; p.emit("ended", v); p.emit("leavepictureinpicture", v); };
+const playPick = (p, t) => { p.emit("playing", t); p.flush(); return p.ardia.pictureInPicture(true, true); };
+const pipFlow = (name, src, extra, fn) => {
+  const v = srcVid(name, src, extra), p = pageWithVideos([v]);
+  p.emit("enterpictureinpicture", v); fn(p, v); p.emit("leavepictureinpicture", v);
+  return p;
+};
+const splitRun = (vids, auds, play) => { const p = pageWithVideos(vids, {}, null, auds); p.emit("playing", play); p.flush(); return { media: p.media(), pick: p.ardia.pictureInPicture(true, true), p }; };
 const out = {};
-for (const key of ["fullscreenElement", "webkitFullscreenElement"]) {
-  const held = video("held", { paused: false });
-  out[`auto_${key}`] = pageWithVideos([held], { [key]: held }).ardia.pictureInPicture(true, true);
-  out[`auto_${key}_left_inline`] = !held.entered;
-  const asked = video("asked", { paused: false });
-  out[`manual_${key}`] = pageWithVideos([asked], { [key]: asked }).ardia.pictureInPicture(true);
-}
+out.fs_keys = ["fullscreenElement", "webkitFullscreenElement"].map((key) => {
+  const held = video("held"), asked = video("asked");
+  return [pageWithVideos([held], { [key]: held }).ardia.pictureInPicture(true, true), !held.entered, pageWithVideos([asked], { [key]: asked }).ardia.pictureInPicture(true)];
+});
 const top = { document: { fullscreenElement: {}, querySelectorAll: () => [] } };
-top.parent = top; top.top = top;
-out.framed_under_full_screen = pageWithVideos([video("framed", { paused: false })], {}, top).ardia.pictureInPicture(true, true);
-const sealed = {};
-Object.defineProperty(sealed, "document", { get() { throw new Error("cross-origin"); } });
-sealed.parent = sealed; sealed.top = sealed;
-out.sealed_parent = pageWithVideos([video("free", { paused: false })], {}, sealed).ardia.pictureInPicture(true, true);
-const native = Object.assign(video("native", { paused: true }), { webkitPresentationMode: "fullscreen" });
-out.native_full_screen = pageWithVideos([video("playing", { paused: false }), native]).ardia.pictureInPicture(true, true);
-const left = video("left", { paused: false });
-out.over_full_screen = pageWithVideos([left], { fullscreenElement: left }).ardia.pictureInPicture(true, true, true);
-out.not_full_screen = pageWithVideos([video("plain", { paused: false })]).ardia.pictureInPicture(true, true);
-const first = video("first", { paused: false });
-const second = video("second", { paused: false });
-const page = pageWithVideos([first, second]);
-page.listeners.enterpictureinpicture({ target: first, isTrusted: true });
-page.listeners.enterpictureinpicture({ target: first, isTrusted: true });
-page.listeners.leavepictureinpicture({ target: second, isTrusted: true });
-page.listeners.enterpictureinpicture({ target: second, isTrusted: true });
-page.listeners.leavepictureinpicture({ target: first, isTrusted: true });
-for (const run of page.windowListeners.pagehide) run({ isTrusted: true });
-for (const run of page.windowListeners.pagehide) run({ isTrusted: true });
-out.reports = page.pips();
-const forged = pageWithVideos([first, second]);
-forged.listeners.enterpictureinpicture({ target: first, isTrusted: false });
-forged.listeners.enterpictureinpicture({ target: second, isTrusted: true });
-forged.listeners.leavepictureinpicture({ target: second, isTrusted: false });
-for (const run of forged.windowListeners.pagehide) run({ isTrusted: false });
-out.forged = forged.pips();
-const shown = video("shown", { paused: false });
-const presented = pageWithVideos([shown]);
-shown.webkitPresentationMode = "picture-in-picture";
-presented.listeners.webkitpresentationmodechanged({ target: shown, isTrusted: false });
-out.presented_forged_enter = presented.pips();
-presented.listeners.webkitpresentationmodechanged({ target: shown, isTrusted: true });
+top.parent = top.top = top;
+const sealed = Object.defineProperty({}, "document", { get() { throw new Error("cross-origin"); } });
+sealed.parent = sealed.top = sealed;
+const left = video("left"), loadingVid = video("loading", { readyState: 1 });
+loadingVid.webkitSupportsPresentationMode = () => false;
+out.auto_cases = [
+  pageWithVideos([video("framed")], {}, top).ardia.pictureInPicture(true, true),
+  pageWithVideos([video("free")], {}, sealed).ardia.pictureInPicture(true, true),
+  pageWithVideos([video("playing"), video("native", { paused: true, webkitPresentationMode: "fullscreen" })]).ardia.pictureInPicture(true, true),
+  pageWithVideos([left], { fullscreenElement: left }).ardia.pictureInPicture(true, true, true),
+  pageWithVideos([video("plain")]).ardia.pictureInPicture(true, true),
+  pageWithVideos([loadingVid]).ardia.pictureInPicture(true, true),
+];
+const [first, second] = [video("first"), video("second")];
+const page = pageWithVideos([first, second]), forged = pageWithVideos([first, second]);
+for (const [ev, t] of [["enterpictureinpicture", first], ["enterpictureinpicture", first], ["leavepictureinpicture", second], ["enterpictureinpicture", second], ["leavepictureinpicture", first]]) page.emit(ev, t);
+page.hide(); page.hide();
+for (const [ev, t, ok] of [["enterpictureinpicture", first, false], ["enterpictureinpicture", second, true], ["leavepictureinpicture", second, false]]) forged.emit(ev, t, ok);
+forged.hide(false);
+const shown = video("shown", { webkitPresentationMode: "picture-in-picture" }), presented = pageWithVideos([shown]);
+presented.emit("webkitpresentationmodechanged", shown, false);
+const presented_forged = presented.pips();
+presented.emit("webkitpresentationmodechanged", shown, true);
 shown.webkitPresentationMode = "inline";
-presented.listeners.webkitpresentationmodechanged({ target: shown, isTrusted: false });
-out.presented = presented.pips();
+presented.emit("webkitpresentationmodechanged", shown, false);
+let exitPipCalls = 0, setModeCalls = [];
+const smooth = video("smooth", { webkitPresentationMode: "picture-in-picture" });
+smooth.webkitSetPresentationMode = (mode) => { setModeCalls.push(mode); smooth.webkitPresentationMode = mode; };
+const smoothPage = pageWithVideos([smooth], { pictureInPictureElement: smooth, exitPictureInPicture: () => { exitPipCalls++; } });
+out.close_webkit = [exitPipCalls, setModeCalls, smoothPage.ardia.pictureInPicture(false), pageWithVideos([]).ardia.pictureInPicture(false)];
+const nextPage = pipFlow("next", "1.mp4", {}, (p, v) => { v.ended = true; p.emit("ended", v); v.ended = false; v.readyState = 1; });
+nextPage.hide();
+const rollover = (mode, reset) => pipFlow("r", "a.mp4", { webkitPresentationMode: mode }, (p, v) => { p.emit("ended", v); v.currentSrc = "https://example.test/b.mp4"; p.emit("playing", v); if (reset) v.webkitPresentationMode = "inline"; }).pips();
+out.reports = [
+  page.pips(), forged.pips(), presented_forged, presented.pips(), nextPage.pips(),
+  rollover("inline", false), rollover("picture-in-picture", true),
+  pipFlow("swapped", "x.mp4", {}, (_p, v) => { v.currentSrc = "https://example.test/y.mp4"; }).pips(),
+  pipFlow("dismissed", "stay.mp4", {}, () => {}).pips(),
+];
+const [mp, ae, mm, sp, sm] = [video("p", { muted: true }), video("e"), video("mp", { muted: true }), video("sp", { muted: true }), video("sm")];
+out.preview = [
+  pageWithVideos([mp, ae]).ardia.pictureInPicture(true, true), mp.entered, ae.entered,
+  pageWithVideos([mm]).ardia.pictureInPicture(true, false), mm.entered,
+  pageWithVideos([sp, sm], {}, null, [audio("extra")]).ardia.pictureInPicture(true, true), sp.entered, sm.entered,
+];
+const sv = video("sv", { muted: true }), sa = audio("sa"), s1 = splitRun([sv], [sa], sa);
+const iv = video("iv", { muted: true }), s2 = splitRun([iv], [audio("ia", { muted: true })], iv);
+const [cp, ce, ca] = [video("cp", { muted: true }), video("ce", { muted: true }), audio("ca")];
+const s3 = splitRun([cp, ce], [ca], ca), s3Entered = [cp.entered, ce.entered];
+endInPip(s3.p, ce);
+ce.ended = false; ce.paused = true;
+const pausedPick = s3.p.ardia.pictureInPicture(true, true);
+ce.paused = false;
+const knownPick = playPick(s3.p, ce);
+const [fe, ne] = [video("fe", { muted: true }), video("ne", { paused: true, muted: true })];
+const np = pageWithVideos([fe, ne], {}, null, [audio("na")]);
+endInPip(np, fe);
+ne.paused = false;
+out.split = [
+  [s1.media, s1.pick, sv.entered],
+  [s2.media, s2.pick, iv.entered],
+  [s3.media, s3.pick, ...s3Entered],
+  [pausedPick, knownPick, cp.entered, ce.entered, s3.p.media().at(-1)],
+  [playPick(np, ne), fe.entered, ne.entered, np.media().at(-1)],
+];
 process.stdout.write(JSON.stringify(out));
 "#;
 
     #[test]
     fn the_page_refuses_an_automatic_picture_in_picture_while_shown_full_screen_and_reports_each_video_once()
      {
-        let dir = std::env::temp_dir().join(format!("ardia-pip-page-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let script = dir.join("world.js");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = dir.path().join("world.js");
         std::fs::write(&script, crate::webkit::services::WORLD_SCRIPT).expect("script");
         let output = std::process::Command::new("node")
             .args(["--input-type=module", "-e", PAGE_SCRIPT_HARNESS])
             .arg(&script)
             .output()
             .expect("node runs the page script");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out: Value = serde_json::from_slice(&output.stdout).expect("json");
+        let on = json!({"active": true});
+        let ended = |flag| json!({"active": false, "ended": flag});
+        let unloaded = json!({"active": false, "unloaded": true});
+        let m =
+            |playing, has_video| json!({"playing": playing, "hasVideo": has_video, "muted": false});
+        assert_eq!(
+            out,
+            json!({
+                "fs_keys": [[false, true, true], [false, true, true]],
+                "auto_cases": [false, true, false, true, true, "notReady"],
+                "close_webkit": [0, ["inline"], true, false],
+                "reports": [
+                    [on, on, unloaded],
+                    [on],
+                    [],
+                    [on],
+                    [on, ended(true), unloaded],
+                    [on, ended(true)],
+                    [on, ended(false)],
+                    [on, ended(true)],
+                    [on, ended(false)],
+                ],
+                "preview": [true, false, true, true, true, true, false, true],
+                "split": [
+                    [[m(true, true)], true, true],
+                    [[m(false, false)], "nothingPlaying", false],
+                    [[m(true, false)], "nothingPlaying", false, false],
+                    ["nothingPlaying", true, false, true, m(true, true)],
+                    [true, false, true, m(true, true)],
+                ],
+            })
+        );
+    }
+
+    fn live_pip_tab(launch: &str) -> (Arc<AppCoordinator>, TabId) {
+        let state = BrowserState::from_session(
+            SessionData::fresh(LoadOptions::default()),
+            1_795_000_000_000,
+        );
+        let store = Arc::new(BrowserStore::in_memory(state, IdGen::with_launch(launch)));
+        let window = store
+            .dispatch(Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: None,
+                url: Some("https://example.test/watch".into()),
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .unwrap();
+        let snap = store.snapshot();
+        let tab = snap.active_tab(window.as_str()).unwrap().id.clone();
+        let cfg = crate::CoordinatorConfig {
+            scratch: true,
+            ..Default::default()
+        };
+        let app = AppCoordinator::new(store, Arc::new(ardia_engine::MockBrowserEngine::new()), cfg);
+        (app, tab)
+    }
+
+    const NOW_PLAYING_ARTWORK_HARNESS: &str = r#"
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+const source = readFileSync(process.argv[1], "utf8");
+class MediaElement { addEventListener() {} }
+const artworkOf = (artwork, poster, posterAttribute) => {
+  const timers = [], listeners = {}, posted = [];
+  const video = Object.assign(new MediaElement(), { tagName: "VIDEO", isConnected: true, paused: false, ended: false, muted: false, volume: 1, currentTime: 30, duration: 120, playbackRate: 1, videoWidth: 640, poster });
+  if (posterAttribute !== undefined) video.getAttribute = (name) => (name === "poster" ? posterAttribute : null);
+  const document = { readyState: "complete", addEventListener: (name, run) => (listeners[name] ??= []).push(run), removeEventListener() {}, querySelectorAll: (s) => (s === "video" || s === "video, audio" ? [video] : []), body: null, documentElement: {} };
+  const mediaSession = { playbackState: "playing", metadata: artwork && { title: "Clip", artist: "", album: "", artwork } };
+  const window = { document, addEventListener() {}, location: { protocol: "https:", hostname: "example.test", origin: "https://example.test" }, navigator: { mediaSession }, performance: { now: () => 0 }, setTimeout: (fn) => timers.push(fn), requestAnimationFrame() {}, EventTarget: class { addEventListener() {} }, HTMLMediaElement: MediaElement, HTMLVideoElement: MediaElement, webkit: { messageHandlers: { ardia: { postMessage: (m) => posted.push(m) } } } };
+  window.window = window.parent = window.top = window;
+  runInNewContext(source, window);
+  for (const run of listeners.playing || []) run({ type: "playing", target: video, isTrusted: true });
+  while (timers.length) timers.shift()();
+  const reports = posted.filter((m) => m.kind === "nowPlaying" && m.data);
+  return reports.length ? reports.at(-1).data.artwork : "unreported";
+};
+const cover = { src: "https://cdn.example.test/cover-256.jpg", sizes: "256x256" };
+const data = { src: "data:image/png;base64,AAAA", sizes: "512x512" };
+const poster = "https://example.test/thumbs/clip.jpg";
+const large = { src: "https://cdn.example.test/cover-512.jpg", sizes: "512x512" };
+const small = { src: "https://cdn.example.test/cover-96.jpg", sizes: "96x96" };
+const oversized = { src: `https://cdn.example.test/${"a".repeat(2048)}.jpg`, sizes: "1024x1024" };
+process.stdout.write(JSON.stringify([
+  artworkOf([cover, data], poster),
+  artworkOf([data], poster),
+  artworkOf([data], ""),
+  artworkOf([cover], poster),
+  artworkOf(null, poster),
+  artworkOf([large, small], poster),
+  artworkOf([oversized, small], poster),
+  artworkOf([oversized], poster),
+  artworkOf(null, `https://example.test/${"p".repeat(2048)}.jpg`),
+  artworkOf([{ src: large.src, sizes: "16x16\t512x512" }, { src: cover.src, sizes: "256x256" }], poster),
+  artworkOf([{ src: large.src, sizes: "16x16\n512x512" }, { src: cover.src, sizes: "256x256" }], poster),
+  artworkOf(null, "https://example.test/watch", ""),
+  artworkOf(null, "https://example.test/watch", "   "),
+  artworkOf(null, poster, "thumbs/clip.jpg"),
+]));
+"#;
+
+    #[test]
+    fn the_largest_fetchable_session_artwork_wins_over_data_oversized_addresses_and_the_poster() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = dir.path().join("world.js");
+        std::fs::write(&script, crate::webkit::services::WORLD_SCRIPT).expect("script");
+        let output = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", NOW_PLAYING_ARTWORK_HARNESS])
+            .arg(&script)
+            .output()
+            .expect("node runs the page script");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out: Value = serde_json::from_slice(&output.stdout).expect("json");
+        let cover = "https://cdn.example.test/cover-256.jpg";
+        let poster = "https://example.test/thumbs/clip.jpg";
+        let small = "https://cdn.example.test/cover-96.jpg";
+        assert_eq!(
+            out,
+            json!([
+                cover,
+                poster,
+                "data:image/png;base64,AAAA",
+                cover,
+                poster,
+                "https://cdn.example.test/cover-512.jpg",
+                small,
+                poster,
+                null,
+                "https://cdn.example.test/cover-512.jpg",
+                "https://cdn.example.test/cover-512.jpg",
+                null,
+                null,
+                poster
+            ])
+        );
+    }
+
+    const VOLUME_HARNESS: &str = r#"
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+const source = readFileSync(process.argv[1], "utf8");
+class MediaElement { addEventListener() {} }
+const timers = [], listeners = {}, posted = [];
+const video = Object.assign(new MediaElement(), { tagName: "VIDEO", isConnected: true, paused: false, ended: false, muted: false, volume: 0.8, currentTime: 30, duration: 120, playbackRate: 1, videoWidth: 640 });
+const document = { readyState: "complete", addEventListener: (name, run) => (listeners[name] ??= []).push(run), removeEventListener() {}, querySelectorAll: (s) => (s === "video" || s === "video, audio" ? [video] : []), body: null, documentElement: {} };
+const window = { document, addEventListener() {}, location: { protocol: "https:", hostname: "example.test", origin: "https://example.test" }, navigator: { mediaSession: { playbackState: "playing", metadata: { title: "Clip", artist: "", album: "", artwork: [] } } }, performance: { now: () => 0 }, setTimeout: (fn) => timers.push(fn), requestAnimationFrame() {}, EventTarget: class { addEventListener() {} }, HTMLMediaElement: MediaElement, HTMLVideoElement: MediaElement, webkit: { messageHandlers: { ardia: { postMessage: (m) => posted.push(m) } } } };
+window.window = window.parent = window.top = window;
+runInNewContext(source, window);
+const emit = (type) => { for (const run of listeners[type] || []) run({ type, target: video, isTrusted: true }); while (timers.length) timers.shift()(); };
+const last = () => posted.filter((m) => m.kind === "nowPlaying" && m.data).at(-1).data.volume;
+const out = [];
+emit("playing");
+out.push(last());
+video.volume = 0.3;
+emit("volumechange");
+out.push(last());
+video.muted = true;
+emit("volumechange");
+out.push(last());
+video.muted = false;
+window.__ardia.mute(true);
+out.push(video.muted, last());
+window.__ardia.media("volume", 0.6);
+out.push(video.volume, video.muted);
+window.__ardia.mute(false);
+out.push(video.muted);
+video.muted = true;
+window.__ardia.media("volume", 0.4);
+out.push(video.volume, video.muted);
+for (const hostile of [-0.5, 1.5, NaN, Infinity, "0.9", null]) window.__ardia.media("volume", hostile);
+out.push(video.volume);
+process.stdout.write(JSON.stringify(out));
+"#;
+
+    #[test]
+    fn the_world_script_reports_and_sets_the_playing_volume_without_undoing_the_tab_mute() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let script = dir.path().join("world.js");
+        std::fs::write(&script, crate::webkit::services::WORLD_SCRIPT).expect("script");
+        let output = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", VOLUME_HARNESS])
+            .arg(&script)
+            .output()
+            .expect("node runs the world script");
         assert!(
             output.status.success(),
             "{}",
@@ -1564,48 +2277,167 @@ process.stdout.write(JSON.stringify(out));
         let out: Value = serde_json::from_slice(&output.stdout).expect("json");
         assert_eq!(
             out,
-            serde_json::json!({
-                "auto_fullscreenElement": false,
-                "auto_fullscreenElement_left_inline": true,
-                "manual_fullscreenElement": true,
-                "auto_webkitFullscreenElement": false,
-                "auto_webkitFullscreenElement_left_inline": true,
-                "manual_webkitFullscreenElement": true,
-                "framed_under_full_screen": false,
-                "sealed_parent": true,
-                "native_full_screen": false,
-                "over_full_screen": true,
-                "not_full_screen": true,
-                "reports": [
-                    {"active": true},
-                    {"active": true},
-                    {"active": false, "unloaded": true}
-                ],
-                "forged": [
-                    {"active": true}
-                ],
-                "presented_forged_enter": [],
-                "presented": [
-                    {"active": true}
-                ]
-            })
+            json!([0.8, 0.3, 0, true, 0.3, 0.6, true, false, 0.4, false, 0.4])
+        );
+        assert_eq!(
+            media_script("volume", 0.6),
+            "window.__ardia && window.__ardia.media(\"volume\", 0.6)"
         );
     }
 
     #[test]
-    fn scripts_call_the_page_bridge() {
-        assert_eq!(
-            media_script("seek", 3.5),
-            "window.__ardia && window.__ardia.media(\"seek\", 3.5)"
+    fn hostile_pip_ended_and_unloaded_messages_do_not_mutate_state() {
+        let (app, tab) = live_pip_tab("hostile-pip-tab");
+        send_pip(&app, &tab, "main", true, json!({"active": true}));
+        assert!(app.bridge.lock().media.book.pip_open.contains(&tab));
+        for hostile in [
+            json!({"active": false, "ended": "true"}),
+            json!({"active": false, "ended": 1}),
+            json!({"active": false, "ended": {}}),
+            json!({"active": false, "ended": []}),
+            json!({"active": false, "ended": null}),
+            json!({"active": false, "unloaded": "true"}),
+            json!({"active": false, "unloaded": 1}),
+            json!({"active": false, "unloaded": null}),
+            json!({"active": "false", "ended": true}),
+        ] {
+            send_pip(&app, &tab, "main", true, hostile);
+            assert!(app.bridge.lock().media.book.pip_open.contains(&tab));
+            with_book(|book| {
+                let r = &book.tabs.get(&tab).expect("tab media").rule;
+                assert!(r.reported_active() && !r.held_until_back() && !r.awaiting_next_play());
+            });
+        }
+        app.webkit_media_closed(&tab);
+    }
+
+    #[test]
+    fn autoplay_next_reopen_user_dismiss_unload_commit_and_frame_scoping() {
+        let mut p = pip();
+        p.aways(&[(false, true, Open)])
+            .rep_ok("main", json!({"active": true}), true)
+            .rep_ok("main", json!({"active": false, "ended": true}), false);
+        assert!(!p.0.held_until_back() && p.0.awaiting_next_play());
+        p.looks(&[(false, true, false, Nothing), (false, true, true, Open)]);
+        p.0.answered_with_retry(p.0.open_requests(), false, true);
+        assert!(p.0.awaiting_next_play());
+        p.sees(&[(false, Open)]);
+        assert!(!p.0.awaiting_next_play());
+        p.sees(&[(true, Close)]);
+
+        let mut p = Pip::active_away("main");
+        let (_, r) =
+            p.0.report(&json!({"active": false, "ended": false}), "main")
+                .unwrap();
+        assert!(r.held_now && p.0.held_until_back() && !p.0.awaiting_next_play());
+        p.sees(&[(false, Nothing)]);
+
+        let mut p = Pip::active_away("main");
+        p.rep_ok("main", json!({"active": false, "unloaded": true}), false);
+        assert!(!p.0.held_until_back() && !p.0.awaiting_next_play());
+        p.sees(&[(false, Nothing)]);
+
+        let mut p = Pip::ended_away("main");
+        assert!(p.0.awaiting_next_play());
+        p.0.committed();
+        assert!(!p.0.awaiting_next_play());
+        p.sees(&[(false, Nothing)]);
+
+        let mut p = Pip::ended_away("embed-1");
+        assert_eq!(p.0.awaiting_next_play_frame(), Some("embed-1"));
+        p.rep_none("embed-1", json!({"active": false, "unloaded": true}));
+        assert!(!p.0.awaiting_next_play() && p.0.awaiting_next_play_frame().is_none());
+        p.sees(&[(false, Nothing)]);
+
+        let mut p = pip();
+        p.aways(&[(false, false, Open)]);
+        assert!(p.0.active_or_opening());
+        p.0.committed();
+        assert!(!p.0.active_or_opening());
+        p.looks(&[(true, true, false, Nothing)]);
+
+        let mut p = Pip::active_away("main");
+        p.0.committed();
+        assert!(p.0.active_or_opening());
+        p.sees(&[(true, Close)]);
+
+        let mut scoped = Pip::ended_away("embed-1");
+        let mut playing = HashSet::new();
+        playing.insert("ad-iframe".to_owned());
+        let exp = scoped.0.awaiting_next_play_frame().map(str::to_owned);
+        let has = |s: &HashSet<String>| exp.as_deref().is_some_and(|f| s.contains(f));
+        assert!(exp.as_deref() == Some("embed-1") && !has(&playing));
+        scoped.looks(&[(false, true, false, Nothing)]);
+        playing.insert("embed-1".to_owned());
+        assert!(has(&playing));
+        scoped.sees(&[(false, Open)]);
+    }
+
+    #[test]
+    fn retry_cap_nothing_playing_and_iframe_unload_return_reset() {
+        let mut initial = pip();
+        initial.aways(&[(false, false, Open)]);
+        assert!(initial.retry_in("main"));
+        initial.sees(&[(false, Open)]);
+        assert!(!initial.reopened("main"));
+
+        let mut capped = Pip::ended_away("main");
+        for _ in 0..NOT_READY_MAX_RETRIES {
+            capped.sees(&[(false, Open)]);
+            assert!(capped.retry_in("main"));
+        }
+        capped.sees(&[(false, Open)]);
+        assert!(!capped.retry_in("main"));
+        assert_eq!(capped.0.awaiting_next_play_frame(), Some("main"));
+        capped.sees(&[(false, Open)]);
+        assert!(capped.reopened("main") && !capped.reopened("other"));
+
+        let mut initial_none = pip();
+        initial_none.aways(&[(false, false, Open)]);
+        assert!(!initial_none.answer_in(AutoPipAnswer::NothingPlaying, "main"));
+        assert!(!initial_none.0.awaiting_next_play());
+        initial_none.sees(&[(false, Nothing)]);
+
+        for (frame, ans, unload) in [
+            ("embed-1", AutoPipAnswer::NothingPlaying, false),
+            ("embed-2", AutoPipAnswer::NothingPlaying, true),
+            ("main", AutoPipAnswer::Failed, false),
+        ] {
+            let mut p = Pip::ended_away(frame);
+            p.sees(&[(false, Open)]);
+            assert!(!p.0.awaiting_next_play() && !p.answer_in(ans, frame));
+            if ans == AutoPipAnswer::NothingPlaying {
+                assert_eq!(p.0.awaiting_next_play_frame(), Some(frame));
+                if !unload {
+                    p.looks(&[(false, true, false, Nothing), (false, true, true, Open)]);
+                    assert!(p.reopened(frame));
+                    continue;
+                }
+                p.rep_none(frame, json!({"active": false, "unloaded": true}));
+            }
+            assert!(!p.0.awaiting_next_play());
+            p.sees(&[(false, Nothing)]);
+        }
+
+        let (app, tab) = live_pip_tab("iframe-unload-return-reset-tab");
+        with_book(|book| {
+            let media = book.tabs.entry(tab.clone()).or_default();
+            media.rule = Pip::ended_away("embed-1").0;
+            media.pip_return_scheduled = true;
+            media.pip_return_retries = 3;
+        });
+        send_pip(
+            &app,
+            &tab,
+            "embed-1",
+            false,
+            json!({"active": false, "unloaded": true}),
         );
-        assert!(media_script("play", f64::NAN).ends_with(", 0)"));
-        assert_eq!(
-            pip_script(true, false, false),
-            "window.__ardia ? window.__ardia.pictureInPicture(true, false, false) : false"
-        );
-        assert_eq!(
-            pip_script(true, true, true),
-            "window.__ardia ? window.__ardia.pictureInPicture(true, true, true) : false"
-        );
+        with_book(|book| {
+            let m = book.tabs.get(&tab).expect("tab media");
+            assert!(!m.rule.awaiting_next_play() && !m.pip_return_scheduled);
+            assert_eq!((m.pip_return_retries, m.document_generation), (0, 1));
+        });
+        app.webkit_media_closed(&tab);
     }
 }

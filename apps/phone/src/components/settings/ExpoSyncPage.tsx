@@ -4,7 +4,7 @@ import { Button, ConfirmationDialog, Form, HStack, Image, Label, LabeledContent,
 import { accessibilityElement, accessibilityHidden, font, foregroundStyle, frame, padding, refreshable, submitLabel, textInputAutocapitalization, tint } from "@expo/ui/swift-ui/modifiers";
 import { destinationWords, syncWords } from "../../lib/sharedWords";
 import { copy } from "../../lib/platformCopy";
-import { haptics } from "../../state/app/haptics";
+import { haptic } from "../../state/app/haptics";
 import { settingsRouteKey, pushSettings } from "../../state/settings/nav";
 import { acknowledgeSyncReset, changeSyncFolder, setDeviceName, stopSyncing, syncNow } from "../../state/sync/actions";
 import { useSyncStatus, useSyncView } from "../../state/sync/hooks";
@@ -12,6 +12,10 @@ import { useSync } from "../../state/sync/store";
 import { connectMessage, deviceIcon, deviceSeen, inboxNotice, isSyncConnected, isSyncOff, orderedDevices, sendReceivers, shownProfile, syncHeroSubtitle, syncNowFeedback } from "../../state/sync/syncRules";
 import { modifierList, settingsChrome, settingsPage, useTheme } from "../ui";
 import { ExpoBusyButton, ExpoHero, ExpoSettingsAction } from "./ExpoSettingsParts";
+import { passwordsLeftCopy } from "../../lib/passwords";
+import { removePasswordsFromPhone, usePasswordsStillOnPhone } from "../../state/settings/passwords";
+
+const PASSWORDS_LEFT = passwordsLeftCopy("ios");
 
 const SECONDARY = { type: "hierarchical", style: "secondary" } as const;
 const NAME_SETTLE_MS = 600;
@@ -29,6 +33,13 @@ export function ExpoSyncPage() {
   const theme = useTheme();
   const [syncing, setSyncing] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const passwordsLeft = usePasswordsStillOnPhone();
+  const removePasswords = async () => {
+    setRemoving(true);
+    await removePasswordsFromPhone();
+    setRemoving(false);
+  };
   const [confirmingStop, setConfirmingStop] = useState(false);
   const [folderError, setFolderError] = useState<string | null>(null);
   const off = isSyncOff(status);
@@ -44,10 +55,9 @@ export function ExpoSyncPage() {
     await syncNow();
     setSyncing(false);
     const feedback = syncNowFeedback(useSync.getState().status.phase);
-    if (feedback) haptics[feedback]();
+    if (feedback) haptic(feedback);
   };
   const stop = async () => {
-    haptics.warning();
     setStopping(true);
     await stopSyncing();
     setStopping(false);
@@ -57,6 +67,11 @@ export function ExpoSyncPage() {
       <ExpoHero title={destinationWords.sync} subtitle={hero.text} warning={hero.isWarning} systemImage="macbook.and.iphone" tint="sync">
         {off ? <ExpoSettingsAction title={syncWords.connect} size="full" onPress={() => pushSettings({ page: "syncConnect" })} /> : null}
       </ExpoHero>
+      {passwordsLeft ? (
+        <Section title={PASSWORDS_LEFT.title} footer={<Text>{PASSWORDS_LEFT.footer}</Text>}>
+          <ExpoBusyButton role="destructive" title={PASSWORDS_LEFT.action} busy={removing} onPress={() => void removePasswords()} />
+        </Section>
+      ) : null}
       {off ? (
         <Section title="What You Get" footer={<Text>{copy().syncFeatureFooter}</Text>}>
           {FEATURES.map((feature) => (

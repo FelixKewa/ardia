@@ -42,7 +42,9 @@ pub fn sync(state: &BrowserState, cx: &mut App) -> bool {
         ),
     );
     crate::primitives::haptics::set_reorder_haptics(state.settings.tab_reorder_haptics);
-    let changed = scaled || cornered || metered;
+    let buttoned = crate::window::caption_buttons::set_style(state.settings.window_buttons);
+    let localized = crate::i18n::sync(state.settings.language);
+    let changed = scaled || cornered || metered || buttoned || localized;
     if changed {
         cx.refresh_windows();
     }
@@ -51,6 +53,13 @@ pub fn sync(state: &BrowserState, cx: &mut App) -> bool {
 
 pub fn px(points: f32) -> Pixels {
     gpui::px(points * current())
+}
+
+pub fn snap_to_device(points: f32, device: f32) -> f32 {
+    if !(device.is_finite() && device > 0.0) {
+        return points;
+    }
+    ((points * device).abs() - 0.5).ceil().copysign(points) / device
 }
 
 pub fn points(real: Pixels) -> f32 {

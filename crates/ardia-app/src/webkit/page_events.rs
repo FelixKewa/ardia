@@ -70,7 +70,7 @@ impl AppCoordinator {
         crate::webkit::file_panel::install(Arc::new(move |tab, ask| {
             me.upgrade()
                 .map_or(ardia_engine::ArmedPanel::NotArmed, |coordinator| {
-                    coordinator.answer_armed_webkit_panel(tab, *ask)
+                    coordinator.answer_armed_webkit_panel(tab, ask)
                 })
         }));
     }
@@ -112,7 +112,11 @@ impl AppCoordinator {
         self.note_download_for_hooks(&download);
     }
 
-    fn resolve_webkit_download_folder(&self, engine_profile: &str, answer: downloads::Answer) {
+    pub(crate) fn resolve_webkit_download_folder(
+        &self,
+        engine_profile: &str,
+        answer: downloads::Answer,
+    ) {
         let (Some(engine), Some(dir)) = (
             self.engine(),
             self.service_dir_for_engine_profile(engine_profile),

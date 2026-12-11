@@ -43,6 +43,46 @@ impl FilePanelAsk {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileChooserAsk {
+    pub multiple: bool,
+    pub files: bool,
+    pub main_frame: bool,
+    pub origin: String,
+    pub documents: i32,
+    pub window: Option<EngineWindowId>,
+}
+
+impl FileChooserAsk {
+    pub fn from_question(question: &Value) -> Option<Self> {
+        let (multiple, files) = match question.get("mode").and_then(Value::as_str)? {
+            "open" => (false, true),
+            "openMultiple" => (true, true),
+            "folder" => (false, false),
+            _ => return None,
+        };
+        let documents = question.get("documents").and_then(Value::as_i64)?;
+        Some(Self {
+            multiple,
+            files,
+            main_frame: question
+                .get("mainFrame")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            origin: question
+                .get("origin")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            documents: i32::try_from(documents).ok()?,
+            window: question
+                .get("window")
+                .and_then(Value::as_u64)
+                .and_then(EngineWindowId::from_raw),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArmedPanel {
     NotArmed,
@@ -119,6 +159,11 @@ pub trait HostPolicy: Send + Sync {
         None
     }
 
+    fn link_to_copy(&self, tab: EngineTabId, link: &str) -> Option<String> {
+        let _ = (tab, link);
+        None
+    }
+
     fn menu_item_enabled(&self, command: &str, arg: Option<&str>) -> bool {
         let _ = arg;
         command != "noop"
@@ -126,6 +171,11 @@ pub trait HostPolicy: Send + Sync {
 
     fn armed_file_panel(&self, window: EngineWindowId, ask: &FilePanelAsk) -> ArmedPanel {
         let _ = (window, ask);
+        ArmedPanel::NotArmed
+    }
+
+    fn armed_file_chooser(&self, tab: EngineTabId, ask: &FileChooserAsk) -> ArmedPanel {
+        let _ = (tab, ask);
         ArmedPanel::NotArmed
     }
 
@@ -159,6 +209,108 @@ impl HostPolicy for DefaultPolicy {
     }
 }
 
+fn key_event(question: &Value) -> Option<KeyEvent> {
+    question
+        .get("event")
+        .and_then(|event| serde_json::from_value(event.clone()).ok())
+}
+
+pub fn decide(
+    policy: &dyn HostPolicy,
+    listening: &dyn Fn() -> bool,
+    question: &Value,
+) -> Option<bool> {
+    let window = question
+        .get("window")
+        .and_then(Value::as_u64)
+        .and_then(EngineWindowId::from_raw);
+    let tab = question
+        .get("tab")
+        .and_then(Value::as_u64)
+        .and_then(EngineTabId::from_raw);
+    let payload = question.get("payload").cloned().unwrap_or(Value::Null);
+    Some(match question.get("question")?.as_str()? {
+        "listening" => listening(),
+        "reservedKey" => {
+            let modifiers = Modifiers(
+                question
+                    .get("modifiers")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32,
+            );
+            ["key", "unshiftedKey"]
+                .iter()
+                .filter_map(|field| question.get(*field).and_then(Value::as_str))
+                .any(|key| {
+                    !key.is_empty() && policy.is_reserved_key(&KeyChord::new(key, modifiers))
+                })
+        }
+        "reservedKeyEvent" => policy.is_reserved_key(&key_event(question)?.chord()),
+        "windowShouldClose" => policy.window_should_close(window?),
+        "preHandleKey" => policy.pre_handle_key(window?, &key_event(question)?),
+        "handleKey" => policy.handle_key(window?, &key_event(question)?),
+        "extensionActionPopup" => listening() && policy.takes_extension_popup(tab, &payload),
+        "extensionActionShortcut" => listening() && policy.takes_extension_shortcut(tab, &payload),
+        "holdsTerminate" => policy.holds_terminate(),
+        "validateMenuItem" => policy.menu_item_enabled(
+            question.get("command")?.as_str()?,
+            question.get("arg").and_then(Value::as_str),
+        ),
+        _ => return None,
+    })
+}
+
+pub fn answer_json(policy: &dyn HostPolicy, question: &Value) -> Option<Value> {
+    if question.get("question")?.as_str()? == "armedFilePanel" {
+        let window = question
+            .get("window")
+            .and_then(Value::as_u64)
+            .and_then(EngineWindowId::from_raw)?;
+        let ask = FilePanelAsk::from_question(question);
+        return Some(policy.armed_file_panel(window, &ask).to_answer());
+    }
+    let tab = question
+        .get("tab")
+        .and_then(Value::as_u64)
+        .and_then(EngineTabId::from_raw)?;
+    match question.get("question")?.as_str()? {
+        "armedFileChooser" => {
+            let ask = FileChooserAsk::from_question(question)?;
+            Some(policy.armed_file_chooser(tab, &ask).to_answer())
+        }
+        "contextMenuItems" => {
+            let value = question
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let target = match question.get("on").and_then(Value::as_str)? {
+                "selection" => ContextMenuTarget::Selection(value),
+                "page" => ContextMenuTarget::Page(value),
+                _ => return None,
+            };
+            serde_json::to_value(policy.context_menu_items(tab, &target)).ok()
+        }
+        "runContextMenu" => {
+            policy.run_context_menu(tab, question.get("menu").unwrap_or(&Value::Null))
+        }
+        "linkToCopy" => policy
+            .link_to_copy(tab, question.get("value")?.as_str()?)
+            .map(Value::String),
+        _ => None,
+    }
+}
+
+pub fn answer(
+    policy: &dyn HostPolicy,
+    listening: &dyn Fn() -> bool,
+    question: &Value,
+) -> Option<Value> {
+    decide(policy, listening, question)
+        .map(Value::Bool)
+        .or_else(|| answer_json(policy, question))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +342,32 @@ mod tests {
         let ask = FilePanelAsk::from_question(&json!({ "save": false, "multiple": true }));
         assert!(ask.files && ask.multiple && !ask.save);
         assert_eq!(policy.armed_file_panel(window, &ask), ArmedPanel::NotArmed);
+        let chooser = FileChooserAsk::from_question(&json!({
+            "mode": "openMultiple", "mainFrame": true, "origin": "https://a.test", "documents": 3, "window": 7
+        }))
+        .expect("an open chooser");
+        assert!(chooser.multiple && chooser.files && chooser.main_frame);
+        assert_eq!(
+            (chooser.origin.as_str(), chooser.documents, chooser.window),
+            ("https://a.test", 3, EngineWindowId::from_raw(7))
+        );
+        let folder = FileChooserAsk::from_question(&json!({
+            "mode": "folder", "mainFrame": true, "origin": "https://a.test", "documents": 3
+        }))
+        .expect("a folder chooser");
+        assert!(!folder.multiple && !folder.files);
+        assert_eq!(
+            policy.armed_file_chooser(EngineTabId::from_raw(1).unwrap(), &chooser),
+            ArmedPanel::NotArmed
+        );
+        for refused in [
+            json!({ "mode": "save", "documents": 1 }),
+            json!({ "mode": "open" }),
+            json!({ "mode": "open", "documents": 4_294_967_296_i64 }),
+            json!({ "documents": 1 }),
+        ] {
+            assert_eq!(FileChooserAsk::from_question(&refused), None, "{refused}");
+        }
         assert_eq!(ArmedPanel::NotArmed.to_answer(), Value::Null);
         assert_eq!(
             ArmedPanel::Chose(vec!["/a".into()]).to_answer(),

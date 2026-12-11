@@ -1,15 +1,16 @@
-import { AccessibilityInfo, Platform } from "react-native";
+import { AccessibilityInfo, AppState, Platform } from "react-native";
 import { downloads, type DownloadEvent, type DownloadProgress } from "../../platform/downloads";
 import { pages, type PageEngineEvent } from "../../platform/pages";
 import { loadDownloads, openLibrary, useLibrary } from "../library/store";
 import { settled } from "../pages/store";
 import { noteDownloadEnded, noteDownloadsReported, noteDownloadStarted, useRunningDownloads } from "../downloads/running";
-import { forgetDownloadOutcomes, forgetFailedDownload, forgetFailuresOfLink, noteDownloadFailed, noteDownloadStopped, noteDownloadSucceeded, useDownloadOutcomes } from "../downloads/outcomes";
+import { forgetDownloadOutcomes, forgetFailedDownload, forgetFailuresOfLink, noteDownloadFailed, noteDownloadStopped, noteDownloadSucceeded, onFailuresForgotten, useDownloadOutcomes } from "../downloads/outcomes";
 import { anyPrivate, downloadSlot, slotAnnouncement, type FailedDownload } from "../downloads/runningRules";
 import { currentTabs, useTabs } from "../tabs/store";
 import { findTab } from "../tabs/tabsState";
 import { countUsage } from "../telemetry/telemetry";
 import { downloadFailureWhy, downloadRetries } from "./pagePrompts";
+import { notificationAsk } from "../downloads/notificationAsk";
 
 type PageDownload = Extract<PageEngineEvent, { name: "page.download" }>;
 type Finished = Extract<DownloadEvent, { name: "downloads.finished" }>;
@@ -31,13 +32,17 @@ const retrying = new Map<string, string>();
 const retries = new Map<string, Retry>();
 const KEEP_RETRIES = 32;
 let refusals = 0;
-let askedForNotifications = false;
 
 const retryKey = (pageId: string, url: string) => `${pageId} ${url}`;
 
 const quietly = (call: () => Promise<unknown>) => void settled(call, undefined);
 
 const browsingPrivately = () => useTabs.getState().incognito;
+
+onFailuresForgotten((ids) => {
+  for (const id of ids) retries.delete(id);
+  quietly(() => downloads.dismissNotices(ids));
+});
 
 const downloadsShowing = () => {
   const { open, section } = useLibrary.getState();
@@ -70,6 +75,7 @@ export function cancelDownload(id: string) {
   const row = useRunningDownloads.getState().running.find((item) => item.id === id);
   cancelled.add(id);
   tracked.delete(id);
+  notificationsAsk.ended(id);
   noteDownloadEnded(id);
   noteDownloadStopped();
   const isPrivate = download ? download.isPrivate : row?.isPrivate !== false;
@@ -80,21 +86,31 @@ export function cancelDownload(id: string) {
 export function downloadCancelledElsewhere(id: string) {
   cancelled.add(id);
   tracked.delete(id);
+  notificationsAsk.ended(id);
   noteDownloadEnded(id);
   noteDownloadStopped();
 }
 
-export function retryDownload(id: string) {
+export async function retryDownload(id: string): Promise<boolean> {
   const retry = retries.get(id);
-  if (!retry || !findTab(currentTabs(), retry.pageId)) return;
+  if (!retry || !findTab(currentTabs(), retry.pageId)) return false;
   retries.delete(id);
+  const key = retryKey(retry.pageId, retry.url);
+  retrying.set(key, retry.fileName);
+  const started = await settled(() => pages.download(retry.pageId, retry.url, retry.fileName || null).then(() => true), false);
+  if (!started) {
+    retrying.delete(key);
+    if (useDownloadOutcomes.getState().failed.some((entry) => entry.id === id)) rememberRetry(id, retry);
+    return false;
+  }
   forgetFailedDownload(id);
-  countUsage("downloads_retried");
-  retrying.set(retryKey(retry.pageId, retry.url), retry.fileName);
-  quietly(() => pages.download(retry.pageId, retry.url, retry.fileName || null));
+  if (!browsingPrivately()) countUsage("downloads_retried");
+  return true;
 }
 
-export const downloadRetryRequested = retryDownload;
+export async function downloadRetryRequested(id: string) {
+  if (!(await retryDownload(id))) openDownloadsAlone();
+}
 
 export const removeFailedDownload = forgetFailedDownload;
 
@@ -104,11 +120,15 @@ export function useFailedCanRetry(entry: FailedDownload) {
   return useTabs((tabs) => failedCanRetry(entry, tabs));
 }
 
-function askForNotificationsOnce() {
-  if (askedForNotifications || Platform.OS !== "android") return;
-  askedForNotifications = true;
-  quietly(() => downloads.askForDownloadNotifications());
-}
+const notificationsAsk = notificationAsk(
+  (id) => tracked.has(id),
+  () => AppState.currentState === "active",
+  () => quietly(() => downloads.askForDownloadNotifications()),
+  (run, ms) => {
+    const timer = setTimeout(run, ms);
+    return () => clearTimeout(timer);
+  },
+);
 
 export async function refreshRunningDownloads() {
   const reported = await settled(() => downloads.active(), []);
@@ -122,6 +142,7 @@ function rememberRetry(id: string, retry: Retry) {
 
 function recordFailure(entry: Omit<FailedDownload, "seen">) {
   if (entry.retries) rememberRetry(entry.id, { pageId: entry.pageId, url: entry.url, fileName: entry.fileName });
+  else retries.delete(entry.id);
   noteDownloadFailed({ ...entry, seen: downloadsShowing() });
 }
 
@@ -154,7 +175,7 @@ export function downloadStarted(event: PageDownload) {
     total: event.contentLength !== null && event.contentLength > 0 ? event.contentLength : null,
   };
   tracked.set(id, download);
-  askForNotificationsOnce();
+  if (Platform.OS !== "ios" || !download.isPrivate) notificationsAsk.started(id);
   noteDownloadStarted(id, download.fileName, download.isPrivate, download.total);
 }
 
@@ -168,9 +189,13 @@ export function downloadsProgressed(list: readonly DownloadProgress[]) {
 
 function claim(event: Finished): Tracked | null {
   const found = event.id ? (tracked.get(event.id) ?? null) : ([...tracked.values()].find((download) => download.fileName === event.fileName) ?? null);
-  if (event.id) noteDownloadEnded(event.id);
+  if (event.id) {
+    notificationsAsk.ended(event.id);
+    noteDownloadEnded(event.id);
+  }
   if (!found) return null;
   tracked.delete(found.id);
+  notificationsAsk.ended(found.id);
   noteDownloadEnded(found.id);
   return found;
 }
@@ -218,7 +243,7 @@ export function forgetPageDownloads() {
   retrying.clear();
   retries.clear();
   refusals = 0;
-  askedForNotifications = false;
+  notificationsAsk.forget();
   announced = null;
   forgetDownloadOutcomes();
 }

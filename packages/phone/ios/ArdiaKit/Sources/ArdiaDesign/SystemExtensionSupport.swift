@@ -6,6 +6,7 @@
   @MainActor
   public enum ContainingApp {
     public static func open(_ url: URL, from responder: UIResponder) -> Bool {
+      guard SystemInputLimits.fitsLink(url.absoluteString) else { return false }
       let selector = NSSelectorFromString("openURL:options:completionHandler:")
       var current: UIResponder? = responder
       while let candidate = current {

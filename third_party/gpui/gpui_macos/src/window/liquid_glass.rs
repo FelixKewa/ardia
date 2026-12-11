@@ -1,4 +1,8 @@
-use super::is_macos_version_at_least;
+use super::{
+    is_macos_version_at_least,
+    layout_writes::{self, Writer},
+    visual_effect::set_triangle_path,
+};
 use gpui::{
     BackdropAppearance, Bounds, DrawOrder, LiquidGlassRegion, LiquidGlassStyle, Rgba, ScaledPixels,
 };
@@ -34,6 +38,7 @@ pub(super) struct GroupKey {
     alpha: u32,
     clip: [f64; 4],
     run: u32,
+    partition: u32,
 }
 
 pub(super) fn liquid_glass_available() -> bool {
@@ -84,13 +89,18 @@ fn glass_class() -> &'static AnyClass {
     })
 }
 
+fn group_clip_class() -> &'static AnyClass {
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLASS.get_or_init(|| transparent_class(c"GPUILiquidGlassGroupView", class!(NSView)))
+}
+
 fn group_class() -> Option<&'static AnyClass> {
     static CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
     *CLASS.get_or_init(|| {
         glass_groups_available()
             .then(|| AnyClass::get(c"NSGlassEffectContainerView"))
             .flatten()
-            .map(|container| transparent_class(c"GPUILiquidGlassGroupView", container))
+            .map(|container| transparent_class(c"GPUILiquidGlassGroupContainerView", container))
     })
 }
 
@@ -109,7 +119,7 @@ impl PoolKey for u64 {}
 
 impl PoolKey for GroupKey {
     fn same_view(&self, other: &Self) -> bool {
-        self.id == other.id && self.clip == other.clip && self.run == other.run
+        self.id == other.id && self.run == other.run && self.partition == other.partition
     }
 }
 
@@ -174,6 +184,7 @@ impl<V: Clone, K: PoolKey, P: Clone + PartialEq> Pool<V, K, P> {
         (slots, used)
     }
 
+    #[cfg(test)]
     pub(super) fn changes_shown(&self, wanted: &[(K, P)]) -> bool {
         let (slots, used) = self.bind(wanted);
         slots
@@ -184,6 +195,24 @@ impl<V: Clone, K: PoolKey, P: Clone + PartialEq> Pool<V, K, P> {
                 .iter()
                 .zip(&used)
                 .any(|(entry, used)| entry.shown && !used)
+    }
+
+    pub(super) fn changes_where(&self, wanted: &[(K, P)], moved: impl Fn(&P, &P) -> bool) -> bool {
+        let (slots, used) = self.bind(wanted);
+        slots.iter().zip(wanted).any(|(slot, (_, placement))| {
+            slot.is_none_or(|index| {
+                let entry = &self.entries[index];
+                !entry.shown
+                    || entry
+                        .applied
+                        .as_ref()
+                        .is_none_or(|previous| moved(previous, placement))
+            })
+        }) || self
+            .entries
+            .iter()
+            .zip(&used)
+            .any(|(entry, used)| entry.shown && !used)
     }
 
     pub(super) fn sync(&mut self, wanted: &[(K, P)], ops: &mut impl PoolOps<V, P>) -> Vec<V> {
@@ -296,6 +325,21 @@ fn native_alpha(region: &LiquidGlassRegion) -> f32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct GroupPlacement {
+    pub(super) clip: [f64; 4],
+    pub(super) bounds: [f64; 4],
+    pub(super) alpha: f64,
+    pub(super) appearance: BackdropAppearance,
+}
+
+#[derive(Clone)]
+pub(super) struct GroupView {
+    pub(super) clip: Retained<NSView>,
+    pub(super) container: Retained<NSView>,
+    pub(super) slot: Retained<NSView>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct GlassPlacement {
     pub(super) frame: [f64; 4],
@@ -304,10 +348,11 @@ pub(super) struct GlassPlacement {
     pub(super) tint: Option<Rgba>,
     pub(super) style: LiquidGlassStyle,
     pub(super) group: Option<GroupKey>,
-    pub(super) appearance: Option<BackdropAppearance>,
+    pub(super) appearance: BackdropAppearance,
     pub(super) alpha: f64,
     pub(super) holes: Vec<[f64; 4]>,
     pub(super) backing: Option<GlassBacking>,
+    pub(super) triangle: Option<[[f64; 2]; 3]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -316,13 +361,40 @@ pub(super) struct GlassBacking {
     pub(super) frame: [f64; 4],
 }
 
+fn host_frame(
+    region: &LiquidGlassRegion,
+    scale_factor: f64,
+    [gpui_x, gpui_y, _, gpui_height]: [f64; 4],
+) -> [f64; 4] {
+    let points = |value: ScaledPixels| f64::from(value) / scale_factor;
+    let bounds = region.bounds;
+    let (x, top) = (points(bounds.origin.x), points(bounds.origin.y));
+    let (width, height) = (points(bounds.size.width), points(bounds.size.height));
+    let y = gpui_y + gpui_height - top - height;
+    [gpui_x + x, y, width, height]
+}
+
+fn union_rect(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let min_x = a[0].min(b[0]);
+    let min_y = a[1].min(b[1]);
+    let max_x = (a[0] + a[2]).max(b[0] + b[2]);
+    let max_y = (a[1] + a[3]).max(b[1] + b[3]);
+    [
+        min_x,
+        min_y,
+        (max_x - min_x).max(0.),
+        (max_y - min_y).max(0.),
+    ]
+}
+
 impl GlassPlacement {
     fn new(
         region: &LiquidGlassRegion,
         scale_factor: f64,
         gpui_frame: [f64; 4],
         group: Option<GroupKey>,
-        appearance: Option<BackdropAppearance>,
+        group_origin: [f64; 2],
+        appearance: BackdropAppearance,
     ) -> Self {
         let points = |value: ScaledPixels| f64::from(value) / scale_factor;
         let [gpui_x, gpui_y, _, gpui_height] = gpui_frame;
@@ -331,10 +403,12 @@ impl GlassPlacement {
         let (width, height) = (points(bounds.size.width), points(bounds.size.height));
         let y = gpui_y + gpui_height - top - height;
         let frame = match group {
-            Some(GroupKey {
-                clip: [clip_x, clip_y, _, _],
-                ..
-            }) => [gpui_x + x - clip_x, y - clip_y, width, height],
+            Some(_) => [
+                gpui_x + x - group_origin[0],
+                y - group_origin[1],
+                width,
+                height,
+            ],
             None => [gpui_x + x, y, width, height],
         };
         let clip = (group.is_none() && region.is_clipped()).then(|| {
@@ -361,6 +435,9 @@ impl GlassPlacement {
             },
             holes: Vec::new(),
             backing: None,
+            triangle: region.triangle.map(|corners| {
+                corners.map(|[x, y]| [width * f64::from(x), height * (1. - f64::from(y))])
+            }),
         }
     }
 
@@ -442,7 +519,8 @@ pub(super) fn pieces_path(pieces: &[[f64; 4]]) -> impl std::ops::Deref<Target = 
 #[derive(Default, Debug, PartialEq)]
 pub(super) struct GlassLayout {
     regions: Vec<(u64, DrawOrder, GlassPlacement)>,
-    groups: Vec<(GroupKey, DrawOrder)>,
+    groups: Vec<(GroupKey, DrawOrder, [f64; 4])>,
+    appearance: BackdropAppearance,
 }
 
 type AlphaGroup = (u64, u32, [f64; 4]);
@@ -463,11 +541,11 @@ fn clip_frame(
 }
 
 #[derive(Default)]
-struct GroupRuns(Vec<(AlphaGroup, u32, Vec<Bounds<ScaledPixels>>)>);
+struct GroupRuns(Vec<(AlphaGroup, u32, u32, Vec<Bounds<ScaledPixels>>)>);
 
 impl GroupRuns {
     fn close_under(&mut self, bounds: &Bounds<ScaledPixels>, group: Option<AlphaGroup>) {
-        for (id, run, members) in &mut self.0 {
+        for (id, run, _, members) in &mut self.0 {
             if Some(*id) != group && members.iter().any(|member| member.intersects(bounds)) {
                 members.clear();
                 *run += 1;
@@ -477,14 +555,21 @@ impl GroupRuns {
 
     fn join(&mut self, group: AlphaGroup, bounds: Bounds<ScaledPixels>) -> GroupKey {
         let (id, alpha, clip) = group;
-        let run = match self.0.iter_mut().find(|(joined, _, _)| *joined == group) {
-            Some((_, run, members)) => {
+        let (run, partition) = match self.0.iter_mut().find(|(joined, ..)| *joined == group) {
+            Some((_, run, partition, members)) => {
                 members.push(bounds);
-                *run
+                (*run, *partition)
             }
             None => {
-                self.0.push((group, 0, vec![bounds]));
-                0
+                let partition = self
+                    .0
+                    .iter()
+                    .filter(|((other_id, other_alpha, _), ..)| {
+                        *other_id == id && *other_alpha == alpha
+                    })
+                    .count() as u32;
+                self.0.push((group, 0, partition, vec![bounds]));
+                (0, partition)
             }
         };
         GroupKey {
@@ -492,6 +577,7 @@ impl GroupRuns {
             alpha,
             clip,
             run,
+            partition,
         }
     }
 }
@@ -502,7 +588,7 @@ impl GlassLayout {
         occluders: impl IntoIterator<Item = (DrawOrder, Bounds<ScaledPixels>)>,
         scale_factor: f64,
         gpui_frame: [f64; 4],
-        appearance: Option<BackdropAppearance>,
+        appearance: BackdropAppearance,
     ) -> Self {
         Self::with_groups(
             regions,
@@ -519,10 +605,13 @@ impl GlassLayout {
         occluders: impl IntoIterator<Item = (DrawOrder, Bounds<ScaledPixels>)>,
         scale_factor: f64,
         gpui_frame: [f64; 4],
-        appearance: Option<BackdropAppearance>,
+        appearance: BackdropAppearance,
         groups_available: bool,
     ) -> Self {
-        let mut layout = Self::default();
+        let mut layout = Self {
+            appearance,
+            ..Self::default()
+        };
         if !scale_factor.is_finite()
             || scale_factor <= 0.
             || !gpui_frame.iter().all(|value| value.is_finite())
@@ -531,33 +620,61 @@ impl GlassLayout {
         }
         let mut runs = GroupRuns::default();
         let mut occluders = occluders.into_iter().peekable();
+        let mut assigned = Vec::new();
         for region in regions.iter().filter(|region| is_finite(region)) {
             while let Some((_, bounds)) = occluders.next_if(|(order, _)| *order < region.order) {
                 runs.close_under(&bounds, None);
             }
             let visible = region.visible_bounds();
-            let group = region.group_id.filter(|_| groups_available).map(|group| {
-                (
-                    group,
-                    native_alpha(region).to_bits(),
-                    clip_frame(region.content_mask, scale_factor, gpui_frame),
-                )
-            });
+            let group = region
+                .group_id
+                .filter(|_| groups_available && region.triangle.is_none())
+                .map(|group| {
+                    (
+                        group,
+                        native_alpha(region).to_bits(),
+                        clip_frame(region.content_mask, scale_factor, gpui_frame),
+                    )
+                });
             runs.close_under(&visible, group);
             let group = group.map(|group| runs.join(group, visible));
             if let Some(group) = group {
-                match layout.groups.iter_mut().find(|(key, _)| *key == group) {
-                    Some((_, order)) => *order = (*order).max(region.order),
-                    None => layout.groups.push((group, region.order)),
+                let member_frame = host_frame(region, scale_factor, gpui_frame);
+                match layout.groups.iter_mut().find(|(key, ..)| *key == group) {
+                    Some((_, order, bounds)) => {
+                        *order = (*order).max(region.order);
+                        *bounds = union_rect(*bounds, member_frame);
+                    }
+                    None => layout.groups.push((group, region.order, member_frame)),
                 }
             }
+            assigned.push((region, group));
+        }
+        for (region, group) in assigned {
+            let group_origin = group
+                .and_then(|key| layout.group_origin(key))
+                .unwrap_or([0., 0.]);
             layout.regions.push((
                 region.id,
                 region.order,
-                GlassPlacement::new(region, scale_factor, gpui_frame, group, appearance),
+                GlassPlacement::new(
+                    region,
+                    scale_factor,
+                    gpui_frame,
+                    group,
+                    group_origin,
+                    appearance,
+                ),
             ));
         }
         layout
+    }
+
+    fn group_origin(&self, key: GroupKey) -> Option<[f64; 2]> {
+        self.groups
+            .iter()
+            .find(|(group, ..)| *group == key)
+            .map(|(_, _, bounds)| [bounds[0], bounds[1]])
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -574,19 +691,26 @@ impl GlassLayout {
             return self;
         }
         let points = |value: ScaledPixels| f64::from(value) / scale_factor;
+        let groups = &self.groups;
         for (_, order, placement) in &mut self.regions {
             let [frame_x, frame_y, _, _] = placement.frame;
-            let [clip_x, clip_y] = placement
+            let [origin_x, origin_y] = placement
                 .group
-                .map_or([0., 0.], |group| [group.clip[0], group.clip[1]]);
+                .and_then(|key| {
+                    groups
+                        .iter()
+                        .find(|(group, ..)| *group == key)
+                        .map(|(_, _, bounds)| [bounds[0], bounds[1]])
+                })
+                .unwrap_or([0., 0.]);
             let local = holes
                 .iter()
                 .filter(|(at, _)| at == order)
                 .map(|(_, hole)| {
                     let height = points(hole.size.height);
                     [
-                        gpui_x + points(hole.origin.x) - clip_x - frame_x,
-                        gpui_y + gpui_height - points(hole.origin.y) - height - clip_y - frame_y,
+                        gpui_x + points(hole.origin.x) - origin_x - frame_x,
+                        gpui_y + gpui_height - points(hole.origin.y) - height - origin_y - frame_y,
                         points(hole.size.width),
                         height,
                     ]
@@ -606,6 +730,7 @@ impl GlassLayout {
         [gpui_x, gpui_y, _, gpui_height]: [f64; 4],
     ) -> Self {
         let points = |value: ScaledPixels| f64::from(value) / scale_factor;
+        let groups = &self.groups;
         for (id, _, placement) in &mut self.regions {
             placement.backing =
                 backings
@@ -613,15 +738,21 @@ impl GlassLayout {
                     .find(|(backed, ..)| backed == id)
                     .and_then(|(_, color, under)| {
                         let [frame_x, frame_y, width, height] = placement.frame;
-                        let [clip_x, clip_y] = placement
+                        let [origin_x, origin_y] = placement
                             .group
-                            .map_or([0., 0.], |group| [group.clip[0], group.clip[1]]);
+                            .and_then(|key| {
+                                groups
+                                    .iter()
+                                    .find(|(group, ..)| *group == key)
+                                    .map(|(_, _, bounds)| [bounds[0], bounds[1]])
+                            })
+                            .unwrap_or([0., 0.]);
                         let under_height = points(under.size.height);
-                        let left = gpui_x + points(under.origin.x) - clip_x - frame_x;
+                        let left = gpui_x + points(under.origin.x) - origin_x - frame_x;
                         let bottom = gpui_y + gpui_height
                             - points(under.origin.y)
                             - under_height
-                            - clip_y
+                            - origin_y
                             - frame_y;
                         let right = left + points(under.size.width);
                         let top = bottom + under_height;
@@ -642,10 +773,20 @@ impl GlassLayout {
         self
     }
 
-    fn group_frames(&self) -> Vec<(GroupKey, ([f64; 4], f64))> {
+    fn group_frames(&self) -> Vec<(GroupKey, GroupPlacement)> {
         self.groups
             .iter()
-            .map(|(group, _)| (*group, (group.clip, f64::from(f32::from_bits(group.alpha)))))
+            .map(|(group, _, bounds)| {
+                (
+                    *group,
+                    GroupPlacement {
+                        clip: group.clip,
+                        bounds: *bounds,
+                        alpha: f64::from(f32::from_bits(group.alpha)),
+                        appearance: self.appearance,
+                    },
+                )
+            })
             .collect()
     }
 
@@ -667,25 +808,118 @@ impl GlassLayout {
                 self.groups
                     .iter()
                     .zip(containers)
-                    .map(|((_, order), container)| (*order, container.clone())),
+                    .map(|((_, order, _), container)| (*order, container.clone())),
             )
             .collect::<Vec<_>>();
         units.sort_by_key(|(order, _)| *order);
         units
     }
+
+    pub(super) fn order_entries(&self) -> Vec<(DrawOrder, u64, u32, u32, u32, [f64; 4])> {
+        let mut entries = self
+            .regions
+            .iter()
+            .filter(|(_, _, placement)| placement.group.is_none())
+            .map(|(id, order, placement)| {
+                let [x0, y0, x1, y1] = placement.shown();
+                let visible = [
+                    placement.frame[0] + x0,
+                    placement.frame[1] + y0,
+                    (x1 - x0).max(0.),
+                    (y1 - y0).max(0.),
+                ];
+                (*order, *id, 0, 0, 0, visible)
+            })
+            .chain(self.groups.iter().map(|(key, order, bounds)| {
+                let left = key.clip[0].max(bounds[0]);
+                let bottom = key.clip[1].max(bounds[1]);
+                let right = (key.clip[0] + key.clip[2]).min(bounds[0] + bounds[2]);
+                let top = (key.clip[1] + key.clip[3]).min(bounds[1] + bounds[3]);
+                let visible = [left, bottom, (right - left).max(0.), (top - bottom).max(0.)];
+                (
+                    *order,
+                    key.id,
+                    key.alpha,
+                    key.run.wrapping_add(1),
+                    key.partition,
+                    visible,
+                )
+            }))
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|(order, ..)| *order);
+        entries
+    }
+}
+
+fn rects_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+}
+
+fn group_member_orders(layout: &GlassLayout) -> Vec<(GroupKey, Vec<(u64, [f64; 4])>)> {
+    layout
+        .groups
+        .iter()
+        .map(|(group, ..)| {
+            let members = layout
+                .regions
+                .iter()
+                .filter(|(_, _, placement)| placement.group == Some(*group))
+                .map(|(id, _, placement)| (*id, placement.frame))
+                .collect();
+            (*group, members)
+        })
+        .collect()
+}
+
+fn member_restacks_overlap(previous: &[(u64, [f64; 4])], next: &[(u64, [f64; 4])]) -> bool {
+    for (i, (id_a, frame_a)) in next.iter().enumerate() {
+        let Some(prev_a) = previous.iter().position(|(id, _)| id == id_a) else {
+            continue;
+        };
+        for (id_b, frame_b) in &next[i + 1..] {
+            let Some(prev_b) = previous.iter().position(|(id, _)| id == id_b) else {
+                continue;
+            };
+            if prev_a > prev_b && rects_overlap(*frame_a, *frame_b) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Default)]
 pub(super) struct GlassHost {
     views: Pool<Retained<NSView>, u64, GlassPlacement>,
-    groups: Pool<Retained<NSView>, GroupKey, ([f64; 4], f64)>,
-    slot_members: Vec<Vec<*const NSView>>,
+    groups: Pool<GroupView, GroupKey, GroupPlacement>,
+    slot_members: Vec<(*const NSView, Vec<*const NSView>)>,
+    group_orders: Vec<(GroupKey, Vec<(u64, [f64; 4])>)>,
 }
 
 impl GlassHost {
     pub(super) fn changes_shown(&self, layout: &GlassLayout) -> bool {
-        self.groups.changes_shown(&layout.group_frames())
-            || self.views.changes_shown(&layout.wanted_views())
+        self.groups
+            .changes_where(&layout.group_frames(), |prev, next| {
+                prev.clip != next.clip
+                    || prev.bounds != next.bounds
+                    || prev.appearance != next.appearance
+            })
+            || self
+                .views
+                .changes_where(&layout.wanted_views(), |prev, next| {
+                    prev.frame != next.frame
+                        || prev.clip != next.clip
+                        || prev.holes != next.holes
+                        || prev.group != next.group
+                        || prev.triangle != next.triangle
+                        || prev.appearance != next.appearance
+                })
+            || group_member_orders(layout).iter().any(|(group, members)| {
+                self.group_orders
+                    .iter()
+                    .find(|(key, _)| key == group)
+                    .is_some_and(|(_, prev)| member_restacks_overlap(prev, members))
+            })
     }
 
     pub(super) fn sync(
@@ -695,47 +929,109 @@ impl GlassHost {
         gpui_view: &NSView,
     ) -> Vec<(DrawOrder, Retained<NSView>)> {
         let group_frames = layout.group_frames();
-        let containers = self
-            .groups
-            .sync(&group_frames, &mut GroupOps { host, gpui_view });
+        let mut group_ops = GroupOps {
+            host,
+            gpui_view,
+            changed: Vec::new(),
+        };
+        let containers = self.groups.sync(&group_frames, &mut group_ops);
         let slots = layout
             .groups
             .iter()
             .zip(&containers)
-            .filter_map(|((group, _), container)| {
-                let slot: Option<Retained<NSView>> =
-                    unsafe { msg_send![&**container, contentView] };
-                Some((*group, slot?))
-            })
+            .map(|((group, ..), view)| (*group, view.slot.clone()))
             .collect::<Vec<_>>();
         let wanted = layout.wanted_views();
-        let views = self.views.sync(
-            &wanted,
-            &mut GlassOps {
-                host,
-                gpui_view,
-                slots: &slots,
-            },
-        );
+        let mut glass_ops = GlassOps {
+            host,
+            gpui_view,
+            slots: &slots,
+            changed_standalone: Vec::new(),
+            changed_groups: Vec::new(),
+            dirty_slots: Vec::new(),
+            shown_views: Vec::new(),
+        };
+        let views = self.views.sync(&wanted, &mut glass_ops);
         let slot_members = slots
             .iter()
-            .map(|(group, _)| {
-                layout
+            .map(|(group, slot)| {
+                let members = layout
                     .regions
                     .iter()
                     .zip(&views)
                     .filter(|((_, _, placement), _)| placement.group == Some(*group))
                     .map(|(_, view)| Retained::as_ptr(view))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (Retained::as_ptr(slot), members)
             })
             .collect::<Vec<_>>();
-        if slot_members != self.slot_members {
-            for ((_, slot), members) in slots.iter().zip(&slot_members) {
-                order_slot(slot, members);
+        let mut membership_changed_groups = Vec::new();
+        for ((slot_ptr, members), container) in slot_members.iter().zip(&containers) {
+            let previous = self
+                .slot_members
+                .iter()
+                .find(|(ptr, _)| ptr == slot_ptr)
+                .map(|(_, prev)| prev);
+            if previous != Some(members) {
+                order_slot(&container.slot, members);
+                membership_changed_groups.push(container.clone());
             }
-            self.slot_members = slot_members;
         }
-        layout.units(&views, &containers)
+        self.slot_members = slot_members;
+        self.group_orders = group_member_orders(layout);
+        let mut dirty_groups = group_ops.changed;
+        dirty_groups.extend(membership_changed_groups);
+        for group_key in &glass_ops.changed_groups {
+            if let Some((_, container)) = layout
+                .groups
+                .iter()
+                .zip(&containers)
+                .find(|((key, ..), _)| key == group_key)
+            {
+                dirty_groups.push(container.clone());
+            }
+        }
+        for slot_ptr in &glass_ops.dirty_slots {
+            if let Some(container) = containers
+                .iter()
+                .find(|container| Retained::as_ptr(&container.slot) == *slot_ptr)
+            {
+                dirty_groups.push(container.clone());
+            }
+        }
+        let mut dirty_standalone = glass_ops.changed_standalone;
+        for shown in glass_ops.shown_views {
+            if let Some((_, container)) = slots
+                .iter()
+                .zip(&containers)
+                .find(|((_, slot), _)| is_subview(slot, &shown))
+            {
+                dirty_groups.push(container.clone());
+            } else {
+                dirty_standalone.push(shown);
+            }
+        }
+        let mut seen_groups: Vec<*const NSView> = Vec::new();
+        for group in &dirty_groups {
+            let ptr = Retained::as_ptr(&group.clip);
+            if !seen_groups.contains(&ptr) {
+                seen_groups.push(ptr);
+                layout_group(group);
+            }
+        }
+        let mut seen_standalone: Vec<*const NSView> = Vec::new();
+        for view in &dirty_standalone {
+            let ptr = Retained::as_ptr(view);
+            if !seen_standalone.contains(&ptr) {
+                seen_standalone.push(ptr);
+                layout_view(view);
+            }
+        }
+        let clip_views = containers
+            .iter()
+            .map(|group| group.clip.clone())
+            .collect::<Vec<_>>();
+        layout.units(&views, &clip_views)
     }
 
     pub(super) fn is_idle(&self) -> bool {
@@ -743,7 +1039,10 @@ impl GlassHost {
     }
 
     pub(super) fn owned_views(&self) -> impl Iterator<Item = &Retained<NSView>> {
-        self.groups.views().chain(self.views.views())
+        self.groups
+            .views()
+            .map(|group| &group.clip)
+            .chain(self.views.views())
     }
 
     pub(super) fn remove(self) {
@@ -751,6 +1050,37 @@ impl GlassHost {
             view.removeFromSuperview();
         }
     }
+}
+
+fn layout_layer(view: &NSView) {
+    if let Some(layer) = layer_of(view) {
+        unsafe {
+            let _: () = msg_send![&*layer, layoutIfNeeded];
+        }
+    }
+}
+
+fn layout_view(view: &NSView) {
+    if crate::main_thread_marker().is_none()
+        || view.window().is_none()
+        || layout_writes::in_layout_callback()
+    {
+        return;
+    }
+    view.layoutSubtreeIfNeeded();
+    layout_layer(view);
+}
+
+fn layout_group(group: &GroupView) {
+    if crate::main_thread_marker().is_none()
+        || group.clip.window().is_none()
+        || layout_writes::in_layout_callback()
+    {
+        return;
+    }
+    group.clip.layoutSubtreeIfNeeded();
+    layout_layer(&group.container);
+    layout_layer(&group.clip);
 }
 
 fn is_subview(parent: &NSView, view: &NSView) -> bool {
@@ -772,7 +1102,7 @@ fn is_below(host: &NSView, view: &NSView, gpui_view: &NSView) -> bool {
     false
 }
 
-fn order_slot(slot: &NSView, members: &[*const NSView]) {
+fn order_slot(slot: &NSView, members: &[*const NSView]) -> bool {
     let current = slot
         .subviews()
         .iter()
@@ -783,12 +1113,13 @@ fn order_slot(slot: &NSView, members: &[*const NSView]) {
         .filter(|view| members.contains(view))
         .eq(members.iter());
     if in_order {
-        return;
+        return false;
     }
     let mut ranking = (members, current);
     unsafe {
         slot.sortSubviewsUsingFunction_context(compare_slot_order, (&raw mut ranking).cast());
     }
+    true
 }
 
 unsafe extern "C-unwind" fn compare_slot_order(
@@ -821,15 +1152,26 @@ struct GlassOps<'a> {
     host: &'a NSView,
     gpui_view: &'a NSView,
     slots: &'a [(GroupKey, Retained<NSView>)],
+    changed_standalone: Vec<Retained<NSView>>,
+    changed_groups: Vec<GroupKey>,
+    dirty_slots: Vec<*const NSView>,
+    shown_views: Vec<Retained<NSView>>,
 }
 
-impl GlassOps<'_> {
-    fn slot(&self, placement: &GlassPlacement) -> Option<&NSView> {
+impl<'a> GlassOps<'a> {
+    fn slot(&self, placement: &GlassPlacement) -> Option<&'a NSView> {
         let group = placement.group?;
         self.slots
             .iter()
             .find(|(id, _)| *id == group)
             .map(|(_, slot)| &**slot)
+    }
+
+    fn mark_dirty(&mut self, view: &Retained<NSView>, group: Option<GroupKey>) {
+        match group {
+            Some(group) => self.changed_groups.push(group),
+            None => self.changed_standalone.push(view.clone()),
+        }
     }
 }
 
@@ -861,6 +1203,7 @@ impl PoolOps<Retained<NSView>, GlassPlacement> for GlassOps<'_> {
         placement: &GlassPlacement,
         previous: Option<&GlassPlacement>,
     ) {
+        let mut mutated = false;
         let slot = self.slot(placement);
         let placed = match slot {
             Some(slot) => is_subview(slot, view),
@@ -868,8 +1211,15 @@ impl PoolOps<Retained<NSView>, GlassPlacement> for GlassOps<'_> {
         };
         if !placed {
             note("add");
+            mutated = true;
+            if let Some(old_superview) = unsafe { view.superview() } {
+                self.dirty_slots.push(Retained::as_ptr(&old_superview));
+            }
             match slot {
-                Some(slot) => slot.addSubview(view),
+                Some(slot) => {
+                    self.dirty_slots.push(slot as *const NSView);
+                    slot.addSubview(view);
+                }
                 None => self.host.addSubview_positioned_relativeTo(
                     view,
                     NSWindowOrderingMode::Below,
@@ -877,58 +1227,87 @@ impl PoolOps<Retained<NSView>, GlassPlacement> for GlassOps<'_> {
                 ),
             }
         }
+        let size_changed =
+            previous.is_none_or(|previous| previous.frame[2..4] != placement.frame[2..4]);
         if previous.is_none_or(|previous| previous.frame != placement.frame) {
             note("frame");
             let target = rect(placement.frame);
             if view.frame() != target {
+                mutated = true;
+                layout_writes::record_in_view(Writer::LiquidGlass, view);
                 view.setFrame(target);
             }
         }
         if previous.is_none_or(|previous| previous.appearance != placement.appearance) {
-            note("appearance");
-            view.setAppearance(appearance(placement.appearance).as_deref());
+            let side = pinned_side(Some(placement.appearance), || window_side(self.host));
+            let target = appearance(Some(side));
+            if !same_appearance(view.appearance().as_deref(), target.as_deref()) {
+                note("appearance");
+                mutated = true;
+                layout_writes::record_in_view(Writer::Appearance, view);
+                view.setAppearance(target.as_deref());
+            }
         }
         if previous.is_none_or(|previous| {
             previous.clip != placement.clip
-                || previous.frame != placement.frame
                 || previous.holes != placement.holes
+                || previous.triangle != placement.triangle
+                || ((placement.clip.is_some()
+                    || !placement.holes.is_empty()
+                    || placement.triangle.is_some())
+                    && size_changed)
         }) {
             note("clip");
+            mutated = true;
             set_clip(view, placement);
         }
         if previous.is_none_or(|previous| previous.alpha != placement.alpha) {
             note("alpha");
+            mutated = true;
             view.setAlphaValue(placement.alpha);
         }
         if previous.is_none_or(|previous| {
             previous.corner_radius != placement.corner_radius
                 || previous.tint != placement.tint
                 || previous.style != placement.style
-                || previous.frame != placement.frame
+                || (view.downcast_ref::<NSVisualEffectView>().is_some() && size_changed)
         }) {
             note("style");
+            mutated = true;
             style_glass(view, placement);
         }
         if previous.is_none_or(|previous| {
             previous.backing != placement.backing
                 || previous.corner_radius != placement.corner_radius
+                || (placement.backing.is_some() && size_changed)
         }) {
             note("backing");
+            mutated = true;
             back_glass(view, placement);
+        }
+        if mutated {
+            self.mark_dirty(view, placement.group);
         }
     }
 
     fn show(&mut self, view: &Retained<NSView>) {
         note("show");
         view.setHidden(false);
+        self.shown_views.push(view.clone());
     }
 
     fn hide(&mut self, view: &Retained<NSView>) {
         note("hide");
+        if let Some(old_superview) = unsafe { view.superview() } {
+            self.dirty_slots.push(Retained::as_ptr(&old_superview));
+        }
         view.setHidden(true);
     }
 
     fn discard(&mut self, view: Retained<NSView>) {
+        if let Some(old_superview) = unsafe { view.superview() } {
+            self.dirty_slots.push(Retained::as_ptr(&old_superview));
+        }
         view.removeFromSuperview();
     }
 }
@@ -936,77 +1315,133 @@ impl PoolOps<Retained<NSView>, GlassPlacement> for GlassOps<'_> {
 struct GroupOps<'a> {
     host: &'a NSView,
     gpui_view: &'a NSView,
+    changed: Vec<GroupView>,
 }
 
-impl PoolOps<Retained<NSView>, ([f64; 4], f64)> for GroupOps<'_> {
-    fn create(&mut self) -> Retained<NSView> {
+impl PoolOps<GroupView, GroupPlacement> for GroupOps<'_> {
+    fn create(&mut self) -> GroupView {
         let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
         let class = group_class().unwrap_or(slot_class());
         unsafe {
+            let clip: Retained<NSView> =
+                msg_send![msg_send![group_clip_class(), alloc], initWithFrame: frame];
+            clip.setWantsLayer(true);
+            let _: () = msg_send![&*clip, setClipsToBounds: true];
+            clip.setHidden(true);
             let container: Retained<NSView> =
                 msg_send![msg_send![class, alloc], initWithFrame: frame];
             let slot: Retained<NSView> =
                 msg_send![msg_send![slot_class(), alloc], initWithFrame: frame];
             if group_class().is_some() {
                 let _: () = msg_send![&*container, setContentView: &*slot];
+            } else {
+                container.addSubview(&slot);
             }
             container.setWantsLayer(true);
-            let _: () = msg_send![&*container, setClipsToBounds: true];
-            container.setHidden(true);
-            container
+            clip.addSubview(&container);
+            GroupView {
+                clip,
+                container,
+                slot,
+            }
         }
+    }
+
+    fn is_placed(&mut self, group: &GroupView, _placement: &GroupPlacement) -> bool {
+        is_below(self.host, &group.clip, self.gpui_view)
     }
 
     fn apply(
         &mut self,
-        container: &Retained<NSView>,
-        (frame, alpha): &([f64; 4], f64),
-        previous: Option<&([f64; 4], f64)>,
+        group: &GroupView,
+        placement: &GroupPlacement,
+        previous: Option<&GroupPlacement>,
     ) {
-        if !is_below(self.host, container, self.gpui_view) {
+        let mut mutated = false;
+        if !is_below(self.host, &group.clip, self.gpui_view) {
             note("group add");
+            mutated = true;
             self.host.addSubview_positioned_relativeTo(
-                container,
+                &group.clip,
                 NSWindowOrderingMode::Below,
                 Some(self.gpui_view),
             );
         }
-        if previous.is_none_or(|(previous, _)| previous != frame) {
+        if previous.is_none_or(|previous| previous.clip != placement.clip) {
             note("group frame");
-            let target = rect(*frame);
-            if container.frame() != target {
-                container.setFrame(target);
+            let target = rect(placement.clip);
+            if group.clip.frame() != target {
+                mutated = true;
+                layout_writes::record_in_view(Writer::LiquidGlass, &group.clip);
+                group.clip.setFrame(target);
             }
-            let slot: Option<Retained<NSView>> = unsafe { msg_send![&**container, contentView] };
-            if let Some(slot) = slot {
-                let translates: Bool =
-                    unsafe { msg_send![&*slot, translatesAutoresizingMaskIntoConstraints] };
-                if translates.as_bool() {
-                    let bounds = container.bounds();
-                    if slot.frame() != bounds {
-                        slot.setFrame(bounds);
-                    }
+        }
+        let container_frame = [
+            placement.bounds[0] - placement.clip[0],
+            placement.bounds[1] - placement.clip[1],
+            placement.bounds[2],
+            placement.bounds[3],
+        ];
+        let previous_container_frame = previous.map(|previous| {
+            [
+                previous.bounds[0] - previous.clip[0],
+                previous.bounds[1] - previous.clip[1],
+                previous.bounds[2],
+                previous.bounds[3],
+            ]
+        });
+        if previous_container_frame != Some(container_frame) {
+            note("group container");
+            let target = rect(container_frame);
+            if group.container.frame() != target {
+                mutated = true;
+                layout_writes::record_in_view(Writer::LiquidGlass, &group.container);
+                group.container.setFrame(target);
+            }
+            let translates: Bool =
+                unsafe { msg_send![&*group.slot, translatesAutoresizingMaskIntoConstraints] };
+            if translates.as_bool() {
+                let bounds = group.container.bounds();
+                if group.slot.frame() != bounds {
+                    mutated = true;
+                    layout_writes::record_in_view(Writer::LiquidGlass, &group.slot);
+                    group.slot.setFrame(bounds);
                 }
             }
         }
-        if previous.is_none_or(|(_, previous)| previous != alpha) {
+        if previous.is_none_or(|previous| previous.appearance != placement.appearance) {
+            let side = pinned_side(Some(placement.appearance), || window_side(self.host));
+            let target = appearance(Some(side));
+            if !same_appearance(group.container.appearance().as_deref(), target.as_deref()) {
+                note("group appearance");
+                mutated = true;
+                layout_writes::record_in_view(Writer::Appearance, &group.container);
+                group.container.setAppearance(target.as_deref());
+            }
+        }
+        if previous.is_none_or(|previous| previous.alpha != placement.alpha) {
             note("group alpha");
-            container.setAlphaValue(*alpha);
+            mutated = true;
+            group.container.setAlphaValue(placement.alpha);
+        }
+        if mutated {
+            self.changed.push(group.clone());
         }
     }
 
-    fn show(&mut self, container: &Retained<NSView>) {
+    fn show(&mut self, group: &GroupView) {
         note("group show");
-        container.setHidden(false);
+        group.clip.setHidden(false);
+        self.changed.push(group.clone());
     }
 
-    fn hide(&mut self, container: &Retained<NSView>) {
+    fn hide(&mut self, group: &GroupView) {
         note("group hide");
-        container.setHidden(true);
+        group.clip.setHidden(true);
     }
 
-    fn discard(&mut self, container: Retained<NSView>) {
-        container.removeFromSuperview();
+    fn discard(&mut self, group: GroupView) {
+        group.clip.removeFromSuperview();
     }
 }
 
@@ -1027,6 +1462,17 @@ fn rect([x, y, width, height]: [f64; 4]) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
 }
 
+pub(super) fn same_appearance(
+    current: Option<&NSAppearance>,
+    target: Option<&NSAppearance>,
+) -> bool {
+    match (current, target) {
+        (None, None) => true,
+        (Some(current), Some(target)) => current.name().isEqualToString(&target.name()),
+        _ => false,
+    }
+}
+
 pub(super) fn appearance(appearance: Option<BackdropAppearance>) -> Option<Retained<NSAppearance>> {
     let name = unsafe {
         match appearance? {
@@ -1036,6 +1482,26 @@ pub(super) fn appearance(appearance: Option<BackdropAppearance>) -> Option<Retai
         }
     };
     NSAppearance::appearanceNamed(name)
+}
+
+pub(super) fn pinned_side(
+    chosen: Option<BackdropAppearance>,
+    window: impl FnOnce() -> BackdropAppearance,
+) -> BackdropAppearance {
+    match chosen {
+        Some(side @ (BackdropAppearance::Light | BackdropAppearance::Dark)) => side,
+        Some(BackdropAppearance::System) | None => window(),
+    }
+}
+
+pub(super) fn window_side(window: &AnyObject) -> BackdropAppearance {
+    let appearance: Option<Retained<NSAppearance>> =
+        unsafe { msg_send![window, effectiveAppearance] };
+    if appearance.is_some_and(|appearance| crate::window_appearance::is_dark(&appearance)) {
+        BackdropAppearance::Dark
+    } else {
+        BackdropAppearance::Light
+    }
 }
 
 pub(super) fn ns_color(color: Rgba, display_p3: bool) -> Retained<NSColor> {
@@ -1071,30 +1537,63 @@ fn layer_of(view: &NSView) -> Option<Retained<AnyObject>> {
     unsafe { msg_send![view, layer] }
 }
 
-fn set_clip(view: &NSView, placement: &GlassPlacement) {
-    let Some(layer) = layer_of(view) else {
-        return;
-    };
-    let clip = placement.clip;
+fn clip_mask(placement: &GlassPlacement) -> Option<Retained<AnyObject>> {
     if !placement.holes.is_empty() {
         let [_, _, width, height] = placement.frame;
         let pieces = placement.shown_pieces();
         let path = pieces_path(&pieces);
-        unsafe {
+        return Some(unsafe {
             let path: *const CGPath = &**path;
             let mask: Retained<AnyObject> = msg_send![class!(CAShapeLayer), layer];
             let _: () = msg_send![&*mask, setFrame: rect([0., 0., width, height])];
             let _: () = msg_send![&*mask, setPath: path];
-            let _: () = msg_send![&*layer, setMask: &*mask];
-        }
-        return;
+            mask
+        });
     }
+    placement.clip.map(|clip| unsafe {
+        let mask = new_layer();
+        let _: () = msg_send![&*mask, setFrame: rect(clip)];
+        set_layer_color(&mask, Some(&NSColor::blackColor()));
+        mask
+    })
+}
+
+fn triangle_mask(placement: &GlassPlacement, corners: [[f64; 2]; 3]) -> Retained<AnyObject> {
+    let [_, _, width, height] = placement.frame;
+    let [left, bottom, right, top] = placement.shown();
     unsafe {
-        match clip {
-            Some(clip) => {
-                let mask = new_layer();
-                let _: () = msg_send![&*mask, setFrame: rect(clip)];
-                set_layer_color(&mask, Some(&NSColor::blackColor()));
+        let container = new_layer();
+        let _: () =
+            msg_send![&*container, setFrame: rect([left, bottom, right - left, top - bottom])];
+        let _: () = msg_send![&*container, setMasksToBounds: Bool::YES];
+        let shape: Retained<AnyObject> = msg_send![class!(CAShapeLayer), layer];
+        let _: () = msg_send![&*shape, setFrame: rect([-left, -bottom, width, height])];
+        set_triangle_path(&shape, corners);
+        if !placement.holes.is_empty() {
+            let pieces = placement.shown_pieces();
+            let path = pieces_path(&pieces);
+            let path: *const CGPath = &**path;
+            let cut: Retained<AnyObject> = msg_send![class!(CAShapeLayer), layer];
+            let _: () = msg_send![&*cut, setFrame: rect([0., 0., width, height])];
+            let _: () = msg_send![&*cut, setPath: path];
+            let _: () = msg_send![&*shape, setMask: &*cut];
+        }
+        let _: () = msg_send![&*container, addSublayer: &*shape];
+        container
+    }
+}
+
+fn set_clip(view: &NSView, placement: &GlassPlacement) {
+    let Some(layer) = layer_of(view) else {
+        return;
+    };
+    let mask = match placement.triangle {
+        Some(corners) => Some(triangle_mask(placement, corners)),
+        None => clip_mask(placement),
+    };
+    unsafe {
+        match mask {
+            Some(mask) => {
                 let _: () = msg_send![&*layer, setMask: &*mask];
             }
             None => {
@@ -1227,6 +1726,8 @@ mod tests {
     use gpui::{Bounds, point, size};
     use std::cell::RefCell;
 
+    const DARK: BackdropAppearance = BackdropAppearance::Dark;
+
     #[derive(Default)]
     struct Recorder {
         next: u32,
@@ -1295,6 +1796,7 @@ mod tests {
             alpha: alpha.to_bits(),
             clip,
             run: 0,
+            partition: 0,
         };
         let mut pool = Pool::<u32, GroupKey, &'static str>::default();
         let mut ops = Recorder::default();
@@ -1468,6 +1970,7 @@ mod tests {
             alpha: alpha.to_bits(),
             clip: WINDOW_CLIP,
             run,
+            partition: 0,
         }
     }
 
@@ -1493,13 +1996,52 @@ mod tests {
             style: LiquidGlassStyle::Regular,
             group_id,
             alpha: 1.,
+            triangle: None,
+        }
+    }
+
+    fn group_container(clip: &NSView) -> Retained<NSView> {
+        clip.subviews()
+            .firstObject()
+            .expect("group clip wraps its glass container")
+    }
+
+    fn group_slot(clip: &NSView) -> Retained<NSView> {
+        let container = group_container(clip);
+        unsafe { msg_send![&*container, contentView] }
+    }
+
+    fn assert_pinned(units: &[(DrawOrder, Retained<NSView>)], side: BackdropAppearance) {
+        let pinned = |view: &NSView| {
+            assert!(view.appearance().is_some());
+            assert_eq!(window_side(view), side);
+        };
+        for (_, unit) in units {
+            let grouped: Bool = unsafe { msg_send![&**unit, isKindOfClass: group_clip_class()] };
+            if !grouped.as_bool() {
+                pinned(unit);
+                continue;
+            }
+            pinned(&group_container(unit));
+            if group_class().is_some() {
+                for member in group_slot(unit).subviews().iter() {
+                    pinned(&member);
+                }
+            }
         }
     }
 
     #[test]
     fn placement_converts_device_pixels_to_flipped_points() {
         let gpui_frame = [0., 10., 400., 300.];
-        let placement = GlassPlacement::new(&region(1, 1, 60., None), 2., gpui_frame, None, None);
+        let placement = GlassPlacement::new(
+            &region(1, 1, 60., None),
+            2.,
+            gpui_frame,
+            None,
+            [0., 0.],
+            DARK,
+        );
         assert_eq!(placement.frame, [30., 260., 50., 30.]);
         assert_eq!(placement.corner_radius, 10.);
         assert_eq!(placement.clip, None);
@@ -1512,9 +2054,10 @@ mod tests {
                 clip: [0., 10., 400., 300.],
                 ..opaque_group(4, 0)
             }),
-            None,
+            [10., 200.],
+            DARK,
         );
-        assert_eq!(grouped.frame, [30., 250., 50., 30.]);
+        assert_eq!(grouped.frame, [20., 60., 50., 30.]);
         assert_eq!(grouped.clip, None);
     }
 
@@ -1525,7 +2068,8 @@ mod tests {
             origin: point(ScaledPixels(80.), ScaledPixels(60.)),
             size: size(ScaledPixels(800.), ScaledPixels(600.)),
         };
-        let placement = GlassPlacement::new(&clipped, 2., [0., 0., 400., 300.], None, None);
+        let placement =
+            GlassPlacement::new(&clipped, 2., [0., 0., 400., 300.], None, [0., 0.], DARK);
         assert_eq!(placement.frame, [30., 250., 50., 30.]);
         assert_eq!(placement.clip, Some([10., 0., 40., 20.]));
     }
@@ -1551,7 +2095,7 @@ mod tests {
             masked(region(2, 2, 240., Some(9)), sidebar_mask()),
             region(3, 3, 400., Some(9)),
         ];
-        let layout = GlassLayout::with_groups(&regions, [], 2., [0., 0., 400., 300.], None, true);
+        let layout = GlassLayout::with_groups(&regions, [], 2., [0., 0., 400., 300.], DARK, true);
         assert_eq!(layout.groups.len(), 2);
         let groups = layout
             .regions
@@ -1572,15 +2116,15 @@ mod tests {
             masked(region(1, 1, 0., Some(9)), sidebar_mask()),
             masked(region(2, 2, 240., Some(9)), sidebar_mask()),
         ];
-        let layout = GlassLayout::new(&regions, [], 2., [0., 0., 400., 300.], None);
+        let layout = GlassLayout::new(&regions, [], 2., [0., 0., 400., 300.], DARK);
         let units = with_disabled_actions(|| {
             fixture
                 .glass
                 .sync(&layout, &fixture.host, &fixture.gpui_view)
         });
         assert_eq!(units.len(), 1);
-        let (_, container) = &units[0];
-        let frame = container.frame();
+        let (_, clip_view) = &units[0];
+        let frame = clip_view.frame();
         assert_eq!(
             [
                 frame.origin.x,
@@ -1590,13 +2134,20 @@ mod tests {
             ],
             [10., 45., 140., 250.]
         );
-        let clips: Bool = unsafe { msg_send![&**container, clipsToBounds] };
+        let clips: Bool = unsafe { msg_send![&**clip_view, clipsToBounds] };
         assert!(clips.as_bool());
-        unsafe {
-            let _: () = msg_send![&**container, layoutSubtreeIfNeeded];
-        }
-        let slot: Retained<NSView> = unsafe { msg_send![&**container, contentView] };
-        assert_eq!(slot.frame().size.width, 140.);
+        let container = group_container(clip_view);
+        let container_frame = container.frame();
+        assert_eq!(
+            [
+                container_frame.origin.x,
+                container_frame.origin.y,
+                container_frame.size.width,
+                container_frame.size.height
+            ],
+            [-10., 205., 170., 30.]
+        );
+        let slot = group_slot(clip_view);
         let members = slot
             .subviews()
             .iter()
@@ -1610,7 +2161,7 @@ mod tests {
                 ]
             })
             .collect::<Vec<_>>();
-        assert_eq!(members, [[-10., 205., 50., 30.], [110., 205., 50., 30.]]);
+        assert_eq!(members, [[0., 0., 50., 30.], [120., 0., 50., 30.]]);
         fixture.glass.remove();
     }
 
@@ -1622,8 +2173,13 @@ mod tests {
             region(3, 5, 400., Some(9)),
             region(4, 4, 600., None),
         ];
-        let layout = GlassLayout::with_groups(&regions, [], 2., [0., 0., 800., 600.], None, true);
-        assert_eq!(layout.groups, [(opaque_group(9, 0), 5)]);
+        let layout = GlassLayout::with_groups(&regions, [], 2., [0., 0., 800., 600.], DARK, true);
+        let group_orders = layout
+            .groups
+            .iter()
+            .map(|(key, order, _)| (*key, *order))
+            .collect::<Vec<_>>();
+        assert_eq!(group_orders, [(opaque_group(9, 0), 5)]);
         let views = ["one", "two", "three", "four"];
         assert_eq!(
             layout.units(&views, &["group"]),
@@ -1634,11 +2190,11 @@ mod tests {
         broken.bounds.size.width = ScaledPixels(f32::NAN);
         let with_broken = [regions[1], broken];
         let layout_without_broken =
-            GlassLayout::with_groups(&with_broken, [], 2., [0., 0., 800., 600.], None, true);
+            GlassLayout::with_groups(&with_broken, [], 2., [0., 0., 800., 600.], DARK, true);
         assert_eq!(layout_without_broken.regions.len(), 1);
 
         let ungrouped =
-            GlassLayout::with_groups(&regions, [], 2., [0., 0., 800., 600.], None, false);
+            GlassLayout::with_groups(&regions, [], 2., [0., 0., 800., 600.], DARK, false);
         assert!(ungrouped.groups.is_empty());
         assert_eq!(
             ungrouped.units(&views, &[]),
@@ -1677,7 +2233,7 @@ mod tests {
             empty_clip,
             valid,
         ];
-        let layout = GlassLayout::with_groups(&regions, [], 2., [0., 0., 800., 600.], None, true);
+        let layout = GlassLayout::with_groups(&regions, [], 2., [0., 0., 800., 600.], DARK, true);
         assert_eq!(layout.regions.len(), 1);
         assert_eq!(layout.regions[0].0, 6);
     }
@@ -1692,23 +2248,44 @@ mod tests {
             masked(region(1, 1, 0., Some(9)), sidebar_mask()),
             masked(region(2, 2, 240., Some(9)), sidebar_mask()),
         ];
-        let layout = GlassLayout::new(&regions, [], 2., [0., 0., 400., 300.], None);
+        let layout = GlassLayout::new(&regions, [], 2., [0., 0., 400., 300.], DARK);
         let units = with_disabled_actions(|| {
             fixture
                 .glass
                 .sync(&layout, &fixture.host, &fixture.gpui_view)
         });
         assert_eq!(units.len(), 1);
-        let (_, container) = &units[0];
-        let slot: Retained<NSView> = unsafe { msg_send![&**container, contentView] };
+        let (_, clip) = &units[0];
+        let container = group_container(clip);
+        let slot = group_slot(clip);
         let translates: Bool =
             unsafe { msg_send![&*slot, translatesAutoresizingMaskIntoConstraints] };
         assert!(!translates.as_bool());
-        assert_ne!(slot.frame().size.width, 140.);
-        unsafe {
-            let _: () = msg_send![&**container, layoutSubtreeIfNeeded];
-        }
-        assert_eq!(slot.frame().size.width, 140.);
+        assert_ne!(slot.frame().size.width, container.bounds().size.width);
+
+        let managed_frame = rect([0., 0., 140., 60.]);
+        slot.setFrame(managed_frame);
+        let moved_regions = regions.map(|mut region| {
+            region.bounds.origin.x += ScaledPixels(10.);
+            region
+        });
+        let moved_layout = GlassLayout::new(&moved_regions, [], 2., [0., 0., 400., 300.], DARK);
+        with_disabled_actions(|| {
+            fixture
+                .glass
+                .sync(&moved_layout, &fixture.host, &fixture.gpui_view)
+        });
+        assert_eq!(slot.frame(), managed_frame);
+
+        let mut resized_regions = moved_regions;
+        resized_regions[1].bounds.size.width += ScaledPixels(40.);
+        let resized_layout = GlassLayout::new(&resized_regions, [], 2., [0., 0., 400., 300.], DARK);
+        with_disabled_actions(|| {
+            fixture
+                .glass
+                .sync(&resized_layout, &fixture.host, &fixture.gpui_view)
+        });
+        assert_eq!(slot.frame(), managed_frame);
         fixture.glass.remove();
     }
 
@@ -1720,10 +2297,17 @@ mod tests {
             size: size(ScaledPixels(150.), ScaledPixels(600.)),
         };
         let regions = [region(1, 1, 0., Some(9)), region(2, 3, 120., Some(9))];
+        let group_orders = |layout: &GlassLayout| {
+            layout
+                .groups
+                .iter()
+                .map(|(key, order, _)| (*key, *order))
+                .collect::<Vec<_>>()
+        };
 
-        let split = GlassLayout::with_groups(&regions, [(2, page(50.))], 2., frame, None, true);
+        let split = GlassLayout::with_groups(&regions, [(2, page(50.))], 2., frame, DARK, true);
         assert_eq!(
-            split.groups,
+            group_orders(&split),
             [(opaque_group(9, 0), 1), (opaque_group(9, 1), 3)]
         );
         assert_eq!(
@@ -1731,20 +2315,20 @@ mod tests {
             [(1, "lower"), (3, "upper")]
         );
 
-        let apart = GlassLayout::with_groups(&regions, [(2, page(400.))], 2., frame, None, true);
-        assert_eq!(apart.groups, [(opaque_group(9, 0), 3)]);
+        let apart = GlassLayout::with_groups(&regions, [(2, page(400.))], 2., frame, DARK, true);
+        assert_eq!(group_orders(&apart), [(opaque_group(9, 0), 3)]);
 
-        let tied = GlassLayout::with_groups(&regions, [(3, page(50.))], 2., frame, None, true);
-        assert_eq!(tied.groups, [(opaque_group(9, 0), 3)]);
+        let tied = GlassLayout::with_groups(&regions, [(3, page(50.))], 2., frame, DARK, true);
+        assert_eq!(group_orders(&tied), [(opaque_group(9, 0), 3)]);
 
         let between = [
             region(1, 1, 0., Some(9)),
             region(3, 2, 40., None),
             region(2, 3, 120., Some(9)),
         ];
-        let split_by_glass = GlassLayout::with_groups(&between, [], 2., frame, None, true);
+        let split_by_glass = GlassLayout::with_groups(&between, [], 2., frame, DARK, true);
         assert_eq!(
-            split_by_glass.groups,
+            group_orders(&split_by_glass),
             [(opaque_group(9, 0), 1), (opaque_group(9, 1), 3)]
         );
     }
@@ -1770,9 +2354,14 @@ mod tests {
                 ..region(6, 6, 600., None)
             },
         ];
-        let layout = GlassLayout::with_groups(&regions, [], 2., frame, None, true);
+        let layout = GlassLayout::with_groups(&regions, [], 2., frame, DARK, true);
         let faint_group = group_key(9, 0.5, 0);
-        assert_eq!(layout.groups, [(opaque_group(9, 0), 1), (faint_group, 3)]);
+        let group_orders = layout
+            .groups
+            .iter()
+            .map(|(key, order, _)| (*key, *order))
+            .collect::<Vec<_>>();
+        assert_eq!(group_orders, [(opaque_group(9, 0), 1), (faint_group, 3)]);
         let placed = layout
             .regions
             .iter()
@@ -1790,7 +2379,7 @@ mod tests {
             ]
         );
 
-        let ungrouped = GlassLayout::with_groups(&regions, [], 2., frame, None, false);
+        let ungrouped = GlassLayout::with_groups(&regions, [], 2., frame, DARK, false);
         assert!(ungrouped.groups.is_empty());
         assert_eq!(
             ungrouped
@@ -1809,7 +2398,7 @@ mod tests {
             origin: point(ScaledPixels(40.), ScaledPixels(40.)),
             size: size(ScaledPixels(50.), ScaledPixels(60.)),
         };
-        let layout = GlassLayout::new(&[glass], [], 2., [0., 0., 400., 300.], None).with_holes(
+        let layout = GlassLayout::new(&[glass], [], 2., [0., 0., 400., 300.], DARK).with_holes(
             &[(3, left_half), (9, left_half)],
             2.,
             [0., 0., 400., 300.],
@@ -1843,10 +2432,63 @@ mod tests {
         );
         assert!(shows(37., 15.), "the uncovered half keeps its glass");
 
-        let clear = GlassLayout::new(&[glass], [], 2., [0., 0., 400., 300.], None);
+        let clear = GlassLayout::new(&[glass], [], 2., [0., 0., 400., 300.], DARK);
         set_clip(&view, &clear.regions[0].2);
         let mask: Option<Retained<AnyObject>> = unsafe { msg_send![&*layer, mask] };
         assert!(mask.is_none());
+    }
+
+    #[test]
+    fn a_triangular_glass_view_shows_its_glass_only_inside_the_triangle() {
+        let mut caret = region(1, 3, 40., None);
+        caret.triangle = Some([[0., 1.], [0.5, 0.], [1., 1.]]);
+        let left_half = Bounds {
+            origin: point(ScaledPixels(40.), ScaledPixels(40.)),
+            size: size(ScaledPixels(50.), ScaledPixels(60.)),
+        };
+        let layout = GlassLayout::new(&[caret], [], 2., [0., 0., 400., 300.], DARK).with_holes(
+            &[(3, left_half)],
+            2.,
+            [0., 0., 400., 300.],
+        );
+        let placement = layout.regions[0].2.clone();
+        assert_eq!(
+            placement.triangle,
+            Some([[0., 0.], [25., 30.], [50., 0.]]),
+            "the corners are flipped into the view's points"
+        );
+
+        let view: Retained<NSView> = unsafe {
+            msg_send![
+                msg_send![class!(NSView), alloc],
+                initWithFrame: rect(placement.frame)
+            ]
+        };
+        view.setWantsLayer(true);
+        set_clip(&view, &placement);
+        let layer = layer_of(&view).expect("a layer");
+        let mask: Option<Retained<AnyObject>> = unsafe { msg_send![&*layer, mask] };
+        let mask = mask.expect("a triangular mask");
+        let contains = |layer: &AnyObject, x: f64, y: f64| unsafe {
+            let path: *const CGPath = msg_send![layer, path];
+            CGPath::contains_point(
+                path.as_ref(),
+                ptr::null(),
+                objc2_core_foundation::CGPoint::new(x, y),
+                false,
+            )
+        };
+        let sublayers: Retained<objc2_foundation::NSArray<AnyObject>> =
+            unsafe { msg_send![&*mask, sublayers] };
+        let shape = sublayers.firstObject().expect("the triangle");
+        assert!(contains(&shape, 25., 5.), "glass near the wide edge");
+        assert!(contains(&shape, 25., 28.), "glass near the tip");
+        assert!(!contains(&shape, 3., 28.), "no glass beside the tip");
+        assert!(!contains(&shape, 47., 28.), "no glass beside the tip");
+        let cut: Option<Retained<AnyObject>> = unsafe { msg_send![&*shape, mask] };
+        let cut = cut.expect("the opaque hole cuts the triangle too");
+        assert!(!contains(&cut, 12., 5.), "no glass under the opaque half");
+        assert!(contains(&cut, 37., 5.), "glass beside it");
     }
 
     fn mask_shows(placement: &GlassPlacement) -> impl Fn(f64, f64) -> bool {
@@ -1883,7 +2525,7 @@ mod tests {
     fn overlapping_holes_cut_their_exact_union_and_many_holes_all_cut() {
         let glass = region(1, 3, 40., None);
         let frame = [0., 0., 400., 300.];
-        let l_shape = GlassLayout::new(&[glass], [], 2., frame, None).with_holes(
+        let l_shape = GlassLayout::new(&[glass], [], 2., frame, DARK).with_holes(
             &[
                 (3, scaled_rect(40., 40., 40., 60.)),
                 (3, scaled_rect(40., 40., 100., 20.)),
@@ -1902,7 +2544,7 @@ mod tests {
         let strips = (0..5)
             .map(|index| (3, scaled_rect(40. + 20. * index as f32, 40., 8., 60.)))
             .collect::<Vec<_>>();
-        let many = GlassLayout::new(&[glass], [], 2., frame, None).with_holes(&strips, 2., frame);
+        let many = GlassLayout::new(&[glass], [], 2., frame, DARK).with_holes(&strips, 2., frame);
         let shows = mask_shows(&many.regions[0].2);
         for index in 0..5 {
             let x = 10. * index as f64;
@@ -1923,7 +2565,7 @@ mod tests {
         let strips = (0..10)
             .map(|index| (3, scaled_rect(40. + 18. * index as f32, 40., 6., 60.)))
             .collect::<Vec<_>>();
-        let many = GlassLayout::new(&[glass], [], 2., frame, None).with_holes(&strips, 2., frame);
+        let many = GlassLayout::new(&[glass], [], 2., frame, DARK).with_holes(&strips, 2., frame);
         let shows = mask_shows(&many.regions[0].2);
         for index in 0..10 {
             let x = 9. * index as f64;
@@ -1934,6 +2576,56 @@ mod tests {
             );
         }
         assert!(shows(68., 15.) && shows(77., 15.));
+    }
+
+    #[test]
+    fn a_glass_view_that_only_changes_its_triangle_changes_what_is_shown() {
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(400., 300.));
+        let (host, gpui_view): (Retained<NSView>, Retained<NSView>) = unsafe {
+            (
+                msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame],
+                msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame],
+            )
+        };
+        host.addSubview(&gpui_view);
+        let mut glass = GlassHost::default();
+        let layout = |triangle| {
+            let region = LiquidGlassRegion {
+                triangle,
+                ..region(1, 1, 0., None)
+            };
+            GlassLayout::new(&[region], [], 2., [0., 0., 400., 300.], DARK)
+        };
+        let up = Some([[0., 1.], [0.5, 0.], [1., 1.]]);
+        let down = Some([[0., 0.], [0.5, 1.], [1., 0.]]);
+        with_disabled_actions(|| glass.sync(&layout(up), &host, &gpui_view));
+        assert!(!glass.changes_shown(&layout(up)));
+        assert!(glass.changes_shown(&layout(down)));
+        assert!(glass.changes_shown(&layout(None)));
+    }
+
+    #[test]
+    fn switching_the_pinned_side_changes_what_is_shown_for_glass_and_groups() {
+        let frame = NSRect::new(NSPoint::new(0., 0.), NSSize::new(400., 300.));
+        let (host, gpui_view): (Retained<NSView>, Retained<NSView>) = unsafe {
+            (
+                msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame],
+                msg_send![msg_send![class!(NSView), alloc], initWithFrame: frame],
+            )
+        };
+        host.addSubview(&gpui_view);
+        let layout = |regions: &[LiquidGlassRegion], side| {
+            GlassLayout::new(regions, [], 2., [0., 0., 400., 300.], side)
+        };
+        let standalone = [region(1, 1, 0., None)];
+        let grouped = [region(2, 2, 120., Some(9)), region(3, 3, 240., Some(9))];
+        for regions in [&standalone[..], &grouped[..]] {
+            let mut glass = GlassHost::default();
+            with_disabled_actions(|| glass.sync(&layout(regions, DARK), &host, &gpui_view));
+            assert!(!glass.changes_shown(&layout(regions, DARK)));
+            assert!(glass.changes_shown(&layout(regions, BackdropAppearance::Light)));
+            glass.remove();
+        }
     }
 
     #[test]
@@ -1962,7 +2654,7 @@ mod tests {
                     ..region(3, 3, 400., Some(9))
                 },
             ];
-            let layout = GlassLayout::new(&regions, [], 2., [0., 0., 400., 300.], None);
+            let layout = GlassLayout::new(&regions, [], 2., [0., 0., 400., 300.], DARK);
             with_disabled_actions(|| glass.sync(&layout, &host, &gpui_view))
         };
         let real_glass = |view: &NSView| -> bool {
@@ -1985,9 +2677,10 @@ mod tests {
             !liquid_glass_available()
         );
         if grouped {
-            let (_, container) = &units[1];
+            let (_, clip_view) = &units[1];
+            let container = group_container(clip_view);
             assert_eq!(container.alphaValue(), 0.5);
-            let slot: Retained<NSView> = unsafe { msg_send![&**container, contentView] };
+            let slot = group_slot(clip_view);
             let members = slot.subviews();
             assert_eq!(members.len(), 2);
             for member in members.iter() {
@@ -1999,7 +2692,14 @@ mod tests {
         }
 
         let units = sync(&mut glass, 1.);
-        assert!(units.iter().all(|(_, view)| view.alphaValue() == 1.));
+        if grouped {
+            let (_, single) = &units[0];
+            let (_, clip_view) = &units[1];
+            assert_eq!(single.alphaValue(), 1.);
+            assert_eq!(group_container(clip_view).alphaValue(), 1.);
+        } else {
+            assert!(units.iter().all(|(_, view)| view.alphaValue() == 1.));
+        }
         assert!(units.iter().all(|(_, view)| !view.isHidden()));
         glass.remove();
     }
@@ -2029,7 +2729,7 @@ mod tests {
         }
 
         fn sync(&mut self, regions: &[LiquidGlassRegion]) -> Vec<&'static str> {
-            let layout = GlassLayout::new(regions, [], 2., [0., 0., 400., 300.], None);
+            let layout = GlassLayout::new(regions, [], 2., [0., 0., 400., 300.], DARK);
             with_disabled_actions(|| self.glass.sync(&layout, &self.host, &self.gpui_view));
             NATIVE_CALLS.take()
         }
@@ -2091,7 +2791,7 @@ mod tests {
         scene.insert_liquid_glass(region(3, 0, 700., None));
         scene.finish();
         let underlay = super::super::underlay::Underlay::over_window(&scene, 1.);
-        let layout = GlassLayout::new(&scene.liquid_glass_regions, [], 2., frame, None)
+        let layout = GlassLayout::new(&scene.liquid_glass_regions, [], 2., frame, DARK)
             .with_backings(
                 &underlay.glass_backings(&scene.liquid_glass_regions),
                 2.,
@@ -2147,7 +2847,7 @@ mod tests {
         let color: *const CGColor = unsafe { msg_send![&*under, backgroundColor] };
         assert!(!color.is_null());
 
-        let bare = GlassLayout::new(&scene.liquid_glass_regions, [], 2., frame, None);
+        let bare = GlassLayout::new(&scene.liquid_glass_regions, [], 2., frame, DARK);
         with_disabled_actions(|| fixture.glass.sync(&bare, &fixture.host, &fixture.gpui_view));
         assert!(
             backed_layer(&fixture).is_none(),
@@ -2213,7 +2913,7 @@ mod tests {
         assert_eq!(count(&calls, "alpha"), 1, "{calls:?}");
         let units = with_disabled_actions(|| {
             fixture.glass.sync(
-                &GlassLayout::new(&moved, [], 2., [0., 0., 400., 300.], None),
+                &GlassLayout::new(&moved, [], 2., [0., 0., 400., 300.], DARK),
                 &fixture.host,
                 &fixture.gpui_view,
             )
@@ -2222,14 +2922,14 @@ mod tests {
         assert!(units.iter().all(|(_, unit)| !unit.isHidden()));
         assert!(units.iter().all(|(_, unit)| fixture.below_gpui_view(unit)));
         if grouped {
-            let (_, container) = &units[1];
-            let slot: Retained<NSView> = unsafe { msg_send![&**container, contentView] };
+            let (_, clip_view) = &units[1];
+            let slot = group_slot(clip_view);
             let members = slot
                 .subviews()
                 .iter()
                 .map(|member| member.frame().origin.x)
                 .collect::<Vec<_>>();
-            assert_eq!(members, [120., 60.]);
+            assert_eq!(members, [60., 0.]);
         }
         fixture.glass.remove();
     }
@@ -2252,16 +2952,16 @@ mod tests {
                     [],
                     2.,
                     [0., 0., 400., 300.],
-                    None,
+                    DARK,
                 ),
                 &fixture.host,
                 &fixture.gpui_view,
             )
         });
         assert_eq!(units.len(), 1);
-        let (_, container) = &units[0];
-        assert!(fixture.below_gpui_view(container));
-        let slot: Retained<NSView> = unsafe { msg_send![&**container, contentView] };
+        let (_, clip_view) = &units[0];
+        assert!(fixture.below_gpui_view(clip_view));
+        let slot = group_slot(clip_view);
         let members = slot.subviews();
         assert_eq!(members.len(), 2);
         assert!(members.iter().all(|member| !member.isHidden()));
@@ -2288,7 +2988,7 @@ mod tests {
 
         let calls = fixture.sync(&[first, second]);
         assert_eq!(count(&calls, "add"), 1, "{calls:?}");
-        let layout = GlassLayout::new(&[first, second], [], 2., [0., 0., 400., 300.], None);
+        let layout = GlassLayout::new(&[first, second], [], 2., [0., 0., 400., 300.], DARK);
         let units = with_disabled_actions(|| {
             fixture
                 .glass
@@ -2297,12 +2997,14 @@ mod tests {
         assert!(NATIVE_CALLS.take().is_empty());
         let members = units
             .iter()
-            .map(|(_, container)| {
-                let slot: Retained<NSView> = unsafe { msg_send![&**container, contentView] };
+            .map(|(_, clip_view)| {
+                let container = group_container(clip_view);
+                let origin_x = clip_view.frame().origin.x + container.frame().origin.x;
+                let slot = group_slot(clip_view);
                 slot.subviews()
                     .iter()
                     .filter(|member| !member.isHidden())
-                    .map(|member| member.frame().origin.x)
+                    .map(|member| origin_x + member.frame().origin.x)
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
@@ -2322,8 +3024,225 @@ mod tests {
         fixture.sync(&regions[..1]);
 
         let calls = fixture.sync(&regions);
-        assert_eq!(calls, ["show"]);
+        assert_eq!(count(&calls, "add"), 0, "{calls:?}");
+        assert_eq!(count(&calls, "show"), 1, "{calls:?}");
         assert_eq!(fixture.placed(), placed);
+        fixture.glass.remove();
+    }
+
+    #[test]
+    fn translating_a_glass_group_moves_only_the_container_and_keeps_full_member_size_under_narrow_clip()
+     {
+        let mut fixture = GlassFixture::new();
+        if group_class().is_none() {
+            return;
+        }
+        let tile = |x: f32, mask: Bounds<ScaledPixels>| {
+            let mut r = region(1, 1, x, Some(9));
+            r.bounds.size.width = ScaledPixels(400.);
+            r.content_mask = mask;
+            r
+        };
+        let wide_mask = scaled_rect(0., 0., 500., 600.);
+        let narrow_mask = scaled_rect(0., 0., 240., 600.);
+        fixture.sync(&[tile(20., wide_mask)]);
+        NATIVE_CALLS.take();
+
+        let calls = fixture.sync(&[tile(-100., wide_mask)]);
+        assert_eq!(calls, ["group container"], "{calls:?}");
+
+        let calls = fixture.sync(&[tile(-140., narrow_mask)]);
+        assert_eq!(count(&calls, "add"), 0, "{calls:?}");
+        assert_eq!(count(&calls, "frame"), 0, "{calls:?}");
+        assert_eq!(count(&calls, "style"), 0, "{calls:?}");
+        assert_eq!(count(&calls, "group add"), 0, "{calls:?}");
+        let layout = GlassLayout::new(
+            &[tile(-140., narrow_mask)],
+            [],
+            2.,
+            [0., 0., 400., 300.],
+            DARK,
+        );
+        let units = with_disabled_actions(|| {
+            fixture
+                .glass
+                .sync(&layout, &fixture.host, &fixture.gpui_view)
+        });
+        let (_, clip_view) = &units[0];
+        assert_eq!(clip_view.frame().size.width, 120.);
+        let container = group_container(clip_view);
+        assert_eq!(container.frame().origin.x, -70.);
+        assert_eq!(container.frame().size.width, 200.);
+        fixture.glass.remove();
+    }
+
+    #[test]
+    fn group_ops_replaces_when_host_changes_with_identical_placement() {
+        let mut fixture = GlassFixture::new();
+        if group_class().is_none() {
+            return;
+        }
+        let tile = region(1, 1, 20., Some(9));
+        let layout = GlassLayout::new(&[tile], [], 2., [0., 0., 400., 300.], DARK);
+        let units = with_disabled_actions(|| {
+            fixture
+                .glass
+                .sync(&layout, &fixture.host, &fixture.gpui_view)
+        });
+        assert_eq!(units.len(), 1);
+        assert!(is_below(&fixture.host, &units[0].1, &fixture.gpui_view));
+
+        let new_host: Retained<NSView> = unsafe {
+            msg_send![msg_send![class!(NSView), alloc], initWithFrame: rect([0., 0., 400., 300.])]
+        };
+        let new_gpui: Retained<NSView> = unsafe {
+            msg_send![msg_send![class!(NSView), alloc], initWithFrame: rect([0., 0., 400., 300.])]
+        };
+        new_host.addSubview(&new_gpui);
+        let units = with_disabled_actions(|| fixture.glass.sync(&layout, &new_host, &new_gpui));
+        assert!(is_below(&new_host, &units[0].1, &new_gpui));
+        fixture.glass.remove();
+    }
+
+    #[test]
+    fn simultaneous_partitions_of_one_group_keep_distinct_containers() {
+        let mask_a = scaled_rect(0., 0., 200., 600.);
+        let mask_b = scaled_rect(220., 0., 200., 600.);
+        let mut tile_a = region(1, 1, 20., Some(9));
+        tile_a.content_mask = mask_a;
+        let mut tile_b = region(2, 2, 240., Some(9));
+        tile_b.content_mask = mask_b;
+        let layout =
+            GlassLayout::with_groups(&[tile_a, tile_b], [], 2., [0., 0., 400., 300.], DARK, true);
+        assert_eq!(layout.groups.len(), 2);
+        assert!(!layout.groups[0].0.same_view(&layout.groups[1].0));
+    }
+
+    #[test]
+    fn occluder_advancing_one_group_does_not_split_sibling_partition() {
+        let mask_a = scaled_rect(0., 0., 200., 600.);
+        let mask_b = scaled_rect(220., 0., 200., 600.);
+        let mut a1 = region(1, 1, 20., Some(9));
+        a1.content_mask = mask_a;
+        let mut b1 = region(2, 2, 240., Some(9));
+        b1.content_mask = mask_b;
+        let mut b2 = region(3, 4, 260., Some(9));
+        b2.content_mask = mask_b;
+        let occluder_on_a = (3, scaled_rect(20., 40., 100., 60.));
+        let layout = GlassLayout::with_groups(
+            &[a1, b1, b2],
+            [occluder_on_a],
+            2.,
+            [0., 0., 400., 300.],
+            DARK,
+            true,
+        );
+        assert_eq!(layout.groups.len(), 2);
+        assert_eq!(layout.regions[1].2.group, layout.regions[2].2.group);
+    }
+
+    #[test]
+    fn pinned_side_resolves_explicit_and_inherited_appearances() {
+        let dark_window = || BackdropAppearance::Dark;
+        let light_window = || BackdropAppearance::Light;
+        assert_eq!(
+            pinned_side(Some(BackdropAppearance::Light), dark_window),
+            BackdropAppearance::Light
+        );
+        assert_eq!(
+            pinned_side(Some(BackdropAppearance::Dark), light_window),
+            BackdropAppearance::Dark
+        );
+        assert_eq!(
+            pinned_side(Some(BackdropAppearance::System), dark_window),
+            BackdropAppearance::Dark
+        );
+        assert_eq!(
+            pinned_side(Some(BackdropAppearance::System), light_window),
+            BackdropAppearance::Light
+        );
+        assert_eq!(pinned_side(None, dark_window), BackdropAppearance::Dark);
+        assert_eq!(pinned_side(None, light_window), BackdropAppearance::Light);
+    }
+
+    #[test]
+    fn window_side_matches_aqua_and_dark_aqua() {
+        let fixture = GlassFixture::new();
+        let aqua = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameAqua) };
+        let dark_aqua = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) };
+
+        fixture.host.setAppearance(aqua.as_deref());
+        assert_eq!(window_side(&fixture.host), BackdropAppearance::Light);
+
+        fixture.host.setAppearance(dark_aqua.as_deref());
+        assert_eq!(window_side(&fixture.host), BackdropAppearance::Dark);
+    }
+
+    #[test]
+    fn placed_glass_and_group_containers_keep_explicit_appearance_when_superview_changes() {
+        let mut fixture = GlassFixture::new();
+        let aqua = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameAqua) };
+        let dark_aqua = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) };
+        fixture.host.setAppearance(dark_aqua.as_deref());
+
+        let side = pinned_side(None, || window_side(&fixture.host));
+        assert_eq!(side, BackdropAppearance::Dark);
+        let regions = [
+            region(1, 1, 0., None),
+            region(2, 2, 120., Some(9)),
+            region(3, 3, 240., Some(9)),
+        ];
+        let layout = GlassLayout::new(&regions, [], 2., [0., 0., 400., 300.], side);
+        let units = with_disabled_actions(|| {
+            fixture
+                .glass
+                .sync(&layout, &fixture.host, &fixture.gpui_view)
+        });
+
+        fixture.host.setAppearance(aqua.as_deref());
+        assert!(fixture.glass.owned_views().next().is_some());
+        assert_pinned(&units, BackdropAppearance::Dark);
+
+        let light_layout = GlassLayout::new(
+            &regions,
+            [],
+            2.,
+            [0., 0., 400., 300.],
+            BackdropAppearance::Light,
+        );
+        let units = with_disabled_actions(|| {
+            fixture
+                .glass
+                .sync(&light_layout, &fixture.host, &fixture.gpui_view)
+        });
+        fixture.host.setAppearance(dark_aqua.as_deref());
+        assert_pinned(&units, BackdropAppearance::Light);
+        fixture.glass.remove();
+    }
+
+    #[test]
+    fn system_appearance_in_glass_layout_still_pins_non_nil_appearance() {
+        let mut fixture = GlassFixture::new();
+        let aqua = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameAqua) };
+        let dark_aqua = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) };
+        fixture.host.setAppearance(dark_aqua.as_deref());
+
+        let regions = [region(1, 1, 0., None), region(2, 2, 120., Some(9))];
+        let layout = GlassLayout::new(
+            &regions,
+            [],
+            2.,
+            [0., 0., 400., 300.],
+            BackdropAppearance::System,
+        );
+        let units = with_disabled_actions(|| {
+            fixture
+                .glass
+                .sync(&layout, &fixture.host, &fixture.gpui_view)
+        });
+
+        fixture.host.setAppearance(aqua.as_deref());
+        assert_pinned(&units, BackdropAppearance::Dark);
         fixture.glass.remove();
     }
 }

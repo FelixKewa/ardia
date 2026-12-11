@@ -6,10 +6,14 @@ public struct SyncSnapshot: Codable, Equatable, Sendable {
   public var search: SyncedSearch?
   public var look: SyncedLook?
   public var syncedAt: Date?
+  public var logins: [SyncedLoginOwner]?
+  public var loginsTruncated: Bool?
 
-  public init(devices: [SyncedDevice] = [], profiles: [SyncedProfile] = [], search: SyncedSearch? = nil, look: SyncedLook? = nil, syncedAt: Date? = nil) {
+  public init(devices: [SyncedDevice] = [], profiles: [SyncedProfile] = [], search: SyncedSearch? = nil, look: SyncedLook? = nil, syncedAt: Date? = nil, logins: [SyncedLoginOwner]? = nil, loginsTruncated: Bool? = nil) {
     self.devices = devices
     self.profiles = profiles
+    self.logins = logins
+    self.loginsTruncated = loginsTruncated
     self.search = search
     self.look = look
     self.syncedAt = syncedAt
@@ -59,10 +63,11 @@ public struct SyncedProfile: Codable, Equatable, Hashable, Identifiable, Sendabl
   public var bookmarks: [BookmarkItem]
   public var history: [HistoryItem]
   public var sendTargets: [String]?
+  public var loginsOwner: String?
 
   public var id: String { syncId }
 
-  public init(syncId: String, name: String, color: String?, icon: String?, isDefault: Bool, theme: SyncedTheme?, deviceTabs: [DeviceTabs], pinned: PinnedArea, bookmarks: [BookmarkItem], history: [HistoryItem], sendTargets: [String]? = nil) {
+  public init(syncId: String, name: String, color: String?, icon: String?, isDefault: Bool, theme: SyncedTheme?, deviceTabs: [DeviceTabs], pinned: PinnedArea, bookmarks: [BookmarkItem], history: [HistoryItem], sendTargets: [String]? = nil, loginsOwner: String? = nil) {
     self.syncId = syncId
     self.name = name
     self.color = color
@@ -74,6 +79,7 @@ public struct SyncedProfile: Codable, Equatable, Hashable, Identifiable, Sendabl
     self.bookmarks = bookmarks
     self.history = history
     self.sendTargets = sendTargets
+    self.loginsOwner = loginsOwner
   }
 }
 
@@ -420,9 +426,32 @@ public enum SyncPhase: Equatable, Sendable {
   case reset
 }
 
-@MainActor
 public struct LocalBrowsingNotReady: Error, Sendable {
   public init() {}
+}
+
+public struct LocalBrowsingBusy: Error, Sendable {
+  public init() {}
+}
+
+public struct LocalBrowsingRequest: Equatable, Sendable {
+  public var visitsSince: Date?
+  public var dueUrls: Set<String>
+
+  public init(visitsSince: Date?, dueUrls: Set<String>) {
+    self.visitsSince = visitsSince
+    self.dueUrls = dueUrls
+  }
+}
+
+public struct LocalBrowsingRead: Equatable, Sendable {
+  public var tabs: [LocalTabRecord]
+  public var visits: [LocalVisitRecord]?
+
+  public init(tabs: [LocalTabRecord], visits: [LocalVisitRecord]?) {
+    self.tabs = tabs
+    self.visits = visits
+  }
 }
 
 @MainActor
@@ -434,9 +463,18 @@ public protocol LocalBrowsingSource: AnyObject {
   func syncedVisits(urls: Set<String>) throws -> [LocalVisitRecord]
   func removeVisits(urls: Set<String>, profileSyncId: String?) throws
   func receive(_ tabs: [ReceivedTab]) -> Bool
+  func read(_ request: LocalBrowsingRequest) async throws -> LocalBrowsingRead
 }
 
 extension LocalBrowsingSource {
+  public func read(_ request: LocalBrowsingRequest) async throws -> LocalBrowsingRead {
+    try beginRead()
+    defer { endRead() }
+    var visits = try request.visitsSince.map { try syncedVisits(since: $0) }
+    if !request.dueUrls.isEmpty { visits = (visits ?? []) + (try syncedVisits(urls: request.dueUrls)) }
+    return LocalBrowsingRead(tabs: try syncedTabs(), visits: visits)
+  }
+
   public func beginRead() throws {}
 
   public func endRead() {}

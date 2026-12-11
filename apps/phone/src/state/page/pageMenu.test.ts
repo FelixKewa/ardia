@@ -135,6 +135,11 @@ test("each page request maps to its dialog or a direct answer", () => {
   assert.equal(auth.kind === "dialog" && auth.dialog.confirm, "Sign In");
   const permission = requestPlan(request("permission", { permission: "camera" }));
   assert.equal(permission.kind === "dialog" && permission.dialog.cancel, "Don’t Allow");
+  const viewable = requestPlan(request("download", { fileName: "a.pdf", canView: true }));
+  assert.equal(viewable.kind === "dialog" && viewable.dialog.confirm, "Download");
+  assert.equal(viewable.kind === "dialog" && viewable.dialog.cancel, "View");
+  const file = requestPlan(request("download", { fileName: "a.zip", canView: false }));
+  assert.equal(file.kind === "dialog" && file.dialog.cancel, "Cancel");
   assert.deepEqual(requestPlan(request("fileChooser", { acceptTypes: [], allowsMultiple: false, prefersCapture: false })), {
     kind: "answer",
     answer: { type: "pickFiles" },

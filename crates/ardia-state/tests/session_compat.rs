@@ -1,6 +1,7 @@
 mod common;
 
 use ardia_state::actions::{Action, NewTab};
+use ardia_state::ids::SplitId;
 use ardia_state::persistence::DataDir;
 use ardia_state::persistence::session::{LoadOptions, SESSION, SessionSource};
 use ardia_state::store::load_state;
@@ -8,7 +9,8 @@ use common::{World, assert_same_document, check_invariants, data_dir_with};
 use serde_json::{Value, json};
 use std::path::Path;
 
-const FIXTURE: &str = include_str!("fixtures/session-v11.json");
+const FIXTURE: &str = include_str!("fixtures/session-v12.json");
+const FIXTURE_V11: &str = include_str!("fixtures/session-v11.json");
 const NOW: i64 = 1_795_660_000_000;
 const REAL_PROFILE: &str = "/tmp/webui-real-profile-copy";
 
@@ -70,7 +72,7 @@ fn a_real_shaped_session_loads_whole_and_saves_back_unchanged() {
     let (state, report, _dir) = load(&doc);
     assert_eq!(report.source, SessionSource::Primary);
     assert_eq!(report.dropped_rows, 0);
-    assert_eq!(report.from_version, Some(11));
+    assert_eq!(report.from_version, Some(12));
     assert_eq!(state.windows.len(), 1);
     assert_eq!(state.tabs.len(), doc["tabs"].as_array().unwrap().len());
     assert_eq!(state.groups.len(), 9);
@@ -86,6 +88,57 @@ fn a_real_shaped_session_loads_whole_and_saves_back_unchanged() {
     );
     check_invariants(&state);
     assert_same_document(&launch_stamped(&doc, &state), &state.to_session_value());
+}
+
+#[test]
+fn a_version_eleven_session_gains_the_default_containers_on_load() {
+    let doc: Value = serde_json::from_str(FIXTURE_V11).expect("the fixture is JSON");
+    let (state, report, _dir) = load(&doc);
+    assert_eq!(report.from_version, Some(11));
+    assert!(state.profiles.values().all(|p| p.containers.len() == 4));
+    check_invariants(&state);
+}
+
+#[test]
+fn a_tab_pointing_at_a_container_its_profile_lacks_loads_on_the_default() {
+    let mut doc = fixture();
+    doc["tabs"][1]["containerId"] = json!("default-gone");
+    doc["tabs"][2]["containerId"] = json!("default-work");
+    let (state, _report, _dir) = load(&doc);
+    assert_eq!(state.tabs["tab-mwb3icp3gkxs-3"].container_id, None);
+    assert_eq!(
+        state.tabs["tab-mwb6s6yie4mx-6"]
+            .container_id
+            .as_ref()
+            .map(|c| c.as_str()),
+        Some("default-work")
+    );
+    check_invariants(&state);
+}
+
+#[test]
+fn a_version_eleven_table_keeps_a_tab_beside_a_stray_row_with_its_id() {
+    let mut doc: Value = serde_json::from_str(FIXTURE_V11).expect("the fixture is JSON");
+    let rows = doc["tabs"].as_array().unwrap().clone();
+    let kept = rows[0]["id"].as_str().unwrap().to_owned();
+    let mut table: serde_json::Map<String, Value> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(at, row)| {
+            let key = if at == 0 {
+                "misfiled".to_owned()
+            } else {
+                row["id"].as_str().unwrap().to_owned()
+            };
+            (key, row)
+        })
+        .collect();
+    table.insert("stray".into(), json!({ "id": kept }));
+    doc["tabs"] = Value::Object(table);
+    let (state, report, _dir) = load(&doc);
+    assert_eq!(report.from_version, Some(11));
+    assert!(state.tabs.get(kept.as_str()).is_some());
+    check_invariants(&state);
 }
 
 #[test]
@@ -346,6 +399,43 @@ fn the_owners_backup_restores_a_broken_session_when_present() {
 }
 
 #[test]
+fn a_split_naming_one_tab_twice_is_not_restored() {
+    let mut doc = fixture();
+    let window = doc["windows"][0]["id"].clone();
+    let pane = |tab: &str| json!({"size": 0.5, "tabId": tab});
+    doc["splits"] = json!([{"id": "sp", "windowId": window, "orientation": "horizontal", "slots": [
+        pane("tab-mwwc6vmmx98j-6a"), {"size": 0.5, "stack": ["tab-mwwc6vmmx98j-5y", "tab-mwwc6vmmx98j-6a"]}
+    ]}]);
+    doc["closedTabs"] = json!([]);
+    doc["closedWindows"][0]["splits"] =
+        json!([{"orientation": "horizontal", "slots": [pane("0"), pane("0")]}]);
+    let (state, _report, _dir) = load(&doc);
+    check_invariants(&state);
+    assert!(state.splits.is_empty());
+    let mut w = World::from_state(state);
+    w.act(Action::ReopenClosed { window: None });
+    check_invariants(&w.state);
+}
+
+#[test]
+fn a_split_saved_with_sizes_over_one_restores_as_shares_of_one() {
+    for (weights, widths) in [
+        ([3.0, 1.0], [0.75, 0.25]),
+        ([1.0, 1.0000000000000002e-6], [0.5, 0.5]),
+    ] {
+        let mut doc = fixture();
+        let window = doc["windows"][0]["id"].clone();
+        doc["splits"] = json!([{"id": "sp", "windowId": window, "orientation": "horizontal", "slots": [
+            {"size": weights[0], "tabId": "tab-mwwc6vmmx98j-6a"}, {"size": weights[1], "tabId": "tab-mwwc6vmmx98j-5y"}
+        ]}]);
+        let (state, _report, _dir) = load(&doc);
+        let panes = state.splits[&SplitId::new("sp")].pane_boxes();
+        let actual: Vec<_> = panes.iter().map(|(_, rect)| rect.width).collect();
+        assert_eq!(actual, widths, "stored weights {weights:?}");
+    }
+}
+
+#[test]
 fn an_active_tab_dropped_as_an_orphan_falls_back_to_a_surviving_tab() {
     let mut doc = fixture();
     let window = doc["windows"][0]["id"].as_str().unwrap().to_owned();
@@ -401,4 +491,28 @@ fn windows_saved_against_the_auto_hide_setting_are_counted_when_restored() {
     doc["settings"]["restoreSession"] = json!(false);
     let (_, report, _dir) = load(&doc);
     assert_eq!(report.windows_realigned_to_auto_hide_tabs, 0);
+}
+
+#[test]
+fn a_session_the_loader_would_open_as_primary_is_usable_from_its_bytes() {
+    let doc = fixture();
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    assert_eq!(
+        ardia_state::persistence::session::usable_session(&bytes),
+        Ok(12)
+    );
+    let (_, report, _dir) = load(&doc);
+    assert_eq!(report.source, SessionSource::Primary);
+    for broken in [
+        &b"not json"[..],
+        b"[]",
+        br#"{"version":99,"windows":[]}"#,
+        br#"{"version":11,"windows":"rows"}"#,
+    ] {
+        assert!(
+            ardia_state::persistence::session::usable_session(broken).is_err(),
+            "{}",
+            String::from_utf8_lossy(broken)
+        );
+    }
 }

@@ -25,7 +25,11 @@ impl Transition {
         }
     }
 
-    pub fn progress(&self, ms: u64, curve: CubicBezier) -> (f32, bool) {
+    pub fn progress(&mut self, ms: u64, curve: CubicBezier) -> (f32, bool) {
+        if crate::sidebar::motion_clock::still() {
+            self.at = crate::sidebar::motion_clock::now() - Duration::from_millis(ms);
+            return (if self.on { 1.0 } else { 0.0 }, false);
+        }
         let t = crate::sidebar::motion_clock::since(self.at).as_secs_f64()
             / Duration::from_millis(ms).as_secs_f64();
         let moving = t < 1.0;
@@ -135,8 +139,8 @@ impl GroupUi {
         if entry.on != open {
             let (now, moving) = entry.progress(FOLD_MS, FOLD_CURVE);
             let elapsed = if moving {
-                let left = if open { 1.0 - now } else { now };
-                Duration::from_millis(FOLD_MS).mul_f32(1.0 - left.clamp(0.0, 1.0))
+                let target = if open { now } else { 1.0 - now };
+                Duration::from_millis(FOLD_MS).mul_f32(FOLD_CURVE.invert(f64::from(target)) as f32)
             } else {
                 Duration::ZERO
             };
@@ -183,9 +187,17 @@ impl GroupUi {
             .entry(group.clone())
             .or_insert_with(|| Transition::settled(shown));
         if entry.on != shown {
+            let (now, moving) = entry.progress(HOVER_CARD_FADE_MS, CubicBezier::HOVER_CARD);
+            let elapsed = if moving {
+                let target = if shown { now } else { 1.0 - now };
+                Duration::from_millis(HOVER_CARD_FADE_MS)
+                    .mul_f32(CubicBezier::HOVER_CARD.invert(f64::from(target)) as f32)
+            } else {
+                Duration::ZERO
+            };
             *entry = Transition {
                 on: shown,
-                at: crate::sidebar::motion_clock::now(),
+                at: crate::sidebar::motion_clock::now() - elapsed,
             };
         }
         entry.progress(HOVER_CARD_FADE_MS, CubicBezier::HOVER_CARD)

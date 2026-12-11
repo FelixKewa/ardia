@@ -204,6 +204,7 @@ struct Sprung {
     to: f32,
     started: Option<Instant>,
     spring: Spring,
+    settle: f64,
 }
 
 impl Sprung {
@@ -213,13 +214,14 @@ impl Sprung {
             to: value,
             started: None,
             spring: SNAPPY,
+            settle: 0.0,
         }
     }
 
     fn progress(&self, now: Instant) -> Option<f32> {
         let started = self.started?;
         let seconds = now.saturating_duration_since(started).as_secs_f64();
-        (seconds < self.spring.settling_time(0.001)).then(|| self.spring.value(seconds, 0.0) as f32)
+        (seconds < self.settle).then(|| self.spring.value(seconds, 0.0) as f32)
     }
 
     fn value(&self, now: Instant) -> f32 {
@@ -240,6 +242,7 @@ impl Sprung {
         self.from = self.value(now);
         self.to = to;
         self.spring = spring;
+        self.settle = spring.settling_time(0.001);
         self.started = Some(now);
     }
 }
@@ -594,11 +597,11 @@ impl SwipeOverlay {
         let w = self.w.value(now);
         let h = self.h.value(now);
         let top = self.top.value(now) + self.nudge;
-        let corner = self.corner.value(now);
         let confirm = self.confirm.value(now);
         let list = self.list.value(now);
         let fade = self.fade.value(now).clamp(0.0, 1.0);
         let scale = self.scale.value(now).max(0.0);
+        let corner = px(self.corner.value(now) * scale);
         let left = if back { self.x } else { pane.w - self.x - w };
         let (sw, sh) = (w * scale, h * scale);
         let icon_opacity = (0.5 + 0.5 * confirm) * (1.0 - list);
@@ -611,7 +614,7 @@ impl SwipeOverlay {
             .w(px(sw))
             .h(px(sh))
             .opacity(fade)
-            .rounded(px(corner * scale))
+            .rounded(corner)
             .bg(p.popover_fill)
             .shadow(vec![BoxShadow {
                 color: colors.shadow,
@@ -626,6 +629,7 @@ impl SwipeOverlay {
                     div()
                         .absolute()
                         .inset_0()
+                        .rounded(corner)
                         .bg(colors.confirmed_wash)
                         .opacity(confirm),
                 )
@@ -656,7 +660,7 @@ impl SwipeOverlay {
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(px(corner * scale))
+                    .rounded(corner)
                     .border(px(1.0))
                     .border_color(colors.rim),
             );

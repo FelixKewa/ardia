@@ -1,41 +1,51 @@
+import { flatText, isCleanId, isCleanUrl, LONGEST_QUERY } from "../../lib/inputLimits.ts";
+
 export type IncomingLink = (
-  | { kind: "open"; url: string; source?: string }
+  | { kind: "open"; url: string }
   | { kind: "search"; query: string | null }
   | { kind: "voiceSearch" }
   | { kind: "incognito" }
   | { kind: "tab"; id: string }
   | { kind: "macTabs" }
   | { kind: "inbox" }
-) & { replayed?: boolean };
+  | { kind: "downloadFile"; id: string }
+) & { replayed?: boolean; source?: string };
 
 export const replayed = (link: IncomingLink): IncomingLink => ({ ...link, replayed: true });
 
 export type TabKind = "open" | "private" | "archived";
 
-export type LinkState = { onboarding: boolean; syncEnabled: boolean; canSearchByVoice: boolean; sharesAsShare: boolean; tabKind: (id: string) => TabKind | null };
+export type LinkState = { onboarding: boolean; syncEnabled: boolean; canSearchByVoice: boolean; incognito?: boolean; sharesAsShare: boolean; tabKind: (id: string) => TabKind | null };
 
 export type LinkAction =
   | { kind: "hold" }
   | { kind: "openUrl"; url: string; origin: "link" | "share"; fromAnotherApp: boolean }
   | { kind: "searchNow"; query: string }
-  | { kind: "tray"; query: string; incognito: boolean }
+  | { kind: "tray"; query: string; incognito?: boolean }
   | { kind: "voice" }
   | { kind: "switchTab"; id: string }
   | { kind: "restoreTab"; id: string }
   | { kind: "spaces" }
   | { kind: "syncSettings" }
   | { kind: "inbox" }
+  | { kind: "previewFile"; id: string }
   | { kind: "none" };
 
 const WEB = /^https?:\/\//i;
 
 const FROM_ANOTHER_APP = new Set(["web", "share", "intent"]);
 
+const ARDIAS_OWN = new Set(["extension", "shortcut", "intent"]);
+
+export const actsForThePerson = (link: IncomingLink) => link.source !== undefined && ARDIAS_OWN.has(link.source);
+
+const searchesRightAway = (link: IncomingLink) => actsForThePerson(link) || link.source === "share";
+
 export function linkAction(link: IncomingLink, state: LinkState): LinkAction {
   if (state.onboarding && link.kind !== "inbox") return { kind: "hold" };
   switch (link.kind) {
     case "open":
-      if (!WEB.test(link.url.trim())) return { kind: "none" };
+      if (!WEB.test(link.url.trim()) || !isCleanUrl(link.url.trim())) return { kind: "none" };
       return {
         kind: "openUrl",
         url: link.url.trim(),
@@ -43,14 +53,16 @@ export function linkAction(link: IncomingLink, state: LinkState): LinkAction {
         fromAnotherApp: !link.replayed && link.source !== undefined && FROM_ANOTHER_APP.has(link.source),
       };
     case "search": {
-      const query = link.query?.trim() ?? "";
-      return query ? { kind: "searchNow", query } : { kind: "tray", query: "", incognito: false };
+      const query = flatText(link.query ?? "", LONGEST_QUERY).trim();
+      if (!query) return { kind: "tray", query: "" };
+      return searchesRightAway(link) ? { kind: "searchNow", query } : { kind: "tray", query };
     }
     case "voiceSearch":
-      return state.canSearchByVoice ? { kind: "voice" } : { kind: "tray", query: "", incognito: false };
+      return state.canSearchByVoice && actsForThePerson(link) ? { kind: "voice" } : { kind: "tray", query: "" };
     case "incognito":
-      return { kind: "tray", query: "", incognito: true };
+      return actsForThePerson(link) ? { kind: "tray", query: "", incognito: true } : { kind: "tray", query: "" };
     case "tab":
+      if (!isCleanId(link.id) || (state.incognito && !actsForThePerson(link) && link.source !== "spotlight")) return { kind: "none" };
       switch (state.tabKind(link.id)) {
         case "open":
           return { kind: "switchTab", id: link.id };
@@ -63,12 +75,14 @@ export function linkAction(link: IncomingLink, state: LinkState): LinkAction {
       return state.syncEnabled ? { kind: "spaces" } : { kind: "syncSettings" };
     case "inbox":
       return { kind: "inbox" };
+    case "downloadFile":
+      return isCleanId(link.id) ? { kind: "previewFile", id: link.id } : { kind: "none" };
   }
 }
 
-export type Cover = "tray" | "voice" | "sheet" | "settings" | "pageMenu" | "reader" | "find";
+export type Cover = "tray" | "voice" | "sheet" | "settings" | "library" | "pageMenu" | "reader" | "find";
 
-export const ALL_COVERS: readonly Cover[] = ["tray", "voice", "sheet", "settings", "pageMenu", "reader", "find"];
+export const ALL_COVERS: readonly Cover[] = ["tray", "voice", "sheet", "settings", "library", "pageMenu", "reader", "find"];
 
 export function coversToClose(action: LinkAction): readonly Cover[] {
   switch (action.kind) {
@@ -106,7 +120,8 @@ function keptLink(value: unknown): IncomingLink | null {
     case "search":
       return link.query === null || isText(link.query) ? ({ kind: "search", query: link.query, ...source } as IncomingLink) : null;
     case "tab":
-      return isText(link.id) ? ({ kind: "tab", id: link.id, ...source } as IncomingLink) : null;
+    case "downloadFile":
+      return isText(link.id) ? ({ kind: link.kind, id: link.id, ...source } as IncomingLink) : null;
     case "voiceSearch":
     case "incognito":
     case "macTabs":

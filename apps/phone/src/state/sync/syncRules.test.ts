@@ -1,11 +1,25 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative, sep } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { NOW, status, view } from "../../../test/syncFixture.ts";
+import { tabSpacesFor, tabsInSpace } from "../tabs/spaces.ts";
 import { idleMacTabs, isPinnedOnMac, macTabIndex, pinKey, pinsOnTheirWay, pinsStillOnTheirWay, mergeSyncedHistory, spaceGroupColor, spaceRows, syncedBookmarks } from "./spaces.ts";
 import {
   syncNowFeedback,
   chooseFolderTitle,
+  couldNotSendDetail,
+  shareFailureDetail,
+  createSendDedupe,
+  createSendKey,
+  isSyncQueuedOffline,
   pinAnnouncement,
+  queuedSendDetail,
+  queuedSendToast,
+  sendDedupeKey,
+  sendDisposition,
+  sendingToast,
   connectMessage,
   setupStepLabel,
   abbreviatedAgo,
@@ -24,6 +38,7 @@ import {
   launchSpace,
   startupPatch,
   pickAfterView,
+  pinRequest,
   scanJudge,
   syncedEngineName,
   syncHeroSubtitle,
@@ -263,6 +278,8 @@ test("a picked space is let go once sync's view shows it", () => {
   assert.equal(pickAfterView("personal", view({ selectedProfileId: "work" })), "personal");
   assert.equal(pickAfterView("personal", view({ selectedProfileId: "personal" })), null);
   assert.equal(pickAfterView(null, view()), null);
+  assert.equal(pickAfterView("personal", view({ selectedProfileId: "personal", shownProfileId: "work" })), "personal");
+  assert.equal(pickAfterView("personal", view({ selectedProfileId: "work", shownProfileId: "personal" })), null);
 });
 
 test("sync's view counts as loaded only once a real view has come and native has read its cached spaces", () => {
@@ -319,4 +336,121 @@ test("Sync Now answers with a success tap once updated and an error tap when it 
   assert.equal(syncNowFeedback("updated"), "success");
   for (const phase of ["stalled", "offline", "needsFolderAccess", "locked", "reset"] as const) assert.equal(syncNowFeedback(phase), "error");
   for (const phase of ["off", "starting", "updating"] as const) assert.equal(syncNowFeedback(phase), null);
+});
+
+test("merging the Mac's history keeps row objects between feeds, so search caches keyed on rows still hit", () => {
+  const work = view().profiles[1]!;
+  const linear = { url: "https://linear.example/", title: "", favicon: null, visits: 1, lastVisit: NOW };
+  const own = { url: "https://own.example/", title: "Own", favicon: null, visits: 2, lastVisit: NOW };
+  const first = mergeSyncedHistory([linear, own], work.history);
+  const second = mergeSyncedHistory([linear, own], work.history);
+  assert.notEqual(second, first);
+  assert.deepEqual(second, first);
+  for (let i = 0; i < first.length; i++) assert.equal(second[i], first[i]);
+  assert.equal(first.find((row) => row.url === own.url), own);
+  assert.equal(linear.visits, 1);
+  const revisited = { ...linear, visits: 2 };
+  const third = mergeSyncedHistory([revisited, own], work.history);
+  assert.equal(third.find((row) => row.url === linear.url)!.visits, 11);
+  assert.equal(syncedBookmarks(work), syncedBookmarks(work));
+  const devices = view().devices;
+  assert.equal(macTabIndex(work, devices), macTabIndex(work, devices));
+});
+
+test("queued send feedback names each offline, stalled, or folder-access state honestly", () => {
+  assert.equal(isSyncQueuedOffline("offline"), true);
+  assert.equal(isSyncQueuedOffline("stalled"), true);
+  assert.equal(isSyncQueuedOffline("needsFolderAccess"), true);
+  assert.equal(isSyncQueuedOffline("updated"), false);
+  assert.equal(queuedSendToast("MacBook"), "Queued for MacBook");
+  assert.equal(queuedSendDetail("offline"), "Will send when online.");
+  assert.equal(queuedSendDetail("stalled"), "Will send when sync catches up.");
+  assert.equal(queuedSendDetail("needsFolderAccess"), "Choose your sync folder to send.");
+  assert.equal(couldNotSendDetail("needsFolderAccess"), "Choose your sync folder in Settings and try again.");
+  assert.equal(couldNotSendDetail("offline"), "Check your connection and try again.");
+});
+
+test("send dedupe blocks rapid repeats, retries failures, separates profiles, and prunes expired entries", () => {
+  const dedupe = createSendDedupe(3000);
+  const personal = sendDedupeKey("t1", "mac", "personal", "https://ardia.dev");
+  const work = sendDedupeKey("t1", "mac", "work", "https://ardia.dev");
+  assert.equal(dedupe.tryStart(personal, 1000), true);
+  assert.equal(dedupe.tryStart(personal, 1050), false);
+  dedupe.finish(personal, false, 1100);
+  assert.equal(dedupe.tryStart(personal, 1200), true);
+  dedupe.finish(personal, true, 1250);
+  assert.equal(dedupe.tryStart(personal, 4000), false);
+  assert.equal(dedupe.tryStart(work, 4000), true);
+  dedupe.finish(work, true, 4010);
+  assert.equal(dedupe.size(), 2);
+  assert.equal(dedupe.tryStart(personal, 4250), true);
+  assert.equal(dedupe.size(), 1);
+  dedupe.finish(personal, true, 7500);
+  assert.equal(dedupe.size(), 1);
+});
+
+test("sendDisposition distinguishes published, queued, missingSpace, oversized, and unknown states", () => {
+  assert.equal(sendingToast("MacBook"), "Sending to MacBook…");
+  assert.equal(sendDisposition("updated", false, "queued", false), "queued");
+  assert.equal(sendDisposition("updated", false, null, false), "queued");
+  assert.equal(sendDisposition("updated", false, "missingSpace", false), "failed");
+  assert.equal(sendDisposition("updated", false, "oversized", false), "failed");
+  assert.equal(sendDisposition("updated", true, "queued", false), "sending");
+  assert.equal(sendDisposition("offline", false, "queued", false), "queued");
+  assert.equal(sendDisposition("offline", false, "published", false), "sent");
+  assert.equal(sendDisposition("stalled", false, "queued", false), "queued");
+  assert.equal(sendDisposition("updated", false, "published", false), "sent");
+  assert.equal(sendDisposition("updated", false, "queued", true), "sent");
+  assert.equal(queuedSendDetail("updated"), "Will send when sync catches up.");
+  assert.equal(couldNotSendDetail("updated", "missingSpace"), "This Space isn’t synced on your Mac anymore.");
+  assert.equal(couldNotSendDetail("updated", "oversized"), "This link is too large for Google Drive sync.");
+  assert.match(createSendKey(), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+});
+
+test("each way a page shared to the Mac can fail has one short line", () => {
+  const reasons = ["syncOff", "macGone", "notSent", "expired", "unsupported", "missingSpace", "oversized"] as const;
+  const lines = reasons.map(shareFailureDetail);
+  assert.equal(new Set(lines).size, reasons.length);
+  for (const line of lines) {
+    assert.ok(line.length <= 48, line);
+    assert.ok(line.endsWith("."), line);
+    assert.ok(!line.includes("—"), line);
+  }
+  assert.equal(shareFailureDetail("syncOff"), "Turn on Sync to send pages to your Mac.");
+});
+
+test("the deck shows the Space just picked, not the one native has yet to leave", () => {
+  const before = view({ selectedProfileId: "work", shownProfileId: "work" });
+  const picked = launchSpace(before, status({ selectedProfileId: "work" }), "personal");
+  const spaces = tabSpacesFor("redesigned", true, before.profiles, picked?.syncId ?? null);
+  const tabs = [{ profileSyncId: "personal" }, { profileSyncId: "work" }, { profileSyncId: null }];
+  assert.deepEqual(tabsInSpace(tabs, spaces), [tabs[0], tabs[2]]);
+  const waiting = tabSpacesFor("redesigned", true, before.profiles, shownProfile(before, status({ selectedProfileId: "work" }))?.syncId ?? null);
+  assert.deepEqual(tabsInSpace(tabs, waiting), [tabs[1]]);
+});
+
+test("Pin to Mac files a tab with no Space of its own under the Space in front, even while native still shows the one before", () => {
+  const before = view({ selectedProfileId: "work", shownProfileId: "work" });
+  const inFront = launchSpace(before, status({ selectedProfileId: "work" }), "personal")?.syncId ?? null;
+  const loose = { url: "https://a.example/", title: "A", profileSyncId: null };
+  assert.deepEqual(pinRequest(loose, inFront), { ...loose, profileSyncId: "personal" });
+  assert.equal(pinRequest({ ...loose, profileSyncId: "work" }, inFront).profileSyncId, "work");
+  assert.equal(pinRequest(loose, null).profileSyncId, null);
+});
+
+const SRC = fileURLToPath(new URL("../..", import.meta.url));
+
+const shippingSources = (dir: string): string[] =>
+  readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) return shippingSources(path);
+    return /\.tsx?$/.test(name) && !/\.test\./.test(name) ? [path] : [];
+  });
+
+test("only sync's own rules and the two Sync pages read shownProfile: every other screen reads the Space in front, picked or not", () => {
+  const readers = shippingSources(SRC)
+    .filter((path) => /\bshownProfile\(/.test(readFileSync(path, "utf8")))
+    .map((path) => relative(SRC, path).split(sep).join("/"))
+    .sort();
+  assert.deepEqual(readers, ["components/settings/ExpoSyncPage.tsx", "components/sync/SyncPage.tsx", "state/sync/syncRules.ts"]);
 });

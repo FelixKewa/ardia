@@ -226,6 +226,56 @@ fn a_ten_thousand_deep_chain_restores_quickly_within_the_nesting_limit() {
 }
 
 #[test]
+fn a_reopened_tab_takes_its_old_place_in_a_nested_group_and_its_parents() {
+    for closed in 1..=2 {
+        let mut w = World::new();
+        let win = w.open();
+        let a = w.open_tab(&win, "a.com");
+        let b = w.open_tab(&win, "b.com");
+        let c = w.open_tab(&win, "c.com");
+        let d = w.open_tab(&win, "d.com");
+        let e = w.open_tab(&win, "e.com");
+        let members = [a.clone(), b.clone(), c.clone(), d.clone()];
+        let outer = group(&mut w, &[&a, &b, &c, &d], "Outer");
+        let inner = group(&mut w, &[&b, &c], "Inner");
+        let before = w.order(&win);
+        w.close(&[&members[closed]]);
+        w.act(Action::ReopenClosed {
+            window: Some(win.clone()),
+        });
+        let back = w.active(&win);
+        let swap = |ids: &[ardia_state::TabId]| {
+            ids.iter()
+                .map(|id| {
+                    if *id == members[closed] {
+                        back.clone()
+                    } else {
+                        id.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            w.state.groups[&inner].tab_ids,
+            swap(&[b.clone(), c.clone()]),
+            "inner order after reopening member {closed}"
+        );
+        assert_eq!(
+            w.state.groups[&outer].tab_ids,
+            swap(&members),
+            "outer order after reopening member {closed}"
+        );
+        assert_eq!(
+            w.order(&win),
+            swap(&before),
+            "window order after reopening member {closed}"
+        );
+        assert_eq!(w.order(&win).last(), Some(&e));
+        check_invariants(&w.state);
+    }
+}
+
+#[test]
 fn a_group_never_nests_past_the_limit() {
     let mut w = World::new();
     let win = w.open();
@@ -277,4 +327,31 @@ fn a_group_never_nests_past_the_limit() {
                 <= ardia_state::groups::MAX_GROUP_DEPTH)
     );
     check_invariants(&w.state);
+}
+
+#[test]
+fn a_restored_group_lists_its_members_in_the_windows_tab_order() {
+    let mut w = World::new();
+    let win = w.open();
+    let a = w.open_tab(&win, "a.test");
+    let b = w.open_tab(&win, "b.test");
+    let id = group(&mut w, &[&a, &b], "Pair");
+    let mut doc = w.state.to_session_value();
+    let saved = doc["groups"]
+        .as_array_mut()
+        .expect("saved groups")
+        .iter_mut()
+        .find(|g| g["id"] == serde_json::json!(id.as_str()))
+        .expect("the group");
+    saved["tabIds"] = serde_json::json!([b.as_str(), a.as_str()]);
+    let serde_json::Value::Object(doc) = doc else {
+        panic!("session is not an object");
+    };
+    let (data, _) = ardia_state::persistence::session::session_from_doc(
+        doc,
+        ardia_state::persistence::session::LoadOptions::default(),
+    );
+    let state = ardia_state::BrowserState::from_session(data, common::T0);
+    assert_eq!(state.groups[&id].tab_ids, vec![a, b]);
+    check_invariants(&state);
 }

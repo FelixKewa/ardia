@@ -22,7 +22,7 @@ class StartupTabHistoryTests(unittest.TestCase):
     def test_a_saved_history_is_restored_and_loaded_at_once_instead_of_a_bare_page(self):
         opened = body(self.host, 'void ShellHostView::OpenStartupTab(', '\n}\n')
         restored = opened[opened.index('if (contents) {'):opened.index('} else {')]
-        self.assertIn('InsertRestored(browser_->GetProfile(), history)', opened)
+        self.assertIn('InsertRestored(browser_->GetProfile(), history, std::string())', opened)
         self.assertIn('contents->GetController().LoadIfNecessary();', restored)
         self.assertNotIn('LoadURLWithParams', restored)
         self.assertIn('model->CloseWebContentsAt(index, TabCloseTypes::CLOSE_NONE);', restored)

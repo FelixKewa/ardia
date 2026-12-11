@@ -65,7 +65,7 @@ Martian Mono, with the tie's blue and the stamp's red.
 - `kit.tsx` has the window (real footage, the macOS corner and shadow, a camera that can aim a window's corner at
   the frame, and motion blur used only on the dive), the pointer, the trackpad glyph, the type styles, the springs
   and the paper.
-- `Mark.tsx` draws the logo (docs/brand/ardia): the hills and the sun as two layers cut from the same painting, so
+- `Mark.tsx` draws the logo (assets/brand/ardia): the hills and the sun as two layers cut from the same painting, so
   the sun can rise from behind the hills, hop and glow while the hills rise, lean and shove. Pure in time.
 - `Film.tsx` places the shots on the beat grid and plays the score. `footage.json` indexes the captured frames;
   `scripts/capture/composite.py` writes it.
@@ -118,7 +118,7 @@ It ends on a chat callback ("it's all in the folder 📁") and the end card. Cap
 
 ### Footage
 
-Every Ardia pixel is captured from hidden Debug instances whose `sharedFolders` location is a scratch folder they share. The sync is the app's own (`docs/shared-folders.md`, "Testing it"), and nothing touches iCloud Drive.
+Every Ardia pixel is captured from hidden Debug instances whose `sharedFolders` location is a scratch folder they share. The sync is the app's own (`packages/sync/shared-folders.md`, "Testing it"), and nothing touches iCloud Drive.
 
 ```bash
 scripts/capture/sf-run.sh <Debug Ardia.app> <scratch dir>          # Priya and Tomás: share, add, drop, rename, reorder, subfolder
@@ -158,22 +158,40 @@ To recreate the mix, run `python3 scripts/music/shared-folders.py --check`. It w
 
 Every release's before-and-after film (`fixes-<id>`) is `src/lib/fixes-film/Film.tsx` fed with data: the composition's
 `index.tsx` names the release, the build before it and the channel, and `segments.json` holds the clips.
-`scripts/fixes` films and builds that data (`run.mjs`, `gen.py <id>`, `sessions-lib.mjs`); the release skill's
-step 6b has the steps. `pnpm test` checks that the two scored films' beat grids in `plan.ts` match their `cuts.json`.
+`scripts/fixes` films and builds that data (`gpui-run.mjs`, `gen.py <id>`, `sessions-lib.mjs`); the release skill's
+step 6b has the steps.
+
+`gpui-run.mjs` films the GPUI Mac app (0.2.51 and later); `run.mjs` is the React Native app's runner, kept for
+re-rendering older films. A GPUI scene (`scenes/<name>.mjs`, `fixes-0251n5`'s are the model) names a session file and
+exports `act(ctx)`: `ctx.call` speaks the control socket, `ctx.move`, `ctx.glide`, `ctx.click`, `ctx.drag` and
+`ctx.key` send window input and record the pointer the film draws, `ctx.mark("go")` is the sync point and
+`ctx.callout` adds a caption pill. What to know:
+
+- **Footage comes from the frame tap.** `ARDIA_FRAME_TAP` films each window from inside the app, so it needs no
+  Screen Recording permission and works over ssh, but it holds only GPUI's layer: page content, native traffic
+  lights and Liquid Glass are missing. Film sidebar, switcher and other GPUI surfaces; tab switcher previews do show.
+- **Released builds run as ad hoc copies.** A Developer ID build lets no same-user program into its control socket,
+  so the runner signs a scratch copy ad hoc with `disable-library-validation` (`prepareApp` with
+  `INJECTION_ENTITLEMENTS`). Without that entitlement the copy can't load Chromium Framework and quietly runs the
+  mock engine; the runner refuses a mock-engine launch.
+- **Chromium switches go on argv** (`open --args`), not `ARDIA_INSTANCE chromiumSwitches`, which the GPUI app ignores.
+- **Sharpness.** On a 1x display the tap films at 1x, so the sessions set `interfaceScale` 1.25 to 1.5 and the
+  cameras stay at most about 1.7x the footage.
+- **Stand-in sites** come from `stand-ins.mjs`, served on `*.example` with generated favicons, artwork and quiet
+  tones for media sessions.
 
 ## Recreating the media (not in git)
 
-`public/footage`, `public/music`, `public/fonts`, `public/brand` and `.capture` are gitignored. To rebuild them:
+`public/footage`, `public/music`, `public/fonts`, `public/brand` and `.capture` are gitignored. To rebuild shared assets and audio:
 
 ```bash
 cd apps/videos
 scripts/prepare-assets.sh          # fonts, the logo (app icon, mark, its sun and hills), macOS pointers (AppKit)
-python3 scripts/capture/sites/fetch-images.py   # CC0 / public-domain photos for the stand-in sites
 scripts/music/fetch-samples.sh     # the CC0 samples (public/music/samples)
 python3 scripts/music/score.py     # public/music/launch.wav, teaser.wav (numpy + scipy)
-# footage: scripts/capture drove the React Native app's dev harness and is being ported to the GPUI app (#5188)
-scripts/capture/run-all.sh <app> <scratch dir> [scene…]
 ```
+
+For release before-and-after footage, use `scripts/fixes/run.mjs` and `scripts/fixes/gen.py` as described in `.agents/skills/release/SKILL.md` step 6b.
 
 ### How the footage is made
 

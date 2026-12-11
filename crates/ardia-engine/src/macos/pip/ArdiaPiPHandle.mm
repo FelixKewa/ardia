@@ -56,8 +56,12 @@ using namespace ardia_pip;
 - (void)layout {
   [super layout];
   NSSize size = NSMakeSize(16, 28);
-  _chevron.frame = NSMakeRect(floor((NSWidth(self.bounds) - size.width) / 2), floor((NSHeight(self.bounds) - size.height) / 2),
-                              size.width, size.height);
+  NSRect target = NSMakeRect(floor((NSWidth(self.bounds) - size.width) / 2),
+                             floor((NSHeight(self.bounds) - size.height) / 2),
+                             size.width, size.height);
+  if (!NSEqualRects(_chevron.frame, target)) {
+    _chevron.frame = target;
+  }
 }
 
 @end

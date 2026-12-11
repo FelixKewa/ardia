@@ -71,6 +71,19 @@ class SymbolTest {
     }
 
     @Test
+    fun `the full screen video player's symbols all build`() {
+        val videoSymbols = listOf(
+            "play.fill", "pause.fill", "backward.fill", "forward.fill", "lock.fill", "lock.open.fill", "sun.max.fill", "speaker.wave.2.fill",
+            "speaker.slash.fill", "rotate.right", "arrow.up.left.and.arrow.down.right", "arrow.down.right.and.arrow.up.left", "pip.enter",
+        )
+        for (name in videoSymbols) {
+            val vector = ArdiaSymbols.named(name)
+            assertNotNull(name, vector)
+            assertEquals(name, 24f, vector!!.viewportWidth, 0f)
+        }
+    }
+
+    @Test
     fun `a thick straight line is a rectangle around it`() {
         val outline = SymbolGeometry.thickPolyline(floatArrayOf(0f, 0f, 10f, 0f), 1f)
         assertArrayEquals(floatArrayOf(0f, 1f, 10f, 1f, 10f, -1f, 0f, -1f), outline, 1e-5f)

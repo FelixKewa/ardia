@@ -140,11 +140,11 @@ test("the deck stacks the same three circles in the strip on either Duo: + on th
   assert.equal(DECK_STRIP_SLOTS.more, -2 * DUO_PLUS_ABOVE);
 });
 
-test("on the open Duo the strip's top circle, ··· at 110 above the line, clears the Wi-Fi ring and the clock: on the 669-high pose with its bar line at 624 it spans 490 to 538, the ring ending about 150", async () => {
+test("on the open Duo the strip's top circle, ··· at 110 above the line, clears the Wi-Fi ring and the clock: on the 669-high pose with its bar line at 623.5 it spans 489.5 to 537.5, the ring ending about 150", async () => {
   const { deckGeometry } = await import("./deckGeometry.ts");
   const barLine = deckGeometry(951, 669, 0, 34, 84, "ios", "redesigned", 0, 55, "arc", { side: "right", inset: 84 }).barCenterY;
-  assert.equal(barLine, 624);
-  assert.deepEqual([barLine + DECK_STRIP_SLOTS.more - 24, barLine + DECK_STRIP_SLOTS.more + 24], [490, 538]);
+  assert.equal(barLine, 623.5);
+  assert.deepEqual([barLine + DECK_STRIP_SLOTS.more - 24, barLine + DECK_STRIP_SLOTS.more + 24], [489.5, 537.5]);
   assert.ok(barLine + DECK_STRIP_SLOTS.more - 24 > 150);
 });
 

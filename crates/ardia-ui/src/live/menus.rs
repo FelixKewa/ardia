@@ -98,7 +98,12 @@ pub fn folder_color(live_state: &LiveState, folder: &str) -> Option<GroupColor> 
         .and_then(|c| serde_json::from_value(c).ok())
 }
 
-pub fn live_folder_menu(state: &LiveState, folder_id: &str, dark: bool) -> Vec<MenuEntry> {
+pub fn live_folder_menu(
+    state: &LiveState,
+    folder_id: &str,
+    window: &WindowId,
+    dark: bool,
+) -> Vec<MenuEntry> {
     let Some(folder) = state.folders.get(folder_id) else {
         return Vec::new();
     };
@@ -180,6 +185,7 @@ pub fn live_folder_menu(state: &LiveState, folder_id: &str, dark: bool) -> Vec<M
             icon: None,
             symbol: None,
             enabled: !repos.is_empty(),
+            verbatim: false,
             children: sections(vec![
                 vec![
                     MenuItem::new("repos:all", "Show All Repositories")
@@ -254,7 +260,7 @@ pub fn live_folder_menu(state: &LiveState, folder_id: &str, dark: bool) -> Vec<M
     let source_items: Vec<MenuEntry> = source_groups(folder.kind)
         .iter()
         .map(|source| {
-            let connected = state.accounts.contains_key(source);
+            let connected = state.connected_sources(folder.kind).contains(source);
             let on = folder.sources.contains(source);
             let mut next: Vec<LiveSourceId> = if on {
                 folder
@@ -343,7 +349,7 @@ pub fn live_folder_menu(state: &LiveState, folder_id: &str, dark: bool) -> Vec<M
                 MenuItem::new("fixError", "Resolve Warning…")
                     .icon(Icon::Warning)
                     .msg(Msg::Count("live_folder_warning_resolves"))
-                    .msg(Msg::SettingsAt(Pane::Automations))
+                    .msg(crate::live::github_fix_error_msg(window, state, folder_id))
                     .entry()
             })
             .into_iter()
@@ -404,9 +410,11 @@ pub fn live_item_menu(
             background,
         })
     };
-    let away = tab
-        .and_then(|t| browser.tab(t.as_str()))
-        .is_some_and(|t| t.pinned_url.as_deref().is_some_and(|home| home != t.url));
+    let away = tab.and_then(|t| browser.tab(t.as_str())).is_some_and(|t| {
+        t.pinned_url.as_deref().is_some_and(|home| {
+            !home.is_empty() && !t.url.is_empty() && !ardia_state::tabs::same_page_key(&t.url, home)
+        })
+    });
     let mut first = vec![
         MenuItem::new("live-open", if tab.is_some() { "Show Tab" } else { "Open" })
             .icon(Icon::ArrowUpRight)
@@ -483,7 +491,12 @@ mod tests {
         let mut s = LiveState::default();
         let f = s.create_folder("lf".into(), "p", LiveFolderKind::PullRequests, None, 0);
         assert_eq!(
-            titles(&live_folder_menu(&s, &f, true)),
+            titles(&live_folder_menu(
+                &s,
+                &f,
+                &ardia_state::WindowId::new("w"),
+                true
+            )),
             vec![
                 "Refresh",
                 "Mark All as Read",
@@ -530,6 +543,107 @@ mod tests {
         );
         assert_eq!(markdown_link("A [b]", "u"), "[A \\[b\\]](u)");
         let docs = s.create_folder("ld".into(), "p", LiveFolderKind::Documents, None, 0);
-        assert!(!titles(&live_folder_menu(&s, &docs, false)).contains(&"Filters".to_owned()));
+        assert!(
+            !titles(&live_folder_menu(
+                &s,
+                &docs,
+                &ardia_state::WindowId::new("w"),
+                false
+            ))
+            .contains(&"Filters".to_owned())
+        );
+    }
+
+    #[test]
+    fn live_item_back_to_pin_uses_alias_aware_same_page() {
+        let mut s = LiveState::default();
+        let f = s.create_folder("lf".into(), "p", LiveFolderKind::PullRequests, None, 0);
+        let item = ardia_state::live::LiveItem {
+            id: "a".into(),
+            source: LiveSourceId::Github,
+            url: "ardia://flags".into(),
+            title: "Flags".into(),
+            subtitle: String::new(),
+            icon: None,
+            updated_at: 0,
+            section: None,
+            pr: None,
+            doc: None,
+        };
+        s.apply_fetch(
+            &f,
+            vec![item],
+            &HashMap::new(),
+            1,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        let window = WindowId::new("w");
+        let tab_id = TabId::new("t");
+        let mut tab = ardia_state::tabs::Tab::new(
+            tab_id.clone(),
+            window.clone(),
+            ardia_state::ProfileId::default_profile(),
+            "chrome://flags/",
+            0,
+        );
+        tab.pinned_url = Some("ardia://flags".into());
+        let mut browser = BrowserState::default();
+        std::sync::Arc::make_mut(&mut browser.tabs)
+            .insert(tab_id.clone(), std::sync::Arc::new(tab.clone()));
+        let back_enabled = |state: &BrowserState| {
+            live_item_menu(&s, state, &window, &f, "a", Some(&tab_id))
+                .into_iter()
+                .find_map(|entry| match entry {
+                    MenuEntry::Item(item) if item.key.as_ref() == "live-back" => Some(item.enabled),
+                    _ => None,
+                })
+                .expect("live-back entry")
+        };
+        assert!(!back_enabled(&browser));
+        tab.url = "chrome://settings/cookies".into();
+        std::sync::Arc::make_mut(&mut browser.tabs)
+            .insert(tab_id.clone(), std::sync::Arc::new(tab));
+        assert!(back_enabled(&browser));
+    }
+
+    #[test]
+    fn github_counts_as_connected_without_a_token_when_the_session_is_on() {
+        let mut s = LiveState::default();
+        let f = s.create_folder("lf".into(), "p", LiveFolderKind::PullRequests, None, 0);
+        let window = WindowId::new("w");
+        let github_item = |s: &LiveState| {
+            live_folder_menu(s, &f, &window, false)
+                .into_iter()
+                .find_map(|entry| match entry {
+                    MenuEntry::Submenu(submenu) if submenu.key.as_ref() == "sources" => {
+                        submenu.children.into_iter().find_map(|entry| match entry {
+                            MenuEntry::Item(item) if item.key.as_ref() == "source:github" => {
+                                Some(item)
+                            }
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                })
+                .expect("source:github entry")
+        };
+        let untitled = github_item(&s);
+        assert_eq!(untitled.title.as_ref(), "GitHub");
+        assert!(
+            untitled
+                .msgs
+                .iter()
+                .any(|m| matches!(m, Msg::Live(LiveCommand::SetOptions { .. })))
+        );
+        s.github_session_off = true;
+        let titled = github_item(&s);
+        assert_eq!(titled.title.as_ref(), "GitHub (Not Connected)");
+        assert!(
+            titled
+                .msgs
+                .iter()
+                .any(|m| matches!(m, Msg::SettingsAt(crate::settings::rows::Pane::Automations)))
+        );
     }
 }

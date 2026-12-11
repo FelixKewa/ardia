@@ -11,6 +11,7 @@ cli="${2:?$usage}"
 metro="${3:-}"
 case "$app" in /Applications/*) echo "error: never an installed app" >&2; exit 1 ;; esac
 root="$(cd "$(dirname "$0")/../.." && pwd -P)"
+. "$root/scripts/lib/launchservices.sh"
 work="$(cd "$(mktemp -d "${AC_SCRATCH_TMP:-/tmp}/ac-token.XXXXXX")" && pwd -P)"
 data="$work/d"
 mkdir -p "$data"
@@ -20,6 +21,7 @@ cleanup() {
   [ -n "$pid" ] && "$cli" --data-dir "$data" browse --session smoke close >/dev/null 2>&1 || true
   [ -n "$pid" ] && { kill "$pid" 2>/dev/null; for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done; kill -KILL "$pid" 2>/dev/null; } || true
   [ -n "$server" ] && { kill "$server"; wait "$server"; } 2>/dev/null || true
+  ardia_ls_forget "$app"
   rm -rf "$work"
 }
 trap cleanup EXIT

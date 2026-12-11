@@ -5,6 +5,7 @@ import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, { runOnJS, useAnimatedKeyboard, useAnimatedStyle, useSharedValue, withSpring, withTiming, type SharedValue } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { keyboardIsUp } from "../../lib/trayMotion";
+import { haptic } from "../../state/app/haptics";
 import { backdropIsDark, compositeOver } from "../../lib/readableInk";
 import { useBottomLift } from "../search/useKeyboardHeight";
 import { useSurface } from "../../state/browse/hooks";
@@ -13,7 +14,7 @@ import { floatingBarClearance, floatingPillClearance, materialPillClearance, pag
 import { IDLE_TOAST_TOUCH, toastTouchDown, toastTouchDrag, toastTouchMove, toastTouchUp, type ToastTouch } from "../../state/toasts/touch";
 import { FLOATING_BAR_PLACE, floatingBarCenter } from "../../lib/deckGeometry";
 import { activatesToast, dismissesToast, toastAnnouncement, toastDragReturn, toastSemantics } from "../../state/toasts/semantics";
-import { dismissToast, holdToast, tapToast, type Toast, type ToastAction, type ToastIcon, type ToastTile } from "../../state/toasts/store";
+import { dismissToast, holdToast, noteToastHostVisible, noteToastRoom, tapToast, watchToastOutcomes, type Toast, type ToastAction, type ToastIcon, type ToastTile } from "../../state/toasts/store";
 import { browseLayout, chromeLayout, concentricRadius, font, PlateSymbol, PlateText, press, space, stroke, SurfaceInkProvider, Symbol, tabsMotion, toastLayout, toastMotion, useDesign, useSurfaceInk, useTheme, type SymbolName, useReduceMotion } from "../ui";
 import { toastGesture, toastTileInk } from "./toastTokens";
 import { materialBarPill, materialBottomBar } from "../ui/materialTokens";
@@ -35,6 +36,10 @@ const ICONS: Record<ToastIcon, SymbolName> = {
 };
 
 export function ToastHost({ covered = false }: { covered?: boolean }) {
+  useLayoutEffect(() => {
+    noteToastHostVisible(!covered);
+    return () => noteToastHostVisible(false);
+  }, [covered]);
   const material = useDesign() === "material";
   const incognito = useIncognito();
   return (
@@ -57,7 +62,7 @@ function ToastLayer({ covered }: { covered: boolean }) {
   const gap = space.s;
   const floatingCenter = floatingBarCenter(insets.bottom, Platform.OS);
   const full = design === "redesigned" ? floatingBarClearance(floatingCenter, FLOATING_BAR_PLACE.control, gap, insets.bottom) : design === "material" ? pageBarClearance(materialBottomBar, 0, gap) : toastLayout.barClearance;
-  const pill = design === "redesigned" ? floatingPillClearance(floatingCenter, FLOATING_BAR_PLACE.control, hostPillLayout.height, gap, insets.bottom) : design === "material" ? materialPillClearance(materialBottomBar, materialBarPill.height, gap) : null;
+  const pill = design === "redesigned" ? floatingPillClearance(floatingCenter, FLOATING_BAR_PLACE.control, hostPillLayout.height, gap, insets.bottom, Platform.OS === "ios") : design === "material" ? materialPillClearance(materialBottomBar, materialBarPill.height, gap) : null;
   const browsing = surface === "browsing";
   const barSide = design === "redesigned" ? chromeLayout.barSideInset : design === "material" ? materialBottomBar.edge : browseLayout.barSideInset - 4;
   const miniPlayer = useMiniPlayerRoom((s) => s.room);
@@ -132,6 +137,10 @@ function useShownToast(reduceMotion: boolean) {
   const appear = useSharedValue(0);
   const departing = useSharedValue(0);
   const shownId = toast?.id ?? null;
+  useLayoutEffect(() => watchToastOutcomes(haptic), []);
+  useLayoutEffect(() => {
+    if (toast) last.current = toast;
+  }, [toast]);
   useLayoutEffect(() => {
     if (toast) {
       last.current = toast;
@@ -158,6 +167,13 @@ function useShownToast(reduceMotion: boolean) {
 function ToastView({ spot }: { spot: ToastSpot }) {
   const reduceMotion = useReduceMotion();
   const { toast, card, appear, departing } = useShownToast(reduceMotion);
+  const [height, setHeight] = useState(0);
+  useLayoutEffect(() => {
+    if (Platform.OS === "android") noteToastRoom(card ? height + spot.gap : 0);
+    return () => {
+      if (Platform.OS === "android") noteToastRoom(0);
+    };
+  }, [card?.id, height, spot.gap]);
   const drag = useSharedValue(0);
   const pressed = useSharedValue(0);
   const actionable = useSharedValue(false);
@@ -197,6 +213,7 @@ function ToastView({ spot }: { spot: ToastSpot }) {
       <GestureDetector gesture={gesture}>
         <Animated.View
           testID="toast"
+          onLayout={(event) => setHeight(event.nativeEvent.layout.height)}
           collapsable={false}
           accessible={live}
           importantForAccessibility={live ? "yes" : "no-hide-descendants"}
@@ -410,6 +427,6 @@ const styles = StyleSheet.create({
   lines: { flex: 1, minWidth: 0, gap: toastLayout.textGap },
   title: { fontWeight: "600" },
   detail: { fontWeight: "400" },
-  button: { height: toastLayout.buttonHeight, paddingHorizontal: toastLayout.buttonPadding, borderRadius: toastLayout.buttonHeight / 2, alignItems: "center", justifyContent: "center" },
+  button: { minHeight: toastLayout.buttonHeight, paddingVertical: toastLayout.buttonVerticalPadding, paddingHorizontal: toastLayout.buttonPadding, borderRadius: 999, alignItems: "center", justifyContent: "center" },
   buttonText: { fontWeight: "600" },
 });

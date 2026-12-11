@@ -190,6 +190,36 @@ pub fn badge_edge(size: f32) -> f32 {
     }
 }
 
+pub fn badge_initial_font_size(side: f32, pixels_per_point: f32) -> f32 {
+    crate::primitives::cap_letter::cap_snapped_font_size(
+        side * tokens::BADGE_INITIAL_SCALE,
+        side,
+        pixels_per_point,
+    )
+}
+
+#[derive(IntoElement)]
+struct BadgeInitial {
+    letter: SharedString,
+    side: f32,
+}
+
+impl RenderOnce for BadgeInitial {
+    fn render(self, window: &mut gpui::Window, _: &mut gpui::App) -> impl IntoElement {
+        let pixels_per_point = window.scale_factor() * crate::scale::current();
+        crate::primitives::cap_letter::cap_centered_letter(
+            self.letter,
+            self.side,
+            crate::primitives::cap_letter::InitialGlyph {
+                font_size: badge_initial_font_size(self.side, pixels_per_point),
+                shift_x: 0.0,
+            },
+            FontWeight::SEMIBOLD,
+            gpui::white(),
+        )
+    }
+}
+
 pub fn profile_badge(host: &dyn UiHost, profile: &Profile, size: f32) -> AnyElement {
     let swatch = hsla(ardia_theme::profile_accent(profile.look()));
     let edge = badge_edge(size);
@@ -212,12 +242,11 @@ pub fn profile_badge(host: &dyn UiHost, profile: &Profile, size: f32) -> AnyElem
             .text_color(white)
             .child(SharedString::from(emoji.to_owned()))
             .into_any_element(),
-        (None, None) => div()
-            .text_size(px(size * tokens::BADGE_INITIAL_SCALE))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(white)
-            .child(SharedString::from(badge_initial(&profile.name)))
-            .into_any_element(),
+        (None, None) => BadgeInitial {
+            letter: SharedString::from(badge_initial(&profile.name)),
+            side: size,
+        }
+        .into_any_element(),
     };
     div()
         .flex_none()
@@ -238,6 +267,46 @@ pub fn profile_badge(host: &dyn UiHost, profile: &Profile, size: f32) -> AnyElem
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_space_symbol_draws_its_own_bundled_glyph_without_system_symbols() {
+        for symbol in PROFILE_SYMBOLS {
+            let glyph = crate::icon_picker::symbols::fallback_icon(symbol.name)
+                .unwrap_or_else(|| panic!("{} has no bundled glyph", symbol.name));
+            assert_eq!(glyph.symbol_name(), symbol.name);
+            let tree = usvg::Tree::from_str(glyph.svg(), &usvg::Options::default())
+                .unwrap_or_else(|error| panic!("{}: {error}", symbol.name));
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(32, 32).unwrap();
+            resvg::render(
+                &tree,
+                resvg::tiny_skia::Transform::from_scale(2.0, 2.0),
+                &mut pixmap.as_mut(),
+            );
+            let inked = pixmap.pixels().iter().filter(|px| px.alpha() > 0).count();
+            assert!(inked > 32 * 32 / 20, "{} draws {inked} px", symbol.name);
+        }
+    }
+
+    #[test]
+    fn badge_initials_center_their_cap_on_whole_pixels_at_every_density() {
+        use crate::primitives::cap_letter::CAP_HEIGHT;
+        for side in [16.0_f32, 20.0, 24.0, 26.0] {
+            for pixels_per_point in [1.0_f32, 2.0, 3.0] {
+                let box_pixels = side * pixels_per_point;
+                let cap_pixels =
+                    badge_initial_font_size(side, pixels_per_point) * CAP_HEIGHT * pixels_per_point;
+                let margin = (box_pixels - cap_pixels) / 2.0;
+                assert!(
+                    (margin - margin.round()).abs() < 1e-3,
+                    "{side}pt at {pixels_per_point}x leaves a {margin}px cap margin"
+                );
+            }
+        }
+        assert_eq!(
+            badge_initial_font_size(16.0, 1.1),
+            16.0 * tokens::BADGE_INITIAL_SCALE
+        );
+    }
 
     #[test]
     fn badge_edge_starts_at_twenty_two_points() {

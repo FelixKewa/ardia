@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { Platform, Pressable, StyleSheet, View } from "react-native";
-import { Pressable as GesturePressable } from "react-native-gesture-handler";
+import { GesturePressable } from "../ui/GesturePressable";
 import Animated, { cancelAnimation, Easing, FadeIn, FadeOut, useAnimatedStyle, useSharedValue, withRepeat, withTiming } from "react-native-reanimated";
 import Svg, { Circle, Path, Rect } from "react-native-svg";
 import { inkChannels, plateLuminance } from "../../lib/readableInk";
@@ -8,7 +8,6 @@ import { useDownloadOutcomes } from "../../state/downloads/outcomes";
 import { useRunningDownloads } from "../../state/downloads/running";
 import { combinedProgress, downloadSlot, indicatorSlop, slotLabel, type DownloadSlot } from "../../state/downloads/runningRules";
 import { openDownloadsFromIndicator } from "../../state/page/pageDownloads";
-import { haptics } from "../../state/app/haptics";
 import { spaceAccentFor, tabsMotion, useDesign, useProfileLook, useReduceMotion, useSurfaceInk } from "../ui";
 import { useMaterialTheme } from "../ui/materialTheme";
 import { PRIVATE_ACCENT, useIncognitoLook } from "../ui/theme";
@@ -70,7 +69,6 @@ function ShownIndicator({ slot, place, ink, scheme, testID, gesture }: { slot: E
         accessibilityHint="Opens Downloads."
         accessibilityLiveRegion="polite"
         hitSlop={indicatorSlop(look.ring, Platform.OS)}
-        onPressIn={haptics.barPress}
         onPress={openDownloadsFromIndicator}
         style={({ pressed }) => [styles.hit, pressed ? styles.pressed : null]}
       >

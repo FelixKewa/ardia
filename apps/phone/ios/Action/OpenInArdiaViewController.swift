@@ -27,8 +27,11 @@ final class OpenInArdiaViewController: UIViewController {
       finish()
       return
     }
-    SystemStore.shared?.enqueue(SystemInboxItem(action: .open, url: url.absoluteString, title: page.title))
-    show(OpenFallbackView(message: String(localized: "This page opens the next time you open Ardia."), done: finish))
+    let queued = SystemStore.shared?.enqueue(SystemInboxItem(action: .open, url: url.absoluteString, title: page.title)) == true
+    let message = queued
+      ? String(localized: "This page opens the next time you open Ardia.")
+      : String(localized: "Couldn’t open this page. Open Ardia and try again.")
+    show(OpenFallbackView(message: message, done: finish))
   }
 
   private func show(_ content: OpenFallbackView) {

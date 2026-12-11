@@ -1,3 +1,4 @@
+import { clampText, LONGEST_TITLE } from "../../lib/inputLimits.ts";
 import { TAB_ORIGINS, type BrowserTab, type TabOrigin } from "../tabs/tabModels.ts";
 import type { SqlDatabase, SqlValue } from "../../lib/sqlDatabase.ts";
 import { PENDING_CRASH_KEY } from "../../lib/crashReports.ts";
@@ -20,7 +21,7 @@ const tabOf = (row: TabRow): BrowserTab => ({ ...row, origin: originOf(row.origi
 const tabValues = (tab: BrowserTab): SqlValue[] => [
   tab.id,
   tab.url,
-  tab.title,
+  clampText(tab.title, LONGEST_TITLE),
   tab.created,
   tab.lastActive,
   tab.archivedAt,
@@ -168,7 +169,20 @@ export const searchVisits = (db: SqlDatabase, text: string, limit: number) => {
   );
 };
 
-export const deleteVisitsBefore = (db: SqlDatabase, cutoff: number) => db.run("DELETE FROM visits WHERE visitedAt < ?", [cutoff]);
+export type VisitCursor = Pick<Visit, "visitedAt" | "id">;
+
+export function readVisitsBefore(db: SqlDatabase, before: VisitCursor | null, limit: number): Promise<Visit[]> {
+  if (!before) return db.read<Visit>(`SELECT ${VISIT_COLUMNS} FROM visits ORDER BY visitedAt DESC, id DESC LIMIT ?`, [limit]);
+  return db.read<Visit>(
+    `SELECT ${VISIT_COLUMNS} FROM visits WHERE visitedAt <= ? AND (visitedAt < ? OR id < ?) ORDER BY visitedAt DESC, id DESC LIMIT ?`,
+    [before.visitedAt, before.visitedAt, before.id, limit],
+  );
+}
+
+export function deleteVisitsBefore(db: SqlDatabase, cutoff: number): number {
+  db.run("DELETE FROM visits WHERE visitedAt < ?", [cutoff]);
+  return db.first<{ deleted: number }>("SELECT changes() AS deleted")?.deleted ?? 0;
+}
 
 export const deleteVisitsSince = (db: SqlDatabase, since: number | null) =>
   since === null ? db.run("DELETE FROM visits") : db.run("DELETE FROM visits WHERE visitedAt >= ?", [since]);
@@ -185,6 +199,9 @@ export function deleteVisitsFor(db: SqlDatabase, urls: readonly string[], profil
   if (profileSyncId === null) db.run(`DELETE FROM visits WHERE url IN (${marks}) AND profileSyncId IS NULL`, [...urls]);
   else db.run(`DELETE FROM visits WHERE url IN (${marks}) AND profileSyncId = ?`, [...urls, profileSyncId]);
 }
+
+export const visitProfiles = (db: SqlDatabase, url: string) =>
+  db.all<Pick<Visit, "profileSyncId">>("SELECT DISTINCT profileSyncId FROM visits WHERE url = ?", [url]).map((row) => row.profileSyncId);
 
 export const distinctVisitUrls = (db: SqlDatabase) => db.all<{ url: string }>("SELECT DISTINCT url FROM visits").map((row) => row.url);
 

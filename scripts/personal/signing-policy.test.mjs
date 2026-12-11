@@ -165,8 +165,8 @@ test('forwarded paths stay inside the app even through symbolic links', () => {
 
 function signerHarness(work) {
   const repository = join(work, 'repository/scripts/personal'), tools = join(work, 'tools'), candidate = join(work, 'candidate'), app = join(candidate, 'Ardia.app');
-  for (const folder of [repository, tools, join(app, 'Contents/MacOS'), join(app, 'Contents/Resources'), join(app, 'Contents/Helpers'), join(app, 'Contents/PlugIns/ArdiaDockTile.plugin/Contents/MacOS'), join(work, 'home')]) mkdirSync(folder, { recursive: true });
-  for (const component of ['Contents/Helpers/ArdiaPluginHost', 'Contents/PlugIns/ArdiaDockTile.plugin/Contents/MacOS/ArdiaDockTile']) writeFileSync(join(app, component), 'fixture');
+  for (const folder of [repository, tools, join(app, 'Contents/MacOS'), join(app, 'Contents/Resources'), join(app, 'Contents/PlugIns/ArdiaDockTile.plugin/Contents/MacOS'), join(work, 'home')]) mkdirSync(folder, { recursive: true });
+  writeFileSync(join(app, 'Contents/PlugIns/ArdiaDockTile.plugin/Contents/MacOS/ArdiaDockTile'), 'fixture');
   for (const name of ['ci-sign.mjs', 'sign-personal.mjs', 'signing-policy.mjs', 'proof-feeds.mjs', 'release-policy.mjs']) copyFileSync(fileURLToPath(new URL(name, import.meta.url)), join(repository, name));
   const keys = generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' });
   const base64 = value => Buffer.from(value, 'base64url').toString('base64');
@@ -350,7 +350,7 @@ test('only a complete GPUI app on the exact engine is signed', () => {
       stopped('bundle-metadata-mismatch');
     }
     writeFileSync(plist, JSON.stringify(complete));
-    for (const component of ['Contents/Helpers/ArdiaPluginHost', 'Contents/PlugIns/ArdiaDockTile.plugin']) {
+    for (const component of ['Contents/PlugIns/ArdiaDockTile.plugin']) {
       const path = join(harness.app, component);
       renameSync(path, `${work}/set-aside`);
       stopped('app-component-missing');
@@ -364,7 +364,7 @@ test('the GPUI layout signs every helper without extra grants', () => {
   try {
     const app = join(work, 'Ardia.app');
     const helper = 'Contents/Frameworks/Chromium Framework.framework/Versions/1/Helpers/Chromium Helper (Aperitif Renderer).app';
-    const files = ['Contents/MacOS/Ardia', 'Contents/Helpers/ArdiaPluginHost', 'Contents/PlugIns/ArdiaDockTile.plugin/Contents/MacOS/ArdiaDockTile',
+    const files = ['Contents/MacOS/Ardia', 'Contents/PlugIns/ArdiaDockTile.plugin/Contents/MacOS/ArdiaDockTile',
       'Contents/Frameworks/Chromium Framework.framework/Versions/1/Chromium Framework', `${helper}/Contents/MacOS/Chromium Helper (Aperitif Renderer)`, 'Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle'];
     for (const name of files) {
       mkdirSync(join(app, name, '..'), { recursive: true });

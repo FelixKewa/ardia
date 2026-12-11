@@ -114,7 +114,6 @@ if [[ $skip_build -eq 0 ]]; then
     blocked=(/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote ip))'
       env CARGO_TARGET_DIR="$target" CARGO_NET_OFFLINE=true RUSTC_WRAPPER=)
     "${blocked[@]}" cargo build --locked -p ardia-app --manifest-path "$root/Cargo.toml"
-    "${blocked[@]}" cargo build --locked -p ardia-plugin-host --manifest-path "$root/packages/plugin-broker/Cargo.toml"
     "${blocked[@]}" "${build[@]}" --skip-build
   else
     "${build[@]}"

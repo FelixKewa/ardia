@@ -1,12 +1,20 @@
 use ardia_state::BrowserState;
+use ardia_state::profiles::Container;
+use ardia_state::settings::ContainerIndicator;
 use ardia_state::tabs::Tab;
 use ardia_theme::layout::sidebar;
-use gpui::{BoxShadow, Hsla, Rgba};
+use gpui::{BoxShadow, Div, Hsla, Rgba, div, linear_color_stop, linear_gradient, prelude::*};
 
 use crate::primitives::a11y::Accessible;
 use crate::primitives::controls::shadow;
 use crate::primitives::theme_bridge::hsla;
+use crate::scale::px;
 use crate::window::chrome::Chrome;
+
+pub const CONTAINER_TINT_ALPHA: f32 = 0.14;
+pub const CONTAINER_GLOSS_ALPHA: f32 = 0.26;
+pub const CONTAINER_LINE_WIDTH: f32 = 3.0;
+pub const CONTAINER_LINE_INSET: f32 = 6.0;
 
 pub const SLEEPING_ICON_OPACITY: f32 = 0.45;
 pub const SLEEPING_TITLE_OPACITY: f32 = 0.6;
@@ -21,6 +29,7 @@ pub const TILE_STATUS_SPEAKER: f32 = 9.5;
 pub const TILE_STATUS_PIP: f32 = 8.0;
 pub const TILE_STATUS_BOX: (f32, f32) = (14.0, 12.0);
 pub const TILE_STATUS_INSET: (f32, f32) = (5.0, 4.0);
+pub const TILE_STATUS_RADIUS: f32 = 4.0;
 pub const TILE_SELECTION_STROKE: f32 = 3.0;
 pub const TILE_RIM: f32 = 1.0;
 pub const SELECTED_ROW_SHADOW_Y: f32 = 0.5;
@@ -130,7 +139,12 @@ pub fn sidebar_tokens(dark: bool, high_contrast: bool) -> SidebarTokens {
 }
 
 pub fn tokens_of(c: &Chrome) -> SidebarTokens {
-    sidebar_tokens(c.p.dark, c.look.theme.high_contrast_text)
+    let mut tokens = sidebar_tokens(c.p.dark, c.look.theme.high_contrast_text);
+    if c.look.theme.adaptive_ink && c.look.theme.custom.is_some() {
+        tokens.new_tab_label = c.p.text_secondary;
+        tokens.new_tab_icon = c.p.icon;
+    }
+    tokens
 }
 
 pub fn quiet(c: &Chrome) -> bool {
@@ -182,6 +196,34 @@ impl RowMarks {
     pub fn icon_dimmed(self) -> bool {
         self.faded
     }
+
+    pub fn lifted(self, lifted: bool) -> RowMarks {
+        if lifted {
+            RowMarks {
+                faded: false,
+                dim_title: false,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
+    pub fn title_ink(self, ink: Hsla) -> Hsla {
+        if self.dim_title {
+            ink.opacity(SLEEPING_TITLE_OPACITY)
+        } else {
+            ink
+        }
+    }
+
+    pub fn icon_opacity(self) -> f32 {
+        if self.faded {
+            SLEEPING_ICON_OPACITY
+        } else {
+            1.0
+        }
+    }
 }
 
 pub fn closed_top_app(state: &BrowserState, tab: &Tab) -> bool {
@@ -194,12 +236,16 @@ pub fn row_marks(state: &BrowserState, tab: &Tab) -> RowMarks {
     let unloaded = ardia_state::pin_share::is_page_unloaded(state, &tab.id);
     let faded = (state.settings.fade_unloaded_tabs && unloaded) || closed_top_app(state, tab);
     let sleeping = tab.page.is_asleep();
-    let dim_title = state.settings.strike_sleeping_tabs && (sleeping || faded);
+    let dim_title = faded || (state.settings.strike_sleeping_tabs && (sleeping || unloaded));
     RowMarks {
         faded,
         sleeping,
         dim_title,
     }
+}
+
+pub fn shown_marks(state: &BrowserState, tab: &Tab, active: bool, hovered: bool) -> RowMarks {
+    row_marks(state, tab).lifted(active || hovered)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -301,6 +347,66 @@ pub fn glow_shadows(glow: ardia_theme::profile_theme::Glow) -> Vec<BoxShadow> {
         SELECTED_ROW_SHADOW_Y,
         glow.radius,
     )]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContainerMark {
+    pub color: Hsla,
+    pub style: ContainerIndicator,
+}
+
+pub fn container_of<'a>(state: &'a BrowserState, tab: &Tab) -> Option<&'a Container> {
+    let id = tab.container_id.as_ref()?;
+    state
+        .profile(tab.profile_id.as_str())?
+        .containers
+        .iter()
+        .find(|container| &container.id == id)
+}
+
+pub fn container_mark(state: &BrowserState, tab: &Tab) -> Option<ContainerMark> {
+    let container = container_of(state, tab)?;
+    Some(ContainerMark {
+        color: hsla(container.color.preset().spec().swatch),
+        style: state.settings.container_indicator,
+    })
+}
+
+pub fn container_wash(mark: ContainerMark, radius: f32) -> Div {
+    container_wash_inset(mark, radius, CONTAINER_LINE_INSET)
+}
+
+pub fn container_wash_inside_border(mark: ContainerMark, radius: f32, border: f32) -> Div {
+    container_wash(mark, (radius - border).max(0.0))
+}
+
+pub fn container_wash_inset(mark: ContainerMark, radius: f32, line_inset: f32) -> Div {
+    match mark.style {
+        ContainerIndicator::Tint => div()
+            .absolute()
+            .inset_0()
+            .rounded(px(radius))
+            .bg(mark.color.opacity(CONTAINER_TINT_ALPHA)),
+        ContainerIndicator::Glossy => {
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(radius))
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(mark.color.opacity(CONTAINER_GLOSS_ALPHA), 0.),
+                    linear_color_stop(mark.color.opacity(0.), 1.),
+                ))
+        }
+        ContainerIndicator::Lines => div()
+            .absolute()
+            .left_0()
+            .top(px(line_inset))
+            .bottom(px(line_inset))
+            .w(px(CONTAINER_LINE_WIDTH))
+            .rounded_r(px(CONTAINER_LINE_WIDTH))
+            .bg(mark.color),
+    }
 }
 
 pub fn title_color(c: &Chrome, active: bool) -> Hsla {
@@ -450,6 +556,12 @@ pub fn drop_hover_fade(window_key: &str, item: &str) {
     });
 }
 
+pub fn clear_hovered(window_key: &str) {
+    HOVERED.with(|cell| {
+        crate::window::forget::drop_window_keys(&mut cell.borrow_mut(), window_key);
+    });
+}
+
 pub fn is_hovered(window_key: &str, item: &str) -> bool {
     HOVERED.with(|cell| {
         cell.borrow()
@@ -504,48 +616,62 @@ pub fn marked_engine(c: &Chrome, tab: &Tab, size: f32) -> Option<ardia_state::mo
             *sources = Some((c.state.settings.clone(), c.state.tabs.clone()));
             marks.clear();
         }
-        *marks
-            .entry(tab.id.clone())
-            .or_insert_with(|| ardia_state::engines::engine_mark(c.state, tab.id.as_str()))
+        if let Some(&engine) = marks.get(&tab.id) {
+            return engine;
+        }
+        let engine = ardia_state::engines::engine_mark(c.state, tab.id.as_str());
+        marks.insert(tab.id.clone(), engine);
+        engine
     })
 }
 
-pub fn engine_mark(
-    c: &Chrome,
-    engine: ardia_state::model::PageEngine,
-    size: f32,
-) -> gpui::AnyElement {
-    use gpui::{InteractiveElement, IntoElement, ParentElement, Styled, div, px};
+pub fn engine_mark(c: &Chrome, tab: &Tab, size: f32) -> Option<gpui::AnyElement> {
+    use gpui::{InteractiveElement, IntoElement, ParentElement, Styled, div, prelude::*, px};
+    let active_engine = marked_engine(c, tab, size);
+    let active = active_engine.is_some();
+    let frame =
+        crate::sidebar::tab_badge_motion::engine_mark(c.window.id.as_str(), &tab.id, active_engine);
+    if !frame.visible() {
+        return None;
+    }
+    let engine = frame.engine?;
     let side = engine_mark_box(size);
     let name = ardia_state::engines::engine_symbol(engine);
     let key = format!("engine-mark:{name}");
-    div()
-        .id("engine-mark")
-        .a11y(
-            crate::primitives::a11y::Role::Group,
-            format!("Opens in {}", ardia_state::engines::engine_name(engine)),
-        )
-        .absolute()
-        .right(px(-side / 3.0))
-        .bottom(px(-side / 3.0))
-        .size(px(side))
-        .rounded(px(side / 2.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(engine_mark_plate(c.p.dark))
-        .debug_selector(move || key)
-        .child(
-            crate::primitives::icons::symbol_icon(
-                name,
-                crate::primitives::icons::Icon::Globe,
-                (side - 3.0).max(1.0),
-                c.p.icon,
+    Some(
+        div()
+            .id("engine-mark")
+            .a11y(
+                crate::primitives::a11y::Role::Group,
+                format!("Opens in {}", ardia_state::engines::engine_name(engine)),
             )
-            .weight(crate::icon_picker::symbols::SymbolWeight::Semibold)
-            .centres_ink(),
-        )
-        .into_any_element()
+            .absolute()
+            .right(px(-side / 3.0))
+            .bottom(px(-side / 3.0))
+            .size(px(side))
+            .rounded(px(side / 2.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(engine_mark_plate(c.p.dark))
+            .opacity(frame.presence)
+            .scale(frame.scale())
+            .when(active, |this| this.debug_selector(move || key))
+            .child(
+                crate::primitives::icons::symbol_icon(
+                    name,
+                    crate::primitives::icons::Icon::Globe,
+                    (side - 3.0).max(1.0),
+                    c.p.icon,
+                )
+                .weight(crate::icon_picker::symbols::SymbolWeight::Semibold)
+                .centres_ink(),
+            )
+            .when(frame.moving, |this| {
+                this.child(crate::sidebar::tab_row::frame_pump())
+            })
+            .into_any_element(),
+    )
 }
 
 #[cfg(test)]
@@ -606,6 +732,42 @@ mod tests {
         assert!(strong.new_tab_label.a > base.new_tab_label.a);
         assert!(strong.new_tab_icon.a > base.new_tab_icon.a);
         assert_eq!(strong.multi_selected, base.multi_selected);
+    }
+
+    #[test]
+    fn dim_title_alone_dims_an_unloaded_tab_and_fade_dims_its_icon_and_title() {
+        use ardia_state::{ProfileId, TabId, WindowId};
+        let mut tab = Tab::new(
+            TabId::new("a"),
+            WindowId::new("w"),
+            ProfileId::default_profile(),
+            "https://example.com/",
+            0,
+        );
+        tab.page = ardia_state::model::TabPage::IDLE;
+        let mut state = BrowserState::default();
+        std::sync::Arc::make_mut(&mut state.tabs)
+            .insert(tab.id.clone(), std::sync::Arc::new(tab.clone()));
+        let marks_with = |state: &mut BrowserState, fade: bool, dim: bool| {
+            let settings = std::sync::Arc::make_mut(&mut state.settings);
+            settings.fade_unloaded_tabs = fade;
+            settings.strike_sleeping_tabs = dim;
+            row_marks(state, &tab)
+        };
+        let dim_only = marks_with(&mut state, false, true);
+        assert!(dim_only.dim_title && !dim_only.faded);
+        let fade_only = marks_with(&mut state, true, false);
+        assert!(fade_only.faded && fade_only.dim_title);
+        let both = marks_with(&mut state, true, true);
+        assert!(both.faded && both.dim_title);
+        assert_eq!(fade_only, both);
+        let shown = fade_only.lifted(true);
+        assert!(!shown.faded && !shown.dim_title);
+        assert_eq!(shown.icon_opacity(), 1.0);
+        assert_eq!(fade_only.icon_opacity(), SLEEPING_ICON_OPACITY);
+        let ink = gpui::Hsla::black().opacity(0.8);
+        assert!((fade_only.title_ink(ink).a - 0.8 * SLEEPING_TITLE_OPACITY).abs() < 1e-6);
+        assert_eq!(shown.title_ink(ink), ink);
     }
 
     #[test]

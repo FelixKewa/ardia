@@ -57,7 +57,7 @@ mod mac {
     }
 
     fn defines_the_ardiacore_classes(library: &'static EngineLibrary) -> Result<(), String> {
-        let check = class_check(Some(library));
+        let check = class_check(Some(library))?;
         ensure(check.is_clean(), format!("class check {check:?}"))
     }
 
@@ -77,7 +77,7 @@ mod mac {
                 "absent, sleepIfUnused asks sleepIfHidden"
             }
         );
-        let check = class_check(Some(library));
+        let check = class_check(Some(library))?;
         ensure(
             check.sleeps_unused_natively() == natively,
             format!("class check says {check:?}, the class says {natively}"),
@@ -129,6 +129,7 @@ mod mac {
                     url: "https://ardia.dev".into(),
                     profile,
                     foreground: true,
+                    container: None,
                 },
             ) == Err(EngineError::NotStarted),
             "a tab opened before Chromium started",

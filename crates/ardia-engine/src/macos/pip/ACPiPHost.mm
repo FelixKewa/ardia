@@ -50,6 +50,16 @@ void WatchSight();
 
 extern "C" bool ardia_pip_user_in_another_app(void) { return !NSApp.isActive || ardia_pip::ActiveOnlyForPictureInPicture(); }
 
+extern "C" bool ardia_pip_is_video_window(void *_Nullable window) {
+  return window && [ArdiaPiPController forWindow:(__bridge NSWindow *)window] != nil;
+}
+
+extern "C" bool ardia_pip_window_is_key(void) {
+  return NSApp.isActive && ardia_pip_is_video_window((__bridge void *)NSApp.keyWindow);
+}
+
+extern "C" bool ardia_pip_consume_activation(void) { return ardia_pip::ConsumeBackToTabActivation(); }
+
 extern "C" void ardia_bridge_set_consent_epoch(const char *epoch) {
   NSString *copied = epoch ? [NSString stringWithUTF8String:epoch] ?: @"" : @"";
   os_unfair_lock_lock(&gConsentEpochLock);
@@ -316,6 +326,7 @@ void TabChangedPictureInPicture(ArdiaCoreTab *tab, NSDictionary *state) {
   const BOOL document = [state[@"kind"] isEqual:@"document"];
   if (!active && !document && source.inPictureInPicture) [source holdAutoPictureInPictureAfterEnd:[state[@"closedBy"] isEqual:@"app"]];
   [source setInPictureInPicture:active];
+  source.showsDocument = active && document;
   NoteGesture(@"pip %@ kind=%@ by=%@ auto=%d appActive=%d seenByUser=%d", active ? @"opened" : @"closed", document ? @"document" : @"video",
               active ? @"-" : state[@"closedBy"] ?: @"unknown", [state[@"auto"] boolValue], NSApp.isActive, source.seenByUser);
   ACPiPStamp *stamp = source.requestStamp ?: ACPiPStamp.begin;
@@ -348,10 +359,10 @@ void EndPictureInPictureRequest(ArdiaCoreTab *tab, ACPiPStamp *stamp, BOOL await
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kRequestEntryWait * NSEC_PER_SEC)), dispatch_get_main_queue(), forget);
 }
 
-BOOL TabRequestedActivationFor(ArdiaCoreTab *tab, BOOL *fromOtherApp) {
+BOOL TabRequestedActivationFor(ArdiaCoreTab *tab, BOOL chromePictureInPicture, BOOL *fromOtherApp) {
   *fromOtherApp = NO;
   ACPiPSource *source = [ACPiPSource existingForTab:tab];
-  return source ? TabRequestedActivation(source, fromOtherApp) : NO;
+  return source ? TabRequestedActivation(source, chromePictureInPicture, fromOtherApp) : NO;
 }
 
 }

@@ -17,7 +17,8 @@ constexpr CGFloat kPeek = 28;
 constexpr CGFloat kReturnMargin = 16;
 constexpr CGFloat kButtonMargin = 12, kButtonSize = 28;
 constexpr CFTimeInterval kCornerBendDuration = 0.2;
-constexpr CGFloat kRimAlpha = 0.17;
+
+void StyleVideoClip(CALayer *layer);
 
 }
 
@@ -55,6 +56,7 @@ typedef NS_ENUM(NSInteger, ArdiaPiPEdge) { ArdiaPiPEdgeNone = 0, ArdiaPiPEdgeLef
 - (void)roundCorners;
 - (CGFloat)cornerRadius;
 - (void)backToTab;
+- (void)backToTabFromDoubleClick;
 - (void)unstash;
 - (NSMenu *)menu;
 - (void)stopMotion;

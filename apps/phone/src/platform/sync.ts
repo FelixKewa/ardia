@@ -12,6 +12,8 @@ export type {
   PinnedTile,
   ReceivedTab,
   RemoteTab,
+  SendState,
+  ShareSendFailure,
   SyncAttention,
   SyncedDevice,
   SyncedHistoryItem,

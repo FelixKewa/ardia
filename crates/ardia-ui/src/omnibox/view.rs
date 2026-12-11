@@ -17,12 +17,12 @@ use gpui::{
 use crate::look::Look;
 use crate::msg::Msg;
 use crate::omnibox::frame::{
-    Frame, UrlAnchor, Variant, centred_frame, dropdown_frame, field_frame,
+    Frame, UrlAnchor, Variant, centred_frame, dropdown_frame, field_frame_for,
 };
 use crate::omnibox::labels::{destination_label, removable_url, row_hint, suggestion_labels};
 use crate::omnibox::pulse::{
-    FILL_DARK, FILL_LIGHT, REST, RING_DARK, RING_LIGHT, RING_WIDTH, RISE_MS, SETTLE_MS,
-    brand_color_for, pulse_ink,
+    FILL_DARK, FILL_LIGHT, REST, RING_DARK, RING_LIGHT, RING_WIDTH, RISE_MS, SETTLE_MS, pulse_ink,
+    scope_brand_color,
 };
 use crate::omnibox::{CommandPanel, PanelKey, PanelMsg, other_open_tabs};
 use crate::popovers::context_menu::{MenuEntry, MenuItem, entries_menu, sections};
@@ -32,7 +32,7 @@ use crate::primitives::glass::GlassState;
 use crate::primitives::glass_states::{GlassBacking, GlassStates, stateful_glass_in};
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::text_input::{
-    AcceptCompletion, Backspace, InputStyle, NextLine, PreviousLine,
+    AcceptCompletion, Backspace, Copy, InputStyle, NextLine, PreviousLine,
 };
 use crate::primitives::theme_bridge::hsla;
 use crate::window::chrome::Chrome;
@@ -198,9 +198,14 @@ pub fn url_anchor(c: &Chrome) -> UrlAnchor {
     let feed =
         crate::content::toolbar_extensions::feed_from_host(c.host.as_ref(), &c.window.id, active);
     let casting = active.is_some_and(|tab| feed.casting.contains(tab));
+    let corner_room = crate::window::caption_buttons::toolbar_corner_room(
+        c.layout,
+        crate::window::caption_buttons::platform(),
+        card.w,
+    );
     let plan = crate::content::toolbar::plan(
         row,
-        card.w,
+        (card.w - corner_room).max(0.0),
         c.layout.frame.radius,
         sidebar_toggle,
         casting,
@@ -219,10 +224,10 @@ pub fn sidebar_field_anchor(c: &Chrome) -> Option<UrlAnchor> {
     {
         return None;
     }
-    let shown = c.layout.sidebar?;
+    let shown = c.layout.shown_sidebar()?;
     Some(UrlAnchor {
         left: shown.x + sidebar::INSET,
-        top: c.layout.first_row_top - ARC_FIELD_GAP - ARC_FIELD_ROW,
+        top: shown.y + c.layout.first_row_top - ARC_FIELD_GAP - ARC_FIELD_ROW,
         width: (shown.w - 2.0 * sidebar::INSET).max(0.0),
     })
 }
@@ -274,7 +279,22 @@ pub fn panel_frame(c: &Chrome, variant: Variant) -> Frame {
                     SecurityState::Insecure | SecurityState::Dangerous
                 )
             });
-            field_frame(url_anchor(c), insecure, width)
+            let caption_room = crate::window::caption_buttons::toolbar_corner_room(
+                c.layout,
+                crate::window::caption_buttons::platform(),
+                c.layout.card.w,
+            );
+            let reach = if caption_room > 0.0 {
+                c.layout.card.right() - caption_room + crate::omnibox::frame::WINDOW_MARGIN
+            } else {
+                width
+            };
+            field_frame_for(
+                url_anchor(c),
+                insecure,
+                crate::content::toolbar::shows_incognito_badge_for_active(c),
+                reach,
+            )
         }
     }
 }
@@ -434,7 +454,7 @@ fn scope_pulse(c: &Chrome, scope: &SearchScope, radius: f32) -> AnyElement {
         .power_up_color
         .unwrap_or(c.look.theme.roles.accent);
     let ink = hsla(pulse_ink(
-        brand_color_for(&scope.host),
+        scope_brand_color(scope),
         c.look.dark,
         neutral,
         fallback,
@@ -546,6 +566,20 @@ fn suggestion_row(
         (title, Some(accessory)) => format!("{title} \u{2014} {accessory}"),
         (title, None) => title,
     };
+    let parsed_hint = hint.map(|hint| {
+        match hint
+            .strip_suffix("  \u{21e5}")
+            .or_else(|| hint.strip_suffix('\u{21e5}'))
+        {
+            Some(prefix) => (prefix.trim_end().to_owned(), true),
+            None => (hint, false),
+        }
+    });
+    let spoken = match &parsed_hint {
+        Some((label, true)) => format!("{spoken} \u{2014} {label}, Press Tab"),
+        Some((label, false)) => format!("{spoken} \u{2014} {label}"),
+        None => spoken,
+    };
     div()
         .id(("suggestion", index))
         .a11y(Role::ListBoxOption, spoken)
@@ -571,20 +605,33 @@ fn suggestion_row(
         .child(suggestion_icon(c, s, c.p.text_secondary))
         .child(row_title(c, s))
         .child(div().flex_1())
-        .when_some(hint, |this, hint| {
+        .when_some(parsed_hint, |this, (label, has_tab)| {
             this.child(
                 div()
-                    .flex_none()
+                    .debug_selector(move || format!("suggestion-hint-{index}"))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .max_w(px(180.))
                     .text_size(px(font_small()))
                     .text_color(c.p.text_tertiary)
-                    .when(remove_shown, |this| {
-                        if selected {
-                            this.invisible()
-                        } else {
-                            this.group_hover(group.clone(), |style| style.opacity(0.))
-                        }
-                    })
-                    .child(SharedString::from(hint)),
+                    .child(
+                        crate::primitives::fade_label::fade_label(
+                            label,
+                            c.p.text_tertiary,
+                            font_small(),
+                        )
+                        .hug(),
+                    )
+                    .when(has_tab, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .child(SharedString::new_static("\u{21e5}")),
+                        )
+                    }),
             )
         })
         .when(remove_shown, |this| {
@@ -594,6 +641,7 @@ fn suggestion_row(
                 div()
                     .id(("suggestion-remove", index))
                     .a11y_button("Remove from History")
+                    .debug_selector(move || format!("suggestion-remove-{index}"))
                     .flex_none()
                     .size(px(REMOVE_BOX))
                     .rounded(px(REMOVE_RADIUS))
@@ -760,7 +808,7 @@ fn add_chip(c: &Chrome) -> AnyElement {
                 .relative()
                 .text_size(px(font_panel()))
                 .text_color(p.chip_text)
-                .child("Open a tab or file"),
+                .child(crate::i18n::t("Open a tab or file")),
         )
         .into_any_element()
 }
@@ -1056,6 +1104,7 @@ pub fn command_panel(c: &Chrome, panel: &CommandPanel) -> AnyElement {
     let leave_emit = c.emit.clone();
     let next_emit = c.emit.clone();
     let previous_emit = c.emit.clone();
+    let copy_emit = c.emit.clone();
     let leaves_scope = panel.scope.is_some() && panel.typed().is_empty();
     let look = super::motion::look();
     let live = look.as_ref().is_none_or(|look| look.live);
@@ -1069,8 +1118,7 @@ pub fn command_panel(c: &Chrome, panel: &CommandPanel) -> AnyElement {
         None => (frame.left, frame.top, frame.width),
     };
     let clip = pose.as_ref().and_then(|pose| pose.clip);
-    surface(c, variant)
-        .id("command-panel")
+    crate::content::web_slot::page_hole_shell(surface(c, variant).id("command-panel"), radius)
         .debug_selector(|| "command-panel".into())
         .opacity_group()
         .absolute()
@@ -1097,6 +1145,9 @@ pub fn command_panel(c: &Chrome, panel: &CommandPanel) -> AnyElement {
                 .capture_action(move |_: &PreviousLine, window, cx| {
                     cx.stop_propagation();
                     previous_emit.send(Msg::Panel(PanelMsg::Key(PanelKey::Previous)), window, cx);
+                })
+                .capture_action(move |_: &Copy, window, cx| {
+                    copy_emit.send(Msg::Panel(PanelMsg::Copying), window, cx);
                 })
                 .capture_action(move |_: &Backspace, window, cx| {
                     if leaves_scope {

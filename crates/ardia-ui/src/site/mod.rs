@@ -37,7 +37,7 @@ pub enum SiteMsg {
     OfferRemember(bool),
     Expand(Expanded),
     ZoomHover(bool),
-    ZoomChanged,
+    ZoomChanged(TabId),
     SelectionChanged,
     OpenIn(TabId, Option<ardia_state::model::PageEngine>),
     TogglePageEngine(TabId),
@@ -79,6 +79,7 @@ pub struct SiteUi {
     pub device_selected: Option<(i32, usize)>,
     pub offer_remember: bool,
     pub zoom_bubble: bool,
+    zoom_target: Option<TabId>,
     pub zoom_hovered: bool,
     pub selection_shown: Option<(TabId, model::PageSelection)>,
     seen: RefCell<HashMap<String, Instant>>,
@@ -232,9 +233,18 @@ impl BrowserWindowView {
                 self.site.device_selected = Some((chooser, index));
             }
             SiteMsg::OfferRemember(on) => self.site.offer_remember = on,
-            SiteMsg::OpenIn(tab, Some(engine)) => self.host.open_page_in(tab, engine),
-            SiteMsg::OpenIn(tab, None) => self.host.reset_page_engine(tab),
-            SiteMsg::TogglePageEngine(tab) => self.host.toggle_page_engine(tab),
+            SiteMsg::OpenIn(tab, Some(engine)) => {
+                self.host
+                    .page_engine_command(crate::host::PageEngineCommand::OpenIn { tab, engine });
+            }
+            SiteMsg::OpenIn(tab, None) => {
+                self.host
+                    .page_engine_command(crate::host::PageEngineCommand::Reset(tab));
+            }
+            SiteMsg::TogglePageEngine(tab) => {
+                self.host
+                    .page_engine_command(crate::host::PageEngineCommand::Toggle(tab));
+            }
             SiteMsg::Expand(section) => {
                 let tab = self.active_tab().map(|t| t.id.clone());
                 let current = tab
@@ -255,7 +265,7 @@ impl BrowserWindowView {
                     self.start_zoom_timer(window, cx);
                 }
             }
-            SiteMsg::ZoomChanged => self.zoom_changed_by_user(window, cx),
+            SiteMsg::ZoomChanged(tab) => self.zoom_changed_by_user(tab, window, cx),
             SiteMsg::SelectionChanged => self.selection_changed(cx),
         }
         cx.notify();
@@ -292,7 +302,9 @@ impl BrowserWindowView {
                 return;
             }
             SiteAnswer::DismissSelection => {
-                self.site.selection_shown = None;
+                if self.site.selection_shown.take().is_some() {
+                    ardia_telemetry::counts::count("selection_search_scroll_dismissed");
+                }
                 self.site.selection_timer = None;
             }
             SiteAnswer::Popups(_) => self.close_site_popover(&Popover::BlockedPopups, window, cx),
@@ -323,28 +335,30 @@ impl BrowserWindowView {
         }
     }
 
-    fn zoom_changed_by_user(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn zoom_changed_by_user(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) {
         let open = self
             .state
             .window(self.window_id.as_str())
             .and_then(|w| w.chrome.popover.clone());
-        match open {
-            None => {
-                ardia_telemetry::counts::count("zoom_bubbles_shown");
-                self.site.zoom_bubble = true;
-                self.dispatch(
-                    ardia_state::Action::SetPopover {
-                        window: self.window_id.clone(),
-                        popover: Some(Popover::Zoom),
-                    },
-                    window,
-                    cx,
-                );
-            }
-            Some(Popover::Zoom) if self.site.zoom_bubble => {}
-            Some(_) => return,
+        if !matches!(open, None | Some(Popover::Zoom)) {
+            return;
         }
-        self.start_zoom_timer(window, cx);
+        self.site.zoom_target = Some(tab);
+        if open.is_none() {
+            ardia_telemetry::counts::count("zoom_bubbles_shown");
+            self.site.zoom_bubble = true;
+            self.dispatch(
+                ardia_state::Action::SetPopover {
+                    window: self.window_id.clone(),
+                    popover: Some(Popover::Zoom),
+                },
+                window,
+                cx,
+            );
+        }
+        if self.site.zoom_bubble {
+            self.start_zoom_timer(window, cx);
+        }
     }
 
     fn start_zoom_timer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -368,8 +382,11 @@ impl BrowserWindowView {
         }));
     }
 
-    pub(crate) fn site_popover_toggled(&mut self, popover: &Popover) {
+    pub(crate) fn site_popover_toggled(&mut self, popover: &Popover, promotes_bubble: bool) {
         if *popover == Popover::Zoom {
+            if !promotes_bubble {
+                self.site.zoom_target = None;
+            }
             self.site.zoom_bubble = false;
             self.site.zoom_timer = None;
         }

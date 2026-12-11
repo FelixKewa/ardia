@@ -20,8 +20,9 @@ export function floatingBarClearance(barCenterFromBottom: number, control: numbe
   return barCenterFromBottom + control / 2 + gap - safeBottom;
 }
 
-export function floatingPillClearance(barCenterFromBottom: number, control: number, pillHeight: number, gap: number, safeBottom: number): number {
-  return barCenterFromBottom - control / 2 + pillHeight + gap - safeBottom;
+export function floatingPillClearance(barCenterFromBottom: number, control: number, pillHeight: number, gap: number, safeBottom: number, centered = false): number {
+  const pillTop = centered ? barCenterFromBottom + pillHeight / 2 : barCenterFromBottom - control / 2 + pillHeight;
+  return pillTop + gap - safeBottom;
 }
 
 export function materialPillClearance(materialBar: { inset: number }, pillHeight: number, gap: number): number {

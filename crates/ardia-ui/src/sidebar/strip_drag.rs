@@ -1,5 +1,6 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ardia_state::{GroupId, TabId, WindowId};
@@ -139,6 +140,9 @@ pub struct CrossDrag {
     pub from: Option<WindowId>,
     pub point: Option<(f32, f32)>,
     pub windows: HashMap<WindowId, ScreenRect>,
+    window_order: Arc<Vec<WindowId>>,
+    floating_windows: HashSet<WindowId>,
+    hidden_windows: HashSet<WindowId>,
     pub inserts: HashMap<WindowId, usize>,
     pub external: HashMap<WindowId, ((f32, f32), Instant)>,
     pub snapshots: HashMap<WindowId, StripSnapshot>,
@@ -157,6 +161,8 @@ pub fn with<R>(f: impl FnOnce(&mut CrossDrag) -> R) -> R {
 pub(crate) fn forget_window(window: &WindowId) {
     with(|c| {
         c.windows.remove(window);
+        c.floating_windows.remove(window);
+        c.hidden_windows.remove(window);
         c.inserts.remove(window);
         c.external.remove(window);
         c.snapshots.remove(window);
@@ -200,6 +206,31 @@ pub(crate) fn kept_for(window: &WindowId) -> Vec<(&'static str, usize)> {
 pub fn note_bounds(window: &WindowId, rect: ScreenRect) {
     with(|c| {
         c.windows.insert(window.clone(), rect);
+    });
+}
+
+pub fn note_window_order(front_to_back: Arc<Vec<WindowId>>) {
+    with(|c| c.window_order = front_to_back);
+}
+
+pub fn note_window_visibility(window: &WindowId, visible: bool) {
+    with(|c| {
+        if visible {
+            c.hidden_windows.remove(window);
+        } else {
+            c.hidden_windows.insert(window.clone());
+            c.inserts.remove(window);
+        }
+    });
+}
+
+pub fn note_window_floating(window: &WindowId, floating: bool) {
+    with(|c| {
+        if floating {
+            c.floating_windows.insert(window.clone());
+        } else {
+            c.floating_windows.remove(window);
+        }
     });
 }
 
@@ -811,11 +842,11 @@ pub fn into_group_preview(window: &WindowId, group: &GroupId, now: Instant) -> O
 
 pub fn moved(window: &WindowId, tab: &TabId, point: (f32, f32)) -> bool {
     with(|c| {
-        let was_over = c.point.and_then(|p| over(c, p));
+        let was_over = c.point.and_then(|p| over(c, p, &c.window_order)).cloned();
         c.tab = Some(tab.clone());
         c.from = Some(window.clone());
         c.point = Some(point);
-        let now_over = over(c, point);
+        let now_over = over(c, point, &c.window_order).cloned();
         let entered = now_over.as_ref().filter(|w| *w != window);
         if entered.is_some() && entered != was_over.as_ref().filter(|w| *w != window) {
             crate::primitives::haptics::reorder_tick();
@@ -824,22 +855,38 @@ pub fn moved(window: &WindowId, tab: &TabId, point: (f32, f32)) -> bool {
     })
 }
 
-fn over(c: &CrossDrag, point: (f32, f32)) -> Option<WindowId> {
+fn over<'a>(c: &'a CrossDrag, point: (f32, f32), order: &[WindowId]) -> Option<&'a WindowId> {
+    if let Some(source) = c.from.as_ref().filter(|id| {
+        !c.hidden_windows.contains(*id)
+            && c.windows.get(*id).is_some_and(|rect| rect.contains(point))
+    }) {
+        return Some(source);
+    }
     c.windows
         .iter()
-        .find(|(_, rect)| rect.contains(point))
-        .map(|(id, _)| id.clone())
+        .filter(|(id, rect)| !c.hidden_windows.contains(*id) && rect.contains(point))
+        .map(|(id, _)| id)
+        .min_by_key(|id| {
+            let priority = order.iter().position(|window| window == *id);
+            (
+                !c.floating_windows.contains(*id),
+                priority.unwrap_or(usize::MAX),
+                *id,
+            )
+        })
 }
 
-pub fn incoming(window: &WindowId) -> Option<(f32, f32)> {
+pub fn incoming(window: &WindowId, focus_order: &[WindowId]) -> Option<(f32, f32)> {
     with(|c| {
         let point = c.point?;
-        if c.from.as_ref() == Some(window) || c.tab.is_none() {
+        if c.from.as_ref() == Some(window)
+            || c.tab.is_none()
+            || over(c, point, focus_order) != Some(window)
+        {
             return None;
         }
         let rect = c.windows.get(window)?;
-        rect.contains(point)
-            .then_some((point.0 - rect.x, point.1 - rect.y))
+        Some((point.0 - rect.x, point.1 - rect.y))
     })
 }
 
@@ -891,33 +938,62 @@ pub enum Release {
     Outside { tab: TabId, at: (f32, f32) },
 }
 
-pub fn release(window: &WindowId) -> Option<Release> {
+#[cfg(test)]
+pub fn has_cross_for(window: &WindowId) -> bool {
+    with(|c| c.from.as_ref() == Some(window) && c.tab.is_some())
+}
+
+pub fn cancel_cross(window: &WindowId) -> bool {
+    with(|c| {
+        if c.from.as_ref() != Some(window) {
+            return false;
+        }
+        c.tab = None;
+        c.from = None;
+        c.point = None;
+        c.inserts.clear();
+        true
+    })
+}
+
+pub fn release(window: &WindowId, focus_order: &[WindowId]) -> Option<Release> {
     with(|c| {
         if c.from.as_ref() != Some(window) {
             return None;
         }
         let tab = c.tab.take()?;
         let point = c.point.take();
-        c.from = None;
-        let target = point.and_then(|p| over(c, p)).filter(|w| w != window);
+        let target = point.and_then(|p| over(c, p, focus_order)).cloned();
         let index = target.as_ref().and_then(|w| c.inserts.get(w).copied());
+        c.from = None;
         c.inserts.clear();
-        if let Some(target) = target {
-            return Some(Release::Across(Landing {
+        let point = point?;
+        if let Some(target) = &target
+            && c.windows.iter().any(|(id, rect)| {
+                id != target && !c.hidden_windows.contains(id) && rect.contains(point)
+            })
+        {
+            ardia_telemetry::counts::count(if target == window {
+                "tab_drag_releases_kept_in_overlapping_windows"
+            } else {
+                "tab_drag_releases_to_frontmost_window"
+            });
+        }
+        match target {
+            Some(target) if target == *window => None,
+            Some(target) => Some(Release::Across(Landing {
                 tab,
                 window: target,
                 index,
-            }));
+            })),
+            None => {
+                let source = c.windows.get(window)?;
+                Some(Release::Outside {
+                    tab,
+                    at: (point.0 - source.x, point.1 - source.y),
+                })
+            }
         }
-        let point = point?;
-        let source = c.windows.get(window)?;
-        if source.contains(point) || over(c, point).is_some() {
-            return None;
-        }
-        Some(Release::Outside {
-            tab,
-            at: (point.0 - source.x, point.1 - source.y),
-        })
     })
 }
 
@@ -942,6 +1018,19 @@ pub fn incoming_index(
 mod tests {
     use super::*;
 
+    fn rect(x: f32, y: f32) -> ScreenRect {
+        ScreenRect {
+            x,
+            y,
+            w: 500.0,
+            h: 400.0,
+        }
+    }
+
+    fn ms(now: Instant, delta: u64) -> Instant {
+        now + Duration::from_millis(delta)
+    }
+
     fn tab_snapshot(ids: &[&str], hold_groups: bool) -> StripSnapshot {
         StripSnapshot {
             origin_x: 100.0,
@@ -963,95 +1052,76 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_drag_over_another_window_lands_there() {
-        let a = WindowId::new("a");
-        let b = WindowId::new("b");
-        note_bounds(
-            &a,
-            ScreenRect {
-                x: 0.0,
-                y: 0.0,
-                w: 500.0,
-                h: 400.0,
-            },
-        );
-        note_bounds(
-            &b,
-            ScreenRect {
-                x: 600.0,
-                y: 0.0,
-                w: 500.0,
-                h: 400.0,
-            },
-        );
-        let tab = TabId::new("t");
-        moved(&a, &tab, (100.0, 20.0));
-        assert_eq!(incoming(&b), None);
-        assert!(moved(&a, &tab, (700.0, 20.0)));
-        assert_eq!(incoming(&b), Some((100.0, 20.0)));
-        assert_eq!(incoming(&a), None);
-        set_insert(&b, Some(2));
-        let landing = match release(&a) {
-            Some(Release::Across(l)) => l.index.map(|i| (l.tab, l.window, i)),
-            _ => None,
-        };
-        assert_eq!(landing, Some((tab, b.clone(), 2)));
-        assert_eq!(incoming(&b), None);
+    fn start_local(name: &str, snap: StripSnapshot) -> (WindowId, Instant) {
+        let w = WindowId::new(name);
+        note_strip(&w, snap);
+        begin_local(&w, &TabId::new("a"), Vec::new(), (150.0, 20.0));
+        (w, Instant::now())
+    }
+
+    fn pair(a: &str, ax: f32, b: &str, bx: f32, y: f32) -> (WindowId, WindowId) {
+        let (wa, wb) = (WindowId::new(a), WindowId::new(b));
+        note_bounds(&wa, rect(ax, y));
+        note_bounds(&wb, rect(bx, y));
+        (wa, wb)
     }
 
     #[test]
-    fn a_drag_released_outside_every_window_tears_off_at_the_pointer() {
-        let a = WindowId::new("tear-a");
-        let b = WindowId::new("tear-b");
-        let rect = |x: f32| ScreenRect {
-            x,
-            y: 100.0,
-            w: 500.0,
-            h: 400.0,
-        };
-        note_bounds(&a, rect(0.0));
-        note_bounds(&b, rect(600.0));
+    fn cross_window_overlapping_and_tear_off_releases() {
         let tab = TabId::new("t");
+        let (a, b) = pair("a", 0.0, "b", 600.0, 0.0);
+        moved(&a, &tab, (100.0, 20.0));
+        assert_eq!(incoming(&b, &[]), None);
+        assert!(moved(&a, &tab, (700.0, 20.0)));
+        assert_eq!(
+            (incoming(&b, &[]), incoming(&a, &[])),
+            (Some((100.0, 20.0)), None)
+        );
+        set_insert(&b, Some(2));
+        let landing = match release(&a, &[]) {
+            Some(Release::Across(l)) => l.index.map(|i| (l.tab, l.window, i)),
+            _ => None,
+        };
+        assert_eq!(
+            (landing, incoming(&b, &[])),
+            (Some((tab.clone(), b.clone(), 2)), None)
+        );
+        forget_window(&a);
+        forget_window(&b);
+
+        let (a, b) = pair("front", 0.0, "behind", 40.0, 0.0);
+        for (source, other) in [(&a, &b), (&b, &a)] {
+            moved(source, &tab, (90.0, 120.0));
+            assert!(incoming(other, &[]).is_none() && release(source, &[]).is_none());
+        }
+        forget_window(&a);
+        forget_window(&b);
+
+        let (a, b) = pair("tear-a", 0.0, "tear-b", 600.0, 100.0);
         moved(&a, &tab, (100.0, 120.0));
         moved(&a, &tab, (550.0, 160.0));
-        match release(&a) {
+        match release(&a, &[]) {
             Some(Release::Outside { tab: torn, at }) => {
-                assert_eq!(torn, tab);
-                assert_eq!(
-                    at,
-                    (550.0, 60.0),
-                    "the point in the source window's own points"
-                );
+                assert_eq!((torn, at), (tab.clone(), (550.0, 60.0)))
             }
-            _ => panic!("released between the windows, the tab tears off"),
+            _ => panic!("expected tear-off"),
         }
         moved(&a, &tab, (200.0, 150.0));
-        assert!(
-            release(&a).is_none(),
-            "released inside its own window, nothing tears off"
-        );
+        assert!(release(&a, &[]).is_none());
         moved(&a, &tab, (700.0, 150.0));
-        assert!(
-            matches!(release(&a), Some(Release::Across(_))),
-            "over another window, it moves there"
-        );
+        assert!(matches!(release(&a, &[]), Some(Release::Across(_))));
         forget_window(&a);
         forget_window(&b);
     }
 
     #[test]
-    fn external_drags_hover_briefly_and_land_at_the_insert() {
+    fn external_drags_and_insert_point_skip_pinned_groups() {
         let w = WindowId::new("x");
         external_moved(&w, (10.0, 5.0));
         assert_eq!(external(&w), Some((10.0, 5.0)));
         set_insert(&w, Some(3));
-        assert_eq!(external_dropped(&w), Some(3));
-        assert_eq!(external(&w), None);
-    }
+        assert_eq!((external_dropped(&w), external(&w)), (Some(3), None));
 
-    #[test]
-    fn the_insert_point_skips_pinned_groups() {
         let slots: Vec<Slot> = (0..3)
             .map(|i| Slot {
                 tabs: vec![TabId::new(format!("t{i}"))],
@@ -1060,171 +1130,90 @@ mod tests {
             })
             .collect();
         let none = |_: &TabId| false;
+        let first = |t: &TabId| t.as_str() == "t0";
         assert_eq!(incoming_index(&slots, Some(10.0), 20.0, &none), Some(0));
         assert_eq!(incoming_index(&slots, Some(160.0), 20.0, &none), Some(2));
         assert_eq!(incoming_index(&slots, Some(160.0), 90.0, &none), None);
-        let first = |t: &TabId| t.as_str() == "t0";
         assert_eq!(incoming_index(&slots, Some(10.0), 20.0, &first), Some(1));
     }
 
     #[test]
-    fn sweeping_a_strip_tab_slides_neighbours_aside_to_indicate_reorder() {
-        let w = WindowId::new("local-reorder");
-        let now = Instant::now();
-        note_strip(&w, tab_snapshot(&["a", "b", "c"], false));
-        begin_local(&w, &TabId::new("a"), Vec::new(), (150.0, 20.0));
+    fn local_reorder_lift_return_and_reduced_motion() {
+        let (w, now) = start_local("local-reorder", tab_snapshot(&["a", "b", "c"], false));
         assert_eq!(local_hidden_slot(&w), Some(0));
-        let (changed, _) = local_moved(&w, (290.0, 20.0), now);
-        assert!(changed);
-        let shift = slot_offset(&w, 1, now + Duration::from_millis(16));
+        assert!(local_moved(&w, (290.0, 20.0), now).0);
+        let shift = slot_offset(&w, 1, ms(now, 16));
         assert!(shift < 0.0 && shift > -(100.0 + GAP), "{shift}");
-        let drop = take_local_drop(&w, now).expect("local move drop");
-        assert_eq!(drop.spot, StripSpot::Move(1));
-        forget_window(&w);
-    }
-
-    #[test]
-    fn dwelling_on_a_strip_tab_arms_split_or_two_stage_group_then_split() {
-        let w = WindowId::new("local-hold");
-        let now = Instant::now();
-        note_strip(&w, tab_snapshot(&["a", "b", "c"], true));
-        begin_local(&w, &TabId::new("a"), Vec::new(), (150.0, 20.0));
-        let (_, hold) = local_moved(&w, (240.0, 20.0), now);
-        assert!(hold.is_some());
-        let (changed, next_hold) =
-            retarget_local(&w, now + Duration::from_millis(SPLIT_HOLD_MS + 10));
-        assert!(changed);
-        assert!(next_hold.is_some());
-        assert!(
-            group_preview(
-                &w,
-                &TabId::new("b"),
-                now + Duration::from_millis(SPLIT_HOLD_MS + 30)
-            )
-            .is_some()
-        );
-        let (changed, _) = retarget_local(&w, now + Duration::from_millis(SPLIT_STAGE_MS + 10));
-        assert!(changed);
-        let look = split_preview(
-            &w,
-            &TabId::new("b"),
-            100.0,
-            now + Duration::from_millis(SPLIT_STAGE_MS + 30),
-        )
-        .expect("split preview");
-        assert_eq!(look.half, SplitHalf::Left);
-        let _ = local_moved(
-            &w,
-            (268.0, 20.0),
-            now + Duration::from_millis(SPLIT_STAGE_MS + 40),
-        );
-        let drop = take_local_drop(&w, now + Duration::from_millis(SPLIT_STAGE_MS + 50))
-            .expect("split drop");
         assert_eq!(
-            drop.spot,
-            StripSpot::Split(TabId::new("b"), SplitHalf::Right)
+            take_local_drop(&w, now).expect("drop").spot,
+            StripSpot::Move(1)
         );
         forget_window(&w);
-    }
 
-    #[test]
-    fn pulling_below_the_strip_lifts_the_drag_and_restores_siblings() {
-        let w = WindowId::new("local-lift");
-        let now = Instant::now();
-        note_strip(&w, tab_snapshot(&["a", "b", "c"], false));
-        begin_local(&w, &TabId::new("a"), Vec::new(), (150.0, 20.0));
+        let below = STRIP_HEIGHT + STRIP_LIFT_SLOP + 5.0;
+        let (w, now) = start_local("local-lift", tab_snapshot(&["a", "b", "c"], false));
         local_moved(&w, (290.0, 20.0), now);
-        local_moved(
-            &w,
-            (290.0, STRIP_HEIGHT + STRIP_LIFT_SLOP + 5.0),
-            now + Duration::from_millis(16),
-        );
+        local_moved(&w, (290.0, below), ms(now, 16));
         assert_eq!(local_hidden_slot(&w), None);
-        assert!(take_local_drop(&w, now + Duration::from_millis(32)).is_none());
+        assert!(take_local_drop(&w, ms(now, 32)).is_none());
         forget_window(&w);
-    }
 
-    #[test]
-    fn returning_from_lift_restores_reorder_spot_immediately() {
-        let w = WindowId::new("local-return");
-        let now = Instant::now();
-        note_strip(&w, tab_snapshot(&["a", "b", "c"], false));
-        begin_local(&w, &TabId::new("a"), Vec::new(), (150.0, 20.0));
+        let (w, now) = start_local("local-return", tab_snapshot(&["a", "b", "c"], false));
         local_moved(&w, (290.0, 20.0), now);
-        local_moved(
-            &w,
-            (290.0, STRIP_HEIGHT + STRIP_LIFT_SLOP + 5.0),
-            now + Duration::from_millis(16),
-        );
-        local_moved(&w, (140.0, 20.0), now + Duration::from_millis(32));
-        let drop =
-            take_local_drop(&w, now + Duration::from_millis(48)).expect("restored reorder drop");
-        assert_eq!(drop.spot, StripSpot::Move(0));
-        forget_window(&w);
-    }
-
-    #[test]
-    fn full_split_does_not_arm_split_preview() {
-        let w = WindowId::new("local-full-split");
-        let now = Instant::now();
-        note_strip(
-            &w,
-            StripSnapshot {
-                origin_x: 100.0,
-                strip_bottom: STRIP_HEIGHT,
-                hold_groups: false,
-                reduced_motion: false,
-                default_width: 100.0,
-                slots: vec![
-                    StripSlot {
-                        key: "a".to_owned(),
-                        left: 0.0,
-                        width: 100.0,
-                        tabs: vec![TabId::new("a")],
-                        kind: SlotKind::Tab(TabId::new("a")),
-                    },
-                    StripSlot {
-                        key: "b".to_owned(),
-                        left: 100.0 + GAP,
-                        width: 160.0,
-                        tabs: vec![TabId::new("b"), TabId::new("c")],
-                        kind: SlotKind::Split {
-                            lead: TabId::new("b"),
-                            panes: vec![TabId::new("b"), TabId::new("c")],
-                            full: true,
-                            stacked: false,
-                        },
-                    },
-                ],
-            },
-        );
-        begin_local(&w, &TabId::new("a"), Vec::new(), (150.0, 20.0));
-        let (_, hold) = local_moved(&w, (280.0, 20.0), now);
-        assert!(hold.is_none());
-        let _ = retarget_local(&w, now + Duration::from_millis(SPLIT_STAGE_MS + 20));
-        assert!(
-            split_preview(
-                &w,
-                &TabId::new("b"),
-                160.0,
-                now + Duration::from_millis(SPLIT_STAGE_MS + 40)
-            )
-            .is_none()
+        local_moved(&w, (290.0, below), ms(now, 16));
+        local_moved(&w, (140.0, 20.0), ms(now, 32));
+        assert_eq!(
+            take_local_drop(&w, ms(now, 48)).expect("restored").spot,
+            StripSpot::Move(0)
         );
         forget_window(&w);
-    }
 
-    #[test]
-    fn reduced_motion_settles_local_drag_immediately() {
-        let w = WindowId::new("local-reduced");
-        let now = Instant::now();
         let mut snap = tab_snapshot(&["a", "b", "c"], false);
         snap.reduced_motion = true;
-        note_strip(&w, snap);
-        begin_local(&w, &TabId::new("a"), Vec::new(), (150.0, 20.0));
+        let (w, now) = start_local("local-reduced", snap);
         local_moved(&w, (290.0, 20.0), now);
         assert!(!local_moving(&w, now));
         assert_eq!(slot_offset(&w, 1, now), -(100.0 + GAP));
+        forget_window(&w);
+    }
+
+    #[test]
+    fn dwelling_on_a_strip_tab_arms_split_only_when_slot_has_room() {
+        let (w, now) = start_local("local-hold", tab_snapshot(&["a", "b", "c"], true));
+        assert!(local_moved(&w, (240.0, 20.0), now).1.is_some());
+        let (changed, next_hold) = retarget_local(&w, ms(now, SPLIT_HOLD_MS + 10));
+        assert!(changed && next_hold.is_some());
+        assert!(group_preview(&w, &TabId::new("b"), ms(now, SPLIT_HOLD_MS + 30)).is_some());
+        assert!(retarget_local(&w, ms(now, SPLIT_STAGE_MS + 10)).0);
+        let look = split_preview(&w, &TabId::new("b"), 100.0, ms(now, SPLIT_STAGE_MS + 30))
+            .expect("split preview");
+        assert_eq!(look.half, SplitHalf::Left);
+        let _ = local_moved(&w, (268.0, 20.0), ms(now, SPLIT_STAGE_MS + 40));
+        assert_eq!(
+            take_local_drop(&w, ms(now, SPLIT_STAGE_MS + 50))
+                .expect("split drop")
+                .spot,
+            StripSpot::Split(TabId::new("b"), SplitHalf::Right),
+        );
+        forget_window(&w);
+
+        let mut snap = tab_snapshot(&["a"], false);
+        snap.slots.push(StripSlot {
+            key: "b".to_owned(),
+            left: 100.0 + GAP,
+            width: 160.0,
+            tabs: vec![TabId::new("b"), TabId::new("c")],
+            kind: SlotKind::Split {
+                lead: TabId::new("b"),
+                panes: vec![TabId::new("b"), TabId::new("c")],
+                full: true,
+                stacked: false,
+            },
+        });
+        let (w, now) = start_local("local-full-split", snap);
+        assert!(local_moved(&w, (280.0, 20.0), now).1.is_none());
+        let _ = retarget_local(&w, ms(now, SPLIT_STAGE_MS + 20));
+        assert!(split_preview(&w, &TabId::new("b"), 160.0, ms(now, SPLIT_STAGE_MS + 40)).is_none());
         forget_window(&w);
     }
 }

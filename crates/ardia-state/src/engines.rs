@@ -1,4 +1,5 @@
 use crate::model::PageEngine;
+use crate::omnibox::url::about_page;
 use crate::settings::{EngineMode, Settings};
 use crate::state::BrowserState;
 use crate::tabs::Tab;
@@ -13,6 +14,7 @@ pub const PROTECTED_VIDEO_SITES: &[&str] = &[
     "hbomax.com",
     "primevideo.com",
     "hulu.com",
+    "hulu.jp",
     "tv.apple.com",
     "music.apple.com",
     "open.spotify.com",
@@ -38,6 +40,7 @@ pub const PROTECTED_VIDEO_SITES: &[&str] = &[
     "tv.youtube.com",
     "osnplus.com",
     "anghami.com",
+    "unext.jp",
 ];
 
 pub fn engine_name(engine: PageEngine) -> &'static str {
@@ -119,6 +122,7 @@ pub fn chromium_only(url: &str) -> bool {
     ]
     .iter()
     .any(|scheme| starts_with_ignore_case(url, scheme))
+        || about_page(url).is_some()
 }
 
 pub fn web_store_page(url: &str) -> bool {
@@ -265,7 +269,7 @@ pub fn driven_by_chrome(state: &BrowserState, tab: &Tab, depth: usize) -> bool {
 fn engine_of(state: &BrowserState, tab: &Tab, depth: usize) -> PageEngine {
     let settings = &state.settings;
     let url = page_url(tab);
-    if needs_chromium(url) {
+    if tab.container_id.is_some() || needs_chromium(url) {
         return PageEngine::Chromium;
     }
     let only = single_engine(settings);
@@ -302,6 +306,9 @@ pub fn tab_engine(state: &BrowserState, tab_id: &str) -> PageEngine {
 }
 
 pub fn engine_under_mode(state: &BrowserState, settings: &Settings, tab: &Tab) -> PageEngine {
+    if tab.container_id.is_some() {
+        return PageEngine::Chromium;
+    }
     let url = page_url(tab);
     match single_engine(settings) {
         Some(only) => {
@@ -318,6 +325,9 @@ pub fn engine_under_mode(state: &BrowserState, settings: &Settings, tab: &Tab) -
 }
 
 fn own_engine(state: &BrowserState, settings: &Settings, tab: &Tab, depth: usize) -> PageEngine {
+    if tab.container_id.is_some() {
+        return PageEngine::Chromium;
+    }
     let url = page_url(tab);
     if needs_chromium(url) || driven_by_chrome(state, tab, 0) {
         return PageEngine::Chromium;
@@ -335,6 +345,9 @@ fn own_engine(state: &BrowserState, settings: &Settings, tab: &Tab, depth: usize
 }
 
 pub fn mode_engine_for(state: &BrowserState, tab: &Tab, url: &str) -> Option<PageEngine> {
+    if tab.container_id.is_some() {
+        return Some(PageEngine::Chromium);
+    }
     let only = single_engine(&state.settings)?;
     if needs_chromium(url) {
         return Some(PageEngine::Chromium);
@@ -374,7 +387,8 @@ pub fn engine_mark(state: &BrowserState, tab_id: &str) -> Option<PageEngine> {
 pub fn toggle_title(state: &BrowserState, tab_id: Option<&str>) -> (&'static str, bool) {
     let tab = tab_id.and_then(|id| state.tab(id));
     let webkit = tab.is_some_and(|t| tab_engine(state, t.id.as_str()) == PageEngine::Webkit);
-    let enabled = tab.is_some_and(|t| switchable_engine(&state.settings, &t.url));
+    let enabled =
+        tab.is_some_and(|t| t.container_id.is_none() && switchable_engine(&state.settings, &t.url));
     (
         if webkit {
             "Open Page in Chromium"
@@ -386,7 +400,7 @@ pub fn toggle_title(state: &BrowserState, tab_id: Option<&str>) -> (&'static str
 }
 
 pub fn tab_menu_engine_item(state: &BrowserState, tab: &Tab) -> Option<String> {
-    switchable_engine(&state.settings, &tab.url).then(|| {
+    (tab.container_id.is_none() && switchable_engine(&state.settings, &tab.url)).then(|| {
         format!(
             "Open in {}",
             engine_name(other_engine(tab_engine(state, tab.id.as_str())))
@@ -498,8 +512,37 @@ mod tests {
 
     #[test]
     fn chromium_pages_and_the_web_store_never_switch() {
-        assert!(needs_chromium("chrome://settings"));
-        assert!(needs_chromium("ardia://newtab"));
+        let mut webkit = settings();
+        webkit.engine_mode = EngineMode::Webkit;
+        for url in [
+            "chrome://settings",
+            "ardia://settings/cookies",
+            "ardia://newtab",
+            "ardia://flags",
+            "about:flags",
+            "about:version",
+            "about:settings",
+            "view-source:chrome://version",
+            "view-source:ardia://version",
+            "devtools://devtools/bundled/inspector.html",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/page.html",
+        ] {
+            assert!(needs_chromium(url), "{url}");
+            assert_eq!(engine_for_url(&webkit, url), PageEngine::Chromium, "{url}");
+        }
+        for url in [
+            "about:blank",
+            "about:blank/",
+            "about:blank/#foo",
+            "ABOUT:BLANK#empty",
+            "ABOUT:BLANK/#foo",
+            "about:srcdoc",
+            "about:srcdoc/",
+            "about:srcdoc/#foo",
+        ] {
+            assert!(!needs_chromium(url), "{url}");
+            assert_eq!(engine_for_url(&webkit, url), PageEngine::Webkit, "{url}");
+        }
         assert!(needs_chromium("https://chromewebstore.google.com/detail/x"));
         assert!(!needs_chromium(
             "https://chromewebstore.google.com.evil.com/"
@@ -515,6 +558,10 @@ mod tests {
         let mut s = settings();
         assert_eq!(
             engine_for_url(&s, "https://www.netflix.com/watch/1"),
+            PageEngine::Webkit
+        );
+        assert_eq!(
+            engine_for_url(&s, "https://www.hulu.jp/watch/100154825"),
             PageEngine::Webkit
         );
         assert_eq!(
@@ -578,7 +625,7 @@ mod tests {
         );
         assert_eq!(
             streaming_sites_description(5),
-            "netflix.com, disneyplus.com, max.com, hbomax.com, primevideo.com and 26 more open in WebKit, which plays their protected video."
+            "netflix.com, disneyplus.com, max.com, hbomax.com, primevideo.com and 28 more open in WebKit, which plays their protected video."
         );
     }
 

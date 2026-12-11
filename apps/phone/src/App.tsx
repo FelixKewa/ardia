@@ -1,4 +1,5 @@
 import { startTransition, useDeferredValue, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { liveTab } from "./state/tabs/tabIndex";
 import { labTrace } from "./platform/lab";
 import { MiniPlayer } from "./components/media/MiniPlayer";
 import { FrameProbe, touchProbe } from "./components/perf/FrameProbe";
@@ -30,19 +31,23 @@ import { DesignProvider, followDesign, tabsMotion, useDesign, usePageUnderBars, 
 import { useLook } from "./state/sync/hooks";
 import { startSettingsSources } from "./state/settings/actions";
 import { startSync } from "./state/sync/actions";
-import { setSpacesDesign } from "./state/sync/store";
+import { setSpacesDesign, syncData } from "./state/sync/store";
 import { setAppearanceDesign, useDarkScheme } from "./state/settings/appearance";
 import { useSettingsNav } from "./state/settings/hooks";
-import { offerBrowseForMePage, offerPageSummaryPage, offerSyncPages } from "./state/settings/nav";
+import { offerBrowseForMePage, offerPageSummaryPage, offerPasswordsPage, offerSyncPages, offerTalkToMeNotices } from "./state/settings/nav";
+import { passwordsState, watchPasswords } from "./state/settings/passwords";
+import { passwordsOffered } from "./lib/passwords";
+import { talkToMeOffered } from "./state/browseForMe/talkToMe";
+import { PHONON_NOTICES } from "./state/settings/phononNotices";
 import { useOnboarding } from "./state/onboarding/hooks";
 import { bootApp, useBoot } from "./state/app/boot";
 import { startLinks } from "./state/links/links";
 import { startFullPageCapture } from "./platform/fullPageCapture";
 import { useBaseSystemBars, useSystemBars } from "./state/app/systemBars";
 import { useSearchFromDockedMenu, useSearchOpen, useSearchOrigin } from "./state/search/hooks";
-import { useLeavingTab, useOpeningTab, useSheet, useSurface } from "./state/browse/hooks";
+import { useLeavingTab, useOpeningTab, usePrimedTab, useSheet, useSurface } from "./state/browse/hooks";
 import { reportShownPage, startShownPage } from "./state/browse/shownPageSource";
-import { appBecameActive, appWillResignActive, closeArchive, deckPullInFlight, goBackToStartIfEmpty, keepFrontPictureCurrent, startBrowser, type Surface } from "./state/browse/store";
+import { appBecameActive, appWillResignActive, closeArchive, deckPullInFlight, goBackToStartIfEmpty, keepFrontPictureCurrent, startBrowser, tellStoreHealth, type Surface } from "./state/browse/store";
 import { refreshHiddenDeck, resizeRoot } from "./state/browse/deckHold";
 import { useDeckStandbyWanted } from "./state/browse/deckStandby";
 import { deckPullGrowing } from "./state/browse/deckPull";
@@ -67,7 +72,7 @@ import { countUsage, reportLaunch, startTelemetry } from "./state/telemetry/tele
 import { useIncognito, useShownTabId } from "./state/tabs/hooks";
 import { markInterfaceDrawn } from "./platform/launch";
 import { syncOffered } from "./state/sync/offer";
-import { countDrawnMenu, countDrawnMenuAction, countNativeMenu } from "./state/browse/menuCounts";
+import { browsingPrivately, countDrawnMenu, countDrawnMenuAction, countNativeMenu } from "./state/browse/menuCounts";
 import { browseForMeOffered } from "./state/browseForMe/offer";
 import { pageSummaryChoiceOffered } from "./state/pageSummary/store";
 import { listenForBrowseForMe } from "./state/browseForMe/events";
@@ -75,26 +80,36 @@ import { followDynamicScheme } from "./state/app/dynamicScheme";
 import { useMaterialTheme } from "./components/ui/materialTheme";
 import type { Design } from "./lib/design";
 import { onMaterialBackSwiped } from "./components/ui/MaterialSurfaces";
+import { onGestureAccessibilityLongPress } from "./components/ui/gesturePressableActions";
 import { useTabs } from "./state/tabs/store";
 import { startUpdateChecks } from "./state/appUpdate/store";
+import { afterLaunchClear, clearDataLeftFromLastSession, clearDataOnLeaving, exitClearBecameActive, listenForLeaving } from "./state/privacy/store";
 
 export default function App() {
   useState(() =>
     bootApp(() => {
       offerSyncPages(syncOffered);
       offerBrowseForMePage(browseForMeOffered);
+      offerTalkToMeNotices(() => talkToMeOffered() || PHONON_NOTICES !== null);
       offerPageSummaryPage(pageSummaryChoiceOffered);
+      offerPasswordsPage(() => passwordsOffered(passwordsState(), syncData().status.isEnabled));
       followDesign(applyDesign);
       startTelemetry();
-      startBrowser(applyLaunchSettings);
+      startBrowser(applyLaunchSettings, clearDataLeftFromLastSession);
+      listenForLeaving();
       startShownPage();
       startPageUi();
       startFullPageCapture();
       startSettingsSources();
-      if (syncOffered()) startSync();
-      startLinks();
-      listenForBrowseForMe();
-      runLaunchScenario();
+      if (syncOffered()) {
+        startSync();
+        watchPasswords();
+      }
+      return afterLaunchClear(() => {
+        startLinks();
+        listenForBrowseForMe();
+        runLaunchScenario();
+      });
     }),
   );
   const ready = useBoot((s) => s.ready);
@@ -102,6 +117,7 @@ export default function App() {
   useEffect(() => {
     if (!ready) return;
     const frame = requestAnimationFrame(() => {
+      tellStoreHealth();
       if (Platform.OS === "android") followDynamicScheme();
       void reportLaunch(Date.now());
       startUpdateChecks();
@@ -113,12 +129,6 @@ export default function App() {
     const frame = requestAnimationFrame(() => beginInteraction("launch", INTERACTION_WINDOW_MS.launch));
     return () => cancelAnimationFrame(frame);
   }, [ready]);
-  const drawnSomething = ready || importFailed;
-  useEffect(() => {
-    if (!drawnSomething) return;
-    const frame = requestAnimationFrame(markInterfaceDrawn);
-    return () => cancelAnimationFrame(frame);
-  }, [drawnSomething]);
   const dark = useDarkScheme();
   const look = useLook(PROFILE_PRESETS, DEFAULT_PROFILE_COLOR);
   useLaunchLook(PROFILE_PRESETS, DEFAULT_PROFILE_COLOR);
@@ -126,8 +136,18 @@ export default function App() {
   useEffect(() => {
     const back = BackHandler.addEventListener("hardwareBackPress", () => useBoot.getState().ready && handleSystemBack());
     const state = AppState.addEventListener("change", (next) => {
-      if (!useBoot.getState().ready) return;
-      appStateChanged(next, { becameActive: appBecameActive, resignActive: appWillResignActive, reportShownPage, rememberLaunchLook: rememberLaunchLookOnLeaving });
+      appStateChanged(
+        next,
+        {
+          sessionReturned: exitClearBecameActive,
+          becameActive: appBecameActive,
+          resignActive: appWillResignActive,
+          reportShownPage,
+          rememberLaunchLook: rememberLaunchLookOnLeaving,
+          wentToBackground: clearDataOnLeaving,
+        },
+        useBoot.getState().ready,
+      );
     });
     return () => {
       back.remove();
@@ -140,11 +160,20 @@ export default function App() {
         <ScreenLayoutProbe onLayoutChange={reportScreenLayout} />
         <ProfileLookContext.Provider value={look}>
           <OverlayHost>{ready ? <DuoCanvasFrame><Surfaces /></DuoCanvasFrame> : importFailed ? <ImportFailedView /> : null}</OverlayHost>
+          {ready || importFailed ? <InterfaceDrawnSignal /> : null}
           {interactionPerfEnabled() ? <FrameProbe /> : null}
         </ProfileLookContext.Provider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
+}
+
+function InterfaceDrawnSignal() {
+  useEffect(() => {
+    const frame = requestAnimationFrame(markInterfaceDrawn);
+    return () => cancelAnimationFrame(frame);
+  }, []);
+  return null;
 }
 
 const SYSTEM_SHEETS = Platform.OS === "ios";
@@ -159,13 +188,17 @@ onNativeMenuOpened(countNativeMenu);
 onDrawnMenuOpened(countDrawnMenu);
 if (Platform.OS === "android") onDrawnMenuActionChosen(countDrawnMenuAction);
 
+onGestureAccessibilityLongPress(() => {
+  if (!browsingPrivately()) countUsage("accessibility_longpress_actions");
+});
+
 onMaterialBackSwiped(() => {
   if (!useTabs.getState().incognito) countUsage("material_back_swiped");
 });
 
 function useUnderStatusBar(surface: "start" | "deck" | "browsing", tabId: string | null, deck: string, incognito: boolean): string {
   const theme = useTheme();
-  const stored = useTabs((s) => (tabId ? ((s.open.find((t) => t.id === tabId) ?? s.privates.find((t) => t.id === tabId))?.themeColorHex ?? null) : null));
+  const stored = useTabs((s) => liveTab(s, tabId)?.themeColorHex ?? null);
   const pageTop = usePageTopTone(tabId, stored);
   const blankPage = usePageUnderBars() ? theme.pageSurface : theme.canvas;
   const start = incognito ? tabsInk.incognitoBackdrop[0] : (theme.start.colors[0] ?? theme.canvas);
@@ -177,6 +210,7 @@ export function Surfaces() {
   const sheet = useSheet();
   const tabId = useShownTabId();
   const opening = useOpeningTab();
+  const primed = usePrimedTab();
   const leaving = useLeavingTab();
   const design = useDesign();
   const material = design === "material";
@@ -225,10 +259,12 @@ export function Surfaces() {
   }, [frontPage, duo]);
   const keepsPage = pageOverDeck && surface === "deck" && tabId !== null && tabId === frontPage;
   const keptOnly = keepsPage && !keepsBar && !pageUnderDeck;
-  const page = !duo && (surface === "browsing" || pageUnderDeck || keepsBar || keepsPage) && tabId ? <BrowsingScreen tabId={tabId} /> : null;
+  const primedPage = !duo && !keepsBar && surface === "deck" && opening === null && primed !== null && primed !== tabId ? primed : null;
+  const pageTab = primedPage ?? tabId;
+  const page = !duo && (surface === "browsing" || pageUnderDeck || keepsBar || keepsPage || primedPage !== null) && pageTab ? <BrowsingScreen tabId={pageTab} primed={primedPage !== null} /> : null;
   const deck = !duo && deckMounted ? <TabDeck key="deck" /> : null;
-  const pageLayer = page && tabId ? (
-    <PageLayer key="page" away={surface === "deck" && !keepsBar} parked={keptOnly} unseen={keptOnly || (!keepsBar && pageOverDeck && surface === "deck" && tabId === opening && deckPullGrowing() !== tabId)}>
+  const pageLayer = page && pageTab ? (
+    <PageLayer key="page" away={surface === "deck" && !keepsBar && !(tabId === opening && deckPullGrowing() === tabId)} parked={keptOnly && primedPage === null} unseen={primedPage !== null || keptOnly || (!keepsBar && pageOverDeck && surface === "deck" && tabId === opening && deckPullGrowing() !== tabId)}>
       {page}
     </PageLayer>
   ) : null;

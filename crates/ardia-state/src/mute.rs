@@ -81,6 +81,33 @@ pub fn toggle_mute(state: &BrowserState, tab: &Tab) -> Vec<Action> {
     actions
 }
 
+pub fn set_silenced(state: &BrowserState, tab: &Tab, silenced: bool) -> Vec<Action> {
+    if silenced {
+        return if self::silenced(state, tab) {
+            Vec::new()
+        } else {
+            vec![Action::SetMuted {
+                tab: tab.id.clone(),
+                muted: true,
+            }]
+        };
+    }
+    let mut actions = Vec::new();
+    if site_muted(state, tab) {
+        actions.push(Action::SetSiteMuted {
+            tab: tab.id.clone(),
+            muted: false,
+        });
+    }
+    if tab.muted {
+        actions.push(Action::SetMuted {
+            tab: tab.id.clone(),
+            muted: false,
+        });
+    }
+    actions
+}
+
 pub fn toggle_site_mute(state: &BrowserState, tab: &Tab) -> Vec<Action> {
     vec![Action::SetSiteMuted {
         tab: tab.id.clone(),
@@ -168,6 +195,23 @@ mod tests {
         assert_eq!(state_of(&store, &tab).0, Some(MuteState::Site));
         run(&store, store.read(|s| toggle(s, &tab, false)));
         assert_eq!(state_of(&store, &tab), (None, false, false));
+    }
+
+    #[test]
+    fn silencing_twice_or_unsilencing_twice_never_flips_back() {
+        let (store, tab) = tab_in(WindowKind::Main, "https://music.test/");
+        let set = |on: bool| store.read(|s| set_silenced(s, s.tab(tab.as_str()).unwrap(), on));
+        let first = set(true);
+        run(&store, first.clone());
+        run(&store, first);
+        assert_eq!(state_of(&store, &tab), (Some(MuteState::Tab), true, true));
+        assert!(set(true).is_empty(), "already silenced asks for nothing");
+        run(&store, store.read(|s| toggle(s, &tab, true)));
+        let clear = set(false);
+        run(&store, clear.clone());
+        run(&store, clear);
+        assert_eq!(state_of(&store, &tab), (None, false, false));
+        assert!(set(false).is_empty(), "already audible asks for nothing");
     }
 
     #[test]

@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { haptics } from "../../state/app/haptics";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { appVersion, clearBrowsingData, openFromSettings, websiteDataClearsByTime } from "../../state/settings/actions";
 import { popSettings, pushSettings } from "../../state/settings/nav";
@@ -7,6 +6,7 @@ import { CLEAR_RANGES, clearChoice, clearFooter, clearIsEmpty, clearMessage, cle
 import { AppIcon, appIconLayout, ConfirmSheet, font, settingsLayout, space, Symbol, useTheme, type Confirmation, type SymbolName, Tappable } from "../ui";
 import { copy } from "../../lib/platformCopy";
 import { libraryCredits } from "../../state/settings/libraryCredits";
+import { talkToMeOffered } from "../../state/browseForMe/talkToMe";
 import { ButtonRow, Divider, Group, NavRow, PickerRow, SettingsPage, ToggleRow, ValueRow } from "./SettingsKit";
 import { destinationWords } from "../../lib/sharedWords";
 import { updateRow } from "../../lib/appUpdate";
@@ -23,7 +23,6 @@ export function ClearDataPage({ onBack = popSettings }: { onBack?: () => void })
   const choice = clearChoice(history, cache, cookies, archive, range);
   const [byTime] = useState(websiteDataClearsByTime);
   const clear = async () => {
-    haptics.warning();
     setClearing(true);
     await clearBrowsingData(choice, range);
     setClearing(false);
@@ -156,6 +155,11 @@ export function LicensesPage() {
           </Tappable>
         </Group>
       ))}
+      {talkToMeOffered() ? (
+        <Group>
+          <NavRow title="Talk to Me’s Engine" detail="The licenses of the Rust crates Phonon links" onPress={() => pushSettings({ page: "talkToMeNotices" })} />
+        </Group>
+      ) : null}
       <Group header="Code in This App">
         {LIBRARY_CREDITS.map((credit, index) => (
           <View key={`${credit.name}@${credit.detail}`}>

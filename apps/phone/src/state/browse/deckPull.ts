@@ -1,4 +1,5 @@
 import { cancelAnimation, makeMutable, ReduceMotion, runOnJS, runOnUI, withSpring, withTiming } from "react-native-reanimated";
+import { Platform } from "react-native";
 import { create } from "zustand";
 import { labTrace } from "../../platform/lab";
 import { DECK_PULL, DECK_PULL_SPRING, deckCardAt, landingVelocity, pullLands, pullShrink, pullSpeed, type DeckHit, type PullTarget } from "../../lib/deckPull";
@@ -11,6 +12,8 @@ export function pullFades(stage: number): boolean {
   return stage === PULL_STAGE.fading || stage === PULL_STAGE.faded;
 }
 
+const ANDROID_LIVE_PREVIEW = Platform.OS === "android";
+
 const MOVES = { reduceMotion: ReduceMotion.Never } as const;
 
 export const pageBarShown = makeMutable(1);
@@ -18,6 +21,37 @@ export const pageBarShown = makeMutable(1);
 export const pageBodyShown = makeMutable(1);
 
 export const pageBarPreviewShown = makeMutable(0);
+
+type DeckLivePreview = { turn: number; target: PullTarget; expanding: boolean };
+
+export const deckLivePreview = makeMutable<DeckLivePreview | null>(null);
+export const deckLivePreviewShrink = makeMutable(1);
+
+export function liveDeckPreview(preview: DeckLivePreview | null, turn: number): PullTarget | null {
+  "worklet";
+  return preview && preview.turn === turn ? preview.target : null;
+}
+
+export function releaseLiveDeckPreview(turn: number, allowExpansion = false) {
+  "worklet";
+  const preview = deckLivePreview.value;
+  if (preview?.turn !== turn || (allowExpansion && preview.expanding)) return;
+  deckLivePreview.value = null;
+  cancelAnimation(deckLivePreviewShrink);
+  deckLivePreviewShrink.value = 1;
+}
+
+export function expandLiveDeckPreview(id: string): boolean {
+  "worklet";
+  const preview = deckLivePreview.value;
+  const turn = deckTurn.live.value;
+  if (preview?.turn !== turn || preview.target.id !== id) {
+    releaseLiveDeckPreview(turn);
+    return false;
+  }
+  deckLivePreview.value = { ...preview, expanding: true };
+  return true;
+}
 
 export const deckPull = {
   stage: makeMutable<number>(PULL_STAGE.idle),
@@ -27,6 +61,8 @@ export const deckPull = {
   fade: makeMutable(0),
   worstFrame: makeMutable(0),
   pageLive: makeMutable(false),
+  landsNow: makeMutable(false),
+  touchPending: makeMutable(false),
   awayId: makeMutable(""),
   barBack: makeMutable(0),
   barCleared: makeMutable(false),
@@ -35,6 +71,7 @@ export const deckPull = {
   cut: makeMutable(false),
   cutsAtLanding: makeMutable(false),
   cutsAtOnce: makeMutable(false),
+  previewsAtCut: makeMutable(false),
   warm: makeMutable(false),
   steady: makeMutable(false),
   primed: makeMutable(false),
@@ -107,7 +144,10 @@ export function resetDeckPull() {
   "worklet";
   deckPull.cut.value = false;
   deckPull.cutsAtLanding.value = false;
+  deckPull.previewsAtCut.value = false;
   deckPull.stage.value = PULL_STAGE.idle;
+  deckPull.landsNow.value = false;
+  deckPull.touchPending.value = false;
   deckPull.id.value = "";
   deckPull.shrink.value = 0;
   deckPull.reveal.value = 0;
@@ -134,7 +174,14 @@ function ownDeckAtCut(id: string): number {
   deckPull.id.value = id;
   deckPull.stage.value = PULL_STAGE.landed;
   handOverDeckPull();
-  return takeDeckTurn();
+  const turn = takeDeckTurn();
+  const target = deckPull.target.value;
+  if (deckPull.previewsAtCut.value && target?.id === id) {
+    cancelAnimation(deckLivePreviewShrink);
+    deckLivePreviewShrink.value = 1;
+    deckLivePreview.value = { turn, target, expanding: false };
+  }
+  return turn;
 }
 
 function landingEnded(id: string, landing: number, finished: boolean | undefined, settled: PullSettled) {
@@ -293,12 +340,14 @@ export function cutDeckPullFromRest(id: string, settled: PullSettled, refused: P
     runOnJS(refused)(id, phone);
     return;
   }
+  deckPull.previewsAtCut.value = ANDROID_LIVE_PREVIEW;
   settleDeckPull(true, 0, settled, true);
 }
 
 export function releaseDeckOnHideOnUI() {
   "worklet";
   if (deckPull.cut.value && deckPull.stage.value !== PULL_STAGE.idle) return;
+  releaseLiveDeckPreview(deckTurn.live.value);
   releaseDeckTurnOnUI(0);
 }
 
@@ -306,6 +355,7 @@ export function restorePageAfterRefusedCut(turn: number) {
   runOnUI((refused: number) => {
     "worklet";
     if (refused !== 0 && deckTurn.live.value !== refused) return;
+    releaseLiveDeckPreview(refused);
     releaseDeckTurnOnUI(refused);
     resetDeckPull();
     showPageOnUI();
@@ -380,11 +430,13 @@ export function pullCanGrow(stage: number): boolean {
 
 const traceGrow = (line: string) => labTrace(`PAGELAB card grow ${line}`);
 
-function growDeckPullOnUI(target: PullTarget, steady: boolean, seq: number, grown: (id: string, seq: number) => void) {
+type GrowLanded = (id: string, interrupted: boolean) => void;
+
+function growDeckPullOnUI(target: PullTarget, steady: boolean, seq: number, grown: (id: string, seq: number, interrupted: boolean) => void) {
   "worklet";
   if (!pullCanGrow(deckPull.stage.value)) {
     runOnJS(traceGrow)(`refused at stage ${deckPull.stage.value}`);
-    runOnJS(grown)(target.id, seq);
+    runOnJS(grown)(target.id, seq, false);
     return;
   }
   deckPull.target.value = target;
@@ -398,31 +450,56 @@ function growDeckPullOnUI(target: PullTarget, steady: boolean, seq: number, grow
   deckPull.barCleared.value = true;
   deckPull.barOwned.value = true;
   deckPull.steady.value = steady;
+  deckPull.landsNow.value = false;
+  deckPull.touchPending.value = true;
   deckPull.stage.value = PULL_STAGE.growing;
   if (steady) {
-    runOnJS(grown)(target.id, seq);
+    runOnJS(grown)(target.id, seq, false);
     return;
   }
   deckPull.reveal.value = withSpring(0, { ...DECK_PULL_SPRING.grow, ...MOVES });
   deckPull.shrink.value = withSpring(0, { ...DECK_PULL_SPRING.grow, ...MOVES }, (finished) => {
     "worklet";
-    if (finished && deckPull.stage.value === PULL_STAGE.growing && deckPull.id.value === target.id) runOnJS(grown)(target.id, seq);
+    const interrupted = deckPull.landsNow.value;
+    if ((finished || interrupted) && deckPull.stage.value === PULL_STAGE.growing && deckPull.id.value === target.id) runOnJS(grown)(target.id, seq, interrupted);
     else runOnJS(traceGrow)(`ended without landing: finished ${finished}, stage ${deckPull.stage.value}`);
   });
 }
 
+export function growingPageIsLive(tabId: string): boolean {
+  "worklet";
+  return deckPull.stage.value === PULL_STAGE.growing && deckPull.id.value === tabId && deckPull.pageLive.value;
+}
+
+export function landGrowingPage(tabId: string): boolean {
+  "worklet";
+  if (!growingPageIsLive(tabId) || deckPull.steady.value || deckPull.landsNow.value || deckPull.shrink.value === 0) return false;
+  deckPull.landsNow.value = true;
+  deckPull.reveal.value = 0;
+  deckPull.shrink.value = 0;
+  return true;
+}
+
+export function showGrowingPageLive(id: string) {
+  runOnUI((opened: string) => {
+    "worklet";
+    if (deckPull.stage.value !== PULL_STAGE.growing || deckPull.id.value !== opened || deckPull.steady.value) return;
+    deckPull.pageLive.value = true;
+  })(id);
+}
+
 let grownEnded: ((id: string) => void) | null = null;
-let grownLanded: ((id: string) => void) | null = null;
+let grownLanded: GrowLanded | null = null;
 let grownCap: ReturnType<typeof setTimeout> | undefined;
 
-function growLanded(id: string, seq: number) {
+function growLanded(id: string, seq: number, interrupted: boolean) {
   if (seq !== growSeq || growingId !== id) return;
   const landed = grownLanded;
   grownLanded = null;
-  landed?.(id);
+  landed?.(id, interrupted);
 }
 
-export function growDeckPull(target: PullTarget, ended: (id: string) => void, grown: (id: string) => void, steady = false): boolean {
+export function growDeckPull(target: PullTarget, ended: (id: string) => void, grown: GrowLanded, steady = false): boolean {
   if (growingId !== null) return false;
   growingId = target.id;
   growSeq += 1;

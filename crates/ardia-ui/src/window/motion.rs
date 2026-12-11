@@ -17,15 +17,15 @@ pub const DOCK_SLIDE_MS: u64 = 200;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockMove {
     Jump,
-    ArcHide,
+    ArcDock,
     Slide,
 }
 
 pub fn dock_move(open: bool, animated: bool, arc: bool, peek_out: bool) -> DockMove {
     if !animated || (arc && open && peek_out) {
         DockMove::Jump
-    } else if arc && !open {
-        DockMove::ArcHide
+    } else if arc {
+        DockMove::ArcDock
     } else {
         DockMove::Slide
     }
@@ -157,12 +157,13 @@ mod tests {
     }
 
     #[test]
-    fn the_dock_jumps_hides_or_slides_like_the_old_sidebar() {
+    fn arc_uses_the_same_move_in_both_directions_and_jumps_from_a_peek() {
         assert_eq!(dock_move(true, false, false, false), DockMove::Jump);
         assert_eq!(dock_move(true, true, true, true), DockMove::Jump);
-        assert_eq!(dock_move(false, true, true, false), DockMove::ArcHide);
+        assert_eq!(dock_move(false, true, true, false), DockMove::ArcDock);
         assert_eq!(dock_move(false, true, false, false), DockMove::Slide);
-        assert_eq!(dock_move(true, true, true, false), DockMove::Slide);
+        assert_eq!(dock_move(true, true, true, false), DockMove::ArcDock);
+        assert_eq!(dock_move(true, true, false, false), DockMove::Slide);
         assert!((Curve::DockSlide.apply(0.5) - 0.5).abs() < 1e-4);
         assert!(Curve::DockSlide.apply(0.25) < 0.25);
     }

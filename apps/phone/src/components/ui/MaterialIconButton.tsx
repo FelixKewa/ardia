@@ -9,7 +9,8 @@ import {
   type ViewInstance,
   type ViewStyle,
 } from "react-native";
-import { Pressable, type PressableEvent } from "react-native-gesture-handler";
+import type { PressableEvent } from "react-native-gesture-handler";
+import { GesturePressable as Pressable } from "./GesturePressable";
 import { withAlpha } from "../../lib/color";
 import type { MaterialScheme } from "../../lib/material/schemes";
 import { MATERIAL_STATE } from "./materialRoles";
@@ -43,6 +44,7 @@ export type MaterialIconButtonProps = {
   onPress: (event: PressableEvent) => void;
   onPressIn?: (event: PressableEvent) => void;
   onLongPress?: (event: PressableEvent) => void;
+  longPressLabel?: string;
   buttonRef?: Ref<ViewInstance>;
 };
 
@@ -124,6 +126,7 @@ export function MaterialIconButton({
   onPress,
   onPressIn,
   onLongPress,
+  longPressLabel,
   buttonRef,
 }: MaterialIconButtonProps) {
   const theme = useMaterialTheme();
@@ -152,6 +155,7 @@ export function MaterialIconButton({
       onPressIn={onPressIn}
       onPress={onPress}
       onLongPress={onLongPress}
+      longPressLabel={longPressLabel}
       style={targetStyle}
     >
       <View

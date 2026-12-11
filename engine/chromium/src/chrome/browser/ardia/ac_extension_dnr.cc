@@ -6,10 +6,9 @@
 #include <vector>
 
 #include "base/barrier_callback.h"
+#include "base/containers/span.h"
 #include "base/functional/bind.h"
 #include "base/memory/scoped_refptr.h"
-#include "base/memory/weak_ptr.h"
-#include "base/task/sequenced_task_runner.h"
 #include "base/values.h"
 #include "chrome/browser/ardia/ac_engine.h"
 #include "chrome/browser/ardia/ac_extension_mirror_internal.h"
@@ -32,46 +31,10 @@
 #include "extensions/common/mojom/api_permission_id.mojom-shared.h"
 #include "extensions/common/permissions/permissions_data.h"
 
-extern void (*g_ardia_dnr_rules_changed)(content::BrowserContext* context,
-                                         const std::string& extension_id,
-                                         const std::string& kind);
-
 namespace ardia {
 namespace {
 
 namespace dnr = extensions::declarative_net_request;
-
-class DnrWatched : public mirror::Watched {
- public:
-  using mirror::Watched::Watched;
-};
-
-void RulesChanged(content::BrowserContext* context,
-                  const std::string& extension_id,
-                  const std::string& kind) {
-  if (!mirror::IsWatched<DnrWatched>(context, extension_id)) {
-    return;
-  }
-  Profile* profile = mirror::PrimaryProfile(context);
-  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE,
-      base::BindOnce(
-          [](base::WeakPtr<Profile> profile, std::string extension_id,
-             std::string kind) {
-            if (!profile) {
-              return;
-            }
-            Emit("extensions.dnrChanged", profile.get(),
-                 base::DictValue().Set("id", extension_id).Set("kind", kind));
-          },
-          profile->GetWeakPtr(), extension_id, kind));
-}
-
-void InstallHook() {
-  if (!g_ardia_dnr_rules_changed) {
-    g_ardia_dnr_rules_changed = &RulesChanged;
-  }
-}
 
 bool HasDnr(const extensions::Extension& extension) {
   const extensions::PermissionsData* data = extension.permissions_data();
@@ -93,7 +56,6 @@ scoped_refptr<const extensions::Extension> DnrExtension(Call& call,
         "The extension doesn't have the declarativeNetRequest permission.");
     return nullptr;
   }
-  InstallHook();
   return extension;
 }
 
@@ -138,10 +100,7 @@ void NotifyAddedRules(Profile* profile,
 const dnr::DNRManifestData::RulesetInfo* RulesetNamed(
     const extensions::Extension& extension,
     const std::string& public_id) {
-  const dnr::DNRManifestData::ManifestIDToRulesetMap& rulesets =
-      dnr::DNRManifestData::GetManifestIDToRulesetMap(extension);
-  auto it = rulesets.find(public_id);
-  return it == rulesets.end() ? nullptr : it->second.get();
+  return dnr::DNRManifestData::FindRulesetByManifestID(extension, public_id);
 }
 
 std::string InvalidRuleset(const std::string& public_id) {
@@ -273,19 +232,6 @@ AC_PROFILE_CALL(ac_extension_dnr_get_enabled_rulesets,
   reply.Send(base::DictValue().Set("rulesets", std::move(ids)));
 }
 
-AC_PROFILE_CALL(ac_extension_dnr_watch, ardia::OffTheRecord::kAllow) {
-  ardia::Reply reply = call.TakeReply();
-  const std::string id = call.String("id");
-  if (id.empty()) {
-    reply.Error("id is missing");
-    return;
-  }
-  ardia::InstallHook();
-  ardia::StateFor<ardia::DnrWatched>(ardia::mirror::PrimaryProfile(call))
-      .Set(id, call.Bool("on", true));
-  reply.Ok();
-}
-
 AC_PROFILE_CALL(ac_extension_dnr_get_disabled_rule_ids,
                 ardia::OffTheRecord::kAllow) {
   ardia::Reply reply = call.TakeReply();
@@ -298,8 +244,8 @@ AC_PROFILE_CALL(ac_extension_dnr_get_disabled_rule_ids,
   if (!service) {
     return;
   }
-  const ardia::dnr::DNRManifestData::ManifestIDToRulesetMap& rulesets =
-      ardia::dnr::DNRManifestData::GetManifestIDToRulesetMap(*extension);
+  const base::span<const ardia::dnr::DNRManifestData::RulesetInfo> rulesets =
+      ardia::dnr::DNRManifestData::GetRulesets(*extension);
   using Disabled = std::pair<std::string, std::vector<int>>;
   auto collect = base::BarrierCallback<Disabled>(
       rulesets.size(),
@@ -316,16 +262,16 @@ AC_PROFILE_CALL(ac_extension_dnr_get_disabled_rule_ids,
             reply.Send(base::DictValue().Set("rulesets", std::move(all)));
           },
           std::move(reply)));
-  for (const auto& [public_id, info] : rulesets) {
+  for (const ardia::dnr::DNRManifestData::RulesetInfo& info : rulesets) {
     service->GetDisabledRuleIds(
-        *extension, info->id,
+        *extension, info.id,
         base::BindOnce(
             [](std::string public_id,
                base::OnceCallback<void(Disabled)> collect,
                std::vector<int> ids) {
               std::move(collect).Run({std::move(public_id), std::move(ids)});
             },
-            public_id, collect));
+            info.manifest_id, collect));
   }
 }
 

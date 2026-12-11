@@ -62,6 +62,13 @@ pub fn clean_link_title(title: Option<&str>, url: &str) -> Option<String> {
     })
 }
 
+#[cfg(not(unix))]
+pub fn staged_image(path: Option<&str>) -> Option<PathBuf> {
+    let _ = path;
+    None
+}
+
+#[cfg(unix)]
 pub fn staged_image(path: Option<&str>) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let path = PathBuf::from(path?);
@@ -128,7 +135,12 @@ fn extension(mime: &str) -> &'static str {
 }
 
 pub fn image_name(source: Option<&str>, mime: &str) -> String {
-    let stem = source
+    let stem = file_stem(source).unwrap_or_else(|| "Image".to_owned());
+    format!("{stem}.{}", extension(mime))
+}
+
+pub fn file_stem(source: Option<&str>) -> Option<String> {
+    source
         .and_then(|source| url::Url::parse(source).ok())
         .and_then(|url| {
             url.path_segments()
@@ -156,17 +168,23 @@ pub fn image_name(source: Option<&str>, mime: &str) -> String {
                 .collect::<String>()
         })
         .filter(|stem| !stem.is_empty())
-        .unwrap_or_else(|| "Image".to_owned());
-    format!("{stem}.{}", extension(mime))
 }
 
 fn percent_decoded(text: &str) -> String {
-    url::form_urlencoded::parse(format!("x={}", text.replace('+', "%2B")).as_bytes())
+    let escaped = text.replace('+', "%2B").replace('&', "%26");
+    url::form_urlencoded::parse(format!("x={escaped}").as_bytes())
         .next()
         .map(|(_, value)| value.into_owned())
         .unwrap_or_else(|| text.to_owned())
 }
 
+#[cfg(not(unix))]
+fn private_dir(path: &Path) -> bool {
+    let _ = path;
+    false
+}
+
+#[cfg(unix)]
 fn private_dir(path: &Path) -> bool {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if std::fs::DirBuilder::new()
@@ -263,6 +281,13 @@ fn move_into(own: &Path, staged: &Path, mime: &str, source: Option<&str>) -> Opt
     Some(file)
 }
 
+#[cfg(not(unix))]
+fn copy_staged(staged: &Path, file: &Path, limit: u64) -> bool {
+    let _ = (staged, file, limit);
+    false
+}
+
+#[cfg(unix)]
 fn copy_staged(staged: &Path, file: &Path, limit: u64) -> bool {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let crate::opened_file::Opened::File(from, meta) =
@@ -530,7 +555,7 @@ impl AppCoordinator {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -715,6 +740,10 @@ mod tests {
                 "image/png"
             ),
             "My Cat.final.png"
+        );
+        assert_eq!(
+            image_name(Some("https://cdn.example/Rock%20&%20Roll.png"), "image/png"),
+            "Rock & Roll.png"
         );
         for hostile in [
             "https://cdn.example/..%2F..%2Fetc",

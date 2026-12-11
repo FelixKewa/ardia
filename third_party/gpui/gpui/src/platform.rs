@@ -1379,6 +1379,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         answers: &[PromptButton],
     ) -> Option<oneshot::Receiver<usize>>;
     fn activate(&self);
+    fn activate_with_token(&self, _token: &str) {
+        self.activate();
+    }
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
     fn is_active(&self) -> bool;
@@ -1486,6 +1489,24 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_keeps_key_appearance(&self, _keeps: bool) {}
     fn set_traffic_light_origin(&self, _origin: Point<Pixels>) {}
     fn set_native_view_corner_radius(&self, _id: crate::NativeViewId, _radii: Corners<Pixels>) {}
+    #[allow(missing_docs)]
+    fn native_view_placements_shown(&self) -> bool {
+        true
+    }
+    #[allow(missing_docs)]
+    fn shades_foreign_windows(&self) -> bool {
+        false
+    }
+    #[allow(missing_docs)]
+    fn set_foreign_window_shades(&self, _shades: &[crate::ForeignWindowShade]) {}
+    #[allow(missing_docs)]
+    fn wake_native_view_behind(
+        &self,
+        _id: crate::NativeViewId,
+        _behind: crate::NativeViewId,
+    ) -> bool {
+        false
+    }
     /// Draws `scene`, returning whether a frame was submitted. A platform that
     /// skips the frame, like one with no drawable to draw into, returns false.
     fn draw(&self, scene: &Scene) -> bool;
@@ -1495,12 +1516,36 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn draw_first_frame(&self, _scene: &Scene) -> bool {
         false
     }
+    fn draw_composed(&self, scene: crate::fast::composition::ComposedScene<'_>) {
+        crate::fast::composition::draw_uncomposed(self, scene)
+    }
+    fn enable_window_composition(&self) -> Result<()> {
+        crate::fast::composition::unsupported("window composition")
+    }
+    fn create_native_surface(
+        &self,
+    ) -> Result<Rc<dyn crate::fast::composition::PlatformSurfaceAttachment>> {
+        crate::fast::composition::unsupported("native surface portals")
+    }
+    fn set_composition_order(
+        &self,
+        _fast_surfaces: &[crate::fast::composition::PlatformCompositionSurface],
+    ) -> Result<()> {
+        crate::fast::composition::unsupported("surface ordering")
+    }
+    fn popup_host(&self) -> Option<&dyn crate::fast::beyond_window::PlatformPopupHost> {
+        None
+    }
     fn schedule_frame(&self) {}
     #[allow(missing_docs)]
     fn draw_with_next_commit(&self) {
         self.schedule_frame();
     }
     fn awaits_presentation(&self) -> bool {
+        false
+    }
+    #[allow(missing_docs)]
+    fn presented_stale_format(&self) -> bool {
         false
     }
     #[allow(missing_docs)]
@@ -1568,10 +1613,23 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
+    #[allow(missing_docs)]
+    fn take_native_view_waits_gave_up(&self) -> u32 {
+        0
+    }
+    #[allow(missing_docs)]
+    fn routes_native_view_input(&self) -> bool {
+        false
+    }
+    #[allow(missing_docs)]
+    fn set_native_view_input(&self, _steps: &[crate::NativeViewInputStep]) {}
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
     }
     fn set_app_id(&mut self, _app_id: &str) {}
+    fn set_icon(&mut self, _icon: Option<Arc<image::RgbaImage>>) -> bool {
+        false
+    }
     fn map_window(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -1648,6 +1706,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn render_to_float_image(&self, _scene: &Scene, _scale: f32) -> Result<image::Rgba32FImage> {
         anyhow::bail!("render_to_float_image not implemented for this platform")
     }
+
+    #[allow(missing_docs)]
+    fn set_deep_color(&self, _deep_color: bool) {}
 }
 
 /// A renderer for headless windows that can produce real rendered output.
@@ -2017,6 +2078,11 @@ pub trait PlatformAtlas {
         false
     }
 
+    #[allow(missing_docs)]
+    fn eviction_generation(&self) -> u64 {
+        0
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false
@@ -2047,6 +2113,7 @@ pub trait AtlasBackend {
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    evictions: u64,
     pub backend: Backend,
 }
 
@@ -2054,6 +2121,7 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            evictions: 0,
             backend,
         }
     }
@@ -2062,7 +2130,14 @@ impl<Backend> AtlasState<Backend> {
         self.tiles_by_key.contains_key(key)
     }
 
+    pub fn eviction_generation(&self) -> u64 {
+        self.evictions
+    }
+
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
+        if !self.tiles_by_key.is_empty() {
+            self.evictions = self.evictions.wrapping_add(1);
+        }
         self.tiles_by_key.clear();
         reset_backend(&mut self.backend);
     }
@@ -2096,6 +2171,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
 
     pub fn remove(&mut self, key: &AtlasKey) {
         if let Some(tile) = self.tiles_by_key.remove(key) {
+            self.evictions = self.evictions.wrapping_add(1);
             self.backend.remove(tile);
         }
     }
@@ -2152,6 +2228,10 @@ impl PlatformAtlas for HeadlessAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         self.0.lock().remove(key);
+    }
+
+    fn eviction_generation(&self) -> u64 {
+        self.0.lock().eviction_generation()
     }
 
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -3302,6 +3382,17 @@ impl PromptButton {
     }
 }
 
+#[allow(missing_docs)]
+pub fn default_prompt_answer(level: PromptLevel, answers: &[PromptButton]) -> usize {
+    match level {
+        PromptLevel::Critical => answers
+            .iter()
+            .position(PromptButton::is_cancel)
+            .unwrap_or(0),
+        PromptLevel::Info | PromptLevel::Warning => 0,
+    }
+}
+
 impl From<&str> for PromptButton {
     fn from(value: &str) -> Self {
         match value.to_lowercase().as_str() {
@@ -4433,5 +4524,24 @@ mod tests {
     #[test]
     fn test_window_button_layout_parse_all_invalid() {
         assert!(WindowButtonLayout::parse("asdfghjkl").is_err());
+    }
+}
+
+#[cfg(test)]
+mod prompt_answer_tests {
+    use super::*;
+
+    #[test]
+    fn enter_picks_cancel_on_a_critical_prompt_and_the_first_answer_otherwise() {
+        let destructive = [PromptButton::ok("Remove"), PromptButton::cancel("Cancel")];
+        assert_eq!(
+            default_prompt_answer(PromptLevel::Critical, &destructive),
+            1
+        );
+        assert_eq!(default_prompt_answer(PromptLevel::Warning, &destructive), 0);
+        assert_eq!(default_prompt_answer(PromptLevel::Info, &destructive), 0);
+        let no_cancel = [PromptButton::ok("Delete"), PromptButton::new("Keep")];
+        assert_eq!(default_prompt_answer(PromptLevel::Critical, &no_cancel), 0);
+        assert_eq!(default_prompt_answer(PromptLevel::Critical, &[]), 0);
     }
 }

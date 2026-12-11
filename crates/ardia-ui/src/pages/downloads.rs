@@ -49,13 +49,7 @@ pub const TRASH: &str = if cfg!(target_os = "windows") {
     "Trash"
 };
 
-pub const FILE_MANAGER: &str = if cfg!(target_os = "macos") {
-    "Finder"
-} else if cfg!(target_os = "windows") {
-    "File Explorer"
-} else {
-    "Files"
-};
+pub const FILE_MANAGER: &str = crate::platform_copy::FILE_MANAGER;
 
 pub fn awaits_keep(download: &Download) -> bool {
     download.state == DownloadState::Downloading && download.dangerous == Some(true)
@@ -159,6 +153,7 @@ fn window_scope(state: &BrowserState, window: &WindowId) -> Option<WindowScope> 
 pub struct ShownDownloads {
     pub items: Rc<[Download]>,
     pub keys: Rc<[SharedString]>,
+    pub revision: u64,
 }
 
 struct ShownMemo {
@@ -200,7 +195,6 @@ pub fn shown_downloads(state: &BrowserState, window: &WindowId) -> ShownDownload
                 .downloads
                 .items()
                 .iter()
-                .rev()
                 .filter(|download| download_visible_in(state, download, window))
                 .cloned()
                 .collect()
@@ -211,7 +205,11 @@ pub fn shown_downloads(state: &BrowserState, window: &WindowId) -> ShownDownload
             .iter()
             .map(|download| SharedString::from(download.id.to_string()))
             .collect();
-        let shown = ShownDownloads { items, keys };
+        let shown = ShownDownloads {
+            items,
+            keys,
+            revision: virtual_list::next_revision(),
+        };
         if memos
             .get(window)
             .is_none_or(|memo| !Arc::ptr_eq(&memo.list, &state.downloads))
@@ -235,8 +233,17 @@ pub fn downloads_in(state: &BrowserState, window: &WindowId) -> Rc<[Download]> {
     shown_downloads(state, window).items
 }
 
+pub fn newest_draggable_download(state: &BrowserState, window: &WindowId) -> Option<Download> {
+    shown_downloads(state, window)
+        .items
+        .first()
+        .filter(|download| crate::primitives::file_drag::draggable_download(download))
+        .cloned()
+}
+
 pub fn recheck_files() {
     EXISTS.with(|cell| cell.borrow_mut().clear());
+    crate::primitives::file_drag::forget_verdicts();
 }
 
 fn recheck_when_finished_changed(list: &DownloadList) {
@@ -261,6 +268,7 @@ fn recheck_when_finished_changed(list: &DownloadList) {
 
 pub fn recheck_file(path: &str) {
     EXISTS.with(|cell| cell.borrow_mut().remove(path));
+    crate::primitives::file_drag::forget_verdict(std::path::Path::new(path));
 }
 
 pub fn file_exists(download: &Download) -> bool {
@@ -387,8 +395,9 @@ pub struct DownloadsUi {
 }
 
 struct Filtered {
-    source: Rc<[Download]>,
+    source_revision: u64,
     query: String,
+    revision: u64,
     indices: Rc<[usize]>,
     items: Rc<[VirtualItem]>,
     clearable: bool,
@@ -399,7 +408,7 @@ impl DownloadsUi {
         let stale = self
             .filtered
             .as_ref()
-            .is_none_or(|f| !Rc::ptr_eq(&f.source, &shown.items) || f.query != query);
+            .is_none_or(|f| f.source_revision != shown.revision || f.query != query);
         if stale {
             let indices: Rc<[usize]> = shown
                 .items
@@ -420,8 +429,9 @@ impl DownloadsUi {
                 })
                 .collect();
             self.filtered = Some(Filtered {
-                source: Rc::clone(&shown.items),
+                source_revision: shown.revision,
                 query: query.to_owned(),
+                revision: virtual_list::next_revision(),
                 indices,
                 items,
                 clearable: shown
@@ -558,9 +568,10 @@ impl RenderOnce for DownloadsPage {
         };
         let search = ui.read(cx).search.clone();
         let query = search.read(cx).text().to_owned();
-        let (indices, items, clearable) = ui.update(cx, |ui, _| {
+        let (revision, indices, items, clearable) = ui.update(cx, |ui, _| {
             let filtered = ui.filtered(&self.downloads, &query);
             (
+                filtered.revision,
                 Rc::clone(&filtered.indices),
                 Rc::clone(&filtered.items),
                 filtered.clearable,
@@ -597,7 +608,7 @@ impl RenderOnce for DownloadsPage {
             let handle = virtual_list::scroll_handle(key.clone());
             let all = Rc::clone(&self.downloads.items);
             let rows = virtual_list(key, &handle)
-                .items(items.iter().cloned())
+                .items_with(revision, items.len(), |ix| items[ix].clone())
                 .gap(LIST_GAP)
                 .render(|ix, _| download_card(&ctx, &all[indices[ix]]));
             div()
@@ -757,7 +768,7 @@ fn download_card(ctx: &Ctx, download: &Download) -> AnyElement {
         .a11y(crate::primitives::a11y::Role::Group, name.clone())
         .debug_selector(|| "download-card".into())
         .when(done, |this| {
-            crate::primitives::file_drag::drags_file(this, &path, drag_icon)
+            crate::primitives::file_drag::drags_file(this, &path, download.file, drag_icon)
         })
         .w_full()
         .flex_none()
@@ -981,7 +992,7 @@ fn download_menu_popover(ctx: &Ctx, download: &Download, at: Point<Pixels>) -> A
                     .position(at)
                     .snap_to_window_with_margin(px(8.))
                     .child(
-                        popover("download-menu", false, MENU_WIDTH, &p)
+                        popover("download-menu", p.glass, MENU_WIDTH, &p)
                             .debug_selector(|| "download-menu".into())
                             .occlude()
                             .children(rows),
@@ -1066,7 +1077,14 @@ mod tests {
             "a deleted file can't be trashed"
         );
         let kept = download_menu(&done, true, false);
-        assert_eq!(kept.last().unwrap().title, "Move to Trash");
+        assert_eq!(
+            kept.last().unwrap().title,
+            if cfg!(target_os = "windows") {
+                "Move to Recycle Bin"
+            } else {
+                "Move to Trash"
+            }
+        );
     }
 
     #[test]
@@ -1104,5 +1122,88 @@ mod tests {
             "a newly finished download checks the files again"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shown_downloads_lists_newest_first_for_live_and_saved_downloads() {
+        let store = ardia_state::BrowserStore::in_memory(
+            BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(Default::default()),
+                0,
+            ),
+            ardia_state::ids::IdGen::with_launch("downloads-order"),
+        );
+        let window = store
+            .dispatch(Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: None,
+                url: None,
+                frame: None,
+            })
+            .expect("window opens")
+            .window
+            .expect("window id");
+        let mut state = (*store.snapshot()).clone();
+        let make = |id: &str, name: &str, start_time: f64| {
+            let mut d = download(DownloadState::Finished);
+            d.id = DownloadId::new(id);
+            d.filename = name.into();
+            d.url = format!("https://files.example/{name}");
+            d.path = format!("/nowhere/{name}");
+            d.start_time = Some(start_time);
+            d
+        };
+        let mut live = DownloadList::default();
+        live.upsert(make("oldest", "oldest.zip", 1_000.0));
+        live.upsert(make("newer", "newer.zip", 2_000.0));
+        live.upsert(make("newest", "newest.zip", 3_000.0));
+        state.downloads = Arc::new(live.clone());
+        let shown = shown_downloads(&state, &window);
+        let live_ids: Vec<&str> = shown.items.iter().map(|d| d.id.as_str()).collect();
+        let live_keys: Vec<&str> = shown.keys.iter().map(|k| k.as_ref()).collect();
+        assert_eq!(live_ids, ["newest", "newer", "oldest"]);
+        assert_eq!(live_keys, ["newest", "newer", "oldest"]);
+
+        state.downloads = Arc::new(DownloadList::from_saved(live.saved()));
+        let saved = shown_downloads(&state, &window);
+        let saved_names: Vec<&str> = saved.items.iter().map(|d| d.filename.as_str()).collect();
+        assert_eq!(saved_names, ["newest.zip", "newer.zip", "oldest.zip"]);
+    }
+
+    #[gpui::test]
+    fn the_downloads_page_renders_newest_download_above_older_ones(cx: &mut gpui::TestAppContext) {
+        let browser = crate::tests::support::Browser::open(cx);
+        for (id, start_time) in [("oldest", 1_000.0), ("newer", 2_000.0), ("newest", 3_000.0)] {
+            let mut d = download(DownloadState::Finished);
+            d.id = DownloadId::new(id);
+            d.filename = format!("{id}.zip");
+            d.url = format!("https://files.example/{id}.zip");
+            d.path = format!("/nowhere/{id}.zip");
+            d.start_time = Some(start_time);
+            browser.act(
+                cx,
+                Action::UpsertDownload {
+                    download: Box::new(d),
+                },
+            );
+        }
+        browser.new_tab(cx, "ardia://downloads");
+        browser.redraw(cx);
+        let newest = browser
+            .bounds(cx, "download-more-newest")
+            .expect("newest download card");
+        let newer = browser
+            .bounds(cx, "download-more-newer")
+            .expect("newer download card");
+        let oldest = browser
+            .bounds(cx, "download-more-oldest")
+            .expect("oldest download card");
+        assert!(
+            newest.top() < newer.top() && newer.top() < oldest.top(),
+            "newest ({:?}) < newer ({:?}) < oldest ({:?})",
+            newest.top(),
+            newer.top(),
+            oldest.top()
+        );
     }
 }

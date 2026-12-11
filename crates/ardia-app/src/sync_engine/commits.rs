@@ -34,8 +34,15 @@ pub fn ensure_sgen(state: &mut ScopeState) -> String {
 pub fn lasting(doc: &SyncDoc) -> SyncDoc {
     SyncDoc {
         last_synced_at: None,
+        clock: None,
         ..doc.clone()
     }
+}
+
+fn doc_changed_lastingly(meta: &SyncDoc, head: &Head) -> bool {
+    let clock_unsaved =
+        meta.clock != head.doc.clock && meta.clock.as_deref() != head.clock.as_deref();
+    lasting(meta) != lasting(&head.doc) || clock_unsaved
 }
 
 pub enum Live<'a> {
@@ -118,7 +125,7 @@ impl Based {
 struct Deferred {
     data_dir: std::path::PathBuf,
     fs: Arc<dyn super::store::Durable>,
-    written: SyncDoc,
+    live_baseline: SyncDoc,
 }
 
 fn now_ms() -> i64 {
@@ -155,10 +162,10 @@ impl Writer {
             doc_saved_at: now_ms(),
             broken: None,
             consent: Mutex::new(None),
-            deferred: legacy.map(|(data_dir, fs, written)| Deferred {
+            deferred: legacy.map(|(data_dir, fs, live_baseline)| Deferred {
                 data_dir,
                 fs,
-                written,
+                live_baseline,
             }),
             based_on,
             #[cfg(test)]
@@ -168,6 +175,12 @@ impl Writer {
 
     pub fn deferred(&self) -> bool {
         self.deferred.is_some()
+    }
+
+    pub fn deferred_baseline(&self) -> Option<&SyncDoc> {
+        self.deferred
+            .as_ref()
+            .map(|deferred| &deferred.live_baseline)
     }
 
     pub fn migrated(&mut self) {
@@ -187,7 +200,7 @@ impl Writer {
         };
         let Some(edit) = edit else {
             let meta = doc.lock().clone();
-            if lasting(&meta) == lasting(&deferred.written) {
+            if lasting(&meta) == lasting(&deferred.live_baseline) {
                 return Ok(self.at);
             }
             return self.write_deferred(&handle, meta);
@@ -197,7 +210,6 @@ impl Writer {
             Ok(true) => {}
             Ok(false) => {
                 drop(held);
-                self.deferred = None;
                 return Err(self.failed(CommitError::Stale));
             }
             Err(problem) => {
@@ -208,26 +220,24 @@ impl Writer {
             }
         }
         let saved_doc =
-            super::store::migrate::editable_legacy_doc(deferred.fs.as_ref(), &deferred.data_dir)
+            super::store::migrate::waiting_legacy_doc(deferred.fs.as_ref(), &deferred.data_dir)
                 .map_err(CommitError::Io)?;
         let Some(meta) = edit.onto(&saved_doc) else {
             return Err(no_longer_applies());
         };
         let outcome = if lasting(&meta) == lasting(&saved_doc) {
-            deferred.written = saved_doc;
             Ok(())
         } else {
-            let dir = ardia_state::DataDir::new(&deferred.data_dir);
-            match ardia_state::persistence::documents::save_sync(&dir, &meta) {
-                Ok(true) => {
-                    deferred.written = meta;
-                    Ok(())
-                }
-                Ok(false) => Err(CommitError::Io("sync.json wasn't written".into())),
-                Err(problem) => Err(CommitError::Io(problem.to_string())),
-            }
+            super::store::migrate::patch_legacy_doc(
+                deferred.fs.as_ref(),
+                &deferred.data_dir,
+                &saved_doc,
+                &meta,
+            )
+            .map_err(CommitError::Io)
         };
         if outcome.is_ok() {
+            edit.apply_live(&mut deferred.live_baseline);
             edit.apply_live(&mut doc.lock());
         }
         drop(held);
@@ -249,7 +259,6 @@ impl Writer {
             Ok(true) => {}
             Ok(false) => {
                 drop(held);
-                self.deferred = None;
                 return Err(self.failed(CommitError::Stale));
             }
             Err(problem) => {
@@ -259,16 +268,17 @@ impl Writer {
                 ))));
             }
         }
-        let dir = ardia_state::DataDir::new(&deferred.data_dir);
-        let saved = ardia_state::persistence::documents::save_sync(&dir, &meta);
-        let outcome = match saved {
-            Ok(true) => {
-                deferred.written = meta;
-                Ok(self.at)
-            }
-            Ok(false) => Err(CommitError::Io("sync.json wasn't written".into())),
-            Err(problem) => Err(CommitError::Io(problem.to_string())),
-        };
+        let outcome = super::store::migrate::patch_legacy_doc(
+            deferred.fs.as_ref(),
+            &deferred.data_dir,
+            &deferred.live_baseline,
+            &meta,
+        )
+        .map(|()| {
+            deferred.live_baseline = meta;
+            self.at
+        })
+        .map_err(CommitError::Io);
         drop(held);
         outcome.map_err(|problem| self.failed(problem))
     }
@@ -490,11 +500,17 @@ impl Writer {
                     .or_else(|| head.sgens.get(name).cloned());
                 if let Some(sgen) = sgen {
                     if let Some(files) = step.outgoing {
-                        entries.push(Entry::Outgoing {
-                            scope: name.to_owned(),
-                            sgen: sgen.clone(),
-                            files,
+                        let already_saved = head.scopes.get(name).is_some_and(|known| {
+                            known.journal.as_deref() == Some(files.as_slice())
+                                && files.iter().all(|file| file.seq <= known.seq)
                         });
+                        if !already_saved {
+                            entries.push(Entry::Outgoing {
+                                scope: name.to_owned(),
+                                sgen: sgen.clone(),
+                                files,
+                            });
+                        }
                     }
                     for chunk in step.applying {
                         entries.push(Entry::Applying {
@@ -505,7 +521,7 @@ impl Writer {
                     }
                 }
             }
-            let lasting_changed = lasting(&meta) != lasting(&head.doc);
+            let lasting_changed = doc_changed_lastingly(&meta, head);
             let any_change = meta != *head.doc;
             let idle_over = now_ms() - self.doc_saved_at >= DOC_IDLE_MS;
             let doc_in = !step.keep_doc_out
@@ -548,6 +564,11 @@ impl Writer {
             Err(CommitError::Unsynced(problem)) => {
                 let moved = store.head().id;
                 Err((moved, CommitError::Unsynced(problem)))
+            }
+            Err(problem) if store.head().id != self.at => {
+                self.at = store.head().id;
+                self.based_on = Based::of(store.head());
+                Err((self.at, problem))
             }
             other => other.map_err(|problem| (self.at, problem)),
         };
@@ -761,5 +782,49 @@ pub fn head_or_legacy_doc(data_dir: &std::path::Path) -> (SyncDoc, Option<String
             log::warn!("[sync] {problem}");
             (SyncDoc::default(), Some(problem.to_string()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head_with_clocks(doc_clock: Option<&str>, head_clock: Option<&str>) -> Head {
+        let doc = SyncDoc {
+            enabled: true,
+            clock: doc_clock.map(str::to_owned),
+            ..SyncDoc::default()
+        };
+        Head {
+            doc: Arc::new(doc),
+            clock: head_clock.map(str::to_owned),
+            ..Head::default()
+        }
+    }
+
+    #[test]
+    fn clock_already_saved_in_head_does_not_trigger_lasting_doc_frame() {
+        let head = head_with_clocks(Some("t1-DEV1"), Some("t2-DEV1"));
+        let mut meta = (*head.doc).clone();
+        meta.clock = Some("t2-DEV1".into());
+        meta.last_synced_at = Some(12345);
+        assert!(!doc_changed_lastingly(&meta, &head));
+    }
+
+    #[test]
+    fn unsaved_clock_ahead_of_head_still_triggers_lasting_doc_frame() {
+        let head = head_with_clocks(Some("t1-DEV1"), Some("t2-DEV1"));
+        let mut meta = (*head.doc).clone();
+        meta.clock = Some("t3-DEV1".into());
+        assert!(doc_changed_lastingly(&meta, &head));
+    }
+
+    #[test]
+    fn non_clock_doc_change_still_triggers_lasting_doc_frame() {
+        let head = head_with_clocks(Some("t1-DEV1"), Some("t2-DEV1"));
+        let mut meta = (*head.doc).clone();
+        meta.clock = Some("t2-DEV1".into());
+        meta.folder = Some("/sync/folder".into());
+        assert!(doc_changed_lastingly(&meta, &head));
     }
 }

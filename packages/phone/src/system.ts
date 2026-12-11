@@ -1,7 +1,7 @@
 import { requireOptionalNativeModule } from "expo-modules-core";
 import type { Subscription } from "./pageTypes";
 
-export type SystemLinkSource = "web" | "system" | "shortcut" | "share" | "handoff" | "intent" | "held";
+export type SystemLinkSource = "web" | "system" | "extension" | "spotlight" | "shortcut" | "share" | "handoff" | "intent" | "held" | "notification";
 
 export type SystemLink = (
   | { kind: "open"; url: string }
@@ -11,7 +11,8 @@ export type SystemLink = (
   | { kind: "tab"; id: string }
   | { kind: "macTabs" }
   | { kind: "inbox" }
-) & { source: SystemLinkSource };
+  | { kind: "downloadFile"; id: string }
+) & { source: SystemLinkSource; replayed?: boolean };
 
 type NativeLink = Omit<SystemLink, "query"> & { query?: string };
 
@@ -23,6 +24,7 @@ type SystemNative = {
   labSlice?: (label: string) => void;
   hardwareKeyboardShown?: () => boolean;
   addListener(eventName: "onSystemLink", listener: (link: NativeLink) => void): Subscription;
+  addListener(eventName: "onHardwareKeyboardChange", listener: () => void): Subscription;
   initialLink(): Promise<NativeLink | null>;
   setHidesFromRecents?(hidden: boolean): Promise<boolean>;
   processStartedAt?(): number;
@@ -45,6 +47,12 @@ type SystemNative = {
   setSystemBarIcons?(lightStatus: boolean, lightNavigation: boolean): Promise<void>;
   usageConsent?(): { sharing: boolean; generation: number } | null;
   setUsageConsent?(sharing: boolean): void;
+  databaseDirectory?(): string | null;
+  browserDatabaseExists?(): boolean | null;
+  browserDatabaseMoved?(): boolean;
+  browserDatabaseRecoveryPending?(): boolean;
+  acknowledgeBrowserDatabaseRecovery?(): void;
+  setAsideDatabase?(name: string, stamp: string): boolean;
 };
 
 const native = requireOptionalNativeModule<SystemNative>("ArdiaPhoneSystem");
@@ -93,6 +101,16 @@ export const system = {
   setSystemBarIcons: (lightStatus: boolean, lightNavigation: boolean): void => void native?.setSystemBarIcons?.(lightStatus, lightNavigation)?.catch(() => undefined),
   usageConsent: (): { sharing: boolean; generation: number } | null => native?.usageConsent?.() ?? null,
   setUsageConsent: (sharing: boolean): void => native?.setUsageConsent?.(sharing),
+  browserDatabaseExists: (): boolean => {
+    const exists = native?.browserDatabaseExists?.();
+    if (typeof exists !== "boolean") throw new Error("Browser database file could not be checked");
+    return exists;
+  },
+  browserDatabaseMoved: (): boolean => native?.browserDatabaseMoved?.() ?? false,
+  databaseDirectory: (): string | null => native?.databaseDirectory?.() ?? null,
+  browserDatabaseRecoveryPending: (): boolean => native?.browserDatabaseRecoveryPending?.() ?? false,
+  acknowledgeBrowserDatabaseRecovery: (): void => native?.acknowledgeBrowserDatabaseRecovery?.(),
+  setAsideDatabase: (name: string, stamp: string): boolean => native?.setAsideDatabase?.(name, stamp) ?? false,
   setHidesFromRecents: async (hidden: boolean): Promise<boolean> => (native?.setHidesFromRecents ? native.setHidesFromRecents(hidden) : false),
   addLinkListener: (listener: (link: SystemLink) => void): Subscription =>
     native ? native.addListener("onSystemLink", (link) => listener(normalize(link))) : { remove() {} },
@@ -114,6 +132,12 @@ export function labSlice(label: string) {
 }
 
 export const hardwareKeyboardShown = () => native?.hardwareKeyboardShown?.() ?? false;
+
+export function subscribeHardwareKeyboard(onChange: () => void): () => void {
+  if (!native?.hardwareKeyboardShown) return () => undefined;
+  const subscription = native.addListener("onHardwareKeyboardChange", onChange);
+  return () => subscription.remove();
+}
 
 export function labFrameMark(label: string) {
   native?.labFrameMark?.(label);

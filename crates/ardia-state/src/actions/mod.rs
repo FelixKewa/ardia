@@ -5,9 +5,11 @@ use crate::closed::{
     ClosedWindowGroup, ClosedWindowTab, ParkedGroup, ParkedPins, ParkedTab, SplitShape,
 };
 use crate::downloads::Download;
-use crate::groups::{self, GroupColor, TabGroup};
+use crate::groups::{self, FolderLook, GroupColor, TabGroup};
 use crate::history::History;
-use crate::ids::{BookmarkId, EntryId, GroupId, IdGen, ProfileId, SplitId, TabId, WindowId};
+use crate::ids::{
+    BookmarkId, ContainerId, EntryId, GroupId, IdGen, ProfileId, SplitId, TabId, WindowId,
+};
 use crate::model::{Frame, Millis, Orientation, PageEngine, PageKind, TabLayout, TabPage, TabPin};
 use crate::omnibox::url::resolve_input;
 use crate::profiles::{ColorChoice, Profile};
@@ -27,6 +29,8 @@ mod action;
 mod bookmarks_edit;
 mod changes;
 mod closing;
+mod container_ops;
+mod folder_looks;
 mod group_moves;
 mod group_ops;
 mod library;
@@ -36,6 +40,7 @@ mod pin_mirror;
 mod placement;
 mod profile_moves;
 mod profile_ops;
+mod rearrange;
 mod reopen;
 mod shared_ungroup;
 mod split_ops;
@@ -48,11 +53,13 @@ mod top_app_mirror;
 mod window_ops;
 
 use crate::omnibox::url::same_page;
-pub use action::{Action, GroupPatch, NewTab, PageUpdate, ProfileLane, ProfilePatch};
+pub use action::{Action, GroupPatch, GroupPlace, NewTab, PageUpdate, ProfileLane, ProfilePatch};
 use changes::push_unique;
+pub(crate) use changes::settle_cast_popovers;
 pub use changes::{ChangeSet, Topics};
 pub use group_moves::can_move_group;
 pub use pin_homes::{away_from_home, keeps_last_page, reopens_at_pinned_url, same_address};
+pub(crate) use window_ops::{HistoryPageLookup, parked_tab_snapshot_with};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ActionError {
@@ -66,6 +73,8 @@ pub enum ActionError {
     NoGroup(String),
     #[error("there is no split {0}")]
     NoSplit(String),
+    #[error("there is no container {0}")]
+    NoContainer(String),
     #[error("{0}")]
     Invalid(&'static str),
     #[error(transparent)]
@@ -84,6 +93,14 @@ pub struct Outcome {
     pub bookmark: Option<BookmarkId>,
     pub ended_downloads: Vec<Download>,
     pub counts: Vec<(&'static str, u64)>,
+    pub reopened: Option<Reopened>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reopened {
+    Tab(TabId),
+    Window(WindowId),
+    Group(GroupId),
 }
 
 pub struct Tx<'a> {
@@ -91,7 +108,11 @@ pub struct Tx<'a> {
     pub(crate) now: Millis,
     pub(crate) ids: &'a IdGen,
     pub(crate) out: Outcome,
-    pub(crate) keeps_top_apps: Option<bool>,
+    sidebar_moves: HashSet<TabId>,
+    noted_tabs: HashSet<TabId>,
+    noted_tabs_len: usize,
+    noted_groups: HashSet<GroupId>,
+    noted_groups_len: usize,
 }
 
 impl<'a> Tx<'a> {
@@ -119,22 +140,30 @@ impl<'a> Tx<'a> {
             now,
             ids,
             out: Outcome::default(),
-            keeps_top_apps: None,
+            sidebar_moves: HashSet::new(),
+            noted_tabs: HashSet::new(),
+            noted_tabs_len: 0,
+            noted_groups: HashSet::new(),
+            noted_groups_len: 0,
         }
-    }
-
-    pub(crate) fn keep_top_apps(&self) -> bool {
-        self.keeps_top_apps
-            .unwrap_or(self.s.settings.keep_top_apps_running)
     }
 
     fn note_tab(&mut self, id: &TabId, topics: Topics, cosmetic: bool) {
         self.out.changes.note(topics, cosmetic);
-        push_unique(&mut self.out.changes.tabs, id);
+        push_unique_tracked(
+            &mut self.out.changes.tabs,
+            &mut self.noted_tabs,
+            &mut self.noted_tabs_len,
+            id,
+        );
     }
 
     fn note_window(&mut self, id: &WindowId, topics: Topics) {
-        self.out.changes.note(topics, false);
+        self.note_window_as(id, topics, false);
+    }
+
+    fn note_window_as(&mut self, id: &WindowId, topics: Topics, cosmetic: bool) {
+        self.out.changes.note(topics, cosmetic);
         push_unique(&mut self.out.changes.windows, id);
     }
 
@@ -157,10 +186,19 @@ impl<'a> Tx<'a> {
     }
 
     fn window_mut_as(&mut self, id: &WindowId, topics: Topics) -> Option<&mut BrowserWindow> {
+        self.window_mut_with(id, topics, false)
+    }
+
+    fn window_mut_with(
+        &mut self,
+        id: &WindowId,
+        topics: Topics,
+        cosmetic: bool,
+    ) -> Option<&mut BrowserWindow> {
         if !self.s.windows.contains_key(id) {
             return None;
         }
-        self.note_window(id, topics);
+        self.note_window_as(id, topics, cosmetic);
         Arc::make_mut(&mut self.s.windows)
             .get_mut(id)
             .map(Arc::make_mut)
@@ -206,7 +244,13 @@ impl<'a> Tx<'a> {
             return None;
         }
         self.out.changes.note(Topics::GROUPS, false);
-        push_unique(&mut self.out.changes.groups, id);
+        push_unique_tracked(
+            &mut self.out.changes.groups,
+            &mut self.noted_groups,
+            &mut self.noted_groups_len,
+            id,
+        );
+        self.s.lookups.reset_groups();
         Arc::make_mut(&mut self.s.groups)
             .get_mut(id)
             .map(Arc::make_mut)
@@ -214,11 +258,13 @@ impl<'a> Tx<'a> {
 
     fn set_groups(&mut self, groups: groups::Groups) {
         self.out.changes.note(Topics::GROUPS, false);
+        self.s.lookups.reset_groups();
         self.s.groups = Arc::new(groups);
     }
 
     fn splits_mut(&mut self) -> &mut crate::state::SplitMap {
         self.out.changes.note(Topics::SPLITS, false);
+        self.s.lookups.reset_splits();
         Arc::make_mut(&mut self.s.splits)
     }
 
@@ -292,6 +338,37 @@ impl<'a> Tx<'a> {
         self.s.groups = Arc::new(nested);
         for window in windows {
             self.reorder_window(&window);
+        }
+    }
+
+    fn note_profiles_left(&mut self, prev: &BrowserState) {
+        if Arc::ptr_eq(&self.s.windows, &prev.windows) {
+            return;
+        }
+        let left: Vec<(WindowId, ProfileId, bool)> = self
+            .s
+            .windows
+            .iter()
+            .filter_map(|(id, w)| {
+                let was = prev.windows.get(id)?;
+                (was.profile_id != w.profile_id).then(|| {
+                    (
+                        id.clone(),
+                        was.profile_id.clone(),
+                        !w.emptied_profiles.is_empty()
+                            && w.emptied_profiles == was.emptied_profiles,
+                    )
+                })
+            })
+            .collect();
+        let now = self.now;
+        for (window, profile, stale) in left {
+            if let Some(w) = self.window_mut(&window) {
+                w.profiles_left_at.insert(profile, now);
+                if stale {
+                    w.emptied_profiles.clear();
+                }
+            }
         }
     }
 
@@ -412,8 +489,13 @@ impl<'a> Tx<'a> {
                 self.update_settings(&SettingsPatch::new().set("tabLayout", layout), false);
                 Ok(())
             }
+            Action::Dock { window, op } => self
+                .edit_window(&window, Topics::WINDOWS, |w| {
+                    w.docks.apply(op);
+                })
+                .map(|_| ()),
             Action::SwitchProfile { window, profile } => self.switch_profile(&window, &profile),
-            Action::PromoteLittleArdia { window } => self.promote_little(&window).map(|_| ()),
+            Action::PromoteLittleArdia { window } => self.promote_little(&window),
             Action::NewTab { window, tab } => self.new_tab(&window, tab).map(|_| ()),
             Action::ActivateTab { tab } => {
                 self.require_tab(&tab)?;
@@ -433,10 +515,15 @@ impl<'a> Tx<'a> {
                 self.close_tabs_recording(&tabs, false, false);
                 Ok(())
             }
+            Action::CloseTabsClosedElsewhere { tabs } => {
+                self.close_tabs_closed_elsewhere(&tabs);
+                Ok(())
+            }
             Action::ForgetTabs { tabs } => {
                 self.close_tabs_recording(&tabs, false, false);
                 Ok(())
             }
+            Action::CancelFreshTab { tab, previous } => self.cancel_fresh_tab(&tab, &previous),
             Action::ReopenClosed { window } => self.reopen(window.as_ref()),
             Action::RestoreClosed { id, window } => self.restore_entry(&id, window.as_ref()),
             Action::ClearRecentlyClosed { window } => {
@@ -450,6 +537,9 @@ impl<'a> Tx<'a> {
                 before,
             } => self.move_tabs(&tabs, &window, before.as_ref()),
             Action::SetPin { tab, pin } => self.set_pin(&tab, pin),
+            Action::DropPinnedRows { tabs, before } => {
+                self.drop_pinned_rows(&tabs, before.as_ref())
+            }
             Action::PinTabs { tabs, pin } => self.pin_tabs(&tabs, pin),
             Action::MoveTabsToProfile {
                 tabs,
@@ -547,7 +637,9 @@ impl<'a> Tx<'a> {
                 self.forget_pages(&tabs);
                 Ok(())
             }
-            Action::DuplicateTab { tab } => self.duplicate(&tab).map(|_| ()),
+            Action::DuplicateTab { tab, background } => {
+                self.duplicate(&tab, background).map(|_| ())
+            }
             Action::SelectTabs { window, tabs } => {
                 let valid: Vec<TabId> = tabs
                     .into_iter()
@@ -570,11 +662,16 @@ impl<'a> Tx<'a> {
             Action::ToggleReopenAtPinnedUrl { tab } => self.toggle_reopen_at_pinned_url(&tab),
             Action::ClearUnpinned { window } => self.clear_unpinned(&window).map(|_| ()),
             Action::CloseDuplicateTabs { window } => self.close_duplicate_tabs(&window).map(|_| ()),
-            Action::ArrangeTabs { window, tabs } => self.arrange_tabs(&window, &tabs),
+            Action::ArrangeTabs {
+                window,
+                tabs,
+                moved,
+            } => self.arrange_tabs(&window, &tabs, moved),
             Action::CleanUpTabs { tabs } => {
                 self.clean_up_tabs(&tabs);
                 Ok(())
             }
+            Action::Rearrange { from, to } => self.rearrange(&from, &to),
             Action::UndoClear { window } => self.undo_clear(&window).map(|_| ()),
             Action::RemoveClosedPin { tab } => self.remove_closed_pin(&tab).map(|_| ()),
             Action::TidyTabs { window, profile } => self.tidy_tabs(&window, profile.as_ref()),
@@ -588,10 +685,7 @@ impl<'a> Tx<'a> {
             }
             Action::UpdateGroup { group, patch } => self.update_group(group, patch),
             Action::AddToGroup { group, tabs } => self.add_to_group(group, tabs),
-            Action::DropIntoGroup { group, tabs } => {
-                self.unpin_into(&group, &tabs);
-                self.add_to_group(group, tabs)
-            }
+            Action::DropIntoGroup { group, tabs } => self.drop_into_group(group, tabs),
             Action::RemoveFromGroups { tabs } => self.remove_from_groups(tabs),
             Action::Ungroup { group } => self.ungroup(group),
             Action::CloseGroup { group } => self.close_group(&group),
@@ -605,7 +699,8 @@ impl<'a> Tx<'a> {
                 group,
                 profile,
                 background,
-            } => self.move_group_to_profile(&group, &profile, background),
+                place,
+            } => self.move_group_to_profile(&group, &profile, background, place.as_ref()),
             Action::SplitTabs { tabs, orientation } => {
                 self.split_tabs(&tabs, orientation).map(|_| ())
             }
@@ -639,7 +734,9 @@ impl<'a> Tx<'a> {
             Action::DropIntoSplit { tab, anchor, side } => {
                 self.drop_into_split(&tab, &anchor, side)
             }
+            Action::SplitLinkTab { tab, page } => self.split_link_tab(&tab, &page),
             Action::ReplaceSplitPane { pane, tab } => self.replace_split_pane(&pane, &tab),
+            Action::PutTabInPane { pane, tab } => self.put_tab_in_pane(&pane, &tab),
             Action::RemoveEmptySplitPane { tab } => self.remove_empty_split_pane(&tab),
             Action::CreateProfile { name, color, icon } => {
                 self.create_profile(&name, color, icon, None).map(|_| ())
@@ -652,6 +749,14 @@ impl<'a> Tx<'a> {
             } => self
                 .create_profile(&name, color, icon, Some(&id))
                 .map(|_| ()),
+            Action::RememberFolderLooks { looks } => {
+                self.remember_folder_looks(looks);
+                Ok(())
+            }
+            Action::ForgetFolderLooks { engine, folders } => {
+                self.forget_folder_looks(&engine, &folders);
+                Ok(())
+            }
             Action::SetSyncMark { mark } => {
                 self.set_sync_mark(mark);
                 Ok(())
@@ -663,6 +768,32 @@ impl<'a> Tx<'a> {
             Action::UpdateProfile { profile, patch } => self.update_profile(&profile, patch),
             Action::ShareProfileData { profile, with } => self.share_profile_data(&profile, &with),
             Action::DeleteProfile { profile } => self.delete_profile(&profile),
+            Action::CreateContainer {
+                profile,
+                name,
+                color,
+                icon,
+            } => self.create_container(&profile, &name, color, icon),
+            Action::UpdateContainer {
+                profile,
+                container,
+                name,
+                color,
+                icon,
+            } => self.update_container(&profile, &container, &name, color, icon),
+            Action::DeleteContainer { profile, container } => {
+                self.delete_container(&profile, &container)
+            }
+            Action::OpenInContainer {
+                profile,
+                container,
+                window,
+                url,
+                new_window,
+            } => self.open_in_container(&profile, container, window, url, new_window),
+            Action::MoveTabToContainer { tab, container } => {
+                self.move_tab_to_container(&tab, container)
+            }
             Action::ReorderProfiles { order } => self.reorder_profiles(order),
             Action::UpdateSettings { patch, from_sync } => {
                 self.update_settings(&patch, from_sync);
@@ -697,7 +828,8 @@ impl<'a> Tx<'a> {
                 .open_peek_at(&window, &url, source, click_px)
                 .map(|_| ()),
             Action::ClosePeek { window } => self.close_peek(&window),
-            Action::PromotePeek { window } => self.promote_peek(&window).map(|_| ()),
+            Action::PromotePeek { window } => self.promote_peek(&window, false).map(|_| ()),
+            Action::PromotePeekBehind { window } => self.promote_peek(&window, true).map(|_| ()),
             Action::PushToast { window, toast } => self.push_toast(window, toast),
             Action::DismissToast { window, id } => self.dismiss_toast(window, id),
             Action::UpsertDownload { download } => self.upsert_download(download),
@@ -788,13 +920,36 @@ impl<'a> Tx<'a> {
 }
 
 impl BrowserState {
+    pub(crate) fn placed_at_load(mut self, now: Millis) -> BrowserState {
+        let ids = IdGen::with_launch(format!("{}p", crate::ids::to_base36(now.max(0) as u64)));
+        let windows: Vec<WindowId> = self.windows.keys().cloned().collect();
+        let mut tx = Tx::new(&mut self, now, &ids);
+        for window in &windows {
+            tx.reorder_window(window);
+        }
+        self
+    }
+
     pub(crate) fn settled_at_load(mut self, now: Millis) -> BrowserState {
         let empty = BrowserState::default();
         let ids = IdGen::with_launch(format!("{}s", crate::ids::to_base36(now.max(0) as u64)));
+        let active_windows: Vec<(WindowId, ProfileId)> = self
+            .window_order
+            .iter()
+            .filter_map(|id| self.windows.get(id))
+            .filter(|w| w.kind == WindowKind::Main)
+            .map(|w| (w.id.clone(), w.profile_id.clone()))
+            .collect();
         let mut tx = Tx::new(&mut self, now, &ids);
+        for (window, profile) in &active_windows {
+            if tx.s.persisted.parked_pins.contains_key(profile) {
+                tx.adopt_parked_pins(window, profile);
+            }
+        }
         tx.settle_pin_homes(&empty);
-        tx.mirror_pins(&empty);
-        tx.mirror_top_apps(&empty);
+        let authored_pins = tx.s.clone();
+        tx.mirror_pins(&empty, &HashSet::new());
+        tx.mirror_top_apps(&empty, &authored_pins);
         tx.activate_shown_at_load();
         self
     }
@@ -808,11 +963,40 @@ impl BrowserState {
         if let Action::TearOffTabs { tabs, frame } = &action {
             return self.tear_off(tabs, *frame, now, ids);
         }
+        if let Action::UpdatePage { tab, update } = &action
+            && self.is_fast_live_update(tab, update)
+        {
+            let mut next = self.clone();
+            let mut tx = Tx::new(&mut next, now, ids);
+            tx.update_page(tab, update.clone())?;
+            let out = std::mem::take(&mut tx.out);
+            return Ok((next, out));
+        }
         let mut next = self.clone();
         let mut tx = Tx::new(&mut next, now, ids);
         tx.run(action)?;
         let out = std::mem::take(&mut tx.out);
-        Ok(next.settled_with(self, now, ids, out))
+        let moved = std::mem::take(&mut tx.sidebar_moves);
+        Ok(next.settled_with(self, now, ids, out, &moved))
+    }
+
+    fn is_fast_live_update(&self, id: &TabId, update: &PageUpdate) -> bool {
+        if update.url.is_some() || update.engine_tab_id.is_some() || update.requested.is_some() {
+            return false;
+        }
+        if self.settings.share_tabs_across_windows
+            && (update.title.is_some() || update.favicon.is_some() || update.security.is_some())
+        {
+            return false;
+        }
+        let Some(tab) = self.tabs.get(id) else {
+            return false;
+        };
+        tab.pin.is_none()
+            && !tab.live.peek
+            && tab.pin_key.is_none()
+            && tab.live_item.is_none()
+            && !self.in_pinned_container(id.as_str())
     }
 
     fn tear_off(
@@ -828,17 +1012,18 @@ impl BrowserState {
         let mut tx = Tx::new(&mut next, now, ids);
         let (window, blank) = tx.open_torn_off_window(&tabs, frame)?;
         let out = std::mem::take(&mut tx.out);
-        let (opened, out) = next.settled_with(self, now, ids, out);
+        let (opened, out) = next.settled_with(self, now, ids, out, &HashSet::new());
         let mut next = opened.clone();
         let mut tx = Tx::new(&mut next, now, ids);
         tx.out = out;
         tx.move_torn_off(&tabs, &window, &blank)?;
         let out = std::mem::take(&mut tx.out);
-        Ok(next.settled_with(&opened, now, ids, out))
+        Ok(next.settled_with(&opened, now, ids, out, &HashSet::new()))
     }
 
     pub fn settled_after(self, prev: &BrowserState, now: Millis, ids: &IdGen) -> BrowserState {
-        self.settled_with(prev, now, ids, Outcome::default()).0
+        self.settled_with(prev, now, ids, Outcome::default(), &HashSet::new())
+            .0
     }
 
     fn settled_with(
@@ -847,19 +1032,23 @@ impl BrowserState {
         now: Millis,
         ids: &IdGen,
         before: Outcome,
+        moved: &HashSet<TabId>,
     ) -> (BrowserState, Outcome) {
         let mut tx = Tx::new(&mut self, now, ids);
         tx.out = before;
         tx.settle_groups();
         tx.settle_windows();
         tx.settle_pin_homes(prev);
-        tx.mirror_pins(prev);
-        tx.mirror_top_apps(prev);
+        let authored_pins = tx.s.clone();
+        tx.mirror_pins(prev, moved);
+        tx.mirror_top_apps(prev, &authored_pins);
         tx.pages_into_splits(prev);
         tx.mirror_tabs(prev);
         tx.unshare_tabs(prev);
         tx.pinned_tabs_leave_live(prev);
         tx.expand_pins_on_pin(prev);
+        tx.settle_containers(prev);
+        tx.note_profiles_left(prev);
         let mut out = std::mem::take(&mut tx.out);
         let next = &mut self;
         if crate::auto_clean_up::settle(next, prev, now) {
@@ -877,11 +1066,25 @@ impl BrowserState {
             out.changes.note_settled(next, &settled);
             *next = settled;
         }
+        if changes::settle_cast_popovers(
+            prev,
+            next,
+            out.changes.windows.iter(),
+            &mut out.changes.closed_cast_dialogs,
+        ) {
+            out.changes.note(Topics::CHROME, false);
+        }
         crate::closed::fingerprint_fresh_clears(next, prev);
         if crate::pin_tables::settle_pin_tables(next, prev) {
             out.changes.note(Topics::PINS, false);
         }
         out.counts.extend(shown_change_counts(next, prev));
+        if !Arc::ptr_eq(&next.splits, &prev.splits) {
+            next.lookups.reset_splits();
+        }
+        if !Arc::ptr_eq(&next.groups, &prev.groups) {
+            next.lookups.reset_groups();
+        }
         (self, out)
     }
 
@@ -891,6 +1094,15 @@ impl BrowserState {
         now: Millis,
         ids: &IdGen,
     ) -> Result<Outcome, ActionError> {
+        if let Action::UpdatePage { tab, update } = &action
+            && self.is_fast_live_update(tab, update)
+        {
+            let tab = tab.clone();
+            let update = update.clone();
+            let mut tx = Tx::new(self, now, ids);
+            tx.update_page(&tab, update)?;
+            return Ok(std::mem::take(&mut tx.out));
+        }
         let (next, out) = self.reduce(action, now, ids)?;
         *self = next;
         Ok(out)
@@ -930,4 +1142,28 @@ fn shown_change_counts(next: &BrowserState, prev: &BrowserState) -> Vec<(&'stati
     .into_iter()
     .filter(|(_, by)| *by > 0)
     .collect()
+}
+
+fn push_unique_tracked<T: Eq + std::hash::Hash + Clone>(
+    list: &mut Vec<T>,
+    seen: &mut HashSet<T>,
+    seen_len: &mut usize,
+    id: &T,
+) {
+    if list.len() < 16 && seen.is_empty() {
+        push_unique(list, id);
+        return;
+    }
+    if *seen_len != list.len() {
+        if *seen_len < list.len() && !seen.is_empty() {
+            seen.extend(list[*seen_len..].iter().cloned());
+        } else {
+            *seen = list.iter().cloned().collect();
+        }
+        *seen_len = list.len();
+    }
+    if seen.insert(id.clone()) {
+        list.push(id.clone());
+        *seen_len = list.len();
+    }
 }

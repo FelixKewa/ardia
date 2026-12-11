@@ -1,14 +1,18 @@
 use crate::icon_picker::symbols::SymbolWeight;
 pub use crate::primitives::symbol_glyphs::symbol_fit;
 use crate::primitives::symbol_glyphs::{
-    SymbolGlyph, SymbolRaster, drawn_symbol_name, fitted_symbol_glyph, glyph_bounds,
+    InkGained, SymbolGlyph, SymbolMask, SymbolRaster, cached_symbol_mask, drawn_symbol_name,
+    fitted_symbol_glyph, glyph_bounds, ink_gained_for,
 };
 use crate::scale::px;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels,
-    SharedString, Style, TimedTransformation, Transformation, TransformationMatrix, Window, size,
+    App, Bounds, ContentMask, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
+    LayoutId, Pixels, SharedString, Style, TimedTransformation, Transformation,
+    TransformationMatrix, Window, size,
 };
 
 macro_rules! glyph {
@@ -89,6 +93,7 @@ icons! {
     Return => "return", "<path d=\"M13 3.5v3.75A1.75 1.75 0 0 1 11.25 9H3.5M6.25 6 3.25 9l3 3\"/>";
     Link => "link", "<path d=\"M7 9a3 3 0 0 0 4.24 0l2-2a3 3 0 0 0-4.24-4.24l-.75.75M9 7a3 3 0 0 0-4.24 0l-2 2a3 3 0 0 0 4.24 4.24l.75-.75\"/>";
     Share => "square.and.arrow.up", "<path d=\"M8 1.75v8M5 4.5l3-3 3 3M5.25 6.5h-1A1.25 1.25 0 0 0 3 7.75v5A1.25 1.25 0 0 0 4.25 14h7.5A1.25 1.25 0 0 0 13 12.75v-5a1.25 1.25 0 0 0-1.25-1.25h-1\"/>";
+    LineThree => "line.3.horizontal", "<path d=\"M2.75 4.25h10.5M2.75 8h10.5M2.75 11.75h10.5\"/>";
     Ellipsis => "ellipsis", "<circle cx=\"3.5\" cy=\"8\" r=\"1.15\" fill=\"#000\" stroke=\"none\"/><circle cx=\"8\" cy=\"8\" r=\"1.15\" fill=\"#000\" stroke=\"none\"/><circle cx=\"12.5\" cy=\"8\" r=\"1.15\" fill=\"#000\" stroke=\"none\"/>";
     Tv => "tv", "<rect x=\"1.75\" y=\"2.75\" width=\"12.5\" height=\"8.5\" rx=\"1.5\"/><path d=\"M5.5 13.75h5M8 11.25v2.5\"/>";
     Display => "display", "<rect x=\"1.75\" y=\"2.25\" width=\"12.5\" height=\"8.75\" rx=\"1.25\"/><path d=\"M6.25 11v2.75M9.75 11v2.75M4.75 13.75h6.5\"/>";
@@ -115,6 +120,7 @@ icons! {
     CreditCard => "creditcard", "<rect x=\"1.75\" y=\"3.25\" width=\"12.5\" height=\"9.5\" rx=\"1.75\"/><path d=\"M1.75 6.5h12.5M4.25 10h2.5\"/>";
     Plug => "powerplug", "<path d=\"M5.5 1.75v3M10.5 1.75v3M3.75 4.75h8.5v2.5a4.25 4.25 0 0 1-8.5 0ZM8 11.5v2.75\"/>";
     Window => "macwindow", "<rect x=\"1.75\" y=\"2.75\" width=\"12.5\" height=\"10.5\" rx=\"2\"/><path d=\"M1.75 5.75h12.5\"/>";
+    Square => "square", "<rect x=\"3.5\" y=\"3.5\" width=\"9\" height=\"9\" rx=\"1.25\"/>";
     Tabs => "square.on.square", "<rect x=\"3.75\" y=\"4.75\" width=\"10.5\" height=\"9\" rx=\"1.75\"/><path d=\"M1.75 11V3.75A1.75 1.75 0 0 1 3.5 2h7.25\"/>";
     Wrench => "wrench", "<path d=\"M10.4 2.1a3.5 3.5 0 0 0-4.2 4.6L2.25 10.65a1.6 1.6 0 0 0 2.25 2.25l3.95-3.95a3.5 3.5 0 0 0 4.6-4.2l-2.05 2.05-1.8-.45-.45-1.8Z\"/>";
     Info => "info.circle", "<circle cx=\"8\" cy=\"8\" r=\"6.25\"/><path d=\"M8 7.25v4M8 4.9v.1\"/>";
@@ -170,6 +176,7 @@ icons! {
     Stethoscope => "stethoscope", "<path d=\"M3.5 2v3.5a2.75 2.75 0 0 0 5.5 0V2M6.25 8.25v1.5a3 3 0 0 0 6 0V8\"/><circle cx=\"12.25\" cy=\"6.75\" r=\"1.25\"/>";
     TextSearch => "text.magnifyingglass", "<path d=\"M2 4h7M2 7h4M2 10h3\"/><circle cx=\"10.5\" cy=\"9.5\" r=\"2.75\"/><path d=\"m12.5 11.5 2 2\"/>";
     Pencil => "pencil", "<path d=\"M10.75 2.75l2.5 2.5-7.5 7.5-3.25.75.75-3.25Z\"/><path d=\"M9.25 4.25l2.5 2.5\"/>";
+    CameraViewfinder => "camera.viewfinder", "<path d=\"M1.75 4.75v-1.5a1.5 1.5 0 0 1 1.5-1.5h1.5M11.25 1.75h1.5a1.5 1.5 0 0 1 1.5 1.5v1.5M14.25 11.25v1.5a1.5 1.5 0 0 1-1.5 1.5h-1.5M4.75 14.25h-1.5a1.5 1.5 0 0 1-1.5-1.5v-1.5\"/><rect x=\"4.25\" y=\"5.5\" width=\"7.5\" height=\"5.5\" rx=\"1\"/><circle cx=\"8\" cy=\"8.25\" r=\"1.4\"/>";
     Photo => "photo", "<rect x=\"1.75\" y=\"2.75\" width=\"12.5\" height=\"10.5\" rx=\"2\"/><circle cx=\"5.5\" cy=\"6.25\" r=\"1.25\"/><path d=\"M1.75 11.5 5.5 8.5l2.5 2 2.75-2.75 3.5 3.25\"/>";
     EyeSlash => "eye.slash", "<path d=\"M1.5 8s2.4-4.75 6.5-4.75S14.5 8 14.5 8s-2.4 4.75-6.5 4.75S1.5 8 1.5 8Z\"/><circle cx=\"8\" cy=\"8\" r=\"2\"/><path d=\"M2.75 2.75l10.5 10.5\"/>";
     PersonCropCircle => "person.crop.circle", "<circle cx=\"8\" cy=\"8\" r=\"6.25\"/><circle cx=\"8\" cy=\"6.5\" r=\"2.25\"/><path d=\"M4 12.4a4.6 4.6 0 0 1 8 0\"/>";
@@ -177,6 +184,47 @@ icons! {
     LockFill => "lock.fill", "<rect x=\"3.25\" y=\"7\" width=\"9.5\" height=\"7\" rx=\"1.75\" fill=\"#000\"/><path d=\"M5.25 7V5a2.75 2.75 0 0 1 5.5 0v2\"/>";
     PlayTv => "play.tv", "<rect x=\"1.75\" y=\"2.75\" width=\"12.5\" height=\"9\" rx=\"2\"/><path d=\"M5.5 14h5M6.75 5.25v4l3.25-2Z\"/>";
     RecordCircle => "record.circle", "<circle cx=\"8\" cy=\"8\" r=\"6.25\"/><circle cx=\"8\" cy=\"8\" r=\"3.25\" fill=\"#000\"/>";
+    Terminal => "terminal", "<path d=\"M3.25 4.75 6.75 8l-3.5 3.25M8.25 11.25h4.5\"/>";
+    HouseFill => "house.fill", "<path d=\"M8 2 1.75 7.75H3.5v5.75h3.25v-3.75h2.5v3.75h3.25V7.75h1.75Z\" fill=\"#000\" stroke-width=\"1\"/>";
+    BriefcaseFill => "briefcase.fill", "<path d=\"M5.75 4.5V3.25a1 1 0 0 1 1-1h2.5a1 1 0 0 1 1 1V4.5\" stroke-width=\"1.3\"/><path d=\"M3 4.5h10a1.75 1.75 0 0 1 1.75 1.75v1.9H1.25v-1.9A1.75 1.75 0 0 1 3 4.5ZM1.25 9.15h13.5V12A1.75 1.75 0 0 1 13 13.75H3A1.75 1.75 0 0 1 1.25 12Z\" fill=\"#000\" stroke=\"none\"/>";
+    GraduationcapFill => "graduationcap.fill", "<path d=\"M8 2.25.75 5.75 8 9.25l7.25-3.5Z\" fill=\"#000\" stroke-width=\"1\"/><path d=\"M3.5 8.1v3.15c0 1.2 2 2.5 4.5 2.5s4.5-1.3 4.5-2.5V8.1L8 10.3Z\" fill=\"#000\" stroke=\"none\"/><path d=\"M14.25 6.5v4.25\" stroke-width=\"1.1\"/>";
+    HammerFill => "hammer.fill", "<path d=\"M8.4 7.4l-5.9 6.1\" stroke-width=\"2.4\"/><path d=\"M14.4 5.6 10.7 1.9c-1.4-.9-3.6-.9-5.4.4l1.4 1 -1.3 1.3 3.3 3.3 1.4-1.4 1.8 1.6Z\" fill=\"#000\" stroke-width=\"1\"/>";
+    BookClosedFill => "book.closed.fill", "<path d=\"M4.6 1.75H13v10H4.6A1.6 1.6 0 0 0 3 13.35V3.35a1.6 1.6 0 0 1 1.6-1.6Z\" fill=\"#000\" stroke=\"none\"/><path d=\"M3.25 13.4c0-.75.6-1.1 1.35-1.1H13v2H4.6c-.75 0-1.35-.25-1.35-.9Z\" stroke-width=\"1\"/>";
+    MusicNote => "music.note", "<path d=\"M10.25 11.25V1.75L13.5 3v2.75l-3.25-1.25\" stroke-width=\"1.5\"/><ellipse cx=\"7.75\" cy=\"11.75\" rx=\"2.75\" ry=\"2.25\" fill=\"#000\" stroke=\"none\"/>";
+    CameraFill => "camera.fill", "<path fill-rule=\"evenodd\" d=\"M5.6 2.75h4.8l1.1 1.75h1.75A1.75 1.75 0 0 1 15 6.25v6A1.75 1.75 0 0 1 13.25 14H2.75A1.75 1.75 0 0 1 1 12.25v-6A1.75 1.75 0 0 1 2.75 4.5H4.5ZM8 6.1a3.1 3.1 0 1 0 0 6.2 3.1 3.1 0 1 0 0-6.2Z\" fill=\"#000\" stroke=\"none\"/><circle cx=\"8\" cy=\"9.2\" r=\"2\" fill=\"#000\" stroke=\"none\"/>";
+    GamecontrollerFill => "gamecontroller.fill", "<path fill-rule=\"evenodd\" d=\"M4.6 3.75h6.8c1.9 0 2.95 1.2 3.35 3.2l.7 3.6c.3 1.55-.45 2.7-1.75 2.7-.95 0-1.55-.55-2.05-1.3l-.7-1.05H5.05l-.7 1.05c-.5.75-1.1 1.3-2.05 1.3C1 13.25.25 12.1.55 10.55l.7-3.6c.4-2 1.45-3.2 3.35-3.2ZM4.25 6v1.35H2.9v1.1h1.35V9.8h1.1V8.45H6.7v-1.1H5.35V6ZM11.4 5.9a.8.8 0 1 0 0 1.6.8.8 0 1 0 0-1.6ZM12.9 7.65a.8.8 0 1 0 0 1.6.8.8 0 1 0 0-1.6Z\" fill=\"#000\" stroke=\"none\"/>";
+    CartFill => "cart.fill", "<path d=\"M.9 2.25h2.15l1.9 8.5h8.1\" stroke-width=\"1.4\"/><path d=\"M3.6 4h10.9l-1.25 5H4.7Z\" fill=\"#000\" stroke-width=\"1\"/><circle cx=\"5.9\" cy=\"13.25\" r=\"1.25\" fill=\"#000\" stroke=\"none\"/><circle cx=\"11.9\" cy=\"13.25\" r=\"1.25\" fill=\"#000\" stroke=\"none\"/>";
+    BanknoteFill => "banknote.fill", "<path fill-rule=\"evenodd\" d=\"M2.5 3.5h11A1.5 1.5 0 0 1 15 5v6a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 11V5a1.5 1.5 0 0 1 1.5-1.5ZM8 5.1a2.4 2.9 0 1 0 0 5.8 2.4 2.9 0 1 0 0-5.8Z\" fill=\"#000\" stroke=\"none\"/>";
+    Airplane => "airplane", "<path d=\"M15 8c0-.65-.65-1.05-1.45-1.05H10.1L6.6 1.5H5.15l1.7 5.45H3.6L2.35 5.1H1.25L1.85 8l-.6 2.9h1.1l1.25-1.85h3.25l-1.7 5.45H6.6l3.5-5.45h3.45C14.35 9.05 15 8.65 15 8Z\" fill=\"#000\" stroke-width=\"1\"/>";
+    FigureRun => "figure.run", "<circle cx=\"10.6\" cy=\"2.4\" r=\"1.55\" fill=\"#000\" stroke=\"none\"/><path d=\"M4.6 6.6 6.6 4.9h2.6l1.5 2.4 2.2.6M9.2 4.9 7.1 9.1l2.5 2.1-.9 3.2M7.1 9.1l-1.7 2.6-2.9.4\" stroke-width=\"1.75\"/>";
+    CupAndSaucerFill => "cup.and.saucer.fill", "<path d=\"M2.25 4.25h9.25v3.85a4.15 4.15 0 0 1-4.15 4.15h-.95a4.15 4.15 0 0 1-4.15-4.15Z\" fill=\"#000\" stroke=\"none\"/><path d=\"M11.5 5.5h.85a1.75 1.75 0 0 1 0 3.5h-1.1M1.25 14.25h13\" stroke-width=\"1.3\"/>";
+    LeafFill => "leaf.fill", "<path d=\"M14.25 1.75C6.75 1.75 2.5 4.6 2.5 9.2c0 1.25.35 2.3.95 3.1C5.1 9.2 7.6 7.1 10.6 5.8 7.8 7.6 5.6 9.85 4.3 13.1c.9.65 2 .95 3.35.95 4.75 0 6.6-4.4 6.6-12.3Z\" fill=\"#000\" stroke=\"none\"/><path d=\"M4.3 13.1 2.2 14.6\" stroke-width=\"1.3\"/>";
+    PawprintFill => "pawprint.fill", "<ellipse cx=\"2.9\" cy=\"7.5\" rx=\"1.45\" ry=\"1.85\" transform=\"rotate(-20 2.9 7.5)\" fill=\"#000\" stroke=\"none\"/><ellipse cx=\"5.7\" cy=\"3.9\" rx=\"1.5\" ry=\"1.95\" transform=\"rotate(-8 5.7 3.9)\" fill=\"#000\" stroke=\"none\"/><ellipse cx=\"10.3\" cy=\"3.9\" rx=\"1.5\" ry=\"1.95\" transform=\"rotate(8 10.3 3.9)\" fill=\"#000\" stroke=\"none\"/><ellipse cx=\"13.1\" cy=\"7.5\" rx=\"1.45\" ry=\"1.85\" transform=\"rotate(20 13.1 7.5)\" fill=\"#000\" stroke=\"none\"/><path d=\"M8 7.9c-2.1 0-4.5 2.75-4.5 4.6 0 1.05.8 1.65 1.85 1.65.95 0 1.65-.55 2.65-.55s1.7.55 2.65.55c1.05 0 1.85-.6 1.85-1.65 0-1.85-2.4-4.6-4.5-4.6Z\" fill=\"#000\" stroke=\"none\"/>";
+    HeartFill => "heart.fill", "<path d=\"M8 14C4.4 11.7 1.25 9.1 1.25 5.85A3.2 3.2 0 0 1 4.45 2.6c1.5 0 2.75.8 3.55 2 .8-1.2 2.05-2 3.55-2a3.2 3.2 0 0 1 3.2 3.25C14.75 9.1 11.6 11.7 8 14Z\" fill=\"#000\" stroke=\"none\"/>";
+    MoonStarsFill => "moon.stars.fill", "<path d=\"M12.6 10.1A5.6 5.6 0 0 1 5.9 3.4a5.85 5.85 0 1 0 6.7 6.7Z\" fill=\"#000\" stroke-width=\"1\"/><path d=\"M11.6 1.25l.5 1.2 1.2.5-1.2.5-.5 1.2-.5-1.2-1.2-.5 1.2-.5ZM14.2 5.25l.35.85.85.35-.85.35-.35.85-.35-.85-.85-.35.85-.35Z\" fill=\"#000\" stroke-width=\"1\"/>";
+    Building2Fill => "building.2.fill", "<path fill-rule=\"evenodd\" d=\"M2.75 1.5h5.5a1 1 0 0 1 1 1v12H1.75v-11.5a1.5 1.5 0 0 1 1-1.5ZM3.5 3.5v1.5H5V3.5ZM6 3.5v1.5h1.5V3.5ZM3.5 6.25v1.5H5v-1.5ZM6 6.25v1.5h1.5v-1.5ZM3.5 9v1.5H5V9ZM6 9v1.5h1.5V9ZM4.6 12v2.5h1.8V12ZM10.25 5.5h3a1 1 0 0 1 1 1v8h-4ZM11.1 7.5v1.4h1.4V7.5ZM11.1 10.1v1.4h1.4v-1.4Z\" fill=\"#000\" stroke=\"none\"/>";
+    ServerRack => "server.rack", "<rect x=\"1.75\" y=\"1.75\" width=\"12.5\" height=\"3.5\" rx=\"1\"/><rect x=\"1.75\" y=\"6.25\" width=\"12.5\" height=\"3.5\" rx=\"1\"/><rect x=\"1.75\" y=\"10.75\" width=\"12.5\" height=\"3.5\" rx=\"1\"/><path d=\"M4 3.5h.01M4 8h.01M4 12.5h.01M9.5 3.5h2.5M9.5 8h2.5M9.5 12.5h2.5\" stroke-width=\"1.2\"/>";
+    FlaskFill => "flask.fill", "<path d=\"M6.35 2h3.3v4.5l3.9 6.4c.5.8-.1 1.85-1.05 1.85h-9c-.95 0-1.55-1.05-1.05-1.85l3.9-6.4Z\" fill=\"#000\" stroke-width=\"1\"/><path d=\"M5.25 1.5h5.5\" stroke-width=\"1.3\"/>";
+    LightbulbFill => "lightbulb.fill", "<path d=\"M8 1.25A4.75 4.75 0 0 0 5.2 9.85c.5.4.8.95.8 1.5v.15h4v-.15c0-.55.3-1.1.8-1.5A4.75 4.75 0 0 0 8 1.25Z\" fill=\"#000\" stroke=\"none\"/><path d=\"M6.1 12.9h3.8M6.75 14.6h2.5\" stroke-width=\"1.2\"/>";
+    NewspaperFill => "newspaper.fill", "<path fill-rule=\"evenodd\" d=\"M4.5 1.75h9A1.5 1.5 0 0 1 15 3.25v9.5a1.5 1.5 0 0 1-1.5 1.5H3.5a2.5 2.5 0 0 0 1-2V1.75ZM6.25 3.75v3h3.25v-3ZM10.5 3.75v1H13v-1ZM10.5 5.75v1H13v-1ZM6.25 8.25v1H13v-1ZM6.25 10.5v1H13v-1Z\" fill=\"#000\" stroke=\"none\"/><path d=\"M1 6.25h2.25v6a1.15 1.15 0 0 1-2.25 0Z\" fill=\"#000\" stroke=\"none\"/>";
+    FilmFill => "film.fill", "<path fill-rule=\"evenodd\" d=\"M2.5 1.75h11A1.5 1.5 0 0 1 15 3.25v9.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 12.75v-9.5A1.5 1.5 0 0 1 2.5 1.75ZM2.25 3.1v1.2h1.2V3.1ZM2.25 5.6v1.2h1.2V5.6ZM2.25 8.1v1.2h1.2V8.1ZM2.25 10.6v1.2h1.2v-1.2ZM12.55 3.1v1.2h1.2V3.1ZM12.55 5.6v1.2h1.2V5.6ZM12.55 8.1v1.2h1.2V8.1ZM12.55 10.6v1.2h1.2v-1.2ZM4.75 3v4.4h6.5V3ZM4.75 8.6V13h6.5V8.6Z\" fill=\"#000\" stroke=\"none\"/>";
+    Headphones => "headphones", "<path d=\"M2.25 11.25V8.25a5.75 5.75 0 0 1 11.5 0v3\"/><rect x=\"1\" y=\"8.75\" width=\"3.75\" height=\"5.75\" rx=\"1.4\" fill=\"#000\" stroke=\"none\"/><rect x=\"11.25\" y=\"8.75\" width=\"3.75\" height=\"5.75\" rx=\"1.4\" fill=\"#000\" stroke=\"none\"/>";
+    SportscourtFill => "sportscourt.fill", "<defs><mask id=\"s\"><rect width=\"16\" height=\"16\" fill=\"#fff\" stroke=\"none\"/><path d=\"M8 3v10M1 5.9h2.35v4.2H1M15 5.9h-2.35v4.2H15\" stroke=\"#000\" stroke-width=\"1\"/><circle cx=\"8\" cy=\"8\" r=\"1.85\" stroke=\"#000\" stroke-width=\"1\"/></mask></defs><rect x=\"1\" y=\"3\" width=\"14\" height=\"10\" rx=\"1.6\" fill=\"#000\" stroke=\"none\" mask=\"url(#s)\"/>";
+    Bicycle => "bicycle", "<circle cx=\"3.6\" cy=\"10.4\" r=\"2.7\" stroke-width=\"1.2\"/><circle cx=\"12.4\" cy=\"10.4\" r=\"2.7\" stroke-width=\"1.2\"/><path d=\"M3.6 10.4 5.9 5.6h4.8l1.7 4.8M5.9 5.6l2.4 4.8H3.6M8.3 10.4l2.4-4.8M5.1 3.75h1.9M10.7 5.6l-.5-1.85h1.6\" stroke-width=\"1.2\"/>";
+    ForkKnife => "fork.knife", "<path d=\"M3.25 1.5v3.75a1.75 1.75 0 0 0 3.5 0V1.5M5 1.5v13\" stroke-width=\"1.3\"/><path d=\"M11.75 14.5V1.5C10.2 2.25 9.4 4.1 9.4 6.5v2.75h2.35\" stroke-width=\"1.3\"/><path d=\"M11.75 1.5C10.2 2.25 9.4 4.1 9.4 6.5v2.75h2.35Z\" fill=\"#000\" stroke=\"none\"/>";
+    GiftFill => "gift.fill", "<path d=\"M2.25 4.9h5.2v3H1.5V5.65a.75.75 0 0 1 .75-.75ZM8.55 4.9h5.2a.75.75 0 0 1 .75.75V7.9H8.55ZM2.5 9h4.95v5.25H3.25a.75.75 0 0 1-.75-.75ZM8.55 9h4.95v4.5a.75.75 0 0 1-.75.75h-4.2Z\" fill=\"#000\" stroke=\"none\"/><path d=\"M8 4.75C7.1 2.75 4.85 1.7 4.1 2.95S5.6 4.75 8 4.75c2.4 0 4.65-.55 3.9-1.8S8.9 2.75 8 4.75Z\" stroke-width=\"1.15\"/>";
+    ChartLineUptrend => "chart.line.uptrend.xyaxis", "<path d=\"M1.75 1.75v12.5h12.5\" stroke-width=\"1.3\"/><path d=\"M4.25 11.25 7.1 7.75l2.3 2.1L13.5 4.6M10.9 4.5h2.7v2.7\" stroke-width=\"1.3\"/>";
+    EnvelopeFill => "envelope.fill", "<defs><mask id=\"e\"><rect width=\"16\" height=\"16\" fill=\"#fff\" stroke=\"none\"/><path d=\"M1.6 4.2 8 9.1l6.4-4.9\" stroke=\"#000\" stroke-width=\"1.1\" fill=\"none\"/></mask></defs><rect x=\"1\" y=\"2.75\" width=\"14\" height=\"10.5\" rx=\"1.75\" fill=\"#000\" stroke=\"none\" mask=\"url(#e)\"/>";
+    BubblesFill => "bubble.left.and.bubble.right.fill", "<path d=\"M3 1.5h6.25a2 2 0 0 1 2 2v3.75a2 2 0 0 1-2 2H5.6L3 11.4V9.25a2 2 0 0 1-2-2V3.5a2 2 0 0 1 2-2Z\" fill=\"#000\" stroke=\"none\"/><path d=\"M12.35 4.9h.65a2 2 0 0 1 2 2v3.75a2 2 0 0 1-2 2v2.15l-2.6-2.15H7a2 2 0 0 1-1.95-1.55h4.2a3.1 3.1 0 0 0 3.1-3.1Z\" fill=\"#000\" stroke=\"none\"/>";
+    Calendar => "calendar", "<rect x=\"1.75\" y=\"2.5\" width=\"12.5\" height=\"11.75\" rx=\"2\" stroke-width=\"1.2\"/><path d=\"M3.75 2.5h8.5a2 2 0 0 1 2 2v1.75H1.75V4.5a2 2 0 0 1 2-2Z\" fill=\"#000\" stroke=\"none\"/><path d=\"M4.75 8.75h.01M8 8.75h.01M11.25 8.75h.01M4.75 11.5h.01M8 11.5h.01M11.25 11.5h.01\" stroke-width=\"1.6\"/>";
+    Mountain2Fill => "mountain.2.fill", "<path d=\"M1 13.75 5.4 6.2l2.1 3.35 3-5.55 4.5 9.75Z\" fill=\"#000\" stroke-width=\"1\"/>";
+    BeachUmbrellaFill => "beach.umbrella.fill", "<g transform=\"rotate(25 8 8)\"><path d=\"M1.75 7.25a6.25 6.25 0 0 1 12.5 0Z\" fill=\"#000\" stroke-width=\"1\"/><path d=\"M8 7.25v7.75\" stroke-width=\"1.3\"/></g>";
+    FlameFill => "flame.fill", "<path fill-rule=\"evenodd\" d=\"M8 15c-3.05 0-5.1-2.1-5.1-4.9 0-2.6 1.6-4.1 2.6-5.6.5 1 1.05 1.75 1.8 2.25.25-2.25.75-4.25 2.3-5.75.25 2.5 1.55 3.85 2.55 5.1.9 1.1 1.05 2.3 1.05 3.55C13.2 12.75 11.1 15 8 15ZM8 13.55c-1.2 0-1.95-.85-1.95-1.95 0-1.25.95-2.05 1.95-3.55.85 1.5 1.95 2.3 1.95 3.55 0 1.1-.75 1.95-1.95 1.95Z\" fill=\"#000\" stroke=\"none\"/>";
+    BoltFill => "bolt.fill", "<path d=\"M9.5 1.25 3.1 9.1h4.35l-.95 5.65 6.4-7.85H8.55Z\" fill=\"#000\" stroke-width=\"1\"/>";
+    StarFill => "star.fill", "<path d=\"M8 1.75l1.9 3.9 4.3.6-3.1 3 .75 4.25L8 11.5l-3.85 2 .75-4.25-3.1-3 4.3-.6Z\" fill=\"#000\"/>";
+    PersonFill => "person.fill", "<circle cx=\"8\" cy=\"4.75\" r=\"3\" fill=\"#000\" stroke=\"none\"/><path d=\"M2.5 14.5c0-3.05 2.45-5.1 5.5-5.1s5.5 2.05 5.5 5.1Z\" fill=\"#000\" stroke=\"none\"/>";
+    PaintpaletteFill => "paintpalette.fill", "<path fill-rule=\"evenodd\" d=\"M8 1.25a6.75 6.75 0 1 0 0 13.5c.95 0 1.45-.65 1.45-1.4 0-.45-.2-.8-.5-1.1-.25-.3-.4-.6-.4-1 0-.8.65-1.45 1.45-1.45h1.7a3 3 0 0 0 3.05-3C14.75 4.15 11.75 1.25 8 1.25ZM4.75 5.9a1.05 1.05 0 1 0 0 2.1 1.05 1.05 0 1 0 0-2.1ZM7.65 3.5a1.05 1.05 0 1 0 0 2.1 1.05 1.05 0 1 0 0-2.1ZM10.85 4.75a1.05 1.05 0 1 0 0 2.1 1.05 1.05 0 1 0 0-2.1ZM4.6 9.2a1.05 1.05 0 1 0 0 2.1 1.05 1.05 0 1 0 0-2.1Z\" fill=\"#000\" stroke=\"none\"/>";
+    TerminalFill => "terminal.fill", "<defs><mask id=\"t\"><rect width=\"16\" height=\"16\" fill=\"#fff\" stroke=\"none\"/><path d=\"M4.25 5.5 6.75 8l-2.5 2.5M8.25 10.5h3.75\" stroke=\"#000\" stroke-width=\"1.3\" fill=\"none\"/></mask></defs><rect x=\"1\" y=\"2.25\" width=\"14\" height=\"11.5\" rx=\"2\" fill=\"#000\" stroke=\"none\" mask=\"url(#t)\"/>";
 }
 
 pub struct IconElement {
@@ -188,7 +236,40 @@ pub struct IconElement {
     symbol: Option<SharedString>,
     spin: Option<Duration>,
     fit: Option<(f32, f32)>,
+    pieces: Option<GlyphPieces>,
+    under: Option<&'static str>,
 }
+
+pub struct PlacedGlyph {
+    pub bounds: Bounds<Pixels>,
+    pub scale_factor: f32,
+    pub point: f32,
+    pub mask: Option<Arc<SymbolMask>>,
+    pub gained: Option<Arc<InkGained>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphPiece {
+    pub clip: Bounds<Pixels>,
+    pub opacity: f32,
+    pub scale: f32,
+    pub glyph: Option<&'static str>,
+    pub over: Option<f32>,
+}
+
+impl GlyphPiece {
+    pub fn of_own(clip: Bounds<Pixels>, opacity: f32, scale: f32) -> Self {
+        GlyphPiece {
+            clip,
+            opacity,
+            scale,
+            glyph: None,
+            over: None,
+        }
+    }
+}
+
+pub type GlyphPieces = Rc<dyn Fn(&PlacedGlyph) -> Vec<GlyphPiece>>;
 
 pub const SPINNER_TURN: Duration = Duration::from_millis(1000);
 
@@ -216,6 +297,8 @@ pub fn icon(icon: Icon, side: f32, color: impl Into<Hsla>) -> IconElement {
         symbol: None,
         spin: None,
         fit: None,
+        pieces: None,
+        under: None,
     }
 }
 
@@ -256,6 +339,143 @@ impl IconElement {
         self
     }
 
+    pub fn in_pieces(mut self, pieces: GlyphPieces) -> Self {
+        self.pieces = Some(pieces);
+        self
+    }
+
+    pub fn over_glyph(mut self, under: &'static str) -> Self {
+        self.under = Some(under);
+        self
+    }
+
+    fn paint_pieces(
+        &self,
+        pieces: &GlyphPieces,
+        glyph: SymbolGlyph,
+        (frame, placed): (Bounds<Pixels>, Bounds<Pixels>),
+        fit: f32,
+        window: &mut Window,
+    ) -> Result<(), anyhow::Error> {
+        let scale_factor = window.scale_factor();
+        let (point_size, weight) = (f32::from(self.size), self.weight);
+        fn raster(
+            name: &str,
+            point_size: f32,
+            weight: SymbolWeight,
+            scale: f32,
+        ) -> SymbolRaster<'_> {
+            SymbolRaster {
+                name,
+                point_size,
+                weight,
+                scale,
+            }
+        }
+        let own_name = self.symbol_raster_name();
+        let mask = own_name.as_ref().and_then(|name| {
+            cached_symbol_mask(&raster(name, point_size, weight, scale_factor), fit)
+        });
+        let other = |name: &str| {
+            let drawn = drawn_symbol_name(name);
+            fitted_symbol_glyph(
+                &raster(&drawn, point_size, weight, scale_factor),
+                fit,
+                gpui::white(),
+            )
+            .map(|other| {
+                let at = glyph_bounds(frame, &other, scale_factor, self.centres_ink);
+                (other.image, at)
+            })
+        };
+        let gained = self.under.and_then(|under| {
+            other(under)?;
+            let under = drawn_symbol_name(under);
+            ink_gained_for(
+                &raster(own_name.as_deref()?, point_size, weight, scale_factor),
+                &raster(&under, point_size, weight, scale_factor),
+                fit,
+            )
+        });
+        let shown = pieces(&PlacedGlyph {
+            bounds: placed,
+            scale_factor,
+            point: f32::from(self.size),
+            mask,
+            gained: gained.clone(),
+        });
+        for piece in shown {
+            if piece.opacity <= 0.0 || piece.scale <= 0.0 || piece.clip.is_empty() {
+                continue;
+            }
+            let base = match piece.glyph {
+                None => Some((glyph.image.clone(), placed)),
+                Some(name) => other(name),
+            };
+            let Some((image, at)) = base else {
+                continue;
+            };
+            let over = piece.over.and_then(|share| {
+                let gained = gained.as_ref()?;
+                let column = |x: Pixels| {
+                    (f32::from(x - at.origin.x) * scale_factor).round().max(0.0) as usize
+                };
+                gained
+                    .any_in_columns(column(piece.clip.left()), column(piece.clip.right()))
+                    .then(|| (gained.image.clone(), share))
+            });
+            let color = self.color;
+            let paint = |window: &mut Window| {
+                window.with_content_mask(Some(ContentMask { bounds: piece.clip }), |window| {
+                    let unit = TransformationMatrix::unit();
+                    match over {
+                        None => window.paint_image_mask(
+                            at,
+                            image,
+                            0,
+                            unit,
+                            color.opacity(piece.opacity.min(1.0)),
+                        ),
+                        Some((gained, share)) => window.with_opacity(
+                            Some(color.a * piece.opacity.min(1.0)),
+                            true,
+                            |window| {
+                                let solid = Hsla { a: 1.0, ..color };
+                                window.paint_image_mask(at, image, 0, unit, solid)?;
+                                window.paint_image_mask(
+                                    at,
+                                    gained,
+                                    0,
+                                    unit,
+                                    solid.opacity(share.clamp(0.0, 1.0)),
+                                )
+                            },
+                        ),
+                    }
+                })
+            };
+            if piece.scale < 1.0 {
+                window.with_transform(
+                    piece.clip.center(),
+                    piece.scale,
+                    gpui::radians(0.0),
+                    paint,
+                )?;
+            } else {
+                paint(window)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn symbol_raster_name(&self) -> Option<String> {
+        Some(drawn_symbol_name(
+            self.symbol
+                .as_ref()
+                .map_or(self.icon.symbol_name(), |name| name.as_ref()),
+        ))
+    }
+
     fn system_symbol(&self, window: &Window) -> Option<SymbolGlyph> {
         self.system_symbol_at(window.scale_factor(), 1.0)
     }
@@ -279,11 +499,7 @@ impl IconElement {
     }
 
     fn system_symbol_at(&self, scale: f32, fit: f32) -> Option<SymbolGlyph> {
-        let name = drawn_symbol_name(
-            self.symbol
-                .as_ref()
-                .map_or(self.icon.symbol_name(), |name| name.as_ref()),
-        );
+        let name = self.symbol_raster_name()?;
         fitted_symbol_glyph(
             &SymbolRaster {
                 name: &name,
@@ -348,25 +564,30 @@ impl Element for IconElement {
         if self.color.a <= 0.0 {
             return;
         }
-        if let Some((glyph, _)) = self.fitted_symbol(window) {
+        if let Some((glyph, fit)) = self.fitted_symbol(window) {
             let placed = glyph_bounds(bounds, &glyph, window.scale_factor(), self.centres_ink);
-            let painted = match self.spin {
-                Some(turn) => window.paint_animated_image_mask(
-                    placed,
-                    glyph.image,
-                    0,
-                    TimedTransformation::rotation(turn, Transformation::default())
-                        .with_max_fps(30.0),
-                    self.color,
-                    cx,
-                ),
-                None => window.paint_image_mask(
-                    placed,
-                    glyph.image,
-                    0,
-                    TransformationMatrix::unit(),
-                    self.color,
-                ),
+            let painted = match (&self.pieces, self.spin) {
+                (Some(pieces), _) => {
+                    self.paint_pieces(pieces, glyph, (bounds, placed), fit, window)
+                }
+                (None, spin) => match spin {
+                    Some(turn) => window.paint_animated_image_mask(
+                        placed,
+                        glyph.image,
+                        0,
+                        TimedTransformation::rotation(turn, Transformation::default())
+                            .with_max_fps(30.0),
+                        self.color,
+                        cx,
+                    ),
+                    None => window.paint_image_mask(
+                        placed,
+                        glyph.image,
+                        0,
+                        TransformationMatrix::unit(),
+                        self.color,
+                    ),
+                },
             };
             match painted {
                 Ok(()) => return,

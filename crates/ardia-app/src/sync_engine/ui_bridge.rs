@@ -294,6 +294,7 @@ fn write_choices_each(
         key_store,
         Arc::new(super::keys::KeyState::default()),
         super::vault::ubiquity(),
+        data_dir,
     );
     let key_for = |_: &str| None;
     let handle = match store::migrate::open(data_dir, fs.clone(), &key_for) {
@@ -464,29 +465,22 @@ fn write_unmigrated(
     fs: &dyn super::store::Durable,
     choice: &SyncChoice,
 ) -> Result<Unmigrated, String> {
-    let dir = ardia_state::DataDir::new(data_dir);
-    let mut doc = if matches!(choice, SyncChoice::Stop) {
-        match super::store::migrate::read_legacy_doc(fs, data_dir) {
-            Ok(super::store::migrate::LegacyDoc::Doc(doc)) => *doc,
-            Ok(_) => return Err("sync.json isn't waiting to move anymore".into()),
-            Err(problem) => return Err(format!("sync.json couldn't be read: {problem}")),
-        }
-    } else {
-        super::store::migrate::editable_legacy_doc(fs, data_dir)?
-    };
+    let before = super::store::migrate::waiting_legacy_doc(fs, data_dir)?;
+    if let SyncChoice::Profile(profile, _) | SyncChoice::OpenTabs(profile, _) = choice
+        && !before.profiles.contains_key(profile.as_str())
+    {
+        super::store::migrate::check_absent_legacy_profile(fs, data_dir, profile.as_str())?;
+        return Ok(Unmigrated::DoesntApply);
+    }
+    let mut doc = before.clone();
     match choice {
         SyncChoice::Type(data_type, on) => {
             doc.types.insert(data_type.clone(), *on);
         }
         SyncChoice::Profile(profile, on) => {
-            if !crate::profile_sync::mark_profile_synced(&mut doc, profile, *on) {
-                return Ok(Unmigrated::DoesntApply);
-            }
+            crate::profile_sync::mark_profile_synced(&mut doc, profile, *on);
         }
         SyncChoice::OpenTabs(profile, on) => {
-            if !doc.profiles.contains_key(profile.as_str()) {
-                return Ok(Unmigrated::DoesntApply);
-            }
             crate::profile_sync::mark_open_tabs_synced(&mut doc, profile, *on);
         }
         SyncChoice::Stop => {
@@ -504,11 +498,7 @@ fn write_unmigrated(
             };
         }
     }
-    match ardia_state::persistence::documents::save_sync(&dir, &doc) {
-        Ok(true) => Ok(Unmigrated::Saved),
-        Ok(false) => Err("sync.json wasn't written".into()),
-        Err(problem) => Err(problem.to_string()),
-    }
+    super::store::migrate::patch_legacy_doc(fs, data_dir, &before, &doc).map(|_| Unmigrated::Saved)
 }
 
 fn preview_choices(coordinator: &AppCoordinator, status: &mut SyncStatus) {
@@ -663,6 +653,18 @@ pub fn shutdown_by(
     coordinator: &AppCoordinator,
     deadline: std::time::Instant,
 ) -> ardia_state::settled::Settled {
+    shutdown_saving_choices_by(
+        coordinator,
+        leaving_time_to_save_choices(deadline),
+        deadline,
+    )
+}
+
+pub fn shutdown_saving_choices_by(
+    coordinator: &AppCoordinator,
+    choices_by: std::time::Instant,
+    deadline: std::time::Instant,
+) -> ardia_state::settled::Settled {
     use ardia_state::settled::Settled;
     let (cold_start, drain_save) = {
         let mut bridge = coordinator.bridge.lock();
@@ -675,12 +677,8 @@ pub fn shutdown_by(
     if let Some(engine) = running(coordinator) {
         engine.host().stop_waiting_for_main();
     }
-    let built_in_time = cold_start_finished_by(
-        cold_start.as_deref(),
-        leaving_time_to_save_choices(deadline),
-        false,
-    )
-    .finished;
+    let built_in_time =
+        cold_start_finished_by(cold_start.as_deref(), choices_by.min(deadline), false).finished;
     let (mut choices_saved, unretried_error) = {
         let _serial = drain_save.lock();
         let held = take_choices(coordinator);
@@ -818,8 +816,25 @@ pub fn status(coordinator: &AppCoordinator) -> SyncStatus {
     } else {
         (SyncFolderState::Reachable, published.folder.is_some())
     };
-    let (probed_state, folder_exists) =
-        crate::sync_status::probed_folder(coordinator, published.folder.as_deref(), fallback);
+    let (probed_state, folder_exists) = if published
+        .folder
+        .as_deref()
+        .and_then(ardia_ui::sync_api::google_drive_account)
+        .is_some()
+    {
+        if published.status.data_missing {
+            (SyncFolderState::Missing, false)
+        } else if published.status.state == ardia_ui::sync_api::SyncState::Offline {
+            (
+                SyncFolderState::Unreadable(published.status.error.clone().unwrap_or_default()),
+                false,
+            )
+        } else {
+            (SyncFolderState::Reachable, true)
+        }
+    } else {
+        crate::sync_status::probed_folder(coordinator, published.folder.as_deref(), fallback)
+    };
     let folder_state = if published.enabled {
         probed_state
     } else {
@@ -887,12 +902,54 @@ pub fn action(coordinator: &AppCoordinator, action: SyncAction) -> SyncReply {
             ardia_telemetry::counts::count("sync_choices_held_for_cold_init");
         }
     }
+    on_sync_thread(
+        coordinator,
+        SyncAnswer::Failed("Sync isn’t available in this build.".to_owned()),
+        move |engine| super::actions::run(engine, action),
+    )
+}
+
+pub fn add_remote_profile(
+    coordinator: &AppCoordinator,
+    sync_id: String,
+    still_wanted: impl FnOnce() -> bool + Send + 'static,
+) -> futures::channel::oneshot::Receiver<Option<ProfileId>> {
+    on_sync_thread(coordinator, None, move |engine| {
+        engine.add_remote_profile_if(&sync_id, still_wanted)
+    })
+}
+
+pub fn send_tab(
+    coordinator: &AppCoordinator,
+    tab: ardia_state::TabId,
+    device: String,
+    checked_url: String,
+    still_wanted: impl FnOnce() -> bool + Send + 'static,
+) -> futures::channel::oneshot::Receiver<bool> {
+    on_sync_thread(coordinator, false, move |engine| {
+        engine.send_tab_if(&tab, &device, Some(&checked_url), still_wanted)
+    })
+}
+
+pub fn remove_remote_profile(
+    coordinator: &AppCoordinator,
+    sync_id: String,
+    still_wanted: impl FnOnce() -> bool + Send + 'static,
+) -> futures::channel::oneshot::Receiver<Option<bool>> {
+    on_sync_thread(coordinator, None, move |engine| {
+        engine.remove_remote_profile_saved_if(&sync_id, still_wanted)
+    })
+}
+
+fn on_sync_thread<T: Send + 'static>(
+    coordinator: &AppCoordinator,
+    unavailable: T,
+    work: impl FnOnce(&Arc<SyncEngine>) -> T + Send + 'static,
+) -> futures::channel::oneshot::Receiver<T> {
     let (sender, reply) = futures::channel::oneshot::channel();
     when_ready(coordinator, move |engine| {
         let Some(engine) = engine else {
-            let _ = sender.send(SyncAnswer::Failed(
-                "Sync isn’t available in this build.".to_owned(),
-            ));
+            let _ = sender.send(unavailable);
             return;
         };
         let carried = crate::counted::carried();
@@ -900,7 +957,7 @@ pub fn action(coordinator: &AppCoordinator, action: SyncAction) -> SyncReply {
             .name("ardia-sync-action".into())
             .spawn(move || {
                 let _counting = carried.enter();
-                let answer = super::actions::run(&engine, action);
+                let answer = work(&engine);
                 engine.publish(None);
                 let _ = sender.send(answer);
             });
@@ -909,4 +966,59 @@ pub fn action(coordinator: &AppCoordinator, action: SyncAction) -> SyncReply {
         }
     });
     reply
+}
+
+#[cfg(test)]
+mod deferred_choice_tests {
+    use super::*;
+    use crate::sync_engine::keys::FileKeyStore;
+    use crate::sync_engine::store::RealFs;
+    use ardia_state::{BrowserState, BrowserStore, IdGen};
+
+    #[test]
+    fn a_choice_for_an_unreadable_deferred_profile_is_reported_and_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.json");
+        let original = br#"{"v":1,"enabled":true,"deviceId":"WAIT","profiles":{"p:1":{"syncId":"x","enabled":"future"},"p:2":{"syncId":"y"}}}"#;
+        std::fs::write(&path, original).unwrap();
+        let browser = Arc::new(BrowserStore::in_memory(
+            BrowserState::default(),
+            IdGen::new(1),
+        ));
+        let choose = |choice| {
+            write_choices_each(
+                &browser,
+                Arc::new(FileKeyStore::new(dir.path())),
+                Arc::new(RealFs),
+                dir.path(),
+                &[choice],
+                false,
+            )
+        };
+        let profile = ProfileId::from("p:1");
+        for choice in [
+            SyncChoice::Profile(profile.clone(), true),
+            SyncChoice::OpenTabs(profile, false),
+        ] {
+            let result = choose(choice);
+            assert!(!result.ok);
+            assert_eq!(result.processed, 0);
+            assert_eq!(result.landed, [false]);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+
+        let missing = choose(SyncChoice::Profile(ProfileId::from("p:missing"), true));
+        assert!(missing.ok);
+        assert_eq!(missing.processed, 1);
+        assert_eq!(missing.landed, [false]);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let readable = choose(SyncChoice::Profile(ProfileId::from("p:2"), true));
+        assert!(readable.ok);
+        assert_eq!(readable.landed, [true]);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["profiles"]["p:1"]["enabled"], "future");
+        assert_eq!(saved["profiles"]["p:2"]["enabled"], true);
+    }
 }

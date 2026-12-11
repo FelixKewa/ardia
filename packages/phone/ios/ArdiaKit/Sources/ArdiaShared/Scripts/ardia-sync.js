@@ -20,7 +20,23 @@ __define("packages/sync/src/companion/index.ts", function (exports, __require) {
   __exportAll(exports, __require("packages/sync/src/scopeState.ts"));
   __exportAll(exports, __require("packages/sync/src/companion/state.ts"));
   __exportAll(exports, __require("packages/sync/src/companion/cycle.ts"));
+  __exportAll(exports, __require("packages/sync/src/companion/sendState.ts"));
+  __export(exports, "companionSaveLogin", () => __require("packages/sync/src/companion/saves.ts")["companionSaveLogin"]);
   __export(exports, "buildView", () => __require("packages/sync/src/companion/view.ts")["buildView"]);
+  __export(exports, "escapedBytes", () => __require("packages/sync/src/companion/logins.ts")["escapedBytes"]);
+  __export(exports, "fillableOrigin", () => __require("packages/sync/src/companion/logins.ts")["fillableOrigin"]);
+  __export(exports, "INDEX_HEADER_BYTES", () => __require("packages/sync/src/companion/logins.ts")["INDEX_HEADER_BYTES"]);
+  __export(exports, "LONGEST_OWNER_ESCAPED_BYTES", () => __require("packages/sync/src/companion/logins.ts")["LONGEST_OWNER_ESCAPED_BYTES"]);
+  __export(exports, "LONGEST_PROFILE_ESCAPED_BYTES", () => __require("packages/sync/src/companion/logins.ts")["LONGEST_PROFILE_ESCAPED_BYTES"]);
+  __export(exports, "LONGEST_SEALED", () => __require("packages/sync/src/companion/logins.ts")["LONGEST_SEALED"]);
+  __export(exports, "LONGEST_USERNAME", () => __require("packages/sync/src/companion/logins.ts")["LONGEST_USERNAME"]);
+  __export(exports, "MOST_INDEX_BYTES", () => __require("packages/sync/src/companion/logins.ts")["MOST_INDEX_BYTES"]);
+  __export(exports, "MOST_LOGIN_BYTES", () => __require("packages/sync/src/companion/logins.ts")["MOST_LOGIN_BYTES"]);
+  __export(exports, "MOST_LOGINS", () => __require("packages/sync/src/companion/logins.ts")["MOST_LOGINS"]);
+  __export(exports, "ROW_OVERHEAD", () => __require("packages/sync/src/companion/logins.ts")["ROW_OVERHEAD"]);
+
+
+
 
 
 
@@ -34,20 +50,20 @@ __define("packages/sync/src/companion/index.ts", function (exports, __require) {
 __define("packages/sync/src/canon.ts", function (exports, __require) {
   __export(exports, "canonical", () => canonical);
 function canonical(value         )         {
-  return JSON.stringify(sortKeys(value));
+  return write(value)          ;
 }
 
-function sortKeys(value         )          {
-  if (Array.isArray(value)) return value.map(sortKeys);
+function write(value         )                     {
+  if (Array.isArray(value)) return `[${Array.from(value, (item) => write(item) ?? "null").join(",")}]`;
   if (value && typeof value === "object") {
-    const out                          = {};
+    const members           = [];
     for (const key of Object.keys(value).sort()) {
-      const v = (value                           )[key];
-      if (v !== undefined) out[key] = sortKeys(v);
+      const member = write((value                           )[key]);
+      if (member !== undefined) members.push(`${JSON.stringify(key)}:${member}`);
     }
-    return out;
+    return `{${members.join(",")}}`;
   }
-  return value;
+  return JSON.stringify(value);
 }
 
 });
@@ -57,15 +73,23 @@ __define("packages/sync/src/hlc.ts", function (exports, __require) {
                          
 
 const WALL_DIGITS = 9;
+const WALL_MAX = 36 ** WALL_DIGITS - 1;
 const COUNTER_DIGITS = 4;
 const COUNTER_MAX = 36 ** COUNTER_DIGITS - 1;
+const OLDEST_COUNTER_DIGITS = 12;
+
+const clamp = (n        , max        ) => Math.min(Math.max(0, Math.floor(n)), max);
 
 const formatHLC = (wall        , counter        , device        )      =>
-  `${Math.max(0, Math.floor(wall)).toString(36).padStart(WALL_DIGITS, "0")}.${counter.toString(36).padStart(COUNTER_DIGITS, "0")}.${device}`;
+  `${clamp(wall, WALL_MAX).toString(36).padStart(WALL_DIGITS, "0")}.${clamp(counter, COUNTER_MAX).toString(36).padStart(COUNTER_DIGITS, "0")}.${device}`;
 
-function parseHLC(h     )                                                    {
-  const [wall = "0", counter = "0", ...device] = h.split(".");
-  return { wall: parseInt(wall, 36), counter: parseInt(counter, 36), device: device.join(".") };
+const WALL_SHAPE = new RegExp(`^[0-9a-z]{${WALL_DIGITS}}$`);
+const COUNTER_SHAPE = new RegExp(`^[0-9a-z]{${COUNTER_DIGITS},${OLDEST_COUNTER_DIGITS}}$`);
+
+function parseHLC(h     )                                           {
+  const [wall = "", counter = "", ...device] = h.split(".");
+  if (!device.length || !WALL_SHAPE.test(wall) || !COUNTER_SHAPE.test(counter)) return null;
+  return { wall: parseInt(wall, 36), counter: parseInt(counter, 36) };
 }
 
 const hlcWall = (h     ) => parseInt(h.slice(0, WALL_DIGITS), 36);
@@ -83,13 +107,15 @@ class Clock {
   }
 
   tick()      {
-    const t = this.now();
+    const t = clamp(this.now(), WALL_MAX);
     if (t > this.wall) {
       this.wall = t;
       this.counter = 0;
     } else if (this.counter >= COUNTER_MAX) {
-      this.wall++;
-      this.counter = 0;
+      if (this.wall < WALL_MAX) {
+        this.wall++;
+        this.counter = 0;
+      }
     } else {
       this.counter++;
     }
@@ -97,11 +123,15 @@ class Clock {
   }
 
   at(time        )      {
-    return formatHLC(Math.min(time, this.now()), 0, this.device);
+    const now = this.now();
+    return formatHLC(Number.isNaN(time) ? now : Math.min(time, now), 0, this.device);
   }
 
   observe(h     ) {
-    const { wall, counter } = parseHLC(h);
+    const parsed = parseHLC(h);
+    if (!parsed) return;
+    let { wall, counter } = parsed;
+    if (counter > COUNTER_MAX) [wall, counter] = wall >= WALL_MAX ? [WALL_MAX, COUNTER_MAX] : [wall + 1, 0];
     if (wall > this.wall || (wall === this.wall && counter > this.counter)) {
       this.wall = wall;
       this.counter = counter;
@@ -118,27 +148,38 @@ __define("packages/sync/src/order.ts", function (exports, __require) {
   __export(exports, "assignPositions", () => assignPositions);
 const DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const BASE = DIGITS.length;
+const BASE62 = /^[0-9A-Za-z]+$/;
 const digit = (c                    ) => (c === undefined ? 0 : DIGITS.indexOf(c));
 
 function positionBetween(a        , b               )         {
-  if (b !== null && a >= b) throw new Error(`positionBetween: ${a} >= ${b}`);
-  if (b !== null) {
-    let n = 0;
-    while ((a[n] ?? "0") === b[n]) n++;
-    if (n > 0) return b.slice(0, n) + positionBetween(a.slice(n), b.slice(n));
+  let head = "";
+  for (;;) {
+    if (b !== null && a >= b) throw new Error(`positionBetween: ${a} >= ${b}`);
+    if (b !== null) {
+      let n = 0;
+      while ((a[n] ?? "0") === b[n]) n++;
+      if (n > 0) {
+        head += b.slice(0, n);
+        a = a.slice(n);
+        b = b.slice(n);
+        continue;
+      }
+    }
+    const da = digit(a[0]);
+    const db = b !== null ? digit(b[0]) : BASE;
+    if (db - da > 1) return head + DIGITS[Math.round((da + db) / 2)] ;
+    if (b !== null && b.length > 1) return head + b.slice(0, 1);
+    head += DIGITS[da] ;
+    a = a.slice(1);
+    b = null;
   }
-  const da = digit(a[0]);
-  const db = b !== null ? digit(b[0]) : BASE;
-  if (db - da > 1) return DIGITS[Math.round((da + db) / 2)] ;
-  if (b !== null && b.length > 1) return b.slice(0, 1);
-  return DIGITS[da]  + positionBetween(a.slice(1), null);
 }
 
 function assignPositions(existing                        )           {
   const tails           = [];
   const previous = new Array        (existing.length).fill(-1);
   existing.forEach((p, i) => {
-    if (p === undefined || !p || p.endsWith("0")) return;
+    if (typeof p !== "string" || !BASE62.test(p) || p.endsWith("0")) return;
     let lo = 0;
     let hi = tails.length;
     while (lo < hi) {
@@ -178,7 +219,6 @@ __define("packages/sync/src/scope.ts", function (exports, __require) {
   __export(exports, "startRebase", () => startRebase);
   __export(exports, "rebasing", () => rebasing);
   __export(exports, "takeSessionBaseWrites", () => takeSessionBaseWrites);
-  __export(exports, "flush", () => flush);
   __export(exports, "restoreJournal", () => restoreJournal);
   __export(exports, "writtenSeq", () => writtenSeq);
   __export(exports, "pull", () => pull);
@@ -186,6 +226,7 @@ __define("packages/sync/src/scope.ts", function (exports, __require) {
   __export(exports, "syncScope", () => syncScope);
   __exportAll(exports, __require("packages/sync/src/scopeKeys.ts"));
   __export(exports, "compactionDue", () => __require("packages/sync/src/compaction.ts")["compactionDue"]);
+  __export(exports, "flush", () => __require("packages/sync/src/outgoing.ts")["flush"]);
   __export(exports, "parseSyncFile", () => __require("packages/sync/src/syncFile.ts")["parseSyncFile"]);
 const { canonical } = __require("packages/sync/src/canon.ts");
 const { hlcWall } = __require("packages/sync/src/hlc.ts");
@@ -193,22 +234,20 @@ const { holdsBack, noteFileHealth } = __require("packages/sync/src/fileHealth.ts
 const { baseKeysWith, baseWritesUnder, dropBase, dropRecord, putBase, putRecord, visible } = __require("packages/sync/src/scopeKeys.ts");
 
 const { covered, isApplied, markApplied, raiseApplied } = __require("packages/sync/src/applied.ts");
-const { awaitsRecovery, cancelIfRaced, countReapplied, failedTargets, finishBatch, settleOwedRetirements, startApplying, takeReapplied, writeAhead } = __require("packages/sync/src/applyBatches.ts");
+const { awaitsRecovery, cancelIfRaced, countReapplied, failedTargets, finishWriteAhead, settleOwedRetirements, startApplying, takeReapplied, writeAhead } = __require("packages/sync/src/applyBatches.ts");
 const { recoverBatches } = __require("packages/sync/src/applyRecovery.ts");
-const { parseSyncFile } = __require("packages/sync/src/syncFile.ts");
+const { ingestOrder, parseSyncFile } = __require("packages/sync/src/syncFile.ts");
+const { discardUnsent, flush, settleWhenDurable, utf8Size } = __require("packages/sync/src/outgoing.ts");
 const { DEFAULTS, newestSnapshot, prune, retiredBy, compactionDue } = __require("packages/sync/src/compaction.ts");
 
 
-                                                                                                                                 
 
+const { has, own, putOwn, see } = __require("packages/sync/src/scopeState.ts");
 
-function see(state            , device        , at        ) {
-  if (!(device in state.seen) || at > state.seen[device] ) state.seen[device] = at;
-}
 
 function mergeRecord(state            , key        , record            , clock       )          {
   clock.observe(record.h);
-  const current = state.records[key];
+  const current = own(state.records, key);
   if (current && current.h >= record.h) return false;
   putRecord(state, key, record);
   return true;
@@ -227,11 +266,13 @@ function ingestSnapshot(state            , file              , clock       , cha
   for (const [device, at] of Object.entries(file.seen)) see(state, device, at);
   see(state, file.device, file.at);
   for (const [key, record] of Object.entries(file.records)) {
-    if (!(key in state.records) && isApplied(state, record.o)) continue;
+    if (isApplied(state, record.o)) continue;
     if (mergeRecord(state, key, record, clock)) changed.add(key);
   }
+  const unsent = new Map(state.outbox.map((op) => [op.k, op.h]));
   for (const key in state.records) {
-    if (!(key in file.records) && covered(file.vv, state.records[key] .o)) {
+    const record = state.records[key] ;
+    if (unsent.get(key) !== record.h && own(state.skippedOversized, key) !== record.h && !has(file.records, key) && covered(file.vv, record.o)) {
       dropRecord(state, key);
       changed.add(key);
     }
@@ -240,21 +281,6 @@ function ingestSnapshot(state            , file              , clock       , cha
 }
 
 const parseBase = (json                    ) => (json === undefined ? undefined : (JSON.parse(json)           ));
-
-const settling = new WeakMap                            ();
-
-function settleWhenDurable(state            , settle            ) {
-  const queue = settling.get(state);
-  if (queue) queue.push(settle);
-  else settling.set(state, [settle]);
-}
-
-function settleDurable(state            ) {
-  const queue = settling.get(state);
-  if (!queue) return;
-  settling.delete(state);
-  for (const settle of queue) settle();
-}
 
                                                             
                                                     
@@ -303,7 +329,7 @@ const publishesLate = (state            , adapter         ) => !!adapter.publish
 
 function noteRebased(state            , adapter         ) {
   if (!rebasing(state, adapter)) return;
-  for (const key of baseKeysWith(state, adapter.prefix)) if (!(key in state.records)) dropBase(state, key);
+  for (const key of baseKeysWith(state, adapter.prefix)) if (!has(state.records, key)) dropBase(state, key);
   state.rebase .push(adapter.prefix);
   rebasesFinished.set(state, (rebasesFinished.get(state) ?? 0) + 1);
 }
@@ -317,8 +343,8 @@ async function changesOf(state            , adapter         , now        , optio
   let pending                     = null;
   const queued = (key        ) => (pending ??= new Set([...state.outbox, ...(state.journal ?? []).flatMap((f) => f.ops)].map((op) => op.k))).has(key);
   const extractWith = (baseJson                                     ) =>
-    Promise.resolve(adapter.extract((key) => parseBase(baseJson(key)), queued, now, (key) => key in state.records, (key) => state.records[key]?.v, (key) => state.records[key]?.h, baseJson));
-  const first = await extractWith((key) => state.base[key]);
+    Promise.resolve(adapter.extract((key) => parseBase(baseJson(key)), queued, now, (key) => has(state.records, key), (key) => own(state.records, key)?.v, (key) => own(state.records, key)?.h, baseJson));
+  const first = await extractWith((key) => own(state.base, key));
   const extraction = first && state.applying ? await recoverBatches(state, adapter.prefix, first, adapter.extractUsesBase ? extractWith : null, !!adapter.savesWhole, options) : first;
   if (!extraction) return null;
   const changes           = [];
@@ -328,21 +354,21 @@ async function changesOf(state            , adapter         , now        , optio
     if (value === null || value === undefined) throw new Error(`[sync] ${key}: a live value can't be null`);
     const json = knownJson?.(key, value) ?? canonical(value);
     if (unsettled?.get(key)?.has(json)) return;
-    if (adopting && key in state.records && !keepLocal?.(key)) return;
-    if (state.base[key] === json && (!(republish?.(key) || (adopting && keepLocal?.(key))) || awaitsRecovery(state, key))) return;
+    if (adopting && has(state.records, key) && !keepLocal?.(key)) return;
+    if (own(state.base, key) === json && (!(republish?.(key) || (adopting && keepLocal?.(key))) || awaitsRecovery(state, key))) return;
     changes.push({ key, value, json });
   });
   const keys = adopting ? [] : baseKeysWith(state, adapter.prefix);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i] ;
-    if (!(key in state.base) || values.has(key) || ignore?.(key) || unsettled?.get(key)?.has("null")) continue;
+    if (!has(state.base, key) || values.has(key) || ignore?.(key) || unsettled?.get(key)?.has("null")) continue;
     changes.push({ key, value: null, json: "null" });
   }
   return { changes, settle: extraction.published, source };
 }
 
 function stampOf(state            , adapter         , clock       , { key, value }        )      {
-  const editedAt = !state.records[key] && value !== null ? adapter.editedAt?.(value) : undefined;
+  const editedAt = !own(state.records, key) && value !== null ? adapter.editedAt?.(value) : undefined;
   return editedAt !== undefined ? clock.at(editedAt) : clock.tick();
 }
 
@@ -361,7 +387,7 @@ async function publishAdapter(state            , adapter         , clock       ,
     else putBase(state, key, json);
     const candidate = stamps?.get(key);
     const h = candidate?.json === json ? candidate.h : stampOf(state, adapter, clock, change);
-    const known = state.records[key];
+    const known = own(state.records, key);
     if (known && known.h >= h) continue;
     putRecord(state, key, { h, v: value, o: [device, state.seq + 1] });
     state.outbox.push({ k: key, h, v: value });
@@ -373,37 +399,33 @@ async function publishAdapter(state            , adapter         , clock       ,
   return published;
 }
 
-async function flush(state            , transport           , scope        , device        , now        , options               = {}) {
-  if (state.outbox.length) {
-    state.seq++;
-    (state.journal ??= []).push({ v: 1, kind: "log", device, seq: state.seq, at: now, ops: state.outbox });
-    state.outbox = [];
-  }
-  if (!state.journal?.length) return;
-  if (options.persist) {
-    await options.persist(state.journal);
-    settleDurable(state);
-  }
-  while (state.journal.length) {
-    const file = state.journal[0] ;
-    const payload = JSON.stringify(file);
-    const id = await transport.write(scope, payload);
-    state.files[id] = { d: file.device, k: "log", s: file.seq, at: file.at, b: payload.length };
-    state.journal.shift();
-    markApplied(state, file.device, file.seq);
-    see(state, file.device, now);
-  }
-  delete state.journal;
-  settleDurable(state);
-}
-
 function restoreJournal(state            , batches           , clock       , written = 0) {
-  const saved = state.seq;
   for (const file of [...batches].sort((a, b) => a.seq - b.seq)) {
+    const pending = state.journal?.findIndex((batch) => batch.device === file.device && batch.seq === file.seq) ?? -1;
+    if (pending >= 0) {
+      const previous = state.journal [pending] ;
+      const pairs = new Set(file.ops.map((op) => JSON.stringify([op.k, op.h])));
+      const ops = previous.ops.filter((op) => pairs.has(JSON.stringify([op.k, op.h])));
+      if (ops.length !== previous.ops.length) {
+        const kept = new Set(ops);
+        discardUnsent(state, previous.ops.filter((op) => !kept.has(op)));
+        state.journal [pending] = { ...previous, ops };
+      }
+      continue;
+    }
     if (file.seq <= state.seq) continue;
-    if (file.seq === saved + 1) state.outbox = [];
+    if (state.outbox.length) {
+      const replayed = new Map(file.ops.map((op) => [op.k, op.h]));
+      state.outbox = state.outbox.filter((op) => {
+        const stamp = replayed.get(op.k);
+        return stamp === undefined || stamp < op.h;
+      });
+    }
     for (const op of file.ops) {
-      mergeRecord(state, op.k, { h: op.h, v: op.v, o: [file.device, file.seq] }, clock);
+      const restored             = { h: op.h, v: op.v, o: [file.device, file.seq] };
+      if (own(state.records, op.k)?.h === op.h) putRecord(state, op.k, restored);
+      else mergeRecord(state, op.k, restored, clock);
+      if (own(state.records, op.k) .h > op.h) continue;
       if (op.v === null) dropBase(state, op.k);
       else putBase(state, op.k, canonical(op.v));
     }
@@ -418,7 +440,9 @@ const writtenSeq = (state            ) => state.seq - (state.journal?.length ?? 
 
 async function pull(state            , transport           , scope        , clock       , now        , options               = {}) {
   const { damagedGiveUp } = { ...DEFAULTS, ...options };
-  const listing = await transport.read(scope, Object.keys(state.files).filter((id) => state.files[id] .k !== "bad"));
+  const bounded = options.maxPayloadBytes !== undefined;
+  const known = Object.entries(state.files).filter(([, file]) => file.k !== "bad" || bounded && now >= file.at && now - file.at < 300_000);
+  const listing = await transport.read(scope, known.map(([id]) => id));
   const changed = new Set        ();
   const parsed                                              = [];
   const unreadable = listing.damaged.map(({ id }) => id);
@@ -427,7 +451,7 @@ async function pull(state            , transport           , scope        , cloc
     if (file) parsed.push({ id, file, b: payload.length });
     else unreadable.push(id);
   }
-  parsed.sort((a, b) => (a.file.kind === b.file.kind ? 0 : a.file.kind === "snapshot" ? -1 : 1));
+  parsed.sort(ingestOrder);
   for (const { id, file, b } of parsed) {
     if (file.kind === "snapshot") {
       ingestSnapshot(state, file, clock, changed);
@@ -440,6 +464,10 @@ async function pull(state            , transport           , scope        , cloc
   const present = new Set(listing.present);
   for (const id of Object.keys(state.files)) if (!present.has(id)) delete state.files[id];
   noteFileHealth(state, { read: parsed.map(({ id }) => id), unreadable, pending: listing.pending, present }, now, damagedGiveUp);
+  if (bounded) for (const id of unreadable) {
+    const file = state.files[id];
+    if (file?.k === "bad") file.at = now;
+  }
   return changed;
 }
 
@@ -454,11 +482,11 @@ async function applyAdapter(state            , adapter         , keys           
     else dropBase(state, key);
   };
   const landed = new Set        ();
-  const changing = new Set([...mine].filter((key) => (state.base[key] ?? "null") !== (view.has(key) ? canonical(view.get(key)) : "null")));
+  const changing = new Set([...mine].filter((key) => (own(state.base, key) ?? "null") !== (view.has(key) ? canonical(view.get(key)) : "null")));
   let ok                 = false;
   try {
     const records = {
-      known: (key        ) => key in state.records,
+      known: (key        ) => has(state.records, key),
       now,
       horizon,
       joined: applyAs[adapter.prefix] === "joined",
@@ -467,7 +495,7 @@ async function applyAdapter(state            , adapter         , keys           
       landed: (key        ) => void landed.add(key),
       defer: (key        ) => void (mine.has(key) && deferred.add(key)),
     };
-    ok = held() ? false : await adapter.apply(view, mine, (key) => parseBase(state.base[key]), records);
+    ok = held() ? false : await adapter.apply(view, mine, (key) => parseBase(own(state.base, key)), records);
   } catch (error) {
     console.warn(`[sync] applying ${adapter.prefix} failed`, error);
   }
@@ -495,16 +523,21 @@ async function compact(state            , transport           , scope        , d
   }
   await flush(state, transport, scope, device, now, options);
   const records                             = {};
+  const dropped                          = [];
   const tombstoneTTL = Object.keys(state.extra).length ? 2 * o.tombstoneTTL : o.tombstoneTTL;
   for (const [key, record] of Object.entries(state.records)) {
-    const drop = record.v === null ? now - hlcWall(record.h) > tombstoneTTL : o.expired(key, record.v, now);
-    if (drop) dropRecord(state, key);
-    else records[key] = record;
+    const drop = record.v === null ? now - hlcWall(record.h) > tombstoneTTL : o.expired(key, record.v, now) || (o.writeDeadline?.(key, record.v) ?? Infinity) <= now;
+    if (drop) dropped.push([key, record.h]);
+    else putOwn(records, key, record);
   }
   const vv = { ...state.vv };
   const file               = { v: 1, kind: "snapshot", device, at: now, vv, seen: { ...state.seen }, records };
   const payload = JSON.stringify(file);
+  if (state.skippedOversized && Object.keys(state.skippedOversized).length) return false;
+  if (options.maxPayloadBytes !== undefined && utf8Size(payload) > options.maxPayloadBytes) return false;
   const id = await transport.write(scope, payload);
+  if (id === null) return false;
+  for (const [key, h] of dropped) if (own(state.records, key)?.h === h) dropRecord(state, key);
   state.files[id] = { d: device, k: "snapshot", vv, at: now, b: payload.length };
   state.snapshotAt = now;
   await prune(state, transport, scope, retiredBy(Object.entries(state.files), id, vv, now, o.pruneGrace, "logsAndSnapshots"));
@@ -535,7 +568,7 @@ async function syncScope(args
     if (publishesLate(state, adapter)) stamps.set(adapter, await candidateStamps(state, adapter, clock, now(), options));
     else published += (await publishAdapter(state, adapter, clock, device, now(), options)).size;
   }
-  await flush(state, transport, scope, device, now(), options);
+  await flush(state, transport, scope, device, now, options);
   const changed = await pull(state, transport, scope, clock, now(), options);
   const held = holdsBack(state, now(), options?.damagedGiveUp ?? DEFAULTS.damagedGiveUp);
   const keys = new Set([...state.unapplied, ...changed]);
@@ -561,7 +594,7 @@ async function syncScope(args
     journalFailed ||= !!ahead?.failed;
     heldApply ||= !!ahead?.failed;
     const applied = !heldApply && !rebaseWaits && !cancelled && (await applyAdapter(state, adapter, keys, now(), 2 * (options?.tombstoneTTL ?? DEFAULTS.tombstoneTTL), applyHeld, deferred));
-    finishBatch(ahead?.batch ?? null, applied, options);
+    finishWriteAhead(ahead, applied, keys, deferred, options);
     if (applied && !deferred.size && !held) noteRebased(state, adapter);
     heldApply ||= applyHeld();
     if (!applied) for (const key of keys) if (key.startsWith(adapter.prefix)) unapplied.push(key);
@@ -575,7 +608,7 @@ async function syncScope(args
     delete state.awaitRemote;
     delete state.awaitSince;
   }
-  await flush(state, transport, scope, device, now(), options);
+  await flush(state, transport, scope, device, now, options);
   if (journalFailed) throw new Error("[sync] couldn't journal what this cycle was about to apply");
   const compacted = await compact(state, transport, scope, device, now(), options);
   const snapshotBytes = compacted ? (newestSnapshot(Object.entries(state.files), device)?.[1].b ?? 0) : 0;
@@ -594,7 +627,7 @@ __define("packages/sync/src/scopeKeys.ts", function (exports, __require) {
   __export(exports, "baseKeysWith", () => baseKeysWith);
   __export(exports, "putBase", () => putBase);
   __export(exports, "dropBase", () => dropBase);
-                                                              
+const { has, own, putOwn } = __require("packages/sync/src/scopeState.ts");
 
 function visible(state            , prefix        )                       {
   const out = new Map                 ();
@@ -654,12 +687,14 @@ function countBaseWrite(state            , key        ) {
 }
 
 function putRecord(state            , key        , record            ) {
-  state.records[key] = record;
+  if (own(state.skippedOversized, key) !== record.h) delete state.skippedOversized?.[key];
+  putOwn(state.records, key, record);
   touch(state, "records", key);
 }
 
 function dropRecord(state            , key        ) {
-  if (!(key in state.records)) return;
+  if (!has(state.records, key)) return;
+  delete state.skippedOversized?.[key];
   delete state.records[key];
   touch(state, "records", key);
 }
@@ -680,9 +715,9 @@ function baseKeysWith(state            , prefix        )                    {
 }
 
 function putBase(state            , key        , json        ) {
-  const known = state.base[key];
+  const known = own(state.base, key);
   if (known === json) return;
-  state.base[key] = json;
+  putOwn(state.base, key, json);
   touch(state, "base", key);
   countBaseWrite(state, key);
   if (known !== undefined) return;
@@ -694,13 +729,175 @@ function putBase(state            , key        , json        ) {
 }
 
 function dropBase(state            , key        ) {
-  if (!(key in state.base)) return;
+  if (!has(state.base, key)) return;
   delete state.base[key];
   touch(state, "base", key);
   countBaseWrite(state, key);
   baseIndexes.get(state)?.forEach((keys) => {
     if (keys.live.delete(key)) keys.listed = null;
   });
+}
+
+});
+__define("packages/sync/src/scopeState.ts", function (exports, __require) {
+  __export(exports, "own", () => own);
+  __export(exports, "has", () => has);
+  __export(exports, "putOwn", () => putOwn);
+  __export(exports, "emptyScope", () => emptyScope);
+  __export(exports, "see", () => see);
+                                    
+
+                                                   
+                                                           
+                                            
+
+                                                                                                
+                            
+       
+                   
+                 
+             
+                             
+                               
+                                      
+  
+                                              
+
+                                                                                                                                                                                            
+
+                                                                                                                              
+
+                          
+                                      
+                               
+                      
+                             
+                                  
+                                  
+                                  
+                                        
+              
+               
+                                         
+                      
+                               
+                                      
+                               
+                  
+                        
+                      
+                    
+                    
+                                                 
+                          
+                     
+                  
+  
+
+const own =    (map                                         , key        )                => (map !== undefined && Object.hasOwn(map, key) ? map[key] : undefined);
+
+const has = (map                    , key        ) => map !== undefined && Object.hasOwn(map, key);
+
+function putOwn   (map                   , key        , value   ) {
+  if (key === "__proto__" && !Object.hasOwn(map, key)) Object.defineProperty(map, key, { value, writable: true, enumerable: true, configurable: true });
+  else map[key] = value;
+}
+
+const emptyScope = ()             => ({
+  records: {},
+  base: {},
+  unapplied: [],
+  vv: {},
+  extra: {},
+  files: {},
+  damaged: {},
+  seq: 0,
+  outbox: [],
+  seen: {},
+  joined: false,
+  snapshotAt: 0,
+  pending: 0,
+});
+
+                            
+                                                                                     
+                                                                            
+                                                      
+ 
+
+                       
+                                           
+                    
+                                         
+                    
+  
+
+                          
+                               
+                                    
+                                       
+                                       
+                                          
+                                                             
+  
+
+                            
+                              
+              
+                  
+                  
+                  
+                     
+                            
+                           
+  
+
+                          
+                 
+          
+                                   
+                                     
+                
+                                    
+                                     
+                                            
+                                                  
+                                                    
+                                                                                                                                                              
+                                                
+                                          
+                              
+                          
+                             
+                            
+                       
+ 
+
+                            
+                           
+                                  
+                                               
+                                           
+                                                                      
+                                                                  
+                        
+                             
+                            
+                           
+                           
+                      
+                         
+                                                  
+                            
+                                                         
+                  
+                        
+                           
+  
+
+function see(state            , device        , at        ) {
+  const known = own(state.seen, device);
+  if (known === undefined || at > known) putOwn(state.seen, device, at);
 }
 
 });
@@ -711,9 +908,9 @@ __define("packages/sync/src/compaction.ts", function (exports, __require) {
   __export(exports, "prune", () => prune);
   __export(exports, "compactionDue", () => compactionDue);
 const { covered } = __require("packages/sync/src/applied.ts");
-                                                                           
+const { own } = __require("packages/sync/src/scopeState.ts");
 
-const DEFAULTS                                                                                                                      = {
+const DEFAULTS                                                                                                                                                                                                                             = {
   expired: () => false,
   tombstoneTTL: 45 * 86_400_000,
   compactAfterFiles: 40,
@@ -726,7 +923,7 @@ const DEFAULTS                                                                  
 
                                                        
 
-const dominates = (vv                        , other                        ) => Object.entries(other).every(([d, s]) => (vv[d] ?? 0) >= s);
+const dominates = (vv                        , other                        ) => Object.entries(other).every(([d, s]) => (own(vv, d) ?? 0) >= s);
 
 function newestSnapshot(entries             , device         ) {
   let newest                       ;
@@ -775,9 +972,9 @@ __define("packages/sync/src/applied.ts", function (exports, __require) {
   __export(exports, "markApplied", () => markApplied);
   __export(exports, "isApplied", () => isApplied);
   __export(exports, "raiseApplied", () => raiseApplied);
-                                                          
+const { own, putOwn } = __require("packages/sync/src/scopeState.ts");
 
-const covered = (vv                        , [device, seq]        ) => (vv[device] ?? 0) >= seq;
+const covered = (vv                        , [device, seq]        ) => (own(vv, device) ?? 0) >= seq;
 
 function sortedIndex(list          , seq        ) {
   let lo = 0;
@@ -792,38 +989,310 @@ function sortedIndex(list          , seq        ) {
 
 function markApplied(state            , device        , seq        ) {
   if (covered(state.vv, [device, seq])) return;
-  const extra = state.extra[device] ?? [];
+  const extra = own(state.extra, device) ?? [];
   const at = sortedIndex(extra, seq);
   if (extra[at] !== seq) extra.splice(at, 0, seq);
-  let top = state.vv[device] ?? 0;
+  let top = own(state.vv, device) ?? 0;
   let taken = 0;
   while (extra[taken] === top + 1) top = extra[taken++] ;
-  state.vv[device] = top;
+  putOwn(state.vv, device, top);
   const left = taken ? extra.slice(taken) : extra;
-  if (left.length) state.extra[device] = left;
+  if (left.length) putOwn(state.extra, device, left);
   else delete state.extra[device];
 }
 
 const isApplied = (state            , [device, seq]        ) => {
   if (covered(state.vv, [device, seq])) return true;
-  const extra = state.extra[device];
+  const extra = own(state.extra, device);
   return !!extra && extra[sortedIndex(extra, seq)] === seq;
 };
 
 function raiseApplied(state            , device        , seq        ) {
-  if (seq <= (state.vv[device] ?? 0)) return;
-  state.vv[device] = seq;
-  const extra = (state.extra[device] ?? []).filter((s) => s > seq);
+  if (seq <= (own(state.vv, device) ?? 0)) return;
+  putOwn(state.vv, device, seq);
+  const extra = (own(state.extra, device) ?? []).filter((s) => s > seq);
   let taken = 0;
-  for (let top = seq; extra[taken] === top + 1; top++) state.vv[device] = extra[taken++] ;
+  for (let top = seq; extra[taken] === top + 1; top++) putOwn(state.vv, device, extra[taken++] );
   const left = extra.slice(taken);
-  if (left.length) state.extra[device] = left;
+  if (left.length) putOwn(state.extra, device, left);
   else delete state.extra[device];
+}
+
+});
+__define("packages/sync/src/outgoing.ts", function (exports, __require) {
+  __export(exports, "settleWhenDurable", () => settleWhenDurable);
+  __export(exports, "settleDurable", () => settleDurable);
+  __export(exports, "utf8Size", () => utf8Size);
+  __export(exports, "discardUnsent", () => discardUnsent);
+  __export(exports, "recoverRemovedOutgoing", () => recoverRemovedOutgoing);
+  __export(exports, "flush", () => flush);
+const { dropBase, dropRecord, putRecord } = __require("packages/sync/src/scopeKeys.ts");
+const { markApplied } = __require("packages/sync/src/applied.ts");
+const { own, putOwn, see } = __require("packages/sync/src/scopeState.ts");
+const { parseSyncFile } = __require("packages/sync/src/syncFile.ts");
+
+const settling = new WeakMap                            ();
+
+function settleWhenDurable(state            , settle            ) {
+  const queue = settling.get(state);
+  if (queue) queue.push(settle);
+  else settling.set(state, [settle]);
+}
+
+function settleDurable(state            ) {
+  const queue = settling.get(state);
+  if (!queue) return;
+  settling.delete(state);
+  for (const settle of queue) settle();
+}
+
+function appendOutgoing(state            , device        , now        , ops                , updateOrigins         ) {
+  const seq = ++state.seq;
+  if (updateOrigins) {
+    for (const op of ops) {
+      const record = own(state.records, op.k);
+      if (record?.h === op.h) putRecord(state, op.k, { ...record, o: [device, seq] });
+    }
+  }
+  (state.journal ??= []).push({ v: 1, kind: "log", device, seq, at: now, ops });
+}
+
+function utf8Size(text        )         {
+  if (!/[^\x00-\x7f]/.test(text)) return text.length;
+  let bytes = 0;
+  for (const char of text) {
+    const code = char.codePointAt(0) ;
+    if (code <= 0x7f) bytes += 1;
+    else if (code <= 0x7ff) bytes += 2;
+    else bytes += char.length === 2 ? 4 : 3;
+  }
+  return bytes;
+}
+
+function discardUnsent(state            , ops                ) {
+  for (const op of ops) {
+    if (own(state.records, op.k)?.h !== op.h) continue;
+    dropRecord(state, op.k);
+    dropBase(state, op.k);
+  }
+}
+
+function queueOutgoing(state            , device        , now        , options              ) {
+  const { maxPayloadBytes, writeDeadline } = options;
+  if (writeDeadline) {
+    const expired = new Set(state.outbox.filter((op) => (writeDeadline(op.k, op.v) ?? Infinity) <= now));
+    discardUnsent(state, [...expired]);
+    state.outbox = state.outbox.filter((op) => !expired.has(op));
+  }
+  if (!state.outbox.length) return 0;
+  if (maxPayloadBytes === undefined) {
+    appendOutgoing(state, device, now, state.outbox, false);
+    state.outbox = [];
+    return 0;
+  }
+  const budget = maxPayloadBytes - 1024;
+  const sizes = state.outbox.map((op) => utf8Size(JSON.stringify(op)) + 1);
+  let ops                 = [];
+  let bytes = 0;
+  let skipped = 0;
+  for (const [index, op] of state.outbox.entries()) {
+    const size = sizes[index] ;
+    if (size > budget) {
+      if (own(state.records, op.k)?.h === op.h) {
+        putOwn((state.skippedOversized ??= Object.create(null)), op.k, op.h);
+        skipped++;
+      }
+      continue;
+    }
+    if (bytes + size > budget) {
+      appendOutgoing(state, device, now, ops, true);
+      ops = [];
+      bytes = 0;
+    }
+    ops.push(op);
+    bytes += size;
+  }
+  if (ops.length) appendOutgoing(state, device, now, ops, true);
+  state.outbox = [];
+  return skipped;
+}
+
+                                        
+
+function outgoingLookup(state            , transport           , scope        , removed = false) {
+  const logs = new Map                ();
+  const logKey = (device        , seq        ) => `${device}\n${seq}`;
+  const snapshots = new Map                ();
+  const inspected = new Set(state.recoveryInspected);
+  const known = new Set(inspected);
+  let read = false;
+  let pending = false;
+  const indexSnapshot = (vector                        ) => {
+    for (const [device, seq] of Object.entries(vector)) {
+      if (seq > (snapshots.get(device) ?? 0)) snapshots.set(device, seq);
+    }
+  };
+  for (const [id, entry] of Object.entries(state.files)) {
+    if (entry.k === "bad") continue;
+    known.add(id);
+    if (entry.k === "log" && entry.s !== undefined) logs.set(logKey(entry.d, entry.s), id);
+    if (entry.k === "snapshot" && entry.vv) indexSnapshot(entry.vv);
+  }
+  const match = (file         )                            => {
+    const logId = logs.get(logKey(file.device, file.seq));
+    if (logId !== undefined) return { logId };
+    return (snapshots.get(file.device) ?? 0) >= file.seq ? {} : undefined;
+  };
+  return async (file         )                                            => {
+    const cached = match(file);
+    if (cached) return cached;
+    if (!read) {
+      read = true;
+      try {
+        const listing = await transport.read(scope, [...known], "recovery");
+        const present = new Set(listing.present);
+        for (const id of inspected) if (!present.has(id)) inspected.delete(id);
+        const unreadable = new Set([...listing.pending, ...listing.damaged.map(({ id }) => id)]);
+        pending = unreadable.size > 0;
+        for (const { id, payload } of listing.files) {
+          const entry = parseSyncFile(payload);
+          if (!entry) {
+            pending = true;
+            continue;
+          }
+          if (entry.kind === "log") logs.set(logKey(entry.device, entry.seq), id);
+          else indexSnapshot(entry.vv);
+          if (present.has(id) && !unreadable.has(id) && !state.journal?.some((batch) =>
+            entry.kind === "log"
+              ? entry.device === batch.device && entry.seq === batch.seq
+              : (own(entry.vv, batch.device) ?? 0) >= batch.seq
+          )) inspected.add(id);
+        }
+        if (inspected.size) state.recoveryInspected = [...inspected];
+        else delete state.recoveryInspected;
+      } catch (error) {
+        if (!(error instanceof Error) || error.name === "AbortError" || (!removed && error.name !== "TimeoutError")) throw error;
+        pending = true;
+      }
+    }
+    return match(file) ?? (pending ? null : undefined);
+  };
+}
+
+function finishOutgoing(state            , file         , { logId }               , bytes        , now        ) {
+  if (logId !== undefined) {
+    state.files[logId] = { d: file.device, k: "log", s: file.seq, at: file.at, b: bytes };
+  }
+  markApplied(state, file.device, file.seq);
+  see(state, file.device, now);
+}
+
+async function recoverRemovedOutgoing(state            , transport           , scope        , now        , discard                          , discardAbsent         , onOutgoingRecovery                         ) {
+  const remaining            = [];
+  const absent                 = [];
+  const landed                                            = [];
+  const findOutgoing = outgoingLookup(state, transport, scope, true);
+  for (const file of state.journal ?? []) {
+    const dropped = file.ops.filter((op) => discard(op.k));
+    if (!dropped.length) {
+      remaining.push(file);
+      continue;
+    }
+    const match = await findOutgoing(file);
+    if (match === null || (match === undefined && !discardAbsent)) {
+      remaining.push(file);
+    } else if (match === undefined) {
+      absent.push(...dropped);
+      const ops = file.ops.filter((op) => !discard(op.k));
+      if (ops.length) remaining.push({ ...file, ops });
+    } else landed.push({ file, match });
+  }
+  if (!absent.length && !landed.length) return false;
+  discardUnsent(state, absent);
+  for (const { file, match } of landed) {
+    finishOutgoing(state, file, match, JSON.stringify(file).length, now);
+    onOutgoingRecovery(file);
+  }
+  if (remaining.length) state.journal = remaining;
+  else {
+    delete state.journal;
+    delete state.recoveryInspected;
+  }
+  return true;
+}
+
+async function flush(state            , transport           , scope        , device        , time                         , options               = {}) {
+  const now = typeof time === "number" ? () => time : time;
+  const previousSeq = state.seq;
+  const skipped = queueOutgoing(state, device, now(), options);
+  if (skipped) options.countOversized?.(skipped);
+  if (!state.journal?.length) return;
+  if (options.persist) {
+    await options.persist(state.journal);
+    settleDurable(state);
+  }
+  const { writeDeadline, onOutgoingRecovery } = options;
+  let findOutgoing                                                = undefined;
+  for (let index = 0; index < state.journal.length;) {
+    let file = state.journal[index] ;
+    let payload = JSON.stringify(file);
+    let match                       = null;
+    let checkedCarrier = file.seq > previousSeq;
+    let rejectedAt = -Infinity;
+    while (match === null) {
+      const at = Math.max(now(), rejectedAt);
+      const expired = new Set                        ();
+      let notAfter = Infinity;
+      if (writeDeadline) {
+        for (const op of file.ops) {
+          const deadline = writeDeadline(op.k, op.v);
+          if (deadline === undefined) continue;
+          if (deadline <= at) expired.add(op);
+          else if (deadline < notAfter) notAfter = deadline;
+        }
+      }
+      if (expired.size) {
+        if (!checkedCarrier) {
+          const landed = await (findOutgoing ??= outgoingLookup(state, transport, scope))(file);
+          if (landed === null) break;
+          match = landed ?? null;
+          if (landed) onOutgoingRecovery?.(file);
+          checkedCarrier = true;
+          continue;
+        }
+        file = { ...file, ops: file.ops.filter((op) => !expired.has(op)) };
+        state.journal[index] = file;
+        discardUnsent(state, [...expired]);
+        await options.persist?.(state.journal);
+        payload = JSON.stringify(file);
+        continue;
+      }
+      const id = await transport.write(scope, payload, Number.isFinite(notAfter) ? notAfter : undefined);
+      if (id !== null) {
+        match = { logId: id };
+      } else {
+        if (!Number.isFinite(notAfter)) throw new Error("[sync] carrier write returned no file ID");
+        rejectedAt = notAfter;
+      }
+    }
+    if (match === null) {
+      index++;
+      continue;
+    }
+    finishOutgoing(state, file, match, payload.length, now());
+    state.journal.splice(index, 1);
+    if (state.journal.length) options.checkpointOutgoing?.();
+  }
+  if (state.journal.length) return;
+  delete state.journal;
+  delete state.recoveryInspected;
+  settleDurable(state);
 }
 
 });
 __define("packages/sync/src/syncFile.ts", function (exports, __require) {
   __export(exports, "parseSyncFile", () => parseSyncFile);
+  __export(exports, "ingestOrder", () => ingestOrder);
                                                                        
 
 const isObject = (v         )                               => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -848,6 +1317,15 @@ function parseSyncFile(payload        )                  {
     return isMapOf(file.vv, isCount) && isMapOf(file.seen, isTime) && isMapOf(file.records, isRecord) ? (file                ) : null;
   }
   return null;
+}
+
+const vvTotal = (vv                        ) => Object.values(vv).reduce((total, seq) => total + BigInt(seq), 0n);
+const ascending =                            (a   , b   ) => (a < b ? -1 : a > b ? 1 : 0);
+
+function ingestOrder(a                                , b                                ) {
+  if (a.file.kind !== b.file.kind) return a.file.kind === "snapshot" ? -1 : 1;
+  if (a.file.kind === "log" || b.file.kind === "log") return 0;
+  return ascending(vvTotal(a.file.vv), vvTotal(b.file.vv)) || a.file.at - b.file.at || ascending(a.file.device, b.file.device) || ascending(a.id, b.id);
 }
 
 });
@@ -896,6 +1374,7 @@ __define("packages/sync/src/applyBatches.ts", function (exports, __require) {
   __export(exports, "cancelIfRaced", () => cancelIfRaced);
   __export(exports, "settleOwedRetirements", () => settleOwedRetirements);
   __export(exports, "finishBatch", () => finishBatch);
+  __export(exports, "finishWriteAhead", () => finishWriteAhead);
   __export(exports, "startApplying", () => startApplying);
   __export(exports, "queueRecovered", () => queueRecovered);
   __export(exports, "awaitsRecovery", () => awaitsRecovery);
@@ -904,7 +1383,7 @@ __define("packages/sync/src/applyBatches.ts", function (exports, __require) {
   __export(exports, "takeReapplied", () => takeReapplied);
 const { canonical } = __require("packages/sync/src/canon.ts");
 const { visible } = __require("packages/sync/src/scopeKeys.ts");
-                                                                            
+const { own, putOwn } = __require("packages/sync/src/scopeState.ts");
 
 const ABSENT = "null";
 const NATIVE_SAVE_MS = 30_000;
@@ -941,24 +1420,43 @@ function isApplyBatch(v         )                  {
 
 const validBatches = (v         )               => (Array.isArray(v) ? v.filter(isApplyBatch) : []);
 
-function noteBatch(state            , prefix        , keys                  , now        , options              )                    {
+                                    
+
+function heldSteps(state            , prefix        , options              ) {
+  const launch = launchOf(options);
+  const held = new Map                                           ();
+  const failed = (state.applying ?? []).filter((b) => b.f && b.l === launch && b.p === prefix).sort((a, z) => a.id - z.id);
+  for (const batch of failed) for (const [key, step] of Object.entries(batch.k)) held.set(key, { batch, step });
+  return held;
+}
+
+function noteBatch(state            , prefix        , keys                  , now        , options              )                                                  {
   const view = visible(state, prefix);
+  const held = heldSteps(state, prefix, options);
+  const covered = new Map                    ();
   const k                  = {};
   let noted = false;
   for (const key of keys) {
     if (!key.startsWith(prefix)) continue;
-    const from = state.base[key];
+    const from = own(state.base, key);
     const to = view.has(key) ? canonical(view.get(key)) : ABSENT;
     if ((from ?? ABSENT) === to && !awaitsRecovery(state, key)) continue;
-    k[key] = [from ?? null, to === ABSENT ? null : to];
+    const step       = [from ?? null, to === ABSENT ? null : to];
+    const prior = held.get(key);
+    if (prior && prior.step[0] === step[0] && prior.step[1] === step[1]) {
+      covered.set(prior.batch, (covered.get(prior.batch) ?? 0) + 1);
+      continue;
+    }
+    putOwn(k, key, step);
     noted = true;
   }
-  if (!noted) return null;
+  const heldBatches = [...covered.entries()].map(([batch, count]) => ({ batch, complete: count === Object.keys(batch.k).length }));
+  if (!noted) return { batch: null, held: heldBatches };
   const batches = (state.applying ??= []);
   const id = Math.max(now, ...batches.map((b) => b.id + 1));
   const batch             = { id, p: prefix, l: launchOf(options), at: now, k };
   batches.push(batch);
-  return batch;
+  return { batch, held: heldBatches };
 }
 
 function dropBatch(state            , batch            ) {
@@ -966,19 +1464,21 @@ function dropBatch(state            , batch            ) {
   if (!state.applying?.length) delete state.applying;
 }
 
-                                                                       
+                                                                 
+                                                                                          
 
 async function writeAhead(state            , prefix        , keys                  , now        , options               = {})                      {
   const persist = options.persistApplying;
-  const batch = persist ? noteBatch(state, prefix, keys, now, options) : null;
-  if (!persist || !batch) return { batch: null, failed: false };
+  if (!persist) return { batch: null, held: [], failed: false };
+  const { batch, held } = noteBatch(state, prefix, keys, now, options);
+  if (!batch) return { batch: null, held, failed: false };
   try {
     await persist(batch);
-    return { batch, failed: false };
+    return { batch, held, failed: false };
   } catch (error) {
     console.warn(`[sync] couldn't journal what ${prefix} is about to apply`, error);
     dropBatch(state, batch);
-    return { batch: null, failed: true };
+    return { batch: null, held, failed: true };
   }
 }
 
@@ -1010,8 +1510,54 @@ async function settleOwedRetirements(state            , options               = 
 function finishBatch(batch                   , applied         , options               = {}) {
   if (!batch) return;
   batch.done = monotonicOf(options);
-  if (applied) batch.ok = 1;
-  else batch.f = 1;
+  if (applied) {
+    batch.ok = 1;
+    delete batch.f;
+  } else batch.f = 1;
+}
+
+function finishWriteAhead(ahead                   , applied         , keys             , deferred             , options               = {}) {
+  if (!ahead) return;
+  finishBatch(ahead.batch, applied, options);
+  for (const entry of ahead.held) {
+    finishBatch(entry.batch, applied && entry.complete && Object.keys(entry.batch.k).every((key) => keys.has(key) && !deferred.has(key)), options);
+  }
+}
+
+function dropRepeatedSteps(state            , launch        ) {
+  const earlier = (state.applying ?? []).filter((b) => b.l !== launch).sort((a, z) => a.id - z.id);
+  const latest = new Map                                           ();
+  const split = new Map                                     ();
+  const added               = [];
+  for (const batch of earlier) {
+    for (const [key, step] of Object.entries(batch.k)) {
+      const id = `${batch.p}\n${key}`;
+      const prior = latest.get(id);
+      const alike = prior && !!prior.batch.ok === !!batch.ok && !!prior.batch.r === !!batch.r;
+      if (alike && prior.step[0] === step[0] && prior.step[1] === step[1]) {
+        if (batch.r && batch.at > prior.batch.at) {
+          const existing = split.get(prior.batch)?.get(batch.at);
+          if (!existing && Object.keys(prior.batch.k).length === 1) prior.batch.at = batch.at;
+          else {
+            let byAt = split.get(prior.batch);
+            if (!byAt) split.set(prior.batch, (byAt = new Map()));
+            let moved = existing;
+            if (!moved) {
+              moved = { ...prior.batch, at: batch.at, k: {} };
+              byAt.set(batch.at, moved);
+              added.push(moved);
+            }
+            putOwn(moved.k, key, prior.step);
+            delete prior.batch.k[key];
+            latest.set(id, { batch: moved, step: prior.step });
+          }
+        }
+        delete batch.k[key];
+      } else latest.set(id, { batch, step });
+    }
+  }
+  if (added.length) state.applying?.push(...added);
+  state.applying = state.applying?.filter((b) => b.l === launch || Object.keys(b.k).length);
 }
 
 function startApplying(state            , now        , options               = {}) {
@@ -1027,6 +1573,7 @@ function startApplying(state            , now        , options               = {
     return !b.r || now - b.at < UNSEEN_KEPT_MS;
   };
   state.applying = state.applying.filter(live);
+  dropRepeatedSteps(state, launch);
   if (!state.applying.length) delete state.applying;
 }
 
@@ -1087,7 +1634,7 @@ __define("packages/sync/src/applyRecovery.ts", function (exports, __require) {
 const { canonical } = __require("packages/sync/src/canon.ts");
 const { ABSENT, launchOf, queueRecovered } = __require("packages/sync/src/applyBatches.ts");
 const { dropBase, putBase, visible } = __require("packages/sync/src/scopeKeys.ts");
-                                                                                        
+const { own } = __require("packages/sync/src/scopeState.ts");
 
                                                                        
                                                                                                         
@@ -1105,14 +1652,20 @@ function setBase(state            , key        , json        ) {
 
 function chainsOf(batches              , skip                          ) {
   const chains = new Map                ();
-  batches.forEach((batch, at) => {
+  let at = -1;
+  let lastId                    ;
+  for (const batch of batches) {
+    if (batch.id !== lastId) {
+      at++;
+      lastId = batch.id;
+    }
     for (const [key, [from, to]] of Object.entries(batch.k)) {
       if (skip(key)) continue;
       let chain = chains.get(key);
       if (!chain) chains.set(key, (chain = []));
       chain.push({ at, from: from ?? ABSENT, to: to ?? ABSENT, partial: !batch.ok });
     }
-  });
+  }
   return chains;
 }
 
@@ -1131,10 +1684,10 @@ async function tryHypothesis(state            , chains                     , hyp
   const overrides = new Map                ();
   for (const [key, chain] of chains) overrides.set(key, valueAt(chain, hypothesis));
   const baseJson = (key        ) => {
-    const json = overrides.has(key) ? overrides.get(key)  : state.base[key];
+    const json = overrides.has(key) ? overrides.get(key)  : own(state.base, key);
     return json === ABSENT ? undefined : json;
   };
-  const same = [...overrides].every(([key, json]) => (state.base[key] ?? ABSENT) === json);
+  const same = [...overrides].every(([key, json]) => (own(state.base, key) ?? ABSENT) === json);
   const extraction = same || !extractWith ? first : await extractWith(baseJson);
   if (!extraction) return { hypothesis, extraction: first, matches: -1, baseJson };
   let matches = 0;
@@ -1169,8 +1722,9 @@ async function recoverBatches(state            , prefix        , first          
     if (batches.some((b) => !b.r)) keepUnresolved(state, batches, new Set());
     return first;
   }
+  const steps = new Set(batches.map((b) => b.id)).size;
   let best               = null;
-  for (let hypothesis = 0; hypothesis <= batches.length; hypothesis++) {
+  for (let hypothesis = 0; hypothesis <= steps; hypothesis++) {
     const trial = await tryHypothesis(state, chains, hypothesis, first, extractWith);
     if (trial.matches < 0) return null;
     if (!best || trial.matches > best.matches) best = trial;
@@ -1200,159 +1754,29 @@ async function recoverBatches(state            , prefix        , first          
 }
 
 });
-__define("packages/sync/src/scopeState.ts", function (exports, __require) {
-  __export(exports, "emptyScope", () => emptyScope);
-                                    
-
-                                                   
-                                                           
-                                            
-
-                                                                                                
-                            
-       
-                   
-                 
-             
-                             
-                               
-                                      
-  
-                                              
-
-                                                                                                                                                                                            
-
-                                                                                                                              
-
-                          
-                                      
-                               
-                      
-                             
-                                  
-                                  
-                                  
-                                        
-              
-               
-                      
-                               
-                  
-                        
-                      
-                    
-                    
-                                                 
-                          
-                     
-                  
-  
-
-const emptyScope = ()             => ({
-  records: {},
-  base: {},
-  unapplied: [],
-  vv: {},
-  extra: {},
-  files: {},
-  damaged: {},
-  seq: 0,
-  outbox: [],
-  seen: {},
-  joined: false,
-  snapshotAt: 0,
-  pending: 0,
-});
-
-                            
-                                                         
-                                                         
-                                                      
- 
-
-                       
-                                           
-                    
-                                         
-                    
-  
-
-                          
-                               
-                                    
-                                       
-                                       
-                                          
-                                                             
-  
-
-                            
-                              
-              
-                  
-                  
-                  
-                     
-                            
-                           
-  
-
-                          
-                 
-          
-                                   
-                                     
-                
-                                    
-                                     
-                                            
-                                                  
-                                                    
-                                                                                                                                                              
-                                                
-                                          
-                              
-                          
-                             
-                            
-                       
- 
-
-                            
-                                                                  
-                        
-                             
-                            
-                           
-                           
-                      
-                         
-                                                  
-                            
-                                                         
-                  
-                        
-                           
-  
-
-});
 __define("packages/sync/src/companion/state.ts", function (exports, __require) {
   __export(exports, "host", () => host);
+  __export(exports, "readCarrier", () => readCarrier);
   __export(exports, "loaded", () => loaded);
   __export(exports, "companionLoad", () => companionLoad);
   __export(exports, "companionUnload", () => companionUnload);
+  __export(exports, "companionForgetView", () => companionForgetView);
+  __export(exports, "companionChangeFolder", () => companionChangeFolder);
   __export(exports, "companionStateUnsaved", () => companionStateUnsaved);
   __export(exports, "save", () => save);
   __export(exports, "viewIsNew", () => viewIsNew);
 const { Clock } = __require("packages/sync/src/hlc.ts");
+const { canonical } = __require("packages/sync/src/canon.ts");
 const { restoreJournal } = __require("packages/sync/src/scope.ts");
+const { dropBase, putBase, putRecord } = __require("packages/sync/src/scopeKeys.ts");
 const { emptyScope } = __require("packages/sync/src/scopeState.ts");
-                                                                  
+                                                                                
 
                     
+                 
                         
-                                                 
-                                                
+                                                                    
+                                                                     
                                                  
                                                              
                                                          
@@ -1361,10 +1785,12 @@ const { emptyScope } = __require("packages/sync/src/scopeState.ts");
                               
        
                  
+                  
                        
                                      
                        
               
+                          
                           
                                                  
                                
@@ -1373,6 +1799,7 @@ const { emptyScope } = __require("packages/sync/src/scopeState.ts");
                                       
                                            
                                 
+                                          
   
 
 let companion                        = null;
@@ -1386,6 +1813,12 @@ const host = ()       => {
   return h;
 };
 
+async function readCarrier(scope        , known          , mode             )                   {
+  const listing = JSON.parse(host().read(scope, JSON.stringify(known), mode))                                                      ;
+  if ("error" in listing) throw Object.assign(new Error(listing.error), { name: listing.error });
+  return listing;
+}
+
 function loaded()                 {
   if (!companion) throw new Error("the companion isn't loaded");
   return companion;
@@ -1393,7 +1826,7 @@ function loaded()                 {
 
 const freshState = (device        )                 => ({ v: 1, device, clock: null, scopes: {}, sends: [], acks: [], bookmarks: [], floors: {}, pulled: {} });
 
-function companionLoad(input                                                                                                                                   ) {
+function companionLoad(input                                                                                                                                                    ) {
   if (!input.state && !input.fresh) throw new Error("no saved state for this device");
   if (input.state && (input.state.v !== 1 || input.state.device !== input.device || !input.state.scopes || typeof input.state.scopes !== "object")) {
     throw new Error("the saved state belongs to another device or version");
@@ -1402,9 +1835,15 @@ function companionLoad(input                                                    
   state.sends ??= [];
   state.acks ??= [];
   state.bookmarks ??= [];
+  state.logins ??= [];
   state.floors ??= {};
   state.pulled ??= {};
   state.scopes ??= {};
+  for (const scope of Object.values(state.scopes)) {
+    if (!scope.removedRecoveryInspected) continue;
+    scope.recoveryInspected ??= scope.removedRecoveryInspected;
+    delete scope.removedRecoveryInspected;
+  }
   state.visited ??= {};
   state.due ??= {};
   state.removals ??= {};
@@ -1424,7 +1863,14 @@ function companionLoad(input                                                    
   savedJSON = "";
   savedPrint = "";
   viewJSON = "";
-  return { device: state.device, scopes: Object.keys(state.scopes).length };
+  if (input.folder !== undefined && state.folder !== input.folder) {
+    try {
+      if (!companionChangeFolder({ folder: input.folder }).saved) return { device: state.device, scopes: Object.keys(state.scopes).length, saved: false };
+    } catch {
+      return { device: state.device, scopes: Object.keys(state.scopes).length, saved: false };
+    }
+  }
+  return { device: state.device, scopes: Object.keys(state.scopes).length, saved: true };
 }
 
 function companionUnload() {
@@ -1433,6 +1879,60 @@ function companionUnload() {
   savedPrint = "";
   viewJSON = "";
   return true;
+}
+
+function companionForgetView() {
+  viewJSON = "";
+  return true;
+}
+
+function companionChangeFolder(input                      ) {
+  const c = loaded();
+  const clock = new Clock(c.device, c.clock);
+  const scopes = Object.fromEntries(Object.entries(c.scopes).map(([name, previous]) => {
+    const state = emptyScope();
+    restoreJournal(state, (previous.journal ?? []).filter((batch) => batch.device === c.device), clock);
+    state.seq = Math.max(state.seq, previous.seq);
+    state.outbox = [...previous.outbox];
+    for (const [key, stamp] of Object.entries(previous.skippedOversized ?? {})) {
+      const record = previous.records[key];
+      if (record?.h === stamp) state.outbox.push({ k: key, h: stamp, v: record.v });
+    }
+    for (const op of state.outbox) {
+      clock.observe(op.h);
+      putRecord(state, op.k, { h: op.h, v: op.v, o: [c.device, state.seq + 1] });
+      if (op.v === null) dropBase(state, op.k);
+      else putBase(state, op.k, canonical(op.v));
+    }
+    return [name, state];
+  }));
+  const previousJSON = savedJSON;
+  const previousPrint = savedPrint;
+  const previousView = viewJSON;
+  companion = {
+    ...c,
+    scopes,
+    clock: clock.last,
+    ...(input?.folder !== undefined ? { folder: input.folder } : {}),
+    floors: {},
+    pulled: {},
+    visited: {},
+    due: {},
+    removals: {},
+  };
+  viewJSON = "";
+  let saved = false;
+  try {
+    saved = save(true);
+    return { saved };
+  } finally {
+    if (!saved) {
+      companion = c;
+      savedJSON = previousJSON;
+      savedPrint = previousPrint;
+      viewJSON = previousView;
+    }
+  }
 }
 
 function companionStateUnsaved() {
@@ -1446,9 +1946,12 @@ function fingerprint(c                )         {
     .sort()
     .map((name) => {
       const s = c.scopes[name] ;
-      return [name, s.seq, s.journal?.length ?? 0, s.outbox.length, Object.keys(s.files).length, s.pending, Object.keys(s.damaged).length, s.unapplied.length, s.joined, JSON.stringify(s.vv), JSON.stringify(s.extra), JSON.stringify(s.seen)].join("|");
+      return [
+        name, s.seq, s.journal, s.recoveryInspected, s.outbox.length, Object.keys(s.files).length,
+        s.pending, Object.keys(s.damaged).length, s.unapplied.length, s.joined, s.vv, s.extra, s.seen, s.skippedOversized,
+      ];
     });
-  return JSON.stringify([c.clock, scopes, c.sends, c.acks, c.bookmarks, c.floors, c.pulled, c.visited, c.due, c.removals, c.ghosts, c.sent]);
+  return JSON.stringify([c.folder, c.clock, scopes, c.sends, c.acks, c.bookmarks, c.logins, c.floors, c.pulled, c.visited, c.due, c.removals, c.ghosts, c.sent, c.publishedSends]);
 }
 
 function save(force = false)          {
@@ -1461,6 +1964,7 @@ function save(force = false)          {
     return true;
   }
   const seqs = Object.fromEntries(Object.entries(c.scopes).map(([scope, s]) => [scope, s.seq]));
+  savedPrint = "";
   if (host().saveState(json, JSON.stringify(seqs)) !== "ok") return false;
   savedJSON = json;
   savedPrint = print;
@@ -1483,12 +1987,16 @@ __define("packages/sync/src/companion/cycle.ts", function (exports, __require) {
   __export(exports, "companionAddBookmark", () => companionAddBookmark);
   __export(exports, "companionRemoveBookmark", () => companionRemoveBookmark);
 const { Clock } = __require("packages/sync/src/hlc.ts");
+const { pullSettled } = __require("packages/sync/src/fileHealth.ts");
+const { recoverRemovedOutgoing } = __require("packages/sync/src/outgoing.ts");
 const { syncScope, visible } = __require("packages/sync/src/scope.ts");
 const { emptyScope } = __require("packages/sync/src/scopeState.ts");
-const { bookmarksAdapter, deviceAdapter, deviceTabsAdapter, historyAdapter, historyExpired, HISTORY_WINDOW_MS, isWebUrl, sendsAdapter, SEND_LIFETIME_MS, DAY_MS } = __require("packages/sync/src/companion/adapters.ts");
+const { bookmarksAdapter, deviceAdapter, deviceTabsAdapter, historyAdapter, historyExpired, HISTORY_WINDOW_MS, isWebUrl, sendsAdapter, sendDeadline } = __require("packages/sync/src/companion/adapters.ts");
 const { fromLegacyUrl } = __require("packages/sync/src/companion/legacy.ts");
+const { pruneQueuedLogins, queuedLogins } = __require("packages/sync/src/companion/saves.ts");
 const { buildView, dataOwner, defaultProfileId, liveProfiles } = __require("packages/sync/src/companion/view.ts");
-const { host, loaded, save, viewIsNew } = __require("packages/sync/src/companion/state.ts");
+const { host, loaded, readCarrier, save, viewIsNew } = __require("packages/sync/src/companion/state.ts");
+const { forgetOldSends, noteRecoveredSends } = __require("packages/sync/src/companion/sendState.ts");
 
                                                     
 
@@ -1496,6 +2004,7 @@ const { host, loaded, save, viewIsNew } = __require("packages/sync/src/companion
                
                
                      
+                             
                            
                                
                         
@@ -1513,11 +2022,34 @@ const { host, loaded, save, viewIsNew } = __require("packages/sync/src/companion
                     
                   
                   
+                     
+                                            
                  
   
 
 const APP = "app";
 const GHOST_MS = 30 * 86_400_000;
+
+const oversizedKinds = new Map([
+  ["tabs", "tab list"],
+  ["h", "history item"],
+  ["bm", "bookmark"],
+  ["send", "sent tab"],
+  ["dev", "device"],
+]);
+
+function oversizedByKind(scopes                            )                         {
+  const counts                         = {};
+  for (const scope of scopes) {
+    if (!scope) continue;
+    for (const [key, stamp] of Object.entries(scope.skippedOversized ?? {})) {
+      if (scope.records[key]?.h !== stamp) continue;
+      const kind = oversizedKinds.get(key.slice(0, key.indexOf(":"))) ?? "item";
+      counts[kind] = (counts[kind] ?? 0) + 1;
+    }
+  }
+  return counts;
+}
 
 function removalsOf(c                )            {
   const fallback = defaultProfileId(liveProfiles(c.scopes[APP]));
@@ -1531,8 +2063,8 @@ const dueOf = (c                ) => [...new Set(Object.values(c.due ?? {}).flat
 const profileScope = (syncId        ) => `p:${syncId}`;
 
 const transport            = {
-  read: async (scope, known) => JSON.parse(host().read(scope, JSON.stringify(known)))           ,
-  write: async (scope, payload) => host().write(scope, payload),
+  read: readCarrier,
+  write: async (scope, payload, notAfterMs) => host().write(scope, payload, notAfterMs) || null,
   remove: async (scope, ids) => {
     host().remove(scope, JSON.stringify(ids));
   },
@@ -1544,24 +2076,25 @@ const persistJournal =
     if (host().persistJournal(scope, JSON.stringify(batches.map((batch) => JSON.stringify(batch)))) !== "ok") throw new Error("couldn't save the sync journal");
   };
 
-const scopeOptions = (scope        , profile         )               => ({
+const scopeOptions = (scope        , profile         , driveOptions              )               => ({
+  ...driveOptions,
   persist: persistJournal(scope),
   compactAfterFiles: Infinity,
-  ...(profile ? { expired: historyExpired } : {}),
+  ...(profile ? { expired: historyExpired, writeDeadline: sendDeadline } : {}),
 });
 
 function dropFrom                                          (list     , scope        , keys             )      {
   return keys.size ? list.filter((x) => x.scope !== scope || !keys.has(x.key)) : list;
 }
 
-function profileOf(app                        , profiles             , fallback               , p                           )                {
+function profileOf(profiles             , fallback               , p                           )                {
   if (p && profiles.has(p)) return p;
   return fallback;
 }
 
 async function runCompanionCycle(input            )                       {
   const c = loaded();
-  const now = () => input.now ?? Date.now();
+  const now = () => input.now ?? Number(host().now?.() ?? Date.now());
   const empty = { received: [], historyRemoved: removalsOf(c), visitsDue: dueOf(c), published: 0, changed: 0, pending: 0 };
   const status = host().chainStatus()               ;
   if (status !== "ok") return { status, ...empty, saved: save(false) };
@@ -1571,22 +2104,42 @@ async function runCompanionCycle(input            )                       {
   let published = 0;
   let changed = 0;
   let pending = 0;
+  let oversized = 0;
+  let recovered = false;
+  const checkpointOutgoing = input.drivePayloadBytes === undefined ? undefined : () => {
+    c.clock = clock.last;
+    if (!save(true)) throw new Error("couldn't checkpoint the Google Drive sync journal");
+  };
+  const onOutgoingRecovery = (file         ) => noteRecoveredSends(c, file, now());
+  const driveOptions               = {
+    maxPayloadBytes: input.drivePayloadBytes,
+    checkpointOutgoing,
+    onOutgoingRecovery,
+    countOversized: (count) => { oversized += count; },
+  };
   const run = async (scope        , adapters           , profile         ) => {
     const state = (c.scopes[scope] ??= emptyScope());
-    const result = await syncScope({ scope, state, transport, adapters, clock, device, now, options: scopeOptions(scope, profile) });
+    const options = scopeOptions(scope, profile, driveOptions);
+    const passes = retiring && !state.joined ? 2 : 1;
+    let remaining = 0;
+    for (let pass = 0; pass < passes; pass++) {
+      const result = await syncScope({ scope, state, transport, adapters, clock, device, now, options });
+      published += result.published;
+      changed += result.changed;
+      remaining = result.pending;
+    }
+    pending += remaining;
     state.unapplied = state.unapplied.filter((k) => adapters.some((a) => k.startsWith(a.prefix)));
     c.pulled[scope] = true;
-    published += result.published;
-    changed += result.changed;
-    pending += result.pending;
     return state;
   };
 
   c.ghosts = (c.ghosts ?? []).filter((g) => now() - g.since < GHOST_MS);
   const ghosts = c.ghosts.map((g) => g.id);
   const app = await run(APP, [deviceAdapter(device, input.name, retiring, ghosts)], false);
+  pruneQueuedLogins(c, app, now());
   if (retiring) {
-    for (const scope of Object.keys(c.scopes).filter((s) => s.startsWith("p:"))) await run(scope, [deviceTabsAdapter(device, input.name, [], true, ghosts)], true);
+    for (const scope of Object.keys(c.scopes).filter((s) => s.startsWith("p:"))) await run(scope, [deviceTabsAdapter(device, input.name, [], true, ghosts), queuedLogins(c, scope)], true);
   } else {
     const profiles = liveProfiles(app);
     const ids = new Set(profiles.keys());
@@ -1594,7 +2147,7 @@ async function runCompanionCycle(input            )                       {
     const owner = new Map([...ids].map((id) => [id, dataOwner(app, id)]));
     const tabsOf = new Map                    ();
     for (const t of input.tabs ?? []) {
-      const p = profileOf(app, ids, fallback, t.p);
+      const p = profileOf(ids, fallback, t.p);
       if (!p) continue;
       const list = tabsOf.get(p);
       if (list) list.push(t);
@@ -1604,7 +2157,7 @@ async function runCompanionCycle(input            )                       {
     const visited = (c.visited ??= {});
     const removing = new WeakMap                       ();
     for (const v of input.visits ?? []) {
-      const p = profileOf(app, ids, fallback, v.p);
+      const p = profileOf(ids, fallback, v.p);
       if (!p || typeof v.u !== "string" || !Array.isArray(v.vt)) continue;
       const o = owner.get(p) ?? p;
       const list = visitsOf.get(o);
@@ -1663,12 +2216,21 @@ async function runCompanionCycle(input            )                       {
                   c.bookmarks = dropFrom(c.bookmarks, s, keys);
                 },
               }),
+              queuedLogins(c, scope),
             ]
           : []),
       ];
       await run(scope, adapters, true);
       if (!Object.keys(floors).length) delete c.floors[scope];
       if (!Object.keys(mine).length) delete visited[scope];
+    }
+    if (app.joined) {
+      const discardAbsent = pullSettled(app);
+      for (const [scope, state] of Object.entries(c.scopes)) {
+        if (!state.journal?.length || !scope.startsWith("p:") || ids.has(scope.slice(2))) continue;
+        const settled = await recoverRemovedOutgoing(state, transport, scope, now(), (key) => key.startsWith("send:"), discardAbsent, onOutgoingRecovery);
+        recovered ||= settled;
+      }
     }
     const fetched = new Set(input.fetchedDue ?? []);
     for (const [scope, urls] of Object.entries(c.due ?? {})) {
@@ -1700,6 +2262,9 @@ async function runCompanionCycle(input            )                       {
     received.sort((a, z) => a.at - z.at || (a.key < z.key ? -1 : 1));
   }
 
+  const skippedOversized = input.drivePayloadBytes !== undefined && !retiring
+    ? oversizedByKind([app, ...[...liveProfiles(app).keys()].map((id) => c.scopes[profileScope(id)])])
+    : undefined;
   const out              = {
     status,
     received,
@@ -1708,7 +2273,9 @@ async function runCompanionCycle(input            )                       {
     published,
     changed,
     pending,
-    saved: save(published > 0 || changed > 0),
+    ...(oversized ? { oversized } : {}),
+    ...(skippedOversized && Object.keys(skippedOversized).length ? { skippedOversized } : {}),
+    saved: save(recovered || published > 0 || changed > 0),
   };
   if (!retiring) {
     const view = buildView(c.scopes, device);
@@ -1727,20 +2294,13 @@ function companionView()       {
 const scopeFor = (profile        ) => profileScope(dataOwner(loaded().scopes[APP], profile));
 const isLive = (profile        ) => liveProfiles(loaded().scopes[APP]).has(profile);
 const refused = { saved: false, refused: true }         ;
-const SEND_KEY_KEPT_MS = SEND_LIFETIME_MS + DAY_MS;
-
-function forgetOldSends(c                , now        ) {
-  const sent = (c.sent ??= {});
-  for (const [key, at] of Object.entries(sent)) if (now - at > SEND_KEY_KEPT_MS) delete sent[key];
-  return sent;
-}
 
 function companionSend(input                                                                                ) {
   const c = loaded();
   if (!isLive(input.profile)) return refused;
   const key = `send:${input.key}`;
   const sent = forgetOldSends(c, input.at);
-  const known = key in sent || c.sends.some((s) => s.key === key);
+  const known = key in sent || c.publishedSends?.[key] !== undefined || c.sends.some((s) => s.key === key);
   sent[key] ??= input.at;
   if (!known) {
     c.sends.push({ scope: profileScope(input.profile), key, value: { u: input.u, t: input.t, to: input.to, from: c.device, at: input.at } });
@@ -1808,6 +2368,7 @@ __define("packages/sync/src/companion/adapters.ts", function (exports, __require
   __export(exports, "MAX_DEVICE_TABS", () => MAX_DEVICE_TABS);
   __export(exports, "MAX_VISIT_TIMES", () => MAX_VISIT_TIMES);
   __export(exports, "isWebUrl", () => isWebUrl);
+  __export(exports, "sendDeadline", () => sendDeadline);
   __export(exports, "historyExpired", () => historyExpired);
   __export(exports, "lastVisitOf", () => lastVisitOf);
   __export(exports, "dayOf", () => dayOf);
@@ -1815,6 +2376,7 @@ __define("packages/sync/src/companion/adapters.ts", function (exports, __require
   __export(exports, "deviceTabsAdapter", () => deviceTabsAdapter);
   __export(exports, "historyAdapter", () => historyAdapter);
   __export(exports, "sendsAdapter", () => sendsAdapter);
+  __export(exports, "loginsAdapter", () => loginsAdapter);
   __export(exports, "bookmarksAdapter", () => bookmarksAdapter);
 const { assignPositions } = __require("packages/sync/src/order.ts");
 const { hlcWall } = __require("packages/sync/src/hlc.ts");
@@ -1841,8 +2403,13 @@ const SAME_VISIT_MS = 1;
                         
                                                                                                    
                                                  
+                                                             
+                                                                                                                               
 
 const isWebUrl = (url        ) => /^https?:\/\//i.test(url);
+
+const sendDeadline = (key        , value         ) =>
+  key.startsWith("send:") && value !== null ? (value              ).at + SEND_LIFETIME_MS : undefined;
 
 const historyExpired = (key        , value         , now        ) =>
   key.startsWith("h:") && lastVisitOf(value                ) < now - HISTORY_WINDOW_MS;
@@ -1992,7 +2559,7 @@ function historyAdapter(ctx                )          {
 function sendsAdapter(ctx             )          {
   return {
     prefix: "send:",
-    extract: (_base, _queued, now, _known, remote) => {
+    extract: (_base, queued, now, _known, remote) => {
       const values = new Map                 ();
       const tombstones = new Set        ();
       const gone = new Set        ();
@@ -2000,9 +2567,9 @@ function sendsAdapter(ctx             )          {
         if (s.scope !== ctx.scope) continue;
         const record = remote(s.key);
         if (record === null) gone.add(s.key);
-        else if (now - s.value.at >= SEND_LIFETIME_MS) {
+        else if (now >= s.value.at + SEND_LIFETIME_MS) {
           if (record === undefined) gone.add(s.key);
-          else tombstones.add(s.key);
+          else if (!queued(s.key)) tombstones.add(s.key);
         } else values.set(s.key, s.value);
       }
       for (const a of ctx.acks()) {
@@ -2016,6 +2583,40 @@ function sendsAdapter(ctx             )          {
         values,
         ignore: (k) => !tombstones.has(k),
         published: (keys) => ctx.drop(ctx.scope, new Set([...keys].filter((k) => tombstones.has(k)))),
+      };
+    },
+    apply: () => true,
+  };
+}
+
+                     
+                
+                              
+                                                   
+  
+
+const sameLogin = (record         , value            ) => {
+  const r = record                                          ;
+  return !!r && typeof r === "object" && r.o === value.o && r.u === value.u && r.s === value.s;
+};
+
+function loginsAdapter(ctx              )          {
+  return {
+    prefix: "pws:",
+    publishAfterPull: true,
+    extract: (_base, _queued, _now, _known, remote, stamp) => {
+      const values = new Map                 ();
+      const settled = new Set        ();
+      for (const l of ctx.saves()) {
+        if (l.scope !== ctx.scope) continue;
+        if (sameLogin(remote(l.key), l.value) || (stamp(l.key) ?? null) !== l.seen) settled.add(l.key);
+        else values.set(l.key, l.value);
+      }
+      if (settled.size) ctx.drop(ctx.scope, settled);
+      return {
+        values,
+        ignore: (k) => !values.has(k),
+        published: (keys) => ctx.drop(ctx.scope, new Set(keys)),
       };
     },
     apply: () => true,
@@ -2128,6 +2729,169 @@ function fromLegacy   (value   )    {
 }
 
 });
+__define("packages/sync/src/companion/saves.ts", function (exports, __require) {
+  __export(exports, "queuedLogins", () => queuedLogins);
+  __export(exports, "pruneQueuedLogins", () => pruneQueuedLogins);
+  __export(exports, "companionSaveLogin", () => companionSaveLogin);
+                                                   
+const { loginsAdapter } = __require("packages/sync/src/companion/adapters.ts");
+const { escapedBytes, fillableOrigin, isSeal, LOGIN_SAVE_LIFETIME_MS, LONGEST_USERNAME, MOST_PENDING_LOGINS } = __require("packages/sync/src/companion/logins.ts");
+const { loaded, save } = __require("packages/sync/src/companion/state.ts");
+const { dataOwner, liveProfiles } = __require("packages/sync/src/companion/view.ts");
+
+const ownerScope = (syncId        ) => `p:${syncId}`;
+const refused = { saved: false, refused: true }         ;
+
+const queuedLogins = (c                , scope        ) =>
+  loginsAdapter({
+    scope,
+    saves: () => c.logins ?? [],
+    drop: (s, keys) => {
+      c.logins = (c.logins ?? []).filter((l) => l.scope !== s || !keys.has(l.key));
+    },
+  });
+
+function pruneQueuedLogins(c                , app            , now        ) {
+  const profiles = liveProfiles(app);
+  c.logins = (c.logins ?? []).filter(
+    (l) => now - l.at < LOGIN_SAVE_LIFETIME_MS && typeof l.profile === "string" && profiles.has(l.profile) && ownerScope(dataOwner(app, l.profile)) === l.scope,
+  );
+}
+
+function companionSaveLogin(input                                                                                                   ) {
+  const c = loaded();
+  const app = c.scopes.app;
+  if (!liveProfiles(app).has(input.profile)) return refused;
+  const { owner, origin, username, sealed } = input;
+  if (typeof owner !== "string" || typeof origin !== "string" || typeof username !== "string" || typeof sealed !== "string") return refused;
+  if (!fillableOrigin(origin) || escapedBytes(username) > LONGEST_USERNAME || !isSeal(sealed)) return refused;
+  const scope = ownerScope(dataOwner(app, input.profile));
+  if (scope !== ownerScope(owner)) return refused;
+  const key = `pws:${origin}\n${username}`;
+  const others = (c.logins ?? []).filter((l) => l.scope !== scope || l.key !== key);
+  if (others.length >= MOST_PENDING_LOGINS) return refused;
+  const previous = c.logins;
+  const at = typeof input.at === "number" && Number.isFinite(input.at) ? input.at : Date.now();
+  const seen = c.scopes[scope]?.records[key]?.h ?? null;
+  c.logins = [...others, { profile: input.profile, scope, key, value: { o: origin, u: username, s: sealed }, seen, at }];
+  let saved = false;
+  try {
+    saved = save(true);
+  } finally {
+    if (!saved) c.logins = previous;
+  }
+  return { saved };
+}
+
+});
+__define("packages/sync/src/companion/logins.ts", function (exports, __require) {
+  __export(exports, "LONGEST_SEALED", () => LONGEST_SEALED);
+  __export(exports, "LONGEST_USERNAME", () => LONGEST_USERNAME);
+  __export(exports, "LONGEST_PROFILE_ESCAPED_BYTES", () => LONGEST_PROFILE_ESCAPED_BYTES);
+  __export(exports, "LONGEST_OWNER_ESCAPED_BYTES", () => LONGEST_OWNER_ESCAPED_BYTES);
+  __export(exports, "MOST_LOGINS", () => MOST_LOGINS);
+  __export(exports, "MOST_LOGIN_BYTES", () => MOST_LOGIN_BYTES);
+  __export(exports, "ROW_OVERHEAD", () => ROW_OVERHEAD);
+  __export(exports, "INDEX_HEADER_BYTES", () => INDEX_HEADER_BYTES);
+  __export(exports, "MOST_INDEX_BYTES", () => MOST_INDEX_BYTES);
+  __export(exports, "escapedBytes", () => escapedBytes);
+  __export(exports, "isSeal", () => isSeal);
+  __export(exports, "fillableOrigin", () => fillableOrigin);
+  __export(exports, "MOST_PENDING_LOGINS", () => MOST_PENDING_LOGINS);
+  __export(exports, "LOGIN_SAVE_LIFETIME_MS", () => LOGIN_SAVE_LIFETIME_MS);
+  __export(exports, "viewLogins", () => viewLogins);
+const { visible } = __require("packages/sync/src/scope.ts");
+                                                   
+
+                                                                             
+                                                                    
+                                                                          
+
+const LONGEST_SEALED = 8192;
+const LONGEST_USERNAME = 512;
+const LONGEST_PROFILE_ESCAPED_BYTES = 384;
+const LONGEST_OWNER_ESCAPED_BYTES = 128;
+const MOST_LOGINS = 5000;
+const MOST_LOGIN_BYTES = 4 * 1024 * 1024;
+const ROW_OVERHEAD = 640;
+const INDEX_HEADER_BYTES = 1024;
+const MOST_INDEX_BYTES = MOST_LOGIN_BYTES + MOST_LOGINS * ROW_OVERHEAD + INDEX_HEADER_BYTES;
+
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function escapedBytes(text        )         {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit === 0x22 || unit === 0x5c || unit === 0x2f) bytes += 2;
+    else if (unit < 0x20 || unit === 0x2028 || unit === 0x2029) bytes += 6;
+    else if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800) bytes += 2;
+    else if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      bytes += 4;
+      i += 1;
+    } else if (unit >= 0xd800 && unit <= 0xdfff) bytes += 6;
+    else bytes += 3;
+  }
+  return bytes;
+}
+
+const isSeal = (s        ) => s.length >= 4 && s.length <= LONGEST_SEALED && s.length % 4 === 0 && BASE64.test(s);
+
+const HOST_LABEL = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
+const DOTTED_QUAD = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/;
+const HTTPS_ORIGIN = /^https:\/\/([^/:@\s]{1,253})(?::([1-9]\d{0,4}))?$/;
+
+function fillableOrigin(origin        )          {
+  const match = HTTPS_ORIGIN.exec(origin);
+  if (!match) return false;
+  const [, host, port] = match                                                   ;
+  if (port !== undefined && (Number(port) > 65535 || port === "443")) return false;
+  const labels = (host.endsWith(".") ? host.slice(0, -1) : host).split(".");
+  if (!labels.every((label) => HOST_LABEL.test(label))) return false;
+  if (/^\d+$/.test(labels[labels.length - 1] ) || /^0x[0-9a-f]*$/.test(labels[labels.length - 1] )) return DOTTED_QUAD.test(host) && labels.every((label) => Number(label) <= 255);
+  return true;
+}
+
+const byKey = (a           , z           ) => (a.origin < z.origin ? -1 : a.origin > z.origin ? 1 : a.username < z.username ? -1 : a.username > z.username ? 1 : 0);
+
+function ownerLogins(scope                        )              {
+  const sealed              = [];
+  for (const [k, v] of scope ? visible(scope, "pws:") : []) {
+    const { o, u, s } = (v && typeof v === "object" ? v : {})                                             ;
+    if (typeof o !== "string" || typeof u !== "string" || typeof s !== "string" || !isSeal(s)) continue;
+    if (k !== `pws:${o}\n${u}` || !fillableOrigin(o) || escapedBytes(u) > LONGEST_USERNAME) continue;
+    sealed.push({ origin: o, username: u, sealed: s });
+  }
+  return sealed.sort(byKey);
+}
+
+const MOST_PENDING_LOGINS = 64;
+const LOGIN_SAVE_LIFETIME_MS = 10 * 60_000;
+
+function viewLogins(owners          , scopes                            )             {
+  let count = 0;
+  let bytes = 0;
+  let truncated = false;
+  const listed = [...new Set(owners)].sort().map((owner) => {
+    const logins              = [];
+    if (escapedBytes(owner) > LONGEST_OWNER_ESCAPED_BYTES) return { owner, logins };
+    for (const login of ownerLogins(scopes[`p:${owner}`])) {
+      const charge = escapedBytes(login.origin) + escapedBytes(login.username) + escapedBytes(login.sealed);
+      if (count >= MOST_LOGINS || bytes + charge > MOST_LOGIN_BYTES) {
+        truncated = true;
+        continue;
+      }
+      count += 1;
+      bytes += charge;
+      logins.push(login);
+    }
+    return { owner, logins };
+  });
+  return { owners: listed, truncated };
+}
+
+});
 __define("packages/sync/src/companion/view.ts", function (exports, __require) {
   __export(exports, "MAX_HISTORY_ITEMS", () => MAX_HISTORY_ITEMS);
   __export(exports, "liveProfiles", () => liveProfiles);
@@ -2138,10 +2902,11 @@ __define("packages/sync/src/companion/view.ts", function (exports, __require) {
   __export(exports, "historyList", () => historyList);
   __export(exports, "buildView", () => buildView);
 const { visible } = __require("packages/sync/src/scope.ts");
-                                                   
+const { has, own: ownOf } = __require("packages/sync/src/scopeState.ts");
 const { fromLegacy } = __require("packages/sync/src/companion/legacy.ts");
 const { folderChildren } = __require("packages/sync/src/folders.ts");
 const { lastVisitOf } = __require("packages/sync/src/companion/adapters.ts");
+const { viewLogins } = __require("packages/sync/src/companion/logins.ts");
 const { themeOf } = __require("packages/sync/src/companion/theme.ts");
 
                                             
@@ -2172,10 +2937,11 @@ const MAX_BOOKMARK_DEPTH = 100;
                                                                      
                             
                          
+                      
   
                                                                                                                                               
                                                                                                              
-                                                                                                                        
+                                                                                                                                                                            
 
 const str = (v         , fallback = "") => (typeof v === "string" ? v : fallback);
 const optStr = (v         ) => (typeof v === "string" && v ? v : null);
@@ -2234,8 +3000,8 @@ function deviceTabs(scope                        , me        , devices          
 function sendTargets(scope                        , me        , devices                         )           {
   if (!scope) return [];
   return [...devices.values()]
-    .filter((d) => d.id !== me && d.canReceiveTabs && d.id in scope.seen)
-    .sort((a, z) => scope.seen[z.id]  - scope.seen[a.id]  || (a.id < z.id ? -1 : 1))
+    .filter((d) => d.id !== me && d.canReceiveTabs && has(scope.seen, d.id))
+    .sort((a, z) => ownOf(scope.seen, z.id)  - ownOf(scope.seen, a.id)  || (a.id < z.id ? -1 : 1))
     .map((d) => d.id);
 }
 
@@ -2470,7 +3236,7 @@ function spaceOrder(app            , me        )           {
 
 function buildView(scopes                            , me        )       {
   const app = scopes.app;
-  if (!app) return { devices: [], profiles: [], search: null, look: null };
+  if (!app) return { devices: [], profiles: [], logins: [], loginsTruncated: false, search: null, look: null };
   const lastSeen = new Map                ();
   for (const scope of Object.values(scopes)) {
     for (const [device, at] of Object.entries(scope.seen)) lastSeen.set(device, Math.max(at, lastSeen.get(device) ?? 0));
@@ -2506,17 +3272,29 @@ function buildView(scopes                            , me        )       {
       pinned: pinnedArea(own),
       bookmarks: bookmarkTree(data),
       history: historyList(data),
+      loginsOwner: dataOwner(app, syncId),
     };
   });
   const rank = new Map(spaceOrder(app, me).map((id, i) => [id, i]));
   const placed = (p             ) => rank.get(p.syncId) ?? rank.size;
   profileList.sort((a, z) => placed(a) - placed(z) || Number(z.isDefault) - Number(a.isDefault) || a.name.localeCompare(z.name) || (a.syncId < z.syncId ? -1 : 1));
-  return { devices: deviceList, profiles: profileList, search: searchOf(app), look: lookOf(app) };
+  const logins = viewLogins(profileList.map((p) => p.loginsOwner), scopes);
+  return { devices: deviceList, profiles: profileList, logins: logins.owners, loginsTruncated: logins.truncated, search: searchOf(app), look: lookOf(app) };
 }
 
 });
 __define("packages/sync/src/folders.ts", function (exports, __require) {
   __export(exports, "folderChildren", () => folderChildren);
+function reachesRoot(parentOf                     , rooted             , from        )          {
+  const seen = new Set        ();
+  for (let at = from; parentOf.has(at); at = parentOf.get(at) ) {
+    if (rooted.has(at)) return true;
+    if (seen.has(at)) return false;
+    seen.add(at);
+  }
+  return true;
+}
+
 function folderChildren(parentOf                     , keys          , fallback        )                        {
   const rooted = new Set        ();
   for (const key of keys) {
@@ -2526,6 +3304,7 @@ function folderChildren(parentOf                     , keys          , fallback 
     for (let at = parentOf.get(key) ; parentOf.has(at) && !rooted.has(at); at = parentOf.get(at) ) {
       if (seen.has(at)) {
         parentOf.set(key, fallback);
+        if (!reachesRoot(parentOf, rooted, fallback)) parentOf.delete(fallback);
         looped = true;
         break;
       }
@@ -2612,6 +3391,81 @@ function themeOf(app            , syncId        , profileTheme         )        
   const dark = themeLookOf(t.dark, angles?.d ?? (t.dark                                       )?.angle ?? lightAngle);
   const mode = t.mode === "light" || t.mode === "dark" ? t.mode : "auto";
   return { colors, darkColors: colorsOf(t.dark), mode, look, dark };
+}
+
+});
+__define("packages/sync/src/companion/sendState.ts", function (exports, __require) {
+  __export(exports, "forgetOldSends", () => forgetOldSends);
+  __export(exports, "noteRecoveredSends", () => noteRecoveredSends);
+  __export(exports, "companionSendPublished", () => companionSendPublished);
+const { pullSettled } = __require("packages/sync/src/fileHealth.ts");
+                                                            
+const { loaded } = __require("packages/sync/src/companion/state.ts");
+const { liveProfiles } = __require("packages/sync/src/companion/view.ts");
+const { DAY_MS, SEND_LIFETIME_MS } = __require("packages/sync/src/companion/adapters.ts");
+
+const APP = "app";
+const SEND_KEY_KEPT_MS = SEND_LIFETIME_MS + DAY_MS;
+
+function forgetOldSends(c                , now        ) {
+  const sent = (c.sent ??= {});
+  for (const [key, at] of Object.entries(sent)) if (now - at > SEND_KEY_KEPT_MS) delete sent[key];
+  const published = c.publishedSends;
+  if (published) for (const [key, at] of Object.entries(published)) if (now - at > SEND_KEY_KEPT_MS) delete published[key];
+  return sent;
+}
+
+function noteRecoveredSends(c                , file         , now        ) {
+  for (const op of file.ops) {
+    if (op.k.startsWith("send:") && op.v !== null) (c.publishedSends ??= {})[op.k] = now;
+  }
+}
+
+                                                                                                              
+
+function recordPublication(state                        , key        )                                              {
+  if (!state) return;
+  if (state.journal?.some((file) => file.ops.some((op) => op.k === key))) return "pendingRecovery";
+  const record = state.records[key];
+  if (!record || state.outbox.some((op) => op.k === key) || state.skippedOversized?.[key] === record.h) return;
+  return "published";
+}
+
+function companionSendPublished(input                                   )                                           {
+  const c = loaded();
+  const key = `send:${input.key}`;
+  if (c.publishedSends?.[key] !== undefined) return { published: true, state: "published" };
+  const queued = c.sends.find((s) => s.key === key);
+  if (queued) {
+    const state = c.scopes[queued.scope];
+    const publication = recordPublication(state, key);
+    if (publication) return { published: publication === "published", state: publication };
+    const record = state?.records[key];
+    if (record && state?.skippedOversized?.[key] === record.h) {
+      return { published: false, state: "oversized" };
+    }
+    const profileId = queued.scope.startsWith("p:") ? queued.scope.slice(2) : null;
+    const appScope = c.scopes[APP];
+    if (profileId && c.pulled[APP] && appScope && pullSettled(appScope) && !liveProfiles(appScope).has(profileId)) {
+      return { published: false, state: "missingSpace" };
+    }
+    return { published: false, state: "queued" };
+  }
+  const scopes = Object.values(c.scopes);
+  const publications = scopes.map((state) => recordPublication(state, key));
+  if (publications.includes("published")) return { published: true, state: "published" };
+  if (publications.includes("pendingRecovery")) return { published: false, state: "pendingRecovery" };
+  if (scopes.some((state) => state.records[key])) return { published: false, state: "queued" };
+  const app = c.scopes[APP];
+  if (!c.pulled[APP] || !app?.joined || !pullSettled(app)) return { published: false, state: "pendingRecovery" };
+  const profiles = liveProfiles(app);
+  const destination = input.profile;
+  for (const profile of destination && profiles.has(destination) ? [destination] : profiles.keys()) {
+    const scope = `p:${profile}`;
+    const state = c.scopes[scope];
+    if (!c.pulled[scope] || !state?.joined || !pullSettled(state)) return { published: false, state: "pendingRecovery" };
+  }
+  return { published: false, state: "missing" };
 }
 
 });

@@ -16,8 +16,8 @@ import { syncedEngineName } from "../../state/sync/syncRules";
 import { dismissWords } from "../../lib/sharedWords";
 
 export const SWIPE_NAVIGATION = [
-  { id: "anywhere" as const, title: "Anywhere" },
   { id: "screenEdges" as const, title: "Edges" },
+  { id: "anywhere" as const, title: "Anywhere" },
   { id: "disabled" as const, title: "Off" },
 ];
 

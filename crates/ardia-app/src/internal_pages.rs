@@ -17,7 +17,7 @@ pub struct EnginePage {
 }
 
 fn is_blank(url: &str) -> bool {
-    url.is_empty() || url == "about:blank" || url.starts_with("chrome://newtab")
+    url == "about:blank" || ardia_state::tabs::is_new_tab_url(url)
 }
 
 impl AppCoordinator {
@@ -28,40 +28,6 @@ impl AppCoordinator {
             return None;
         }
         InternalPage::of(&listed.url)
-    }
-
-    pub(crate) fn plugin_page_title(&self, url: &str) -> Option<String> {
-        self.plugin_service()?.app_page_title(url)
-    }
-
-    pub(crate) fn shows_plugin_page(&self, tab: &TabId) -> bool {
-        let state = self.store.snapshot();
-        state.tab(tab.as_str()).is_some_and(|listed| {
-            listed.live.navigation.is_none() && self.plugin_page_title(&listed.url).is_some()
-        })
-    }
-
-    pub(crate) fn show_plugin_page(&self, tab: &TabId, url: &str, title: String) {
-        {
-            let mut bridge = self.bridge.lock();
-            bridge.icon_urls.remove(tab);
-            bridge.favicon_pages.remove(tab);
-            bridge.icon_themes.remove(tab);
-        }
-        self.dispatch_quietly(Action::UpdatePage {
-            tab: tab.clone(),
-            update: PageUpdate {
-                url: Some(url.to_owned()),
-                title: Some(title),
-                favicon: Some(None),
-                loading: Some(false),
-                progress: Some(0.0),
-                can_go_back: Some(false),
-                can_go_forward: Some(false),
-                icon_theme: Some(None),
-                ..PageUpdate::default()
-            },
-        });
     }
 
     pub(crate) fn engine_page(&self, tab: &TabId) -> Option<EnginePage> {
@@ -84,6 +50,7 @@ impl AppCoordinator {
         let underneath = self.engine_page(tab).is_some() && *page != InternalPage::NewTab;
         {
             let mut bridge = self.bridge.lock();
+            bridge.engine_new_tabs.remove(tab);
             bridge.icon_urls.remove(tab);
             bridge.favicon_pages.remove(tab);
         }
@@ -141,11 +108,12 @@ impl AppCoordinator {
         InternalPage::of(&state.tab(tab.as_str())?.url)
     }
 
+    pub(crate) fn shows_engine_new_tab(&self, tab: &TabId) -> bool {
+        self.bridge.lock().engine_new_tabs.contains(tab)
+    }
+
     pub(crate) fn back_from_internal_page(&self, tab: &TabId) -> bool {
-        if self.shows_plugin_page(tab) {
-            return true;
-        }
-        if self.internal_page_of(tab).is_none() {
+        if self.internal_page_of(tab).is_none() || self.shows_engine_new_tab(tab) {
             return false;
         }
         if let Some(page) = self.engine_page(tab) {
@@ -155,7 +123,7 @@ impl AppCoordinator {
     }
 
     pub(crate) fn reload_internal_page(&self, tab: &TabId) -> bool {
-        self.internal_page_of(tab).is_some() || self.shows_plugin_page(tab)
+        self.internal_page_of(tab).is_some()
     }
 
     pub(crate) fn swallowed_by_internal_page(&self, event: &EngineEvent) -> bool {
@@ -179,7 +147,12 @@ impl AppCoordinator {
         let Some(tab) = self.state_tab(engine_tab) else {
             return false;
         };
-        self.internal_page_of(&tab).is_some() || self.shows_plugin_page(&tab)
+        let lands_on_new_tab = matches!(event,
+            EngineEvent::UrlChanged { url, .. } if ardia_state::tabs::is_new_tab_address(url));
+        if lands_on_new_tab || self.shows_engine_new_tab(&tab) {
+            return false;
+        }
+        self.internal_page_of(&tab).is_some()
     }
 
     pub fn open_internal_page(&self, window: &WindowId, kind: PageKind) -> Result<(), String> {

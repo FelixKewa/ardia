@@ -82,11 +82,26 @@ pub struct MenuBar {
     pub menus: Vec<Menu>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MenuEntry {
     pub id: String,
     pub title: String,
     pub current: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MenuBookmark {
+    pub id: String,
+    pub title: String,
+    pub url: Option<String>,
+    pub children: Option<Vec<MenuBookmark>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MenuBookmarks {
+    pub recent: Vec<MenuBookmark>,
+    pub bar: Vec<MenuBookmark>,
+    pub other: Vec<MenuBookmark>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -95,7 +110,10 @@ pub struct MenuContext {
     pub profiles: Vec<MenuEntry>,
     pub windows: Vec<MenuEntry>,
     pub recently_closed: Vec<MenuEntry>,
+    pub recently_closed_groups: Vec<MenuEntry>,
     pub extensions: Vec<MenuEntry>,
+    pub bookmarks: MenuBookmarks,
+    pub bookmarks_hidden: bool,
     pub show_onboarding: bool,
     pub video_tour: bool,
 }
@@ -247,6 +265,95 @@ fn entries(list: &[MenuEntry], id: &str) -> Vec<MenuItem> {
         .collect()
 }
 
+fn has_group_links(nodes: &[MenuBookmark]) -> bool {
+    nodes.iter().any(|node| match &node.children {
+        Some(children) => has_group_links(children),
+        None => {
+            let url = node.url.as_deref().unwrap_or("").to_ascii_lowercase();
+            url.starts_with("http://") || url.starts_with("https://")
+        }
+    })
+}
+
+fn bookmark_rows(nodes: &[MenuBookmark], holds_arc_holders: bool) -> Vec<MenuItem> {
+    nodes
+        .iter()
+        .map(|node| match &node.children {
+            Some(children) => bookmark_folder(
+                &node.title,
+                children,
+                Some(&node.id),
+                holds_arc_holders && node.title.ends_with(" (Arc)"),
+                false,
+            ),
+            None => {
+                let title = if node.title.is_empty() {
+                    node.url.as_deref().unwrap_or("")
+                } else {
+                    node.title.as_str()
+                };
+                command(title, "openBookmark").arg(&node.id).item()
+            }
+        })
+        .collect()
+}
+
+fn bookmark_folder(
+    title: &str,
+    children: &[MenuBookmark],
+    id: Option<&str>,
+    arc_holder: bool,
+    holds_arc_holders: bool,
+) -> MenuItem {
+    let mut items = bookmark_rows(children, holds_arc_holders);
+    if children.is_empty() {
+        items.push(header("Empty"));
+    }
+    if let Some(id) = id.filter(|_| has_group_links(children)) {
+        items.push(sep());
+        items.push(
+            command("Add to Sidebar as Group", "addFolderToSidebar")
+                .arg(id)
+                .item(),
+        );
+        let holds_folders = children
+            .iter()
+            .any(|child| child.children.as_deref().is_some_and(has_group_links));
+        if arc_holder && holds_folders {
+            items.push(
+                command("Restore Arc Folders as Groups", "restoreArcFolders")
+                    .arg(id)
+                    .item(),
+            );
+        }
+    }
+    submenu(title, items)
+}
+
+fn bookmark_lists(bookmarks: &MenuBookmarks) -> Vec<MenuItem> {
+    let mut items = vec![sep()];
+    if !bookmarks.recent.is_empty() {
+        items.push(header("Recent Bookmarks"));
+        items.extend(bookmark_rows(&bookmarks.recent, false));
+        items.push(sep());
+    }
+    items.push(bookmark_folder(
+        "Bookmarks Bar",
+        &bookmarks.bar,
+        None,
+        false,
+        true,
+    ));
+    items.push(bookmark_folder(
+        "Other Bookmarks",
+        &bookmarks.other,
+        None,
+        false,
+        false,
+    ));
+    items
+}
+
 pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
     let app = if context.app_name.is_empty() {
         "Ardia"
@@ -328,6 +435,7 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
                 .item(),
             sep(),
             command("Save Page As…", "savePage").item(),
+            command("Install Page as App…", "installPageAsApp").item(),
             submenu(
                 "Share",
                 vec![command("Share…", "share").key("s", OPT | CMD).item(), sep()],
@@ -382,6 +490,11 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
                         .item(),
                 ],
             ),
+            command("Capture…", "capture").key("2", SHIFT | CMD).item(),
+            command("Capture Visible Page", "captureVisiblePage")
+                .key("1", SHIFT | CMD)
+                .item(),
+            command("Capture Full Page", "captureFullPage").item(),
             submenu(
                 "Spelling and Grammar",
                 vec![
@@ -474,7 +587,6 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
                     command("Top Tab Bar", "setTabLayout").arg("top").item(),
                     command("Show Tabs in Sidebar", "toggleTabLayout")
                         .key("s", SHIFT | CMD)
-                        .hidden()
                         .item(),
                     sep(),
                     command("Show Address Bar in Sidebar", "toggleAddressBar").item(),
@@ -487,7 +599,7 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
                     command("Minimalism Mode", "toggleMinimalism")
                         .key("m", CTRL | CMD)
                         .item(),
-                    submenu(
+                    hidden_submenu(
                         "Show Bookmarks Bar",
                         vec![
                             command("Always", "setBookmarksBar").arg("always").item(),
@@ -500,6 +612,7 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
                                 .key("b", SHIFT | CMD)
                                 .item(),
                         ],
+                        context.bookmarks_hidden,
                     ),
                     command("Collapse Pinned Tabs", "togglePinnedFold").item(),
                 ],
@@ -677,10 +790,16 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
             items.push(command("New Window", "moveTabToWindow").arg("new").item());
             items
         }),
-        sep(),
-        command("Add to Bookmarks…", "bookmarkPage")
-            .key("d", CMD)
-            .item(),
+    ]);
+    if !context.bookmarks_hidden {
+        tab_items.extend([
+            sep(),
+            command("Add to Bookmarks…", "bookmarkPage")
+                .key("d", CMD)
+                .item(),
+        ]);
+    }
+    tab_items.extend([
         sep(),
         command("Rename…", "renameTab").item(),
         command("Change Icon…", "changeTabIcon").item(),
@@ -701,8 +820,15 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
                 .key("b", OPT | CMD)
                 .item(),
             command("Export Bookmarks…", "exportBookmarks").item(),
-        ],
+        ]
+        .into_iter()
+        .chain(bookmark_lists(&context.bookmarks))
+        .collect(),
     );
+    let bookmarks = Menu {
+        hidden: context.bookmarks_hidden,
+        ..bookmarks
+    };
     let mut history_items = vec![
         command("Show History…", "showHistory").key("y", CMD).item(),
         command("Clear Browsing Data…", "clearBrowsingData")
@@ -715,6 +841,10 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
         history_items.push(header("Empty"));
     } else {
         history_items.extend(entries(&context.recently_closed, "restoreClosed"));
+    }
+    if !context.recently_closed_groups.is_empty() {
+        history_items.extend([sep(), header("Recently Closed Groups")]);
+        history_items.extend(entries(&context.recently_closed_groups, "restoreClosed"));
     }
     history_items.extend([
         sep(),
@@ -934,9 +1064,19 @@ mod tests {
                 title: "uBlock".into(),
                 current: false,
             }],
-            show_onboarding: false,
-            video_tour: false,
+            ..MenuContext::default()
         }
+    }
+
+    #[test]
+    fn bookmark_groups_require_an_http_or_https_page() {
+        let bookmark = |url: &str| MenuBookmark {
+            url: Some(url.to_owned()),
+            ..MenuBookmark::default()
+        };
+        assert!(!has_group_links(&[bookmark("file:///tmp/held-ui.html")]));
+        assert!(!has_group_links(&[bookmark("https:incomplete")]));
+        assert!(has_group_links(&[bookmark("HTTPS://example.com/")]));
     }
 
     #[test]
@@ -982,6 +1122,31 @@ mod tests {
             commands.iter().filter(|c| c.command == "selectTab").count(),
             8
         );
+    }
+
+    #[test]
+    fn view_browser_layout_shows_the_tab_layout_toggle_with_its_shortcut() {
+        let bar = dia_menu_bar(&context());
+        let view = &bar.menus[3];
+        let layout = view
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::Submenu(menu) if menu.title == "Browser Layout" => Some(menu),
+                _ => None,
+            })
+            .expect("View has Browser Layout");
+        let toggle = layout
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::Command(command) if command.command == "toggleTabLayout" => Some(command),
+                _ => None,
+            })
+            .expect("Browser Layout has Show Tabs in Sidebar");
+        assert_eq!(toggle.title, "Show Tabs in Sidebar");
+        assert!(!toggle.hidden);
+        assert_eq!(toggle.shortcut, Some(Shortcut::new("s", SHIFT | CMD)));
     }
 
     #[test]

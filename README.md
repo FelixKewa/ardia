@@ -10,7 +10,7 @@
 </p>
 
 <h3 align="center">
-  <a href="https://github.com/ardia-browser/ardia/releases/download/v0.2.49/Ardia-0.2.49.dmg">Download Ardia 0.2.49 for Mac</a> · <a href="https://ardia.dev/downloads/">Windows, Linux, iPhone &amp; Android</a>
+  <a href="https://github.com/ardia-browser/ardia/releases/download/v0.2.50/Ardia-0.2.50.dmg">Download Ardia 0.2.50 for Mac</a> · <a href="https://ardia.dev/downloads/">Windows, Linux, iPhone &amp; Android</a>
 </h3>
 
 <p align="center">
@@ -83,10 +83,10 @@ Not WebKit. Not Electron. Every window is Chrome’s own, so sites, extensions a
 | Translate | On your Mac. Nothing leaves it. | ✓ macOS 26 |
 | Passkeys | Touch ID and iCloud Keychain. | ~ Partly |
 | Netflix and DRM | Streaming sites open in WebKit, where they play. Widevine in Chromium waits on Google. | ~ Partly |
-| Intel Macs | Apple Silicon only. | ✗ No |
+| Intel Macs | Most nightlies ship an [Intel (x86_64) build](https://ardia.dev/nightly-intel). Releases are Apple Silicon only so far. | ~ Partly |
 
 <h3 align="center">
-  <a href="https://github.com/ardia-browser/ardia/releases/download/v0.2.49/Ardia-0.2.49.dmg">Download Ardia 0.2.49</a>
+  <a href="https://github.com/ardia-browser/ardia/releases/download/v0.2.50/Ardia-0.2.50.dmg">Download Ardia 0.2.50</a>
 </h3>
 
 <p align="center">
@@ -110,11 +110,10 @@ crates/
   ardia-engine/       The bridge to ArdiaCore (Chromium 158's framework with our layer)
 engine/               ArdiaCore's own code and our Chromium patch series
 apps/
-  browser/src/        The shared web UI Linux and Windows run until their GPUI port
-  desktop/            Builds that UI for Linux and Windows, with their native host integration
+  browser/src/        Shared React Native source used by the website demo
   phone/              Ardia for iPhone and Android
 packages/
-  ardiacore/src/      The shared UI's engine API
+  ardiacore/src/      The engine API used by the website demo
   core/               Pure TS: omnibox input → URL, suggestions, Dia-style breadcrumbs (tested)
   core-rs/            The Rust cores (sync, import, updates) the Mac app and the phone link
 ```
@@ -122,11 +121,8 @@ packages/
 
 ## Run it
 
-The Linux desktop target is `apps/desktop`, for x86-64 Linux on Wayland or X11. Releases ship it as a `.deb`
-(`sudo apt install ./Ardia-<version>-linux-x64.deb`), an `.rpm` (`sudo dnf install ./Ardia-<version>-linux-x64.rpm`),
-a Flatpak (`flatpak install --user ./Ardia-<version>-linux-x64.flatpak`), an AppImage, a tarball and an Arch source
-package (`makepkg -si`), all from the release page: [docs/linux-port.md › Installing on Linux](docs/linux-port.md#installing-on-linux). The same
-file has the source-build and packaging instructions. It builds against the dedicated Linux Chromium host.
+Linux and Windows builds are paused until they run on the GPUI app (#5416); releases before that shipped a Linux
+`.deb`, `.rpm`, Flatpak, AppImage, tarball and Arch package, and a Windows installer, from the release page.
 
 The macOS app requires Xcode 26+ (for the Metal toolchain) and the Rust toolchain pinned in `rust-toolchain.toml`
 (rustup installs it on the first build). The scripts and the Linux and Windows UI need Node 24 (pinned in `.nvmrc`)
@@ -139,7 +135,7 @@ won't work in a build signed by anyone else.
 
 To change the engine itself (anything under `engine/`), build it from source: Chrome's framework from our patched
 Chromium tree in `~/chromium-build` (Chromium 158.0.8127.88 with the patch series in `engine/patches`;
-`docs/engine-build.md` › "Rebuilding", then `engine/chromium/apply.sh`,
+`spec/engine/build.md` › "Rebuilding", then `engine/chromium/apply.sh`,
 `engine/ardiacore/apply.sh` and `autoninja -C out/Release_GN_arm64 chrome_framework`; the first build takes about 2
 hours), and build the app with `--local-engine`.
 
@@ -153,7 +149,7 @@ build/Ardia.app/Contents/MacOS/ardia --data-dir /tmp/ardia-dev
 Other tasks: `scripts/gpui-checks.sh` (format, clippy, tests and bundle, as CI runs them), `scripts/check-fast.sh`
 (the quick subset), and `pnpm typecheck` and `pnpm test` for the shared UI and the scripts.
 Signed releases (DMG, Sparkle zip and appcast) are built by the Release workflow with `scripts/release.sh`, see
-`docs/releasing.md`.
+`.agents/guides/releasing-reference.md`.
 
 Shortcuts: ⌘T new tab, ⌘L command bar, ⌘W close, ⇧⌘T reopen, ⌘S sidebar, ⌘[ / ⌘] back/forward,
 ⌘R reload, ⌘1–⌘9 select tab, ⌃Tab cycle.
@@ -161,7 +157,7 @@ Shortcuts: ⌘T new tab, ⌘L command bar, ⌘W close, ⇧⌘T reopen, ⌘S side
 ## How Dia's New Tab light works
 
 Dia 1.50 turns this light off along with its rebrand (a painted mark, a single-colour power-up band
-and a halo around the bar; `docs/dia-spec.md` › "1.50 Sunglow"), and so does Ardia. The
+and a halo around the bar; `spec/dia-spec.md` › "1.50 Sunglow"), and so does Ardia. The
 reconstruction left the tree with it: `git show f2c0e251:packages/shaders/ios/AreaLightView.swift`.
 
 These findings come from disassembling the Metal libraries in `Dia.app` (v1.49.1) with
@@ -202,14 +198,14 @@ Only math and colour values are reused. No Dia images, fonts or binaries are cop
 - **Chromium runs the process.** The app runs inside Chrome's run loop (`NSApp` is Chrome's
   `BrowserCrApplication`), and each tab is a real Chrome tab whose `WebContents` view is hosted in a GPUI window.
   `crates/ardia-engine` compiles the bridge against ArdiaCore's public header, so the app and the engine ship together.
-- **One shared web UI for Linux and Windows.** `apps/browser/src` was the React Native Mac app's UI; Linux and Windows
-  still build it with react-native-web (`apps/desktop`) until their own GPUI port. The Mac app's React Native version is
-  in git history.
+- **Mac only until the GPUI port reaches Linux and Windows.** The legacy web UI was retired
+  in favor of GPUI. The Linux and Windows engines still build on CI. Legacy desktop releases are maintained on
+  [release/legacy-desktop](https://github.com/ardia-browser/ardia/tree/release/legacy-desktop).
 
 ## Status
 
 Feature parity with Dia (everything but its AI) is tracked row by row in
-[docs/dia-feature-parity.md](docs/dia-feature-parity.md); releases and their notes are at
+[spec/dia-parity.md](spec/dia-parity.md); releases and their notes are at
 [ardia.dev/release-notes](https://ardia.dev/release-notes).
 
 ## Sponsors
@@ -218,7 +214,7 @@ Greptile reads every pull request before we do.
 
 <a href="https://www.greptile.com/?utm_source=oss_badge&utm_medium=readme&utm_campaign=greptile_for_open_source"><img src="https://www.greptile.com/badge.svg" alt="Greptile: The War on Bugs"></a>
 
-[Blacksmith](https://www.blacksmith.sh) runs our CI.
+[Blacksmith](https://www.blacksmith.sh) runs our heaviest CI builds.
 
 Monthly donors who asked to be listed are on [ardia.dev](https://ardia.dev/#sponsors). [Chip in](https://ardia.dev/#donate) to join them.
 

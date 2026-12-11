@@ -25,9 +25,16 @@ fn each_setting_is_checked_with_the_old_apps_words() {
         "tabLayout": "diagonal",
         "searchEngine": "altavista",
         "profileSwitcherIcons": true,
+        "keepTopAppsRunning": true,
         "warnBeforeQuitting": true
     }}));
     assert_eq!(read.problems.len(), 5, "{:?}", read.problems);
+    assert!(
+        read.values
+            .iter()
+            .all(|(key, _)| key != "keepTopAppsRunning"),
+        "a retired setting is skipped quietly"
+    );
     for expected in [
         "config.json: cliControl can't be set from a file".to_owned(),
         "config.json: nope isn't a setting".to_owned(),
@@ -146,6 +153,7 @@ fn until(app: &AppCoordinator, what: &str, done: impl Fn(&AppCoordinator) -> boo
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn config_settings_apply_at_start_win_when_the_file_changes_and_report_problems() {
     let _scope = crate::control_scope::ControlScope::isolated();
     let dir = tempfile::tempdir().unwrap();

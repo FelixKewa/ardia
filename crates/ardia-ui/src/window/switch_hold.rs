@@ -5,14 +5,17 @@ use ardia_state::TabId;
 use gpui::{AnyElement, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div};
 
 pub const SWITCH_HOLD_MAX: Duration = Duration::from_millis(500);
+pub const SWITCH_ACTIVATE_AFTER: Duration = Duration::from_millis(40);
 pub const HELD_SUFFIX: &str = "#held";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwitchHold {
-    pub outgoing: TabId,
+    pub outgoing: Option<TabId>,
     pub incoming: TabId,
     mark: u64,
     since: Instant,
+    released: bool,
+    ticket: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,9 +30,9 @@ pub fn held_slot(incoming: &TabId) -> TabId {
     TabId::new(format!("{incoming}{HELD_SUFFIX}"))
 }
 
-pub fn held_swap(live: AnyElement, held: AnyElement, incoming: &TabId) -> AnyElement {
+pub fn held_swap(live: AnyElement, held: Option<AnyElement>, incoming: &TabId) -> AnyElement {
     let arriving = div().absolute().inset_0().opacity(0.).child(live);
-    let kept = div().absolute().inset_0().child(held);
+    let kept = div().absolute().inset_0().children(held);
     let shield = div()
         .id(SharedString::from(format!("switch-hold-shield:{incoming}")))
         .debug_selector(|| "switch-hold-shield".into())
@@ -52,18 +55,24 @@ pub fn begin(
     incoming_frame: Option<PageFrame>,
     now: Instant,
 ) -> Option<SwitchHold> {
-    let ([outgoing], [incoming]) = (shown_before, shown_now) else {
+    let [incoming] = shown_now else {
         return None;
     };
-    if outgoing == incoming || !outgoing_has_page {
+    if shown_before.contains(incoming) {
         return None;
     }
+    let outgoing = match shown_before {
+        [outgoing] if outgoing_has_page => Some(outgoing.clone()),
+        _ => None,
+    };
     let frame = incoming_frame.filter(|frame| frame.widget_hidden)?;
     Some(SwitchHold {
-        outgoing: outgoing.clone(),
+        outgoing,
         incoming: incoming.clone(),
         mark: frame.mark,
         since: now,
+        released: false,
+        ticket: 0,
     })
 }
 
@@ -81,6 +90,30 @@ impl SwitchHold {
 
     pub fn held_for(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.since)
+    }
+
+    pub fn with_ticket(self, ticket: u64) -> Self {
+        Self { ticket, ..self }
+    }
+
+    pub fn mark(&self) -> u64 {
+        self.mark
+    }
+
+    pub fn ticket(&self) -> u64 {
+        self.ticket
+    }
+
+    pub fn released(&self) -> bool {
+        self.released
+    }
+
+    pub fn release(&mut self) -> bool {
+        !std::mem::replace(&mut self.released, true)
+    }
+
+    pub fn due_for_release(&self, now: Instant) -> bool {
+        !self.released && self.held_for(now) >= SWITCH_ACTIVATE_AFTER
     }
 }
 
@@ -110,18 +143,33 @@ mod tests {
     fn a_switch_to_a_cold_page_holds_the_outgoing_page() {
         let now = Instant::now();
         let hold = begin(&[tab("a")], &[tab("b")], true, cold(7), now).expect("held");
-        assert_eq!(hold.outgoing, tab("a"));
+        assert_eq!(hold.outgoing, Some(tab("a")));
         assert_eq!(hold.incoming, tab("b"));
     }
 
     #[test]
-    fn only_a_single_cold_page_replacing_a_shown_page_is_held() {
+    fn a_cold_page_arriving_with_no_page_to_keep_up_is_still_held_out_of_sight() {
+        let now = Instant::now();
+        for before in [vec![], vec![tab("new-tab")], vec![tab("a"), tab("c")]] {
+            let hold = begin(&before, &[tab("b")], false, cold(7), now).expect("held");
+            assert_eq!(hold.outgoing, None, "{before:?}");
+            assert_eq!(hold.incoming, tab("b"));
+        }
+        let hold = begin(&[tab("a")], &[tab("b")], false, cold(7), now).expect("held");
+        assert_eq!(hold.outgoing, None);
+    }
+
+    #[test]
+    fn only_a_single_cold_page_coming_into_view_is_held() {
         let now = Instant::now();
         assert_eq!(begin(&[tab("a")], &[tab("b")], true, drawn(7), now), None);
-        assert_eq!(begin(&[tab("a")], &[tab("b")], false, cold(7), now), None);
+        assert_eq!(begin(&[], &[tab("b")], false, drawn(7), now), None);
         assert_eq!(begin(&[tab("a")], &[tab("b")], true, None, now), None);
         assert_eq!(begin(&[tab("a")], &[tab("a")], true, cold(7), now), None);
-        assert_eq!(begin(&[], &[tab("b")], true, cold(7), now), None);
+        assert_eq!(
+            begin(&[tab("a"), tab("b")], &[tab("b")], true, cold(7), now),
+            None
+        );
         assert_eq!(
             begin(&[tab("a")], &[tab("b"), tab("c")], true, cold(7), now),
             None

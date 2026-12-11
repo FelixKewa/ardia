@@ -22,12 +22,17 @@ class AppDelegate: ExpoAppDelegate, ExpoReactNativeFactoryProvider {
     reactNativeDelegate = delegate
     reactNativeFactory = factory
     PhoneSyncHost.shared.launch()
+    DownloadNotifications.shared.adopt()
     sceneAdoption = NotificationCenter.default.addObserver(forName: UIScene.willConnectNotification, object: nil, queue: nil) { note in
       guard let scene = note.object as? UIScene else { return }
       MainActor.assumeIsolated { SceneDelegate.adopt(scene) }
     }
 
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+    VideoOrientationLock.mask ?? super.application(application, supportedInterfaceOrientationsFor: window)
   }
 
   func application(

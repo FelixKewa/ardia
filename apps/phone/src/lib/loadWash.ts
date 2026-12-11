@@ -6,8 +6,8 @@ export const LOAD_WASH = {
   trickleReach: 0.1,
   trickleCeiling: 0.9,
   trickleMs: 1600,
-  finishMs: 200,
-  fadeOutMs: 280,
+  finishMs: 140,
+  fadeOutMs: 240,
   clearMs: 90,
   longestFrameMs: 64,
   settleShare: 0.001,
@@ -129,4 +129,122 @@ export function washRests(state: WashState, input: WashInput): boolean {
   if (state.phase !== "showing" || !input.loading || state.alpha < 1) return false;
   const settled = LOAD_WASH.settleShare;
   return washCeiling(input) - state.creep < settled && Math.abs(state.creep - state.fill) < settled && Math.abs(state.velocity) < settled;
+}
+
+export type NativeLoadRevealTimer = {
+  schedule: (run: () => void, ms: number) => unknown;
+  cancel: (handle: unknown) => void;
+};
+
+export type NativeLoadRevealKey = string | number;
+
+export type NativeLoadRevealShow = (progress: number, isLoading: boolean, loadId?: NativeLoadRevealKey) => void;
+
+export type NativeLoadRevealTracker = {
+  watch: (
+    tabId: string,
+    subscribe: (show: NativeLoadRevealShow) => () => void,
+    onReveal: () => void,
+    timer?: NativeLoadRevealTimer,
+  ) => () => void;
+  finish: (tabId: string) => void;
+  forget: (tabId: string) => void;
+  size: () => number;
+};
+
+const defaultRevealTimer: NativeLoadRevealTimer = {
+  schedule: (run, ms) => setTimeout(run, ms),
+  cancel: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+const ACTIVE_NATIVE_LOAD = Symbol("activeNativeLoad");
+const MAX_TRACKED_NATIVE_LOADS = 128;
+
+export function createNativeLoadRevealTracker(maxTracked = MAX_TRACKED_NATIVE_LOADS): NativeLoadRevealTracker {
+  const limit = Math.max(1, Math.floor(maxTracked));
+  const countedLoads = new Map<string, NativeLoadRevealKey | typeof ACTIVE_NATIVE_LOAD>();
+  const touchCounted = (tabId: string, key: NativeLoadRevealKey | typeof ACTIVE_NATIVE_LOAD) => {
+    countedLoads.delete(tabId);
+    while (countedLoads.size >= limit) {
+      const oldest = countedLoads.keys().next().value;
+      if (oldest === undefined) break;
+      countedLoads.delete(oldest);
+    }
+    countedLoads.set(tabId, key);
+  };
+  return {
+    watch: (tabId, subscribe, onReveal, timer = defaultRevealTimer) => {
+      let active = true;
+      let pending: unknown = null;
+      let pendingKey: NativeLoadRevealKey | typeof ACTIVE_NATIVE_LOAD | null = null;
+      const clear = () => {
+        if (pending !== null) {
+          timer.cancel(pending);
+          pending = null;
+        }
+        pendingKey = null;
+      };
+      const stop = subscribe((_progress, loading, loadId) => {
+        if (!active) return;
+        if (!loading) {
+          clear();
+          countedLoads.delete(tabId);
+          return;
+        }
+        const key = loadId ?? ACTIVE_NATIVE_LOAD;
+        if (countedLoads.has(tabId)) {
+          if (countedLoads.get(tabId) === key) {
+            touchCounted(tabId, key);
+            clear();
+            return;
+          }
+          countedLoads.delete(tabId);
+        }
+        if (pending !== null && pendingKey === key) return;
+        clear();
+        pendingKey = key;
+        const handle = timer.schedule(() => {
+          pending = null;
+          if (!active || pendingKey !== key) return;
+          pendingKey = null;
+          if (countedLoads.get(tabId) === key) return;
+          touchCounted(tabId, key);
+          onReveal();
+        }, LOAD_WASH.revealDelayMs);
+        if (pendingKey === key) pending = handle;
+      });
+      return () => {
+        active = false;
+        clear();
+        stop();
+      };
+    },
+    finish: (tabId) => {
+      countedLoads.delete(tabId);
+    },
+    forget: (tabId) => {
+      countedLoads.delete(tabId);
+    },
+    size: () => countedLoads.size,
+  };
+}
+
+const defaultNativeLoadRevealTracker = createNativeLoadRevealTracker();
+
+export function watchNativeLoadReveal(
+  tabId: string,
+  subscribe: (show: NativeLoadRevealShow) => () => void,
+  onReveal: () => void,
+  timer: NativeLoadRevealTimer = defaultRevealTimer,
+  tracker: NativeLoadRevealTracker = defaultNativeLoadRevealTracker,
+): () => void {
+  return tracker.watch(tabId, subscribe, onReveal, timer);
+}
+
+export function finishNativeLoadReveal(tabId: string) {
+  defaultNativeLoadRevealTracker.finish(tabId);
+}
+
+export function forgetNativeLoadReveal(tabId: string) {
+  defaultNativeLoadRevealTracker.forget(tabId);
 }

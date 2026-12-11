@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use ardia_engine::PermissionResult;
+use ardia_engine::{AutofillPromptAction, PasswordPromptAction, PermissionResult};
 use ardia_state::TabId;
 use ardia_state::tabs::Tab;
 use ardia_theme::layout::panel;
@@ -11,6 +11,7 @@ use gpui::{
 
 use crate::icon_picker::symbols::SymbolWeight;
 use crate::msg::Msg;
+use crate::primitives::a11y::{Accessible, Role};
 use crate::primitives::controls::{TextButton, TextLook, spinner};
 use crate::primitives::tokens::{line_height, type_size};
 use crate::scale::px;
@@ -147,10 +148,10 @@ pub fn password_prompt(
         .chosen_username(&ask.key())
         .map(str::to_owned)
         .unwrap_or_else(|| ask.username.clone());
-    let resolve = |action: &str| Msg::Password {
+    let resolve = |action: PasswordPromptAction| Msg::Password {
         tab: tab.clone(),
         generation: ask.generation,
-        action: action.to_owned(),
+        action,
         username: Some(username.clone()),
     };
     let choices = model::password_choices(ask);
@@ -221,7 +222,7 @@ pub fn password_prompt(
             "password-never",
             "Never on This Site",
             false,
-            guarded(c, &key, vec![resolve("never")]),
+            guarded(c, &key, vec![resolve(PasswordPromptAction::Never)]),
         ));
     }
     buttons.push(pill(
@@ -232,7 +233,11 @@ pub fn password_prompt(
         guarded(
             c,
             &key,
-            vec![resolve(if ask.update { "nope" } else { "dismiss" })],
+            vec![resolve(if ask.update {
+                PasswordPromptAction::Nope
+            } else {
+                PasswordPromptAction::Dismiss
+            })],
         ),
     ));
     buttons.push(pill(
@@ -243,7 +248,11 @@ pub fn password_prompt(
         guarded(
             c,
             &key,
-            vec![resolve(if ask.update { "update" } else { "save" })],
+            vec![resolve(if ask.update {
+                PasswordPromptAction::Update
+            } else {
+                PasswordPromptAction::Save
+            })],
         ),
     ));
     let width = if ask.update {
@@ -267,7 +276,11 @@ pub fn password_prompt(
         "password-prompt",
         width,
         body,
-        Some(guarded(c, &key, vec![resolve("dismiss")])),
+        Some(guarded(
+            c,
+            &key,
+            vec![resolve(PasswordPromptAction::Dismiss)],
+        )),
     );
     placed(
         "site-password-prompt",
@@ -287,10 +300,10 @@ pub fn autofill_prompt(
     let p = c.p;
     let key = format!("autofill:{}", ask.id);
     ui.note_visible(&key);
-    let resolve = |action: &str| Msg::Autofill {
+    let resolve = |action: AutofillPromptAction| Msg::Autofill {
         tab: tab.clone(),
         prompt: ask.id,
-        action: action.to_owned(),
+        action,
     };
     let sections: Vec<AnyElement> = model::autofill_sections(ask)
         .into_iter()
@@ -355,14 +368,14 @@ pub fn autofill_prompt(
                     "autofill-skip",
                     ask.decline.clone(),
                     false,
-                    guarded(c, &key, vec![resolve("decline")]),
+                    guarded(c, &key, vec![resolve(AutofillPromptAction::Decline)]),
                 ),
                 pill(
                     c,
                     "autofill-fill",
                     ask.accept.clone(),
                     true,
-                    guarded(c, &key, vec![resolve("accept")]),
+                    guarded(c, &key, vec![resolve(AutofillPromptAction::Accept)]),
                 ),
             ],
         },
@@ -372,7 +385,11 @@ pub fn autofill_prompt(
         "autofill-prompt",
         popover_width::M,
         body,
-        Some(guarded(c, &key, vec![resolve("dismiss")])),
+        Some(guarded(
+            c,
+            &key,
+            vec![resolve(AutofillPromptAction::Dismiss)],
+        )),
     );
     placed(
         "site-autofill-prompt",
@@ -450,6 +467,7 @@ pub fn external_app_prompt(
         answer(
             tab,
             SiteAnswer::ExternalApp {
+                id: ask.id.clone(),
                 open,
                 remember: open && always,
             },
@@ -829,13 +847,15 @@ pub fn device_chooser(
                     row = row.leading(signal(c, option.signal));
                 }
                 if let Some(detail) = detail {
-                    row = row.accessory(
-                        div()
-                            .text_size(px(type_size::caption()))
-                            .text_color(p.text_secondary)
-                            .child(detail)
-                            .into_any_element(),
-                    );
+                    row = row
+                        .accessible_name(format!("{}, {detail}", option.name))
+                        .accessory(
+                            div()
+                                .text_size(px(type_size::caption()))
+                                .text_color(p.text_secondary)
+                                .child(detail)
+                                .into_any_element(),
+                        );
                 }
                 if is_selected {
                     row = row.accessory(sym_weight(
@@ -895,6 +915,7 @@ pub fn device_chooser(
         vec![
             div()
                 .id("device-options")
+                .a11y(Role::ListBox, "Devices")
                 .max_h(px(200.))
                 .mx(px(-panel::INSET))
                 .overflow_y_scroll()
@@ -987,6 +1008,18 @@ pub fn device_chooser(
     )
 }
 
+pub fn asks_to_open_an_app(tab: &Tab) -> bool {
+    tab.live.prompts.iter().any(|prompt| {
+        matches!(
+            prompt,
+            ardia_state::tabs::SitePrompt::Permission {
+                kind: ardia_state::tabs::PermissionKind::ExternalApp,
+                ..
+            }
+        )
+    })
+}
+
 pub fn page_prompts(
     c: &Chrome,
     ui: &SiteUi,
@@ -1009,10 +1042,12 @@ pub fn page_prompts(
     if let Some(ask) = &page.verification {
         layers.push(verification_prompt(c, ui, place, &tab.id, ask));
     }
+    if let Some(ask) = &page.external_app
+        && (!place.new_tab_shown || !c.host.new_tab_shown(&tab.id))
+    {
+        layers.push(external_app_prompt(c, ui, place, &tab.id, ask));
+    }
     if !place.new_tab_shown {
-        if let Some(ask) = &page.external_app {
-            layers.push(external_app_prompt(c, ui, place, &tab.id, ask));
-        }
         if let Some(offer) = &page.engine_offer {
             layers.push(engine_offer_prompt(c, ui, place, &tab.id, offer));
         }

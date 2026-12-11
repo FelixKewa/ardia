@@ -1,8 +1,10 @@
-import { Platform, StyleSheet } from "react-native";
-import { FLOATING_BAR_PLACE } from "../../lib/deckGeometry";
+import { Dimensions, Platform, StyleSheet } from "react-native";
+import { barInsetsFor } from "../../lib/barInsets";
+import { FLOATING_BAR_PLACE, settlePhoneBarEdge } from "../../lib/deckGeometry";
 import { withAlpha } from "../../lib/color";
 import { IPHONE_MENU_SIZES } from "../../lib/menuPlace";
 import { neutralFills } from "./paletteTokens";
+import { materialSize } from "./materialTokens";
 import { targetMinimum } from "./targetTokens";
 export const ink = { white: "#FFFFFF", black: "#000000", clear: "#00000000", knobShadow: "rgba(0,0,0,0.25)" } as const;
 
@@ -12,11 +14,20 @@ export const smoothCorners = { borderCurve: "continuous" } as const;
 
 export const concentricRadius = (outer: number, inset: number) => Math.max(0, outer - inset);
 
-export const controlSize = { bar: FLOATING_BAR_PLACE.control, hitTarget: targetMinimum } as const;
+export const controlSize = { bar: FLOATING_BAR_PLACE.control, hitTarget: Platform.OS === "android" ? materialSize.touchTarget : targetMinimum } as const;
 
 export const stroke = { chrome: 0.5, hairline: StyleSheet.hairlineWidth, field: 1 } as const;
 
-export const press = { textOpacity: 0.35, iconOpacity: 0.35, filledOpacity: 0.8, disabledOpacity: 0.4 } as const;
+export const press = {
+  textOpacity: 0.35,
+  iconOpacity: 0.35,
+  filledOpacity: 0.8,
+  disabledOpacity: 0.4,
+  textScale: 0.97,
+  iconScale: 0.93,
+  filledScale: 0.97,
+  glyphScale: 0.94,
+} as const;
 
 
 const IOS_DARK_SURFACE = "#2C2C2E";
@@ -153,7 +164,7 @@ export const pageMenuInk = {
   dark: { sheet: "#000000", group: "#171717", rowPressed: "rgba(120,120,128,0.36)" },
 } as const;
 
-export const toastLayout = { radius: shape.card, minHeight: 52, verticalPadding: 9, leadingPadding: 12, trailingPadding: 10, gap: 10, tile: 26, iconSize: 15, textGap: 1, buttonHeight: 30, buttonPadding: 12, barClearance: 64, shadowRadius: 18, shadowY: 4 } as const;
+export const toastLayout = { radius: shape.card, minHeight: 52, verticalPadding: 9, leadingPadding: 12, trailingPadding: 10, gap: 10, tile: 26, iconSize: 15, textGap: 1, buttonHeight: 30, buttonVerticalPadding: 5, buttonPadding: 12, barClearance: 64, shadowRadius: 18, shadowY: 4 } as const;
 
 export const pageInk = { findError: "#C93333" } as const;
 
@@ -197,7 +208,7 @@ export const settingsLayout = {
 } as const;
 
 export const themeEditorLayout = {
-  pad: 232,
+  pad: 184,
   padWedges: 90,
   knob: 30,
   knobHitSlop: 10,
@@ -213,7 +224,7 @@ export const themeEditorLayout = {
   dialNotch: 45,
   dialHand: 2,
   dialHub: 6,
-  preview: 150,
+  preview: 104,
   stepper: 32,
   accessibilityStep: 0.1,
   accessibilityTurn: 1 / 24,
@@ -391,10 +402,16 @@ export const archiveCardLayout = { radius: 16, tile: 28, maxWidth: 520, aboveBar
 
 export const onboardingArt = { appIcon: 60, linkCardWidth: 210, linkCardRadius: shape.card, stripHeight: 64, arrowLift: 26, arrowGlyph: 22, wordsVertical: 10, sheetRadius: 38 } as const;
 
+const screen = Dimensions.get("screen");
+
+export const phoneBarInsets = Platform.OS === "ios" ? barInsetsFor(screen.width, screen.height, FLOATING_BAR_PLACE.control) : { edge: FLOATING_BAR_PLACE.bottomGap, gap: FLOATING_BAR_PLACE.gap, displayCorner: null };
+
+if (Platform.OS === "ios") settlePhoneBarEdge(phoneBarInsets.edge);
+
 export const floatingBarLayout = {
   control: FLOATING_BAR_PLACE.control,
-  gap: FLOATING_BAR_PLACE.gap,
-  bottomGap: FLOATING_BAR_PLACE.bottomGap,
+  gap: phoneBarInsets.gap,
+  bottomGap: phoneBarInsets.edge,
   glyph: 19,
   menuGlyph: 17,
   menuSymbol: 23.3,
@@ -454,7 +471,7 @@ export const deckChromeLayout = {
   pillSpacing: 8,
   pillSpecs: 20,
   barCircle: controlSize.bar,
-  barGap: 8,
+  barGap: Platform.OS === "ios" ? phoneBarInsets.gap : 8,
   searchLead: 13,
   searchTrail: 16,
   searchTrailFilled: 8,
@@ -485,7 +502,7 @@ export const startInk = {
   dark: { pageDot: "rgba(255,255,255,0.32)", badgeInk: "#FFFFFF" },
 } as const;
 
-export const chromeLayout = { edge: stroke.chrome, shadowRadius: 10, shadowY: 2, barSideInset: 24, barCastsShadow: true } as const;
+export const chromeLayout = { edge: stroke.chrome, shadowRadius: 10, shadowY: 2, barSideInset: Platform.OS === "ios" ? phoneBarInsets.edge : 24, barCastsShadow: true } as const;
 
 export const chromeInk = {
   light: { surface: "#FFFFFF", edge: "rgba(0,0,0,0.12)", shadow: "rgba(0,0,0,0.12)", foreground: "rgba(14,15,16,0.9)", secondary: "rgba(0,0,0,0.5)", notSecure: lightRoles.destructive },
@@ -672,6 +689,8 @@ export const appIconLayout = {
   welcomeShadow: "0px 12px 48px rgba(0, 0, 0, 0.18)",
 } as const;
 
+export const appIconPickerLayout = { tile: 60, perRow: 4, roomyPerRow: 2, scaledTileRoomyFontScale: 1.2, ringStroke: 2, ringGap: 3, segmentHeight: 36 } as const;
+
 export const font = {
   hero: { fontSize: 40, lineHeight: 46 },
   largeTitle: { fontSize: 34, lineHeight: 41 },
@@ -713,6 +732,10 @@ export const browseLayout = {
   hostPillHeight: 40,
   accessory: { width: 32, height: 40 },
   traySurfaceInset: 8,
+} as const;
+
+export const loadingLineLayout = {
+  thickness: 8 / 3,
 } as const;
 
 export const loadWashLayout = {

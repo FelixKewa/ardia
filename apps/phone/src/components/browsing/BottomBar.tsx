@@ -1,4 +1,3 @@
-import { haptics } from "../../state/app/haptics";
 import { TabsMenuTrigger } from "./tabsMenu";
 import { useRef } from "react";
 import { StyleSheet, View, type ViewInstance } from "react-native";
@@ -40,7 +39,6 @@ export function BottomBar({ order, roles, showsPlus, incognito = false, onTabs, 
                 { name: "nextTab", label: "Next Tab", run: () => onStep(1) },
               ]}
               onPress={onTabs}
-              onPressIn={haptics.barPress}
               onLongPress={onLongPress}
               style={styles.tabs}
             >
@@ -54,7 +52,6 @@ export function BottomBar({ order, roles, showsPlus, incognito = false, onTabs, 
           <PressInPlace
             label={newTabLabel(incognito)}
             onPress={onPlus}
-            onPressIn={haptics.barPress}
             style={[
               styles.center,
               { width: plus.width, height: plus.height, borderRadius: capsule(plus.height), backgroundColor: roles.plusFill, borderColor: roles.controlEdge },
@@ -65,7 +62,7 @@ export function BottomBar({ order, roles, showsPlus, incognito = false, onTabs, 
         ) : null}
       </View>
       <View style={[styles.side, styles.end]}>
-        <PressInPlace ref={menuButton} label="Page Menu" onPress={() => openPageMenuFrom(() => menuButton.current, onMore)} onPressIn={haptics.barPress} style={styles.more}>
+        <PressInPlace ref={menuButton} label="Page Menu" onPress={() => openPageMenuFrom(() => menuButton.current, onMore)} style={styles.more}>
           <View
             style={[
               styles.center,

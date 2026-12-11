@@ -1,8 +1,10 @@
+use crate::ids::ProfileId;
 use crate::omnibox::url::host_of;
 use serde_json::{Map, Value, json};
 
-pub const SESSION_VERSION: u64 = 11;
+pub const SESSION_VERSION: u64 = 12;
 pub const OLDEST_SESSION_VERSION: u64 = 2;
+const FIRST_STEP_WITHOUT_ROWS: u64 = 11;
 pub const ROW_KEYS: [&str; 4] = ["windows", "tabs", "groups", "splits"];
 const LEGACY_PAGE_FIELDS: [&str; 5] =
     ["navigation", "adoptId", "pageIn", "unloaded", "wakeAdoptId"];
@@ -367,6 +369,31 @@ fn settings_meta(doc: &mut Map<String, Value>) {
     doc.insert("settingsMeta".into(), meta);
 }
 
+fn profile_containers(doc: &mut Map<String, Value>) {
+    let Some(profiles) = doc.get_mut("profiles").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (id, profile) in profiles.iter_mut() {
+        let Some(profile) = profile.as_object_mut() else {
+            continue;
+        };
+        if !profile.contains_key("containers") {
+            profile.insert(
+                "containers".into(),
+                json!(crate::profiles::default_containers(&ProfileId::new(id))),
+            );
+        }
+    }
+}
+
+fn container_indicator(doc: &mut Map<String, Value>) {
+    if let Some(settings) = doc.get_mut("settings").and_then(Value::as_object_mut) {
+        settings
+            .entry("containerIndicator")
+            .or_insert_with(|| json!("tint"));
+    }
+}
+
 fn pin_choice_stamps(doc: &mut Map<String, Value>) {
     let Some(choices) = doc.get_mut("pinChoices").and_then(Value::as_object_mut) else {
         return;
@@ -405,7 +432,9 @@ pub fn migrate_session(doc: &mut Map<String, Value>, from: u64) -> bool {
         return false;
     }
     for version in from..SESSION_VERSION {
-        listed_rows(doc);
+        if version < FIRST_STEP_WITHOUT_ROWS {
+            listed_rows(doc);
+        }
         match version {
             2 => clean_up_minutes(doc),
             3 => own_tab_mutes(doc),
@@ -416,6 +445,10 @@ pub fn migrate_session(doc: &mut Map<String, Value>, from: u64) -> bool {
             8 => pin_choice_stamps(doc),
             9 => without_untouched_setting(doc, "littleArdiaOpensNewTabLinks", Value::Bool(false)),
             10 => without_untouched_setting(doc, "showUnreadCounts", Value::Bool(true)),
+            11 => {
+                profile_containers(doc);
+                container_indicator(doc);
+            }
             _ => return false,
         }
         doc.insert("version".into(), (version + 1).into());
@@ -447,7 +480,7 @@ mod tests {
             "pinChoices": {"default": {"t1": 1795000000000u64, "g": "0abc.0000."}}
         });
         let doc = migrated(v2, 2);
-        assert_eq!(doc["version"], json!(11));
+        assert_eq!(doc["version"], json!(12));
         let settings = &doc["settings"];
         assert_eq!(settings["cleanUpInactiveTabsAfterMinutes"], json!(720));
         assert_eq!(settings["newTabButtonPosition"], json!("top"));
@@ -477,6 +510,31 @@ mod tests {
             json!([{"size": 0.3, "tabId": "t1"}, {"size": 0.7, "tabId": "t2"}])
         );
         assert_eq!(doc["pinChoices"], json!({"default": {"g": "0abc.0000."}}));
+    }
+
+    #[test]
+    fn version_eleven_profiles_gain_the_four_default_containers() {
+        let doc = migrated(
+            json!({"version": 11, "settings": {}, "profiles": {
+                "p-1": {"id": "p-1", "name": "Work"},
+                "p-2": {"id": "p-2", "name": "Home", "containers": []}
+            }}),
+            11,
+        );
+        assert_eq!(doc["version"], json!(12));
+        let names: Vec<&str> = doc["profiles"]["p-1"]["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        assert_eq!(names, ["Personal", "Work", "Banking", "Shopping"]);
+        assert_eq!(
+            doc["profiles"]["p-1"]["containers"][1],
+            json!({"id": "p-1-work", "name": "Work", "color": "purple", "icon": "symbol:briefcase.fill"})
+        );
+        assert_eq!(doc["profiles"]["p-2"]["containers"], json!([]));
+        assert_eq!(doc["settings"]["containerIndicator"], json!("tint"));
     }
 
     #[test]

@@ -161,8 +161,7 @@ pub fn memory_gb() -> Option<u64> {
 
 pub fn app_info(scratch: bool) -> AppInfo {
     AppInfo {
-        app_version: crate::system_probe::app_version()
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
+        app_version: crate::cli::current_app_version(),
         app_build: Some("gpui".to_owned()),
         os_version: os_version(),
         dev: cfg!(debug_assertions),
@@ -174,7 +173,11 @@ pub fn app_info(scratch: bool) -> AppInfo {
     }
 }
 
-pub fn start(data_dir: &Path, scratch: bool) {
+pub(crate) fn existing_install_for_daily(data_dir: &Path, has_saved_session: bool) -> bool {
+    has_saved_session || crate::onboarding_doc::read(data_dir).is_some_and(|o| o.completed)
+}
+
+pub fn start(data_dir: &Path, scratch: bool, has_saved_session: bool) {
     let info = app_info(scratch);
     let url = ardia_telemetry::test_endpoint(
         scratch,
@@ -203,6 +206,7 @@ pub fn start(data_dir: &Path, scratch: bool) {
     ardia_telemetry::consent::on_period_change(|| {
         crate::webkit::telemetry::set_allowed(crate::counted::current_period().is_some());
         share_native_consent();
+        ardia_profile::notify_consent_change();
     });
     warm_off_main();
     let mut launch_props = launch_props(recorded_engine_match().as_deref());
@@ -223,7 +227,7 @@ pub fn start(data_dir: &Path, scratch: bool) {
     share_native_consent();
     ardia_telemetry::crash::install_panic_hook();
     if let Some(client) = ardia_telemetry::client() {
-        let existing = crate::onboarding_doc::read(data_dir).is_some_and(|o| o.completed);
+        let existing = existing_install_for_daily(data_dir, has_saved_session);
         ardia_telemetry::daily::start_daily(client, existing, None);
     }
     if let Some(client) = ardia_telemetry::client() {
@@ -685,8 +689,7 @@ pub(crate) mod test_client {
                 at_ns: 1,
                 us: 600_000,
                 culprit: span.name(),
-                input_wait_us: 0,
-                action_in_flight: "none",
+                ..ardia_profile::Hang::default()
             };
             let raw =
                 ardia_profile::report::freeze_event(&hang, std::time::Duration::from_secs(10));
@@ -703,8 +706,7 @@ pub(crate) mod test_client {
                 at_ns: 1,
                 us: 600_000,
                 culprit: name,
-                input_wait_us: 0,
-                action_in_flight: "none",
+                ..ardia_profile::Hang::default()
             };
             let raw =
                 ardia_profile::report::freeze_event(&hang, std::time::Duration::from_secs(10));
@@ -722,13 +724,17 @@ pub(crate) mod test_client {
     }
 
     pub(crate) fn start_isolated(sharing: bool) -> Started {
+        start(sharing)
+    }
+
+    pub(crate) fn start(sharing: bool) -> Started {
         let scope = ardia_telemetry::scope::isolated();
-        let mut started = start(sharing);
+        let mut started = start_shared(sharing);
         started._scope = Some(scope);
         started
     }
 
-    pub(crate) fn start(sharing: bool) -> Started {
+    pub(crate) fn start_shared(sharing: bool) -> Started {
         let serial = serial();
         COUNTING_HERE.with(|here| here.set(true));
         ardia_telemetry::counts::drop_counts();
@@ -756,5 +762,19 @@ pub(crate) mod test_client {
             _serial: serial,
             _scope: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod existing_install_tests {
+    use super::existing_install_for_daily;
+
+    #[test]
+    fn saved_session_without_onboarding_doc_counts_as_existing_install() {
+        let dir = tempfile::tempdir().expect("dir");
+        assert!(!existing_install_for_daily(dir.path(), false));
+        assert!(existing_install_for_daily(dir.path(), true));
+        crate::onboarding_doc::mark_completed_for_existing_session(dir.path());
+        assert!(existing_install_for_daily(dir.path(), false));
     }
 }

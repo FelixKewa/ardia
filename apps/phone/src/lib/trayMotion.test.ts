@@ -1,10 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  beginListPull,
   clampedProgress,
+  createDockedScrollState,
+  dockedScrollAtEnd,
+  dockedScrollContentSized,
+  dockedScrollsOver,
   keyboardIsUp,
   keyboardProgress,
+  listPullDismissSpeed,
   liveLift,
+  stepListPull,
+  syncDockedScrollQuery,
+  TRAY_ARRIVAL,
+  trayArrivalOrigin,
+  trayArrivalPose,
   TRAY_DRAG,
   trayDismissDistance,
   trayDragDismisses,
@@ -96,4 +107,141 @@ test("the tray's release speed follows the finger downward and slows with the ru
   assert.equal(trayVelocity(50, 900), 900);
   assert.equal(trayVelocity(0, -300), -300);
   close(trayVelocity(-TRAY_DRAG.upwardLimit, -400), -100);
+});
+
+test("the Android tray opens like the iPhone Search stage: it rises from 36pt below and scales up from 94% while it fades in", () => {
+  assert.deepEqual(trayArrivalPose(0, false), { opacity: 0, rise: TRAY_ARRIVAL.rise, scale: TRAY_ARRIVAL.scale });
+  assert.equal(TRAY_ARRIVAL.rise, 36);
+  assert.equal(TRAY_ARRIVAL.scale, 0.94);
+  assert.deepEqual(trayArrivalPose(1, false), { opacity: 1, rise: 0, scale: 1 });
+  const half = trayArrivalPose(0.5, false);
+  assert.equal(half.rise, TRAY_ARRIVAL.rise / 2);
+  assert.equal(half.scale, (1 + TRAY_ARRIVAL.scale) / 2);
+});
+
+test("the tray's arrival spring may pass rest a little, but its fade never goes past fully shown", () => {
+  const overshoot = trayArrivalPose(1.02, false);
+  assert.equal(overshoot.opacity, 1);
+  assert.ok(overshoot.rise < 0);
+});
+
+test("with Reduce Motion the tray arrives in place: it only fades, with no rise and no scale", () => {
+  for (const arrival of [0, 0.3, 1]) {
+    const pose = trayArrivalPose(arrival, true);
+    assert.equal(pose.rise, 0);
+    assert.equal(pose.scale, 1);
+    assert.equal(pose.opacity, arrival);
+  }
+});
+
+test("the tray's arrival scale is anchored at its bottom edge like the iPhone stage, so the panel grows upward and its bottom never lifts off its resting line", () => {
+  const trayHeight = 420;
+  const [x, y] = trayArrivalOrigin(trayHeight);
+  assert.equal(x, "50%");
+  assert.equal(y, trayHeight);
+  const { scale } = trayArrivalPose(0, false);
+  const bottomShift = (trayHeight - y) * (1 - scale);
+  assert.equal(bottomShift, 0);
+});
+
+test("scrolling a docked list to the top starts pull at zero and avoids flick dismissal from scroll momentum", () => {
+  let state = beginListPull(true, false, 0);
+  let step = stepListPull(state, 100, true, false, 0);
+  state = step.state;
+  assert.equal(step.pulled, 0);
+
+  step = stepListPull(state, 180, true, true, 0);
+  state = step.state;
+  assert.equal(step.pulled, 0);
+
+  step = stepListPull(state, 185, true, true, 0);
+  state = step.state;
+  assert.equal(step.pulled, 5);
+
+  const releaseSpeed = listPullDismissSpeed(step.pulled, 900, state.startedScrolled);
+  assert.equal(releaseSpeed, 0);
+  assert.equal(trayDragDismisses(step.pulled, releaseSpeed, 300), false);
+
+  step = stepListPull(state, 320, true, true, 0);
+  state = step.state;
+  assert.equal(step.pulled, 140);
+  assert.equal(trayDragDismisses(step.pulled, listPullDismissSpeed(step.pulled, 200, state.startedScrolled), 300), true);
+
+  let atTopState = beginListPull(true, true, 0);
+  const atTopStep = stepListPull(atTopState, 20, true, true, 0);
+  atTopState = atTopStep.state;
+  assert.equal(atTopStep.pulled, 20);
+  const topFlick = listPullDismissSpeed(atTopStep.pulled, 900, atTopState.startedScrolled);
+  assert.equal(topFlick, 900);
+  assert.equal(trayDragDismisses(atTopStep.pulled, topFlick, 300), true);
+});
+
+test("catching a returning tray and flicking upward preserves cancellation velocity", () => {
+  const grabbed = 140;
+  const state = beginListPull(true, true, grabbed);
+  const step = stepListPull(state, -10, true, true, grabbed);
+  assert.equal(step.pulled, -10);
+
+  const upwardSpeed = listPullDismissSpeed(step.pulled, -900, step.state.startedScrolled);
+  assert.equal(upwardSpeed, -900);
+  assert.equal(trayDragDismisses(grabbed + step.pulled, upwardSpeed, 300), false);
+  assert.equal(listPullDismissSpeed(step.pulled, 900, step.state.startedScrolled), 0);
+  assert.equal(listPullDismissSpeed(0, 900, false), 0);
+});
+
+test("docked scroll resets on new query or presentation and preserves scrolled position on same-query refreshes", () => {
+  let state = createDockedScrollState();
+  let synced = syncDockedScrollQuery(state, true, "1\n0\not");
+  state = synced.state;
+  assert.equal(synced.shouldScrollToEnd, true);
+
+  state = { ...state, view: 300 };
+  let sized = dockedScrollContentSized(state, 600);
+  state = sized.state;
+  assert.equal(sized.overflows, true);
+  assert.equal(sized.shouldScrollToEnd, true);
+
+  state = { ...state, atEnd: dockedScrollAtEnd(80, 300, 600) };
+  assert.equal(state.atEnd, false);
+
+  synced = syncDockedScrollQuery(state, true, "1\n0\not");
+  state = synced.state;
+  assert.equal(synced.shouldScrollToEnd, false);
+
+  sized = dockedScrollContentSized(state, 720);
+  state = sized.state;
+  assert.equal(sized.overflows, true);
+  assert.equal(sized.shouldScrollToEnd, false);
+
+  state = { ...state, atEnd: dockedScrollAtEnd(420, 300, 720) };
+  assert.equal(state.atEnd, true);
+
+  synced = syncDockedScrollQuery(state, true, "1\n0\not");
+  state = synced.state;
+  assert.equal(synced.shouldScrollToEnd, true);
+
+  sized = dockedScrollContentSized(state, 780);
+  state = sized.state;
+  assert.equal(sized.shouldScrollToEnd, true);
+
+  state = { ...state, atEnd: dockedScrollAtEnd(100, 300, 780) };
+  assert.equal(state.atEnd, false);
+
+  synced = syncDockedScrollQuery(state, true, "1\n0\nott");
+  state = synced.state;
+  assert.equal(synced.shouldScrollToEnd, true);
+  assert.equal(state.atEnd, true);
+
+  state = { ...state, atEnd: false };
+  synced = syncDockedScrollQuery(state, true, "2\n0\nott");
+  state = synced.state;
+  assert.equal(synced.shouldScrollToEnd, true);
+  assert.equal(state.atEnd, true);
+
+  assert.equal(dockedScrollsOver(300, 300), false);
+  assert.equal(dockedScrollsOver(300, 302), true);
+  sized = dockedScrollContentSized({ ...state, view: 300, atEnd: false }, 240);
+  assert.equal(sized.overflows, false);
+  assert.equal(sized.shouldScrollToEnd, false);
+  assert.equal(sized.state.atEnd, true);
 });

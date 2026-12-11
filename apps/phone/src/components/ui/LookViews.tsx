@@ -11,8 +11,8 @@ import {
   type FrostVariant,
   type GlassShape,
 } from "@ardia/phone-native";
-import { createContext, useContext, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
-import Animated from "react-native-reanimated";
+import { createContext, useContext, useEffect, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
+import Animated, { Easing, runOnJS, useAnimatedStyle, useReducedMotion, useSharedValue, withTiming } from "react-native-reanimated";
 import { Platform, Pressable, StyleSheet, View, type LayoutChangeEvent, type StyleProp, type ViewInstance, type ViewStyle } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
@@ -24,6 +24,7 @@ import {
   type ProfileLook,
 } from "../../lib/profileLook";
 import { Backdrop } from "./Backdrop";
+import { nativePlateShown, plateLatchAfter, plateLatchAfterFade } from "./fadePlate";
 import type { ChromeStyle } from "../../lib/appearance";
 import { useChromeStyle, useGlassClarity } from "../../state/settings/appearance";
 import { useBrowsingPrivately } from "../../state/tabs/hooks";
@@ -35,7 +36,10 @@ import { capsule, chromeInk, chromeLayout, nativeClassicChrome, overlayInk, shad
 import { useReduceMotion } from "./contrast";
 import { useDesign } from "./design";
 import { SurfaceInkProvider, surfaceInkFor } from "./surfaceInk";
-import { backdropIsDark, plateFace, plateIsDark, readableVeil } from "../../lib/readableInk";
+import { backdropIsDark, compositeOver, inkChannels, plateFace, plateIsDark, readableSolidFill, readableVeil } from "../../lib/readableInk";
+import { SystemGlass, systemGlassIsNative } from "../../platform/systemGlass";
+import { usePreferences } from "../../state/settings/store";
+import { barUsesSystemGlass, INCOGNITO_GLASS_TINT } from "../browsing/barGlassRules";
 
 const useNativeLook = () => useDesign() !== "material" && lookIsNative();
 
@@ -320,6 +324,13 @@ export function ChromeFrost({ solidFill, ...props }: Omit<FrostProps, "solid"> &
 
 export const usesGlass = () => glassIsNative();
 
+export function solidChromeFill(baseFill: string, glassTint: string | null | undefined, dark: boolean, tinted: boolean, incognito: boolean): string {
+  if (tinted || incognito || !glassTint) return baseFill;
+  const channels = inkChannels(glassTint);
+  if (!channels.every(Number.isFinite) || channels[3] <= 0) return baseFill;
+  return readableSolidFill(compositeOver(glassTint, baseFill), dark);
+}
+
 export function ChromeSurface({
   shape,
   cornerRadius,
@@ -338,6 +349,8 @@ export function ChromeSurface({
   onShownEnd,
   underlay = false,
   sampleHold = null,
+  surface: surfaceOverride,
+  glassTint,
   testID,
   style,
   children,
@@ -359,13 +372,16 @@ export function ChromeSurface({
   onShownEnd?: (event: { nativeEvent: { shown: boolean } }) => void;
   underlay?: boolean;
   sampleHold?: string | null;
+  surface?: ChromeStyle;
+  glassTint?: string | null;
   testID?: string;
   style?: StyleProp<ViewStyle>;
   children?: ReactNode;
 }) {
   const look = useProfileLook();
   const theme = useTheme();
-  const surface = useChromeStyle();
+  const chosenSurface = useChromeStyle();
+  const surface = surfaceOverride ?? chosenSurface;
   const clarity = useGlassClarity();
   const privateContext = useIncognitoLook();
   const browsingPrivately = useGlassPrivately();
@@ -373,12 +389,20 @@ export function ChromeSurface({
   const source = useContext(GlassSourceContext);
   const branch = useContext(GlassBranchContext);
   const [box, setBox] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
+  const [plateLatched, setPlateLatched] = useState(shown !== false);
+  const plateLatchedNow = plateLatchAfter(plateLatched, shown);
+  if (plateLatchedNow !== plateLatched) setPlateLatched(plateLatchedNow);
   const laidOut = ({ nativeEvent: { layout } }: LayoutChangeEvent) => setBox((was) => (was && was.x === layout.x && was.y === layout.y && was.width === layout.width && was.height === layout.height ? was : layout));
   const nativeGlass = glassIsNative();
   const asked = plateIsDark({ requested: dark, incognitoLook: nativeGlass && incognito, themeDark: theme.dark, os: Platform.OS }) || (dark === undefined && incognito);
   if (nativeGlass) {
     const shade = asked;
-    const glassProps = { source, name: testID, shape, cornerRadius, tint: incognito ? undefined : lookGlassTint(look), interactive, tinted, surface, barShadow, shown, shownMs, fadesWithReduceMotion, carriesContent, tellsTone, shownTravel, onShownEnd, sampleHold, privately: privately || incognito || privateContext || browsingPrivately, classicChrome: nativeClassicChrome, clarity, ...lookColors(look, incognito, shade), dark: shade };
+    const fadesTogether = carriesContent && shown !== undefined && Platform.OS !== "ios";
+    const fadeLanded = (event: { nativeEvent: { shown: boolean } }) => {
+      setPlateLatched(plateLatchAfterFade(event.nativeEvent.shown));
+      onShownEnd?.(event);
+    };
+    const glassProps = { source, name: testID, shape, cornerRadius, tint: incognito || glassTint === null ? undefined : (glassTint ?? lookGlassTint(look)), interactive, tinted, surface, barShadow, shown: fadesTogether ? nativePlateShown(shown, plateLatchedNow) : shown, shownMs: fadesTogether ? 0 : shownMs, fadesWithReduceMotion, carriesContent, tellsTone, shownTravel, onShownEnd: fadesTogether ? undefined : onShownEnd, sampleHold, privately: privately || incognito || privateContext || browsingPrivately, classicChrome: nativeClassicChrome, clarity, ...lookColors(look, incognito, shade), dark: shade };
     const split = splitsGlassFromFace(Platform.OS, true, branch);
     const glass = split ? (
       <View testID={testID ? `${testID}Face` : undefined} collapsable={false} style={[style, { borderRadius: cornerRadius }]} onLayout={underlay ? laidOut : undefined}>
@@ -390,16 +414,25 @@ export function ChromeSurface({
         <SurfaceInkProvider dark={shade}>{children}</SurfaceInkProvider>
       </Glass>
     );
-    if (!underlay) return glass;
+    const together = fadesTogether ? (
+      <FadesTogether shown={shown} shownMs={shownMs} fadesWithReduceMotion={fadesWithReduceMotion} onShownEnd={fadeLanded}>
+        {glass}
+      </FadesTogether>
+    ) : (
+      glass
+    );
+    if (!underlay) return together;
     const sampleInk = shade ? chromeInk.dark : chromeInk.light;
     return (
       <>
         {box ? <View testID={testID ? `${testID}Sample` : undefined} pointerEvents="none" style={{ position: "absolute", left: box.x, top: box.y, width: box.width, height: box.height, borderRadius: cornerRadius, backgroundColor: sampleInk.surface, borderWidth: chromeLayout.edge, borderColor: sampleInk.edge }} /> : null}
-        {glass}
+        {together}
       </>
     );
   }
   const ink = asked ? chromeInk.dark : chromeInk.light;
+  const baseFill = tinted ? theme.canvas : ink.surface;
+  const backgroundColor = solidChromeFill(baseFill, glassTint, asked, tinted, incognito);
   const solidShade = tinted ? backdropIsDark([theme.canvas]) : asked;
   return (
     <View
@@ -408,7 +441,7 @@ export function ChromeSurface({
         style,
         {
           borderRadius: cornerRadius,
-          backgroundColor: tinted ? theme.canvas : ink.surface,
+          backgroundColor,
           borderWidth: chromeLayout.edge,
           borderColor: ink.edge,
           boxShadow: barShadow && shown !== false ? shadowCss("control", asked) : undefined,
@@ -453,6 +486,18 @@ export function LookGlass({
 type OverlayFace = { frostSource?: string };
 
 function OverlayPlate({ frostSource, cornerRadius, style, children }: OverlayFace & { cornerRadius: number; style: StyleProp<ViewStyle>; children: ReactNode }) {
+  const design = useDesign();
+  const interfaceStyle = usePreferences((p) => p.interfaceStyle);
+  const clarity = usePreferences((p) => p.glassClarity);
+  const systemGlass = barUsesSystemGlass(systemGlassIsNative(), design, interfaceStyle, clarity);
+  if (systemGlass)
+    return (
+      <SystemGlass testID="overlayGlass" collapsable={false} incognito dark={OVERLAY_DARK} tint={INCOGNITO_GLASS_TINT} clear interactive style={style}>
+        <SurfaceInkProvider dark={OVERLAY_DARK}>
+          <View pointerEvents="none">{children}</View>
+        </SurfaceInkProvider>
+      </SystemGlass>
+    );
   if (frostSource)
     return (
       <ChromeFrost source={frostSource} variant="glass" dark={OVERLAY_DARK} cornerRadius={cornerRadius} fill={overlayInk.glass} solidFill={overlayInk.solidGlass} style={style}>
@@ -474,7 +519,7 @@ export const overlayInkFor = () => surfaceInkFor(OVERLAY_DARK);
 
 export function OverlayCancelButton({ label, onPress, frostSource, buttonRef, testID }: OverlayFace & { label: string; onPress: () => void; buttonRef?: RefObject<ViewInstance | null>; testID?: string }) {
   const insets = useSafeAreaInsets();
-  const pressStyle = usePressStyle("icon", { style: [overlayStyles.cancel, { top: insets.top + space.s, right: insets.right + space.l }] });
+  const pressStyle = usePressStyle("icon", { scales: false, style: [overlayStyles.cancel, { top: insets.top + space.s, right: insets.right + space.l }] });
   return (
     <Pressable ref={buttonRef} testID={testID} accessibilityRole="button" accessibilityLabel={label} onPress={onPress} style={pressStyle}>
       <OverlayPlate frostSource={frostSource} cornerRadius={capsule(voiceLayout.cancel)} style={overlayStyles.cancelFace}>
@@ -489,3 +534,23 @@ const overlayStyles = StyleSheet.create({
   cancel: { position: "absolute", width: voiceLayout.cancel, height: voiceLayout.cancel },
   cancelFace: { flex: 1, alignItems: "center", justifyContent: "center", ...smoothCorners },
 });
+
+function FadesTogether({ shown, shownMs, fadesWithReduceMotion, onShownEnd, children }: { shown: boolean; shownMs?: number; fadesWithReduceMotion: boolean; onShownEnd?: (event: { nativeEvent: { shown: boolean } }) => void; children?: ReactNode }) {
+  const opacity = useSharedValue(shown ? 1 : 0);
+  const reduced = useReducedMotion();
+  useEffect(() => {
+    const ended = (finished?: boolean) => {
+      "worklet";
+      if (finished && onShownEnd) runOnJS(onShownEnd)({ nativeEvent: { shown } });
+    };
+    opacity.value = withTiming(shown ? 1 : 0, { duration: reduced && !fadesWithReduceMotion ? 0 : (shownMs ?? 180), easing: shown ? Easing.out(Easing.quad) : Easing.in(Easing.quad) }, ended);
+  }, [shown]);
+  const faded = useAnimatedStyle(() => ({ opacity: opacity.value }));
+  return (
+    <Animated.View collapsable={false} pointerEvents={shown ? "box-none" : "none"} accessibilityElementsHidden={!shown} importantForAccessibility={shown ? "auto" : "no-hide-descendants"} style={[carriedStyle, faded]}>
+      {children}
+    </Animated.View>
+  );
+}
+
+const carriedStyle = { flex: 1, alignSelf: "stretch" } as const;

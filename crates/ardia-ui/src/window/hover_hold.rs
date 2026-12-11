@@ -2,6 +2,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use ardia_state::TabId;
+use gpui::{AnyElement, Bounds, IntoElement, Pixels, Point, Styled, canvas};
+
+use crate::msg::MenuTarget;
 use crate::window::chrome::Chrome;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,15 +54,27 @@ impl Slides {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct FieldBounds {
+    sidebar: Option<Bounds<Pixels>>,
+    sidebar_actions: Option<Bounds<Pixels>>,
+    toolbar: HashMap<TabId, Bounds<Pixels>>,
+}
+
 thread_local! {
     static SLIDES: RefCell<HashMap<String, Slides>> = RefCell::new(HashMap::new());
     static HELD: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    static FIELD_BOUNDS: RefCell<HashMap<String, FieldBounds>> = RefCell::new(HashMap::new());
     static NATIVE_MENUS: Cell<usize> = const { Cell::new(0) };
+    static NATIVE_MENU_WINDOWS: RefCell<HashMap<gpui::WindowId, usize>> =
+        RefCell::new(HashMap::new());
 }
 
 pub(crate) fn forget_window(window: &str) {
     SLIDES.with(|slides| crate::window::forget::drop_window_keys(&mut slides.borrow_mut(), window));
     HELD.with(|held| crate::window::forget::drop_window_keys(&mut held.borrow_mut(), window));
+    FIELD_BOUNDS
+        .with(|bounds| crate::window::forget::drop_window_keys(&mut bounds.borrow_mut(), window));
 }
 
 #[cfg(test)]
@@ -73,19 +89,205 @@ pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
             "hover_hold::HELD",
             HELD.with(|held| crate::window::forget::count_window_keys(&held.borrow(), window)),
         ),
+        (
+            "hover_hold::FIELD_BOUNDS",
+            FIELD_BOUNDS
+                .with(|bounds| crate::window::forget::count_window_keys(&bounds.borrow(), window)),
+        ),
     ]
 }
 
-pub fn native_menu_opened() {
+pub fn record_sidebar_field(window: &str, bounds: Bounds<Pixels>) {
+    FIELD_BOUNDS.with(|map| {
+        map.borrow_mut()
+            .entry(window.to_owned())
+            .or_default()
+            .sidebar = Some(bounds);
+    });
+}
+
+pub fn record_sidebar_field_actions(window: &str, bounds: Bounds<Pixels>) {
+    FIELD_BOUNDS.with(|map| {
+        map.borrow_mut()
+            .entry(window.to_owned())
+            .or_default()
+            .sidebar_actions = Some(bounds);
+    });
+}
+
+pub fn record_toolbar_field(window: &str, tab: TabId, bounds: Bounds<Pixels>) {
+    FIELD_BOUNDS.with(|map| {
+        map.borrow_mut()
+            .entry(window.to_owned())
+            .or_default()
+            .toolbar
+            .insert(tab, bounds);
+    });
+}
+
+pub fn clear_sidebar_field(window: &str) {
+    FIELD_BOUNDS.with(|map| {
+        if let Some(entry) = map.borrow_mut().get_mut(window) {
+            entry.sidebar = None;
+            entry.sidebar_actions = None;
+        }
+    });
+}
+
+pub fn clear_sidebar_field_actions(window: &str) {
+    FIELD_BOUNDS.with(|map| {
+        if let Some(entry) = map.borrow_mut().get_mut(window) {
+            entry.sidebar_actions = None;
+        }
+    });
+}
+
+pub fn clear_toolbar_field(window: &str) {
+    FIELD_BOUNDS.with(|map| {
+        if let Some(entry) = map.borrow_mut().get_mut(window) {
+            entry.toolbar.clear();
+        }
+    });
+}
+
+pub fn retain_toolbar_fields(window: &str, keep: impl Fn(&TabId) -> bool) {
+    FIELD_BOUNDS.with(|map| {
+        if let Some(entry) = map.borrow_mut().get_mut(window) {
+            entry.toolbar.retain(|tab, _| keep(tab));
+        }
+    });
+}
+
+pub fn pointer_in_sidebar_field(window: &str, point: Point<Pixels>) -> bool {
+    FIELD_BOUNDS.with(|map| {
+        map.borrow()
+            .get(window)
+            .and_then(|entry| entry.sidebar)
+            .is_some_and(|bounds| bounds.contains(&point))
+    })
+}
+
+pub fn pointer_in_sidebar_field_actions(window: &str, point: Point<Pixels>) -> bool {
+    FIELD_BOUNDS.with(|map| {
+        map.borrow()
+            .get(window)
+            .and_then(|entry| entry.sidebar_actions)
+            .is_some_and(|bounds| bounds.contains(&point))
+    })
+}
+
+pub fn pointer_in_toolbar_field(window: &str, point: Point<Pixels>) -> bool {
+    FIELD_BOUNDS.with(|map| {
+        map.borrow()
+            .get(window)
+            .is_some_and(|entry| entry.toolbar.values().any(|bounds| bounds.contains(&point)))
+    })
+}
+
+pub fn sidebar_field_probe(window: String) -> AnyElement {
+    canvas(
+        move |bounds, _, _| record_sidebar_field(&window, bounds),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+pub fn sidebar_field_actions_probe(window: String) -> AnyElement {
+    canvas(
+        move |bounds, _, _| record_sidebar_field_actions(&window, bounds),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+pub fn toolbar_field_probe(window: String, tab: TabId) -> AnyElement {
+    canvas(
+        move |bounds, _, _| record_toolbar_field(&window, tab.clone(), bounds),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+pub fn address_field_buttons_held(c: &Chrome) -> bool {
+    use ardia_state::windows::Popover;
+    let sidebar = c.layout.sidebar_shows_address();
+    let popover_held = match &c.window.chrome.popover {
+        Some(Popover::SiteControls | Popover::BlockedPopups | Popover::Extensions) => true,
+        Some(Popover::Zoom) => !c.ui.zoom_bubble,
+        Some(Popover::Custom(name)) if name == crate::site::render::HIDDEN_ELEMENTS_POPOVER => true,
+        Some(Popover::Cast(..)) => sidebar,
+        _ => false,
+    };
+    let menu_held = match &c.ui.menu {
+        Some((MenuTarget::Extensions | MenuTarget::Extension(_) | MenuTarget::CastRoutes, _)) => {
+            sidebar
+        }
+        _ => false,
+    };
+    let sidebar_overlay = sidebar && c.host.extension_popup(&c.window.id).is_some();
+    popover_held || menu_held || sidebar_overlay
+}
+
+pub fn address_field_held(c: &Chrome) -> bool {
+    address_field_buttons_held(c) || matches!(c.ui.menu, Some((MenuTarget::UrlBar(..), _)))
+}
+
+pub fn address_field_hovered(c: &Chrome) -> bool {
+    c.ui.url_hover || address_field_held(c)
+}
+
+pub fn address_field_buttons_hovered(c: &Chrome) -> bool {
+    c.ui.url_buttons_hover || address_field_buttons_held(c)
+}
+
+fn native_menu_opened() {
     NATIVE_MENUS.with(|n| n.set(n.get() + 1));
 }
 
-pub fn native_menu_closed() {
+fn native_menu_closed() {
     NATIVE_MENUS.with(|n| n.set(n.get().saturating_sub(1)));
 }
 
 pub fn native_menu_shown() -> bool {
     NATIVE_MENUS.with(Cell::get) > 0
+}
+
+pub fn native_menu_shown_in(window: gpui::WindowId) -> bool {
+    NATIVE_MENU_WINDOWS.with(|windows| windows.borrow().contains_key(&window))
+}
+
+pub struct NativeMenuHold {
+    window: gpui::WindowId,
+}
+
+impl Drop for NativeMenuHold {
+    fn drop(&mut self) {
+        native_menu_closed();
+        NATIVE_MENU_WINDOWS.with(|windows| {
+            let mut windows = windows.borrow_mut();
+            if let Some(count) = windows.get_mut(&self.window) {
+                if *count <= 1 {
+                    windows.remove(&self.window);
+                } else {
+                    *count -= 1;
+                }
+            }
+        });
+    }
+}
+
+pub fn native_menu_hold(window: gpui::WindowId) -> NativeMenuHold {
+    native_menu_opened();
+    NATIVE_MENU_WINDOWS.with(|windows| {
+        *windows.borrow_mut().entry(window).or_insert(0) += 1;
+    });
+    NativeMenuHold { window }
 }
 
 pub fn holders_of(c: &Chrome) -> Holders {
@@ -109,9 +311,14 @@ pub fn holders_of(c: &Chrome) -> Holders {
     }
 }
 
-pub fn note(c: &Chrome) {
+pub fn note(c: &Chrome) -> bool {
     let held = holders_of(c).hold_hover();
-    HELD.with(|h| h.borrow_mut().insert(c.window.id.as_str().to_owned(), held));
+    let prev = HELD.with(|h| {
+        h.borrow_mut()
+            .insert(c.window.id.as_str().to_owned(), held)
+            .unwrap_or(false)
+    });
+    !prev && held
 }
 
 pub fn set(window: &str, held: bool) {

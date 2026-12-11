@@ -2,17 +2,19 @@ import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps } fro
 import { Platform, Pressable, StyleSheet, Text } from "react-native";
 import Animated, { runOnJS, useAnimatedReaction, useAnimatedStyle, useSharedValue, withSpring, withTiming, type SharedValue } from "react-native-reanimated";
 import { isLabBuild } from "../../platform/lab";
-import { haptics } from "../../state/app/haptics";
 import { launchArguments } from "../../state/app/launchFlags";
+import { usePageInsecure } from "../../state/browse/hooks";
 import { usePageBusy } from "../../state/page/hooks";
 import type { BrowserTab } from "../../state/tabs/tabModels";
-import { capsule, chromeLayout, ChromeSurface, controlSize, Favicon, floatingBarLayout, LoadWash, motionAliases, PlateInk, pressedLook, slopToReach, Symbol, tabsMotion, useTheme, useWashTint, type LoadWashValues } from "../ui";
+import { capsule, chromeLayout, controlSize, Favicon, floatingBarLayout, LoadWash, motionAliases, PlateInk, pressedLook, screenReaderActions, slopToReach, Symbol, tabsMotion, useReduceMotion, useTheme, useWashTint, type LoadWashValues } from "../ui";
 import { privateMark } from "../ui/IncognitoSpecs";
+import { AddressMenuTrigger } from "./addressMenu";
 import { barAddress, spokenAddress } from "./FloatingBar";
 import { hostPillLayout } from "./hostPillTokens";
 import { NotSecureLock } from "./NotSecureLock";
 import { DownloadIndicator } from "./DownloadIndicator";
 import { useBarReturn } from "./barReturn";
+import { BarGlass } from "./BarGlass";
 import { notePillWidth } from "../../state/media/store";
 
 const REACH = slopToReach(controlSize.hitTarget, hostPillLayout.height);
@@ -22,16 +24,17 @@ export const pillHoldAsked = () => isLabBuild && launchArguments().pillHold;
 export const pillSampleHold = (android: boolean, collapsed: boolean, asked: boolean, tabId: string, isPrivate: boolean, dark: boolean): string | null =>
   android && collapsed && asked ? `${tabId}:${isPrivate ? "private" : "open"}:${dark ? "dark" : "light"}` : null;
 
-export function HostPill({ tab, dark, wash = null, shown, anchors = false, sampleHold = null, contentStyle, onExpand }: { tab: BrowserTab; dark: boolean; wash?: LoadWashValues | null; shown: boolean; anchors?: boolean; sampleHold?: string | null; contentStyle: ComponentProps<typeof Animated.View>["style"]; onExpand: () => void }) {
+export function HostPill({ tab, dark, wash = null, shown, anchors = false, sampleHold = null, contentStyle, onExpand, onMore }: { tab: BrowserTab; dark: boolean; wash?: LoadWashValues | null; shown: boolean; anchors?: boolean; sampleHold?: string | null; contentStyle: ComponentProps<typeof Animated.View>["style"]; onExpand: () => void; onMore?: () => void }) {
   const { rowPressed } = useTheme();
+  const reduceMotion = useReduceMotion();
   const washTint = useWashTint(tab.isPrivate, dark);
-  const address = barAddress(tab);
+  const insecure = usePageInsecure(tab.id, tab.url);
+  const address = barAddress(tab, insecure);
   const busy = usePageBusy(address.tabId);
   const back = useBarReturn();
   const [pressed, setPressed] = useState(false);
   const pressIn = () => {
     setPressed(true);
-    haptics.barPress();
   };
   const pressOut = () => setPressed(false);
   const glassShown = shown && back.centreGlass.shown;
@@ -44,31 +47,35 @@ export function HostPill({ tab, dark, wash = null, shown, anchors = false, sampl
   return (
     <Animated.View testID="hostPillCentre" nativeID={ids?.anchor} collapsable={false} onLayout={(event) => notePillWidth(event.nativeEvent.layout.width)} pointerEvents={back.centreShown ? "box-none" : "none"} importantForAccessibility={back.centreShown ? "auto" : "no-hide-descendants"} accessibilityElementsHidden={!back.centreShown}>
     <Pressable testID="hostPillReach" accessible={false} importantForAccessibility="no" onPress={onExpand} onPressIn={pressIn} onPressOut={pressOut} style={styles.reach} />
-    <ChromeSurface testID="hostPill" shape="capsule" cornerRadius={capsule(hostPillLayout.height)} incognito={tab.isPrivate} dark={dark} barShadow={chromeLayout.barCastsShadow} shown={glassShown} shownMs={Platform.OS === "android" ? 0 : centreFlips ? back.centreGlass.shownMs : hostPillLayout.glassMs} sampleHold={glassShown ? sampleHold : null} style={styles.pill}>
+    <BarGlass testID="hostPill" shape="capsule" cornerRadius={capsule(hostPillLayout.height)} incognito={tab.isPrivate} dark={dark} barShadow={chromeLayout.barCastsShadow} shown={glassShown} shownMs={Platform.OS === "android" ? 0 : centreFlips ? back.centreGlass.shownMs : hostPillLayout.glassMs} sampleHold={glassShown ? sampleHold : null} style={styles.pill}>
       <Animated.View testID="hostPillCentreGlyphs" collapsable={false} style={[styles.content, back.centreGlyphs]}>
       <Animated.View testID="hostPillContent" nativeID={ids?.face} collapsable={false} style={[styles.content, styles.contentRow, contentStyle]}>
       {wash ? <LoadWash testID="hostPillLoadWash" values={wash} tint={washTint} cornerRadius={capsule(hostPillLayout.height)} /> : null}
-      <Pressable testID="hostPillButton" accessibilityRole="button" accessibilityLabel="Show Toolbar" accessibilityValue={{ text: spokenAddress(address) }} accessibilityState={{ busy }} onPress={onExpand} onPressIn={pressIn} onPressOut={pressOut} style={[styles.hit, pressedLook("text", pressed, false, rowPressed)]}>
-        <PlateInk>
-          {({ chrome: ink }) => (
-            <>
-              {address.isPrivate ? <Symbol name={privateMark} size={hostPillLayout.siteIcon * hostPillLayout.privateSymbolShare} color={ink.secondary} /> : null}
-              {address.insecure ? (
-                <NotSecureLock testID="hostPillNotSecure" size={hostPillLayout.siteIcon} color={ink.notSecure} />
-              ) : address.isPrivate ? null : address.pageUrl ? (
-                <Favicon iconUrl={address.iconUrl} pageUrl={address.pageUrl} size={hostPillLayout.siteIcon} />
-              ) : null}
-              <Text testID="hostPillHost" maxFontSizeMultiplier={hostPillLayout.maxTextScale} numberOfLines={1} ellipsizeMode="middle" style={[styles.host, { color: ink.foreground }]}>
-                {address.host}
-              </Text>
-            </>
-          )}
-        </PlateInk>
-      </Pressable>
+      <AddressMenuTrigger tab={tab} onMore={onMore} style={styles.trigger}>
+        {({ onLongPress, screenReaderActions: menuActions }) => (
+          <Pressable testID="hostPillButton" accessibilityRole="button" accessibilityLabel="Show Toolbar" accessibilityValue={{ text: spokenAddress(address) }} accessibilityState={{ busy }} accessibilityHint="Touch and hold for link options." {...screenReaderActions([{ name: "activate", run: onExpand }, ...menuActions])} onPress={onExpand} onLongPress={onLongPress} onPressIn={pressIn} onPressOut={pressOut} style={[styles.hit, pressedLook("text", pressed, false, rowPressed, reduceMotion, false)]}>
+            <PlateInk>
+              {({ chrome: ink }) => (
+                <>
+                  {address.isPrivate ? <Symbol name={privateMark} size={hostPillLayout.siteIcon * hostPillLayout.privateSymbolShare} color={ink.secondary} /> : null}
+                  {address.insecure ? (
+                    <NotSecureLock testID="hostPillNotSecure" size={hostPillLayout.siteIcon} color={ink.notSecure} />
+                  ) : address.isPrivate ? null : address.pageUrl ? (
+                    <Favicon iconUrl={address.iconUrl} pageUrl={address.pageUrl} size={hostPillLayout.siteIcon} />
+                  ) : null}
+                  <Text testID="hostPillHost" maxFontSizeMultiplier={hostPillLayout.maxTextScale} numberOfLines={1} ellipsizeMode="middle" style={[styles.host, { color: ink.foreground }]}>
+                    {address.host}
+                  </Text>
+                </>
+              )}
+            </PlateInk>
+          </Pressable>
+        )}
+      </AddressMenuTrigger>
       <DownloadIndicator place="pill" testID="hostPillDownloads" />
       </Animated.View>
       </Animated.View>
-    </ChromeSurface>
+    </BarGlass>
     </Animated.View>
   );
 }
@@ -106,12 +113,12 @@ export function useBarFold(collapsed: boolean, reduceMotion: boolean, shift: Sha
   const shrink = reduceMotion ? 1 : hostPillLayout.collapsedScale;
   const bar = useAnimatedStyle(() => {
     const scale = 1 + (shrink - 1) * fold.value;
-    const move = { transform: [{ translateY: (floatingBarLayout.control / 2) * (1 - scale) }, { scale }] };
+    const move = { transform: [{ translateY: android ? (floatingBarLayout.control / 2) * (1 - scale) : 0 }, { scale }] };
     return android ? { opacity: 1 - fold.value, ...move } : move;
   }, [shrink]);
   const pill = useAnimatedStyle(() => {
     const scale = 1 / shrink + (1 - 1 / shrink) * fold.value;
-    return { opacity: android ? fold.value : 1, transform: [{ translateX: (shift ? shift.value : 0) * fold.value }, { translateY: (hostPillLayout.height / 2) * (1 - scale) }, { scale }] };
+    return { opacity: android ? fold.value : 1, transform: [{ translateX: (shift ? shift.value : 0) * fold.value }, { translateY: android ? (hostPillLayout.height / 2) * (1 - scale) : 0 }, { scale }] };
   }, [shrink, shift]);
   const pillContent = useAnimatedStyle(() => ({ opacity: fold.value }));
   const glass = foldGlassShown(android, collapsed, rest);
@@ -131,7 +138,8 @@ const styles = StyleSheet.create({
   pill: { maxWidth: hostPillLayout.maxWidth, height: hostPillLayout.height },
   reach: { position: "absolute", left: -REACH.left, right: -REACH.right, top: -REACH.top, bottom: -REACH.bottom },
   content: { flex: 1 },
-  contentRow: { flexDirection: "row", alignItems: "center" },
-  hit: { height: hostPillLayout.height, flexDirection: "row", alignItems: "center", gap: hostPillLayout.spacing, paddingHorizontal: hostPillLayout.sideInset },
-  host: { flexShrink: 1, fontSize: hostPillLayout.hostText, fontWeight: hostPillLayout.hostWeight },
+  contentRow: { flexDirection: "row", alignItems: "center", borderRadius: capsule(hostPillLayout.height), overflow: "hidden" },
+  trigger: { flexDirection: "row", flexShrink: 1, minWidth: 0 },
+  hit: { flexShrink: 1, minWidth: 0, height: hostPillLayout.height, flexDirection: "row", alignItems: "center", gap: hostPillLayout.spacing, paddingHorizontal: hostPillLayout.sideInset },
+  host: { flexShrink: 1, minWidth: 0, fontSize: hostPillLayout.hostText, fontWeight: hostPillLayout.hostWeight },
 });

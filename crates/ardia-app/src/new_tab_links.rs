@@ -214,6 +214,7 @@ impl AppCoordinator {
                     return false;
                 };
                 log::info!("a new-tab link from {opener} opens in Little Ardia");
+                self.give_opener_container(&placeholder, Some(opener));
                 {
                     let mut bridge = self.bridge.lock();
                     bridge
@@ -260,7 +261,13 @@ impl AppCoordinator {
         };
         crate::control_events::skip_commit_of(bound, &rewrite.original);
         if let Some(engine) = self.engine()
-            && engine.load_url(stray, &rewrite.target, false).is_ok()
+            && engine
+                .load_url(
+                    stray,
+                    &ardia_state::omnibox::url::to_engine_url(&rewrite.target),
+                    false,
+                )
+                .is_ok()
         {
             ardia_telemetry::counts::add_for(
                 rewrite.consent.as_ref(),

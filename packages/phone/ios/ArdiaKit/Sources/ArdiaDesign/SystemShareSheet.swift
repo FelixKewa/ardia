@@ -15,6 +15,7 @@
     public private(set) var phase: Phase = .loading
     public private(set) var page = SharedPage(url: nil, title: "", text: nil)
     public private(set) var snapshot: SystemSnapshot = .empty
+    public var selectedSpaceId: String?
     public private(set) var completions = 0
     public private(set) var failures = 0
 
@@ -33,39 +34,53 @@
     }
 
     public func load(from context: NSExtensionContext?) async {
-      snapshot = store?.loadSnapshot() ?? .empty
+      selectSnapshot(store?.loadSnapshot() ?? .empty)
       page = await SharedPage.read(from: context)
       phase = .ready
     }
 
     public func preview(page: SharedPage, snapshot: SystemSnapshot) {
       self.page = page
-      self.snapshot = snapshot
+      selectSnapshot(snapshot)
       phase = .ready
+    }
+
+    private func selectSnapshot(_ snapshot: SystemSnapshot) {
+      self.snapshot = snapshot
+      selectedSpaceId = shareSpaces.first(where: \.isSelected)?.id ?? shareSpaces.first?.id
+    }
+
+    public var shareSpaces: [SystemSpace] {
+      (snapshot.spaces ?? []).filter { $0.isSelected || !$0.receivers.isEmpty }
     }
 
     public var hasContent: Bool { page.url != nil || page.text != nil }
 
     public var sendTargets: [SystemDevice] {
       guard snapshot.isSyncEnabled, page.url != nil else { return [] }
-      return snapshot.sendTargets
+      guard let space = shareSpaces.first(where: { $0.id == selectedSpaceId }) else { return snapshot.sendTargets }
+      let ids = Set(space.receivers)
+      return (snapshot.macs ?? []).filter { ids.contains($0.id) }.map {
+        SystemDevice(id: $0.id, name: $0.name, kind: $0.kind)
+      }
     }
 
     public func openInArdia() {
       if let url = page.url {
         hand(SystemLink.open(url).url, fallback: SystemInboxItem(action: .open, url: url.absoluteString, title: page.title))
       } else if let text = page.text {
-        hand(SystemLink.search(query: text).url, fallback: nil)
+        hand(SystemInputLimits.sharedSearch(text).signedURL, fallback: nil)
       }
     }
 
     public func send(to device: SystemDevice) {
       guard let url = page.url else { return }
-      let item = SystemInboxItem(action: .send(to: device), url: url.absoluteString, title: page.displayTitle)
+      let item = SystemInboxItem(action: .send(to: device), url: url.absoluteString, title: page.displayTitle, spaceId: selectedSpaceId)
       guard store?.enqueue(item) == true else {
         confirm(String(localized: "Couldn’t send this page. Open Ardia and try again."), succeeded: false)
         return
       }
+      OutboxSignal.post()
       confirm(String(localized: "Sends to \(device.name) the next time Ardia syncs."))
     }
 
@@ -185,7 +200,8 @@
             .foregroundStyle(BrowsePalette.foregroundSecondary)
             .frame(width: 30, height: 30)
         }
-        .buttonStyle(LiquidGlassButtonStyle(outline: .circle))
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
         .accessibilityLabel("Close")
       }
     }
@@ -199,6 +215,15 @@
             symbol: model.page.url == nil ? "magnifyingglass" : "arrow.up.forward.app",
             action: model.openInArdia
           )
+        }
+        if model.page.url != nil, model.shareSpaces.count > 1 {
+          Picker("Space", selection: $model.selectedSpaceId) {
+            ForEach(model.shareSpaces, id: \.id) { space in
+              Text(verbatim: space.name).tag(Optional(space.id))
+            }
+          }
+          .pickerStyle(.menu)
+          .padding(.horizontal, Spacing.page)
         }
         if !model.sendTargets.isEmpty {
           VStack(alignment: .leading, spacing: Spacing.tight) {

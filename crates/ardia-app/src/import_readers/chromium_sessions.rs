@@ -3,10 +3,7 @@ use std::path::{Path, PathBuf};
 
 use super::{ImportedTab, ImportedTabGroup, OpenTabs};
 
-#[cfg(target_os = "macos")]
 pub type SessionKey = super::chromium_secrets::Key;
-#[cfg(not(target_os = "macos"))]
-pub type SessionKey = [u8; 16];
 
 const SIGNATURE: u32 = 0x5353_4E53;
 const MARKER: u8 = 255;
@@ -61,6 +58,24 @@ pub fn session_files(profile: &Path) -> Vec<SessionFile> {
         .collect()
 }
 
+pub fn session_folder_problem(profile: &Path) -> Option<String> {
+    for dir in ["Sessions", "Sessions_Encrypted"] {
+        if let Err(e) = std::fs::read_dir(profile.join(dir))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Some(format!("Couldn't read {dir}: {e}"));
+        }
+    }
+    for name in ["Current Session", "Last Session"] {
+        if let Err(e) = std::fs::metadata(profile.join(name))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Some(format!("Couldn't read {name}: {e}"));
+        }
+    }
+    None
+}
+
 pub fn latest_file(profile: &Path) -> Option<PathBuf> {
     session_files(profile).into_iter().next().map(|f| f.path)
 }
@@ -103,7 +118,8 @@ pub fn is_complete(path: &Path) -> bool {
 pub fn load(profile: &Path, key: Option<&SessionKey>) -> Result<OpenTabs, String> {
     let files = session_files(profile);
     if files.is_empty() {
-        return Err("No session file in this profile".into());
+        return Err(session_folder_problem(profile)
+            .unwrap_or_else(|| "No session file in this profile".to_owned()));
     }
     let mut first_error = None;
     for file in files.iter().filter(|f| key.is_some() || !f.encrypted) {
@@ -123,14 +139,8 @@ pub fn load(profile: &Path, key: Option<&SessionKey>) -> Result<OpenTabs, String
     Err(first_error.unwrap_or_else(|| LOCKED.to_owned()))
 }
 
-#[cfg(target_os = "macos")]
 fn decrypt(blob: &[u8], key: &SessionKey) -> Option<Vec<u8>> {
     super::chromium_secrets::decrypt_bytes(blob, key).map(|plain| plain.to_vec())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn decrypt(_blob: &[u8], _key: &SessionKey) -> Option<Vec<u8>> {
-    None
 }
 
 pub fn parse(data: &[u8], key: Option<&SessionKey>) -> Result<OpenTabs, String> {

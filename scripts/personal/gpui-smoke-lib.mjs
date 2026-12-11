@@ -37,7 +37,7 @@ export const executableOf = app => join(app, "Contents/MacOS", plistValue(app, "
 export const kindOf = app => {
   if (plistValue(app, "ArdiaMacApp") === "gpui") return "gpui";
   if (existsSync(join(app, "Contents/Resources/main.jsbundle"))) return "react-native";
-  if (plistValue(app, "ACPersonalBuild") === null && existsSync(join(app, "Contents/Helpers"))) return "gpui";
+  if (plistValue(app, "ACPersonalBuild") === null && existsSync(join(app, "Contents/MacOS/ardia"))) return "gpui";
   throw new Error(`${app} is neither a GPUI build (ArdiaMacApp=gpui) nor a React Native build (main.jsbundle)`);
 };
 export const buildOf = app => plistValue(app, "CFBundleVersion");

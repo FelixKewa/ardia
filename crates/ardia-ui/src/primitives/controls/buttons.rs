@@ -122,8 +122,16 @@ fn interactive(
 ) -> (Stateful<Div>, Interaction) {
     let state = press_state(&id, window, cx);
     let interaction = resolve_interaction(&state, shown, instant, window, cx);
-    let element = track_press(div().id(id), &state, press_scale, cx);
+    let element = track_press(div().id(id), &state, press_scale, cx)
+        .child(crate::primitives::hover_fill::bounds_probe(&state));
     (element, interaction)
+}
+
+fn block_disabled_mouse(element: Stateful<Div>, enabled: bool) -> Stateful<Div> {
+    element.when(!enabled, |this| {
+        this.on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+    })
 }
 
 fn clicks(
@@ -165,6 +173,7 @@ pub struct IconButton {
     symbol_name: Option<SharedString>,
     weight: SymbolWeight,
     centres_ink: bool,
+    selector: Option<&'static str>,
 }
 
 impl IconButton {
@@ -191,7 +200,13 @@ impl IconButton {
             symbol_name: None,
             weight: SymbolWeight::Regular,
             centres_ink: false,
+            selector: None,
         }
+    }
+
+    pub fn selector(mut self, name: &'static str) -> Self {
+        self.selector = Some(name);
+        self
     }
 
     pub fn symbol(
@@ -273,7 +288,7 @@ impl IconButton {
     }
 
     pub fn tooltip(mut self, text: impl Into<SharedString>, p: &Palette) -> Self {
-        self.tip = Some((text.into(), *p));
+        self.tip = Some((crate::i18n::shared(text.into()), *p));
         self
     }
 
@@ -331,7 +346,11 @@ impl RenderOnce for IconButton {
             .label
             .or_else(|| self.tip.as_ref().map(|(text, _)| text.clone()));
         let handler = self.on_click.filter(|_| enabled);
-        clicks(element, handler, label)
+        let selector = self.selector;
+        block_disabled_mouse(clicks(element, handler, label), enabled)
+            .when_some(selector, |this, name| {
+                this.debug_selector(move || name.into())
+            })
             .aria_disabled(!enabled)
             .relative()
             .flex_none()
@@ -419,7 +438,7 @@ impl TextButton {
     pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>, p: &Palette) -> Self {
         TextButton {
             id: id.into(),
-            title: title.into(),
+            title: crate::i18n::shared(title.into()),
             plate: TextPlate::Toolbar,
             height: None,
             pad: space::M,
@@ -565,10 +584,13 @@ impl RenderOnce for TextButton {
             .whitespace_nowrap()
             .when(underline, |this| this.underline())
             .child(div().relative().child(self.title.clone()));
-        clicks(element, self.on_click.filter(|_| enabled), Some(self.title))
-            .aria_disabled(!enabled)
-            .flex_none()
-            .child(press_scaled(body, shown.scale))
+        block_disabled_mouse(
+            clicks(element, self.on_click.filter(|_| enabled), Some(self.title)),
+            enabled,
+        )
+        .aria_disabled(!enabled)
+        .flex_none()
+        .child(press_scaled(body, shown.scale))
     }
 }
 
@@ -658,6 +680,7 @@ pub struct PillButton {
     height: Option<f32>,
     glyph: Option<Icon>,
     disabled: bool,
+    keyboard: bool,
     p: Palette,
     on_click: Option<ClickHandler>,
 }
@@ -666,16 +689,22 @@ impl PillButton {
     pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>, p: &Palette) -> Self {
         PillButton {
             id: id.into(),
-            title: title.into(),
+            title: crate::i18n::shared(title.into()),
             tone: PillTone::Prompt,
             primary: false,
             size: None,
             height: None,
             glyph: None,
             disabled: false,
+            keyboard: false,
             p: *p,
             on_click: None,
         }
+    }
+
+    pub fn keyboard(mut self) -> Self {
+        self.keyboard = true;
+        self
     }
 
     pub fn chip(mut self) -> Self {
@@ -737,6 +766,10 @@ impl RenderOnce for PillButton {
         let chip = self.tone == PillTone::Chip;
         let enabled = chip || !self.disabled;
         let (height, corner) = self.metrics();
+        let focus = self
+            .keyboard
+            .then(|| keyboard_focus(&self.id, enabled, window, cx));
+        let ring = focus.as_ref().is_some_and(|focus| focus.is_focused(window));
         let (element, shown) = interactive(
             self.id,
             Some(CONTROL_PRESS_SCALE),
@@ -782,11 +815,26 @@ impl RenderOnce for PillButton {
                 }
             })
             .child(div().relative().child(self.title.clone()));
-        clicks(element, self.on_click.filter(|_| enabled), Some(self.title))
-            .aria_disabled(!enabled)
-            .flex_none()
-            .when(!enabled, |this| this.opacity(DISABLED_OPACITY))
-            .child(press_scaled(body, shown.scale))
+        block_disabled_mouse(
+            clicks(element, self.on_click.filter(|_| enabled), Some(self.title)),
+            enabled,
+        )
+        .when_some(focus, |this, focus| {
+            this.track_focus(&focus)
+                .on_key_down(|event: &gpui::KeyDownEvent, _, cx| {
+                    if presses_focused_button(&event.keystroke) {
+                        cx.stop_propagation();
+                    }
+                })
+        })
+        .aria_disabled(!enabled)
+        .flex_none()
+        .relative()
+        .when(!enabled, |this| this.opacity(DISABLED_OPACITY))
+        .child(press_scaled(body, shown.scale))
+        .when(ring, |this| {
+            this.child(focus_ring(self.p.form_accent, corner, false))
+        })
     }
 }
 
@@ -815,7 +863,7 @@ impl StepperButton {
             width: STEPPER_WIDTH,
             height: STEPPER_HEIGHT,
             disabled: false,
-            tip: tooltip.into(),
+            tip: crate::i18n::shared(tooltip.into()),
             p: *p,
             on_click: None,
         }
@@ -859,10 +907,13 @@ impl RenderOnce for StepperButton {
             p.control_hover
         };
         let tip = self.tip;
-        clicks(
-            element,
-            self.on_click.filter(|_| enabled),
-            Some(tip.clone()),
+        block_disabled_mouse(
+            clicks(
+                element,
+                self.on_click.filter(|_| enabled),
+                Some(tip.clone()),
+            ),
+            enabled,
         )
         .aria_disabled(!enabled)
         .relative()
@@ -928,7 +979,7 @@ impl CloseButton {
     }
 
     pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
-        self.tip = text.into();
+        self.tip = crate::i18n::shared(text.into());
         self
     }
 
@@ -1010,12 +1061,32 @@ impl RenderOnce for CloseButton {
                     .size(px(HUD_CLOSE_BOX))
                     .rounded(px(corner))
                     .overflow_hidden()
-                    .child(material_layer(
-                        gpui::VisualEffectMaterial::HudWindow,
-                        corner,
-                        0.0,
-                    ))
-                    .child(fill_layer(fill, corner))
+                    .when(p.glass, |this| {
+                        this.child(
+                            gpui::liquid_glass()
+                                .id(crate::primitives::glass::PANEL_GLASS_ID)
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(corner))
+                                .style(gpui::LiquidGlassStyle::Regular)
+                                .tint(gpui::Rgba::from(p.glass_panel_tint)),
+                        )
+                        .when(shown.hovered, |this| this.child(fill_layer(fill, corner)))
+                    })
+                    .when(!p.glass, |this| {
+                        this.child(material_layer(
+                            gpui::VisualEffectMaterial::HudWindow,
+                            corner,
+                            0.0,
+                            p.surface_dark,
+                        ))
+                        .child(fill_layer(fill, corner))
+                        .child(border_layer(
+                            p.hud_close_border,
+                            1.0,
+                            corner,
+                        ))
+                    })
                     .child(div().relative().child(scaled_glyph(
                         Icon::XMark,
                         HUD_CLOSE_GLYPH,
@@ -1024,7 +1095,6 @@ impl RenderOnce for CloseButton {
                         shown.scale,
                         SymbolWeight::Medium,
                     )))
-                    .child(border_layer(p.hud_close_border, 1.0, corner))
             }
         }
     }
@@ -1359,7 +1429,7 @@ impl PushButton {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, p: &Palette) -> Self {
         PushButton {
             id: id.into(),
-            label: label.into(),
+            label: crate::i18n::shared(label.into()),
             kind: ButtonKind::Plain,
             glyph: None,
             height: PUSH_HEIGHT,
@@ -1405,6 +1475,8 @@ impl RenderOnce for PushButton {
         let look = push_look(&self.p, kind);
         let link = kind == ButtonKind::Link;
         let swaps = look.border;
+        let focus = keyboard_focus(&self.id, enabled, window, cx);
+        let ring = focus.is_focused(window);
         let (element, shown) = interactive(
             self.id,
             enabled.then_some(CONTROL_PRESS_SCALE),
@@ -1463,12 +1535,79 @@ impl RenderOnce for PushButton {
             .when(look.border, |this| {
                 this.child(border_layer(self.p.control_border, BORDER_WIDTH, corner))
             });
-        clicks(element, self.on_click.filter(|_| enabled), Some(self.label))
+        let on_click = self
+            .on_click
+            .filter(|_| enabled)
+            .map(|press| -> ClickHandler {
+                Rc::new(move |event, window, cx| {
+                    if matches!(event, ClickEvent::Keyboard(_)) {
+                        ardia_telemetry::counts::count("sheet_button_key_presses");
+                    }
+                    press(event, window, cx);
+                })
+            });
+        block_disabled_mouse(clicks(element, on_click, Some(self.label)), enabled)
+            .track_focus(&focus)
+            .on_key_down(|event: &gpui::KeyDownEvent, _, cx| {
+                if presses_focused_button(&event.keystroke) {
+                    cx.stop_propagation();
+                }
+            })
             .aria_disabled(!enabled)
             .flex_none()
+            .relative()
             .when(!enabled, |this| this.opacity(DISABLED_OPACITY))
             .child(press_scaled(body, shown.scale))
+            .when(ring, |this| {
+                this.child(focus_ring(self.p.form_accent, corner, link))
+            })
     }
+}
+
+pub const FOCUS_RING_WIDTH: f32 = 3.0;
+pub const FOCUS_RING_ALPHA: f32 = 0.5;
+
+pub(crate) fn keyboard_focus(
+    id: &ElementId,
+    enabled: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::FocusHandle {
+    let key = ElementId::NamedChild(Arc::new(id.clone()), "keyboard-focus".into());
+    window
+        .use_keyed_state(key, cx, |_, cx| cx.focus_handle())
+        .read(cx)
+        .clone()
+        .tab_stop(enabled)
+}
+
+pub fn presses_focused_button(keystroke: &gpui::Keystroke) -> bool {
+    matches!(keystroke.key.as_str(), "space" | "enter") && !keystroke.modifiers.modified()
+}
+
+pub(crate) fn keyboard_only(element: Stateful<Div>, focus: &gpui::FocusHandle) -> Stateful<Div> {
+    element
+        .track_focus(focus)
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_key_down(|event: &gpui::KeyDownEvent, _, cx| {
+            if presses_focused_button(&event.keystroke) {
+                cx.stop_propagation();
+            }
+        })
+}
+
+pub(crate) fn focus_ring(accent: Hsla, corner: f32, link: bool) -> Div {
+    let outset = if link { 0.0 } else { FOCUS_RING_WIDTH };
+    div()
+        .debug_selector(|| "focus-ring".into())
+        .absolute()
+        .top(px(-outset))
+        .left(px(-outset))
+        .right(px(-outset))
+        .bottom(px(-outset))
+        .rounded(px(corner + outset))
+        .border(px(FOCUS_RING_WIDTH))
+        .border_color(accent.opacity(FOCUS_RING_ALPHA))
 }
 
 pub const KEY_CAP_HEIGHT: f32 = 24.0;

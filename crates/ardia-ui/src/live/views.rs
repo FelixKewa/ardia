@@ -14,6 +14,7 @@ use crate::icon_picker::symbols::{SymbolWeight, symbol};
 use crate::look::Palette;
 use crate::msg::{Emit, Msg};
 use crate::scale::px;
+use crate::window::layout::ChromeLayout;
 
 use super::card::{AVATAR_SIZE, initials, live_colors};
 use super::{
@@ -241,7 +242,7 @@ pub fn calendar_preview(
                 .text_size(px(crate::primitives::tokens::type_size::body()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
-                .child("Today"),
+                .child(crate::i18n::t("Today")),
         )
         .child(
             div()
@@ -302,7 +303,7 @@ pub fn calendar_preview(
             .text_color(p.accent)
             .cursor_pointer()
             .on_click(emit.click(Msg::Calendar(CalendarCommand::OpenPrivacySettings)))
-            .child("Open System Settings")
+            .child(crate::i18n::t("Open System Settings"))
     };
     let body: AnyElement = match preview_body(view, now) {
         PreviewBody::SignIn { blocked: true } => div()
@@ -343,7 +344,7 @@ pub fn calendar_preview(
                     .gap(px(8.))
                     .child(div().size(px(7.)).rounded(px(2.)).bg(hex_color(&e.color)))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(crate::primitives::tokens::type_size::small())).text_color(p.text_secondary).child(super::alert_title(e).to_owned()))
-                    .child(div().text_size(px(crate::primitives::tokens::type_size::caption())).text_color(p.text_tertiary).child("All day"))
+                    .child(div().text_size(px(crate::primitives::tokens::type_size::caption())).text_color(p.text_tertiary).child(crate::i18n::t("All day")))
             }))
             .children(timed.iter().map(|e| {
                 let link = join_link(e);
@@ -441,20 +442,20 @@ pub fn next_meeting_text(
     badge_text(&view.events, now, live.calendar.countdown_lead, &dismissed)
 }
 
-pub fn next_meeting_colors(p: &Palette, high_contrast: bool, text: &str) -> (Hsla, Hsla) {
+fn next_meeting_colors(p: &Palette, text: &str) -> (Hsla, Hsla) {
     if text == "Now" {
         (live_colors(p).now, gpui::white())
     } else {
         (
-            crate::sidebar::row_look::sidebar_tokens(p.dark, high_contrast).badge,
+            crate::sidebar::row_look::sidebar_tokens(p.dark, true).badge,
             p.on_go,
         )
     }
 }
 
-pub fn next_meeting_badge(p: &Palette, high_contrast: bool, text: &str, key: &str) -> AnyElement {
+pub(crate) fn next_meeting_badge(p: &Palette, text: &str, key: &str) -> AnyElement {
     let colors = live_colors(p);
-    let (fill, ink) = next_meeting_colors(p, high_contrast, text);
+    let (fill, ink) = next_meeting_colors(p, text);
     div()
         .absolute()
         .bottom(px(BADGE_BOTTOM))
@@ -479,7 +480,7 @@ pub fn next_meeting_badge(p: &Palette, high_contrast: bool, text: &str, key: &st
         )
         .opacity_group()
         .with_animation(
-            SharedString::from(format!("meeting-badge:{key}:{text}")),
+            SharedString::from(format!("meeting-badge:{key}")),
             Animation::new(Duration::from_millis(BADGE_SPRING_MS))
                 .with_easing(|t| ardia_theme::motion::ease_out_cubic(f64::from(t)) as f32),
             |d, t| d.opacity(t),
@@ -609,8 +610,7 @@ pub fn meeting_alert(
             )
         });
     Some(
-        div()
-            .id("meeting-alert")
+        crate::primitives::controls::glass_panel("meeting-alert", p.glass, 16., p)
             .debug_selector(|| "meeting-alert".into())
             .absolute()
             .left(px(origin.0))
@@ -620,11 +620,6 @@ pub fn meeting_alert(
             .flex()
             .flex_col()
             .gap(px(8.))
-            .rounded(px(16.))
-            .bg(p.popover_fill)
-            .border(px(0.5))
-            .border_color(p.popover_border)
-            .shadow(crate::primitives::controls::panel_shadows(p))
             .occlude()
             .child(
                 div()
@@ -782,6 +777,16 @@ pub fn alert_origin(
     }
 }
 
+pub fn alert_right_clearance(layout: &ChromeLayout, on_right: bool) -> Option<f32> {
+    if !on_right {
+        return None;
+    }
+    if layout.sidebar.is_some() {
+        return Some(layout.sidebar_width);
+    }
+    layout.peek.map(|peek| layout.frame.peek.left + peek.w)
+}
+
 pub fn tile_badge(c: &crate::window::chrome::Chrome, tab: &Tab) -> Option<AnyElement> {
     if !calendar_tab(tab) {
         return None;
@@ -807,7 +812,7 @@ pub fn tile_badge(c: &crate::window::chrome::Chrome, tab: &Tab) -> Option<AnyEle
         .calendar()
         .zip(c.host.live())
         .and_then(|(view, live)| next_meeting_text(&view, &live, tab, now))
-        .map(|text| next_meeting_badge(c.p, c.look.high_contrast, &text, tab.id.as_str()));
+        .map(|text| next_meeting_badge(c.p, &text, tab.id.as_str()));
     Some(
         div()
             .absolute()
@@ -867,7 +872,7 @@ pub fn window_alert(
         .find(|t| calendar_tab(t))
         .map(|t| t.id.clone());
     let on_right = c.state.settings.sidebar_side == ardia_state::model::SidebarSide::Right;
-    let right = (on_right && c.layout.sidebar.is_some()).then_some(c.layout.sidebar_width);
+    let right = alert_right_clearance(c.layout, on_right);
     let anchor = c
         .layout
         .sidebar
@@ -890,6 +895,18 @@ mod tests {
     use super::*;
     use crate::live::CalendarAccess;
 
+    #[test]
+    fn the_alert_clears_a_floating_sidebar_on_the_right_where_it_rests() {
+        let sliding = crate::window::layout::floating_for_tests(true, 0.5);
+        let resting = crate::window::layout::floating_for_tests(true, 1.0);
+        let clearance = alert_right_clearance(&resting, true).expect("clears the sidebar");
+        assert_eq!(alert_right_clearance(&sliding, true), Some(clearance));
+        let rest = resting.peek.expect("a floating sidebar");
+        assert!(alert_position(1360.0, Some(clearance)).0 + tokens::ALERT_WIDTH < rest.x);
+        let leading = crate::window::layout::floating_for_tests(false, 1.0);
+        assert_eq!(alert_right_clearance(&leading, false), None);
+    }
+
     fn event(start: i64, end: i64) -> CalendarEvent {
         CalendarEvent {
             occurrence: format!("e@{start}"),
@@ -900,25 +917,15 @@ mod tests {
     }
 
     #[test]
-    fn the_next_meeting_badge_fill_is_the_old_sidebar_badge_not_the_faint_neutral_one() {
+    fn the_next_meeting_badge_is_opaque_in_both_appearances() {
         let state = crate::mock::fresh_state();
-        for (appearance, fill, alpha) in [
-            (gpui::WindowAppearance::Light, gpui::black(), 0.75),
-            (gpui::WindowAppearance::Dark, gpui::white(), 0.9),
+        for (appearance, expected) in [
+            (gpui::WindowAppearance::Light, gpui::black()),
+            (gpui::WindowAppearance::Dark, gpui::white()),
         ] {
             let p = crate::look::Look::new(&state, "w", appearance).p;
-            for (high_contrast, alpha) in [(false, alpha), (true, 1.0)] {
-                let (shown, ink) = next_meeting_colors(&p, high_contrast, "48m");
-                assert!(
-                    (shown.a - alpha).abs() < 0.01 && (shown.l - fill.l).abs() < 0.01,
-                    "{appearance:?}, increase contrast {high_contrast}: the countdown pill is {shown:?}, the old app's is {fill:?} at {alpha}"
-                );
-                assert_eq!(ink, p.on_go);
-                assert_eq!(
-                    next_meeting_colors(&p, high_contrast, "Now").0,
-                    live_colors(&p).now
-                );
-            }
+            assert_eq!(next_meeting_colors(&p, "48m"), (expected, p.on_go));
+            assert_eq!(next_meeting_colors(&p, "Now").0, live_colors(&p).now);
         }
     }
 
@@ -937,7 +944,10 @@ mod tests {
         view.access = CalendarAccess::Fixture;
         view.loading = true;
         assert_eq!(preview_body(&view, 0), PreviewBody::Empty("Loading events"));
-        let now = Local::now().timestamp_millis();
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 2, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
         view.loading = false;
         view.last_fetch = Some(now);
         assert_eq!(

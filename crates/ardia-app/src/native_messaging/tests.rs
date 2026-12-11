@@ -582,3 +582,909 @@ fn known_hosts_are_well_formed_and_cover_every_expected_host() {
         }
     }
 }
+
+#[test]
+fn linux_uses_the_chromium_config_root_and_ignores_relative_roots() {
+    let root = |chrome: Option<&str>, xdg: Option<&str>, home: Option<&str>| {
+        linux_config_root(|key| {
+            match key {
+                "CHROME_CONFIG_HOME" => chrome,
+                "XDG_CONFIG_HOME" => xdg,
+                "HOME" => home,
+                _ => None,
+            }
+            .map(Into::into)
+        })
+    };
+    assert_eq!(
+        root(Some("/chrome"), Some("/xdg"), Some("/home/u")),
+        Some(PathBuf::from("/chrome"))
+    );
+    assert_eq!(
+        root(Some(""), Some("/xdg"), Some("/home/u")),
+        Some(PathBuf::from("/xdg"))
+    );
+    assert_eq!(
+        root(None, None, Some("/home/u")),
+        Some(PathBuf::from("/home/u/.config"))
+    );
+    assert_eq!(
+        root(None, Some("relative"), Some("/home/u")),
+        Some(PathBuf::from("/home/u/.config"))
+    );
+    assert_eq!(root(None, None, None), None);
+}
+
+#[test]
+fn linux_sync_preserves_precedence_and_prunes_only_its_own_manifests() {
+    let s = scratch();
+    let config = s._root.path().join("config");
+    let chromium = config.join("chromium").join(HOSTS_DIR);
+    let chrome = config.join("google-chrome").join(HOSTS_DIR);
+    std::fs::create_dir_all(&chromium).unwrap();
+    std::fs::create_dir_all(&chrome).unwrap();
+    let dest = hosts_dir(&s.data);
+    std::fs::create_dir_all(&dest).unwrap();
+
+    let helper = &s.places.known[0].path;
+    install(helper, 0o755);
+    let write_source = |name, path| {
+        let host = known(name, "Native messaging helper", path, &["aaaa"]);
+        let bytes = serde_json::to_vec(&built_in_manifest(&host)).unwrap();
+        std::fs::write(manifest_path(&chromium, name), &bytes).unwrap();
+        bytes
+    };
+    let original = write_source("com.example.host", helper);
+    write_source("com.example.edited", helper);
+    write_source("com.example.manual", helper);
+    write_source("com.example.chrome", helper);
+    write_source("com.example.relative", "./helper");
+    write_source("Invalid.Host", helper);
+    std::fs::write(manifest_path(&chromium, "com.example.invalid_json"), b"{").unwrap();
+    std::fs::create_dir(manifest_path(&chromium, "com.example.directory")).unwrap();
+    std::fs::write(manifest_path(&chrome, "com.example.chrome"), b"chrome").unwrap();
+    std::fs::write(manifest_path(&dest, "com.example.manual"), b"owner").unwrap();
+
+    assert_eq!(
+        sync_linux_hosts(&s.data, Some(&config)),
+        Probe {
+            found: 3,
+            registered: 2,
+            kept_theirs: 1,
+            unusable: 3,
+            ..Probe::default()
+        }
+    );
+    assert_eq!(
+        std::fs::read(manifest_path(&dest, "com.example.host")).unwrap(),
+        original
+    );
+    assert!(!manifest_path(&dest, "com.example.chrome").exists());
+    assert!(!manifest_path(&dest, "com.example.relative").exists());
+    assert!(!manifest_path(&dest, "Invalid.Host").exists());
+
+    std::fs::write(manifest_path(&dest, "com.example.edited"), b"edited").unwrap();
+    std::fs::remove_dir_all(&chromium).unwrap();
+    assert_eq!(sync_linux_hosts(&s.data, Some(&config)), Probe::default());
+    assert!(!manifest_path(&dest, "com.example.host").exists());
+    assert_eq!(
+        std::fs::read(manifest_path(&dest, "com.example.edited")).unwrap(),
+        b"edited"
+    );
+    assert_eq!(
+        std::fs::read(manifest_path(&dest, "com.example.manual")).unwrap(),
+        b"owner"
+    );
+}
+
+#[test]
+fn private_native_messaging_directory_refuses_writable_modes_and_symlink_ancestors() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let data = root.join("Chromium");
+    let dest = hosts_dir(&data);
+    open_private_folder(&dest).unwrap();
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(open_private_folder(&dest).is_err());
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::rename(&data, root.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(root.join("elsewhere"), data).unwrap();
+    assert!(open_private_folder(&dest).is_err());
+}
+
+#[test]
+fn a_long_valid_native_host_can_be_written_atomically() {
+    let scratch = tempfile::tempdir().unwrap();
+    let name = "a".repeat(240);
+    assert!(host_name_is_valid(&name));
+    let dest = manifest_path(scratch.path(), &name);
+    assert!(write_atomically(&dest, b"manifest"));
+    assert_eq!(std::fs::read(dest).unwrap(), b"manifest");
+}
+
+#[test]
+fn unreadable_linux_manifest_keeps_its_managed_copy_until_the_source_is_removed() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let s = scratch();
+    let config = s._root.path().join("config");
+    let source = config.join("chromium").join(HOSTS_DIR);
+    std::fs::create_dir_all(&source).unwrap();
+    let helper = &s.places.known[0].path;
+    install(helper, 0o755);
+    let name = "com.example.unreadable";
+    let path = manifest_path(&source, name);
+    let manifest = built_in_manifest(&known(name, "Test helper", helper, &["aaaa"]));
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(sync_linux_hosts(&s.data, Some(&config)).registered, 1);
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        std::fs::File::open(&path).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(sync_linux_hosts(&s.data, Some(&config)).unusable, 1);
+    let copy = manifest_path(&hosts_dir(&s.data), name);
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+
+    std::fs::remove_file(&path).unwrap();
+    sync_linux_hosts(&s.data, Some(&config));
+    assert!(!copy.exists());
+}
+
+#[test]
+fn linux_resolves_an_absolute_non_utf8_xdg_config_home() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let path = std::ffi::OsString::from_vec(b"/config/\xFF".to_vec());
+    let got = linux_config_root(|key| (key == "XDG_CONFIG_HOME").then(|| path.clone()));
+    assert_eq!(got, Some(PathBuf::from(path)));
+}
+
+#[test]
+fn missing_linux_config_root_preserves_managed_manifests() {
+    let s = scratch();
+    let config = s._root.path().join("config");
+    let source = config.join("chromium").join(HOSTS_DIR);
+    std::fs::create_dir_all(&source).unwrap();
+    let name = "com.example.host";
+    let helper = &s.places.known[0].path;
+    install(helper, 0o755);
+    let bytes = serde_json::to_vec(&built_in_manifest(&known(
+        name,
+        "Helper",
+        helper,
+        &["aaaa"],
+    )))
+    .unwrap();
+    std::fs::write(manifest_path(&source, name), &bytes).unwrap();
+    assert_eq!(sync_linux_hosts(&s.data, Some(&config)).registered, 1);
+
+    std::fs::rename(&config, s._root.path().join("away")).unwrap();
+    assert_eq!(sync_linux_hosts(&s.data, Some(&config)), Probe::default());
+    let copy = manifest_path(&hosts_dir(&s.data), name);
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+
+    std::fs::create_dir(&config).unwrap();
+    sync_linux_hosts(&s.data, Some(&config));
+    assert!(!copy.exists());
+}
+
+#[test]
+fn a_valid_chromium_symlink_allows_pruning_removed_hosts() {
+    let s = scratch();
+    let config = s._root.path().join("config");
+    let browser = s._root.path().join("browser");
+    let source = browser.join(HOSTS_DIR);
+    std::fs::create_dir(&config).unwrap();
+    std::fs::create_dir_all(&source).unwrap();
+    std::os::unix::fs::symlink(&browser, config.join("chromium")).unwrap();
+    let name = "com.example.host";
+    let helper = &s.places.known[0].path;
+    install(helper, 0o755);
+    let manifest = built_in_manifest(&known(name, "Helper", helper, &["aaaa"]));
+    std::fs::write(
+        manifest_path(&source, name),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sync_linux_hosts(&s.data, Some(&config)).registered, 1);
+    let copy = manifest_path(&hosts_dir(&s.data), name);
+    assert!(copy.is_file());
+
+    std::fs::remove_dir_all(source).unwrap();
+    sync_linux_hosts(&s.data, Some(&config));
+    assert!(!copy.exists());
+}
+
+#[test]
+fn dangling_linux_host_directory_link_preserves_managed_manifests() {
+    for link_in_parent in [false, true] {
+        let s = scratch();
+        let config = s._root.path().join("config");
+        let chromium = config.join("chromium");
+        let target = s._root.path().join("target");
+        let (link, source) = if link_in_parent {
+            (chromium, target.join(HOSTS_DIR))
+        } else {
+            (chromium.join(HOSTS_DIR), target.clone())
+        };
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let name = "com.example.host";
+        let helper = &s.places.known[0].path;
+        install(helper, 0o755);
+        let bytes = serde_json::to_vec(&built_in_manifest(&known(
+            name,
+            "Helper",
+            helper,
+            &["aaaa"],
+        )))
+        .unwrap();
+        std::fs::write(manifest_path(&source, name), &bytes).unwrap();
+        assert_eq!(sync_linux_hosts(&s.data, Some(&config)).registered, 1);
+        let copy = manifest_path(&hosts_dir(&s.data), name);
+
+        std::fs::rename(&target, s._root.path().join("away")).unwrap();
+        assert_eq!(sync_linux_hosts(&s.data, Some(&config)), Probe::default());
+        assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+
+        std::fs::remove_file(&link).unwrap();
+        sync_linux_hosts(&s.data, Some(&config));
+        assert!(!copy.exists());
+    }
+}
+
+#[test]
+fn dangling_linux_manifest_link_preserves_its_copy_until_the_link_is_removed() {
+    let s = scratch();
+    let config = s._root.path().join("config");
+    let source = config.join("chromium").join(HOSTS_DIR);
+    std::fs::create_dir_all(&source).unwrap();
+    let name = "com.example.link";
+    let helper = &s.places.known[0].path;
+    install(helper, 0o755);
+    let bytes = serde_json::to_vec(&built_in_manifest(&known(
+        name,
+        "Helper",
+        helper,
+        &["aaaa"],
+    )))
+    .unwrap();
+    let target = s._root.path().join("manifest");
+    let link = manifest_path(&source, name);
+    std::fs::write(&target, &bytes).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_eq!(sync_linux_hosts(&s.data, Some(&config)).registered, 1);
+
+    std::fs::remove_file(target).unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(sync_linux_hosts(&s.data, Some(&config)).unusable, 1);
+    let copy = manifest_path(&hosts_dir(&s.data), name);
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+
+    std::fs::remove_file(link).unwrap();
+    sync_linux_hosts(&s.data, Some(&config));
+    assert!(!copy.exists());
+}
+
+#[test]
+fn opens_a_relative_private_native_messaging_directory() {
+    use std::os::unix::fs::MetadataExt;
+
+    let cwd = std::env::current_dir().unwrap();
+    let scratch = tempfile::tempdir_in(&cwd).unwrap();
+    let relative = scratch.path().strip_prefix(cwd).unwrap().join(HOSTS_DIR);
+    let opened = open_private_folder(&relative).unwrap();
+    let expected = std::fs::metadata(scratch.path().join(HOSTS_DIR)).unwrap();
+    assert_eq!(opened.metadata().unwrap().ino(), expected.ino());
+}
+
+#[test]
+fn unknown_linux_config_root_keeps_existing_registrations() {
+    let s = scratch();
+    install(&s.places.known[0].path, 0o755);
+    assert_eq!(sync_hosts(&s.data, &s.places).registered, 1);
+    let name = &s.places.known[0].name;
+    let before = manifest(&s, name).unwrap();
+    assert_eq!(sync_linux_hosts(&s.data, None), Probe::default());
+    assert_eq!(manifest(&s, name), Some(before));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_sync_repairs_an_owned_group_writable_hosts_directory() {
+    let s = scratch();
+    install(&s.places.known[0].path, 0o755);
+    let dir = hosts_dir(&s.data);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+    assert_eq!(sync_hosts(&s.data, &s.places).registered, 1);
+    assert_eq!(
+        std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn launch_sync_writes_manifests_synchronously_before_returning_and_hits_warm_stamp() {
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+    let _serial = TEST_SERIAL.lock();
+
+    let s = scratch();
+    install(&s.places.known[0].path, 0o755);
+    *LAUNCH_PROBE.lock() = None;
+    assert!(launch_props().is_empty());
+
+    assert_eq!(
+        sync_at_launch_with(&s.data, &s.places, false),
+        LaunchSyncOutcome::Synced
+    );
+    assert_eq!(
+        manifest(&s, "com.vault.one"),
+        Some(built_in_manifest(&s.places.known[0])),
+        "manifest must be on disk before sync_at_launch returns"
+    );
+    assert!(s.data.join(SYNC_STAMP).is_file());
+    let cold_props = launch_props();
+    assert_eq!(cold_props["native_messaging_hosts"], 1);
+    assert_eq!(cold_props["native_messaging_registered"], 1);
+
+    let manifest_file = hosts_dir(&s.data).join("com.vault.one.json");
+    let before = std::fs::metadata(&manifest_file).expect("meta");
+    *LAUNCH_PROBE.lock() = None;
+
+    assert_eq!(
+        sync_at_launch_with(&s.data, &s.places, false),
+        LaunchSyncOutcome::WarmStampHit
+    );
+    let after = std::fs::metadata(&manifest_file).expect("meta");
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::ino(&before),
+        std::os::unix::fs::MetadataExt::ino(&after),
+        "warm hit leaves manifest untouched on disk"
+    );
+    assert_eq!(
+        manifest(&s, "com.vault.one"),
+        Some(built_in_manifest(&s.places.known[0]))
+    );
+    let warm_props = launch_props();
+    assert_eq!(warm_props["native_messaging_hosts"], 1);
+    assert_eq!(warm_props["native_messaging_registered"], 1);
+
+    let dir = hosts_dir(&s.data);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+    assert_eq!(
+        sync_at_launch_with(&s.data, &s.places, false),
+        LaunchSyncOutcome::Synced
+    );
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        sync_at_launch_with(&s.data, &s.places, false),
+        LaunchSyncOutcome::WarmStampHit
+    );
+}
+
+#[test]
+fn stamp_invalidates_and_syncs_synchronously_across_source_and_target_changes() {
+    let mut s = scratch();
+    install(&s.places.known[0].path, 0o755);
+
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 1);
+    assert_eq!(
+        manifest(&s, "com.vault.one"),
+        Some(built_in_manifest(&s.places.known[0]))
+    );
+
+    let (warm_probe, warm_outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(warm_outcome, LaunchSyncOutcome::WarmStampHit);
+    assert_eq!(warm_probe, probe);
+
+    install(&s.places.known[1].path, 0o755);
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 2);
+    assert_eq!(
+        manifest(&s, "com.vault.two"),
+        Some(built_in_manifest(&s.places.known[1]))
+    );
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    let tool = s.apps.join("Helper/helper").to_string_lossy().into_owned();
+    install(&tool, 0o755);
+    let apple_v1 = json!({"name": "com.apple.passwordmanager", "path": tool, "type": "stdio", "allowed_origins": ["chrome-extension://apple/"]});
+    std::fs::write(
+        s.places.system_dir.join("com.apple.passwordmanager.json"),
+        serde_json::to_vec(&apple_v1).unwrap(),
+    )
+    .unwrap();
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 3);
+    assert_eq!(manifest(&s, "com.apple.passwordmanager"), Some(apple_v1));
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    let apple_v2 = json!({"name": "com.apple.passwordmanager", "path": tool, "type": "stdio", "allowed_origins": ["chrome-extension://apple/", "chrome-extension://appletwo/"]});
+    std::fs::write(
+        s.places.system_dir.join("com.apple.passwordmanager.json"),
+        serde_json::to_vec(&apple_v2).unwrap(),
+    )
+    .unwrap();
+    let (_, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(
+        manifest(&s, "com.apple.passwordmanager"),
+        Some(apple_v2.clone())
+    );
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 2);
+    assert_eq!(manifest(&s, "com.apple.passwordmanager"), None);
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 3);
+    assert_eq!(manifest(&s, "com.apple.passwordmanager"), Some(apple_v2));
+
+    std::fs::remove_dir_all(s.apps.join("One.app")).unwrap();
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 2);
+    assert_eq!(manifest(&s, "com.vault.one"), None);
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    std::fs::remove_file(hosts_dir(&s.data).join("com.vault.two.json")).unwrap();
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 2);
+    assert_eq!(
+        manifest(&s, "com.vault.two"),
+        Some(built_in_manifest(&s.places.known[1]))
+    );
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    std::fs::write(
+        hosts_dir(&s.data).join("com.vault.two.json"),
+        b"{\"vendor\": \"custom-replacement\"}",
+    )
+    .unwrap();
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.kept_theirs, 1);
+    assert_eq!(probe.registered, 1);
+    assert_eq!(
+        manifest(&s, "com.vault.two"),
+        Some(json!({"vendor": "custom-replacement"}))
+    );
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    install(&s.places.known[0].path, 0o755);
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::Synced
+    );
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+    s.places.known[0]
+        .origins
+        .push("chrome-extension://dddd/".into());
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::Synced
+    );
+    assert_eq!(
+        manifest(&s, "com.vault.one"),
+        Some(built_in_manifest(&s.places.known[0]))
+    );
+
+    std::fs::write(s.data.join(SYNC_STAMP), b"corrupt-stamp").unwrap();
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::Synced
+    );
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    std::fs::remove_file(s.data.join(SYNC_STAMP)).unwrap();
+    let fifo = std::ffi::CString::new(s.data.join(SYNC_STAMP).to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let (done, finished) = std::sync::mpsc::channel();
+    let data = s.data.clone();
+    let places = s.places.clone();
+    std::thread::spawn(move || done.send(sync_hosts_if_stale(&data, &places)).unwrap());
+    let (_, outcome) = finished
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fifo stamp never blocks");
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    std::fs::remove_file(hosts_dir(&s.data).join("com.vault.one.json")).unwrap();
+    FAILING_MANIFEST_CHANGES.with(|fail| fail.set(true));
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::Synced
+    );
+    FAILING_MANIFEST_CHANGES.with(|fail| fail.set(false));
+    assert!(!s.data.join(SYNC_STAMP).exists());
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::Synced
+    );
+    assert_eq!(
+        manifest(&s, "com.vault.one"),
+        Some(built_in_manifest(&s.places.known[0]))
+    );
+}
+
+#[test]
+fn sync_stamp_is_owner_only_and_rejects_broader_permissions() {
+    use std::os::unix::fs::MetadataExt;
+
+    let s = scratch();
+    install(&s.places.known[0].path, 0o755);
+
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 1);
+
+    let stamp = s.data.join(SYNC_STAMP);
+    let meta = std::fs::symlink_metadata(&stamp).expect("stamp metadata");
+    assert_eq!(meta.mode() & 0o777, 0o600);
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    for broad_mode in [0o644, 0o640, 0o604] {
+        std::fs::set_permissions(&stamp, std::fs::Permissions::from_mode(broad_mode)).unwrap();
+        assert!(warm_launch_probe(&s.data, &s.places).is_none());
+        assert_eq!(
+            sync_hosts_if_stale(&s.data, &s.places).1,
+            LaunchSyncOutcome::Synced
+        );
+        let repaired = std::fs::symlink_metadata(&stamp).expect("repaired stamp metadata");
+        assert_eq!(repaired.mode() & 0o777, 0o600);
+        assert_eq!(
+            sync_hosts_if_stale(&s.data, &s.places).1,
+            LaunchSyncOutcome::WarmStampHit
+        );
+    }
+}
+
+#[test]
+fn concurrent_system_manifest_update_during_sync_does_not_stamp_stale_copy() {
+    let s = scratch();
+    install(&s.places.known[0].path, 0o755);
+    let system_file = s.places.system_dir.join("com.vault.one.json");
+    let v1 = json!({
+        "name": "com.vault.one",
+        "path": s.places.known[0].path,
+        "type": "stdio",
+        "allowed_origins": ["chrome-extension://v1/"]
+    });
+    let v2 = json!({
+        "name": "com.vault.one",
+        "path": s.places.known[0].path,
+        "type": "stdio",
+        "allowed_origins": ["chrome-extension://v2/", "chrome-extension://v2extra/"]
+    });
+    let v3 = json!({
+        "name": "com.vault.one",
+        "path": s.places.known[0].path,
+        "type": "stdio",
+        "allowed_origins": ["chrome-extension://v3/", "chrome-extension://v3extra/", "chrome-extension://v3third/"]
+    });
+    std::fs::write(&system_file, serde_json::to_vec(&v1).unwrap()).unwrap();
+
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::Synced
+    );
+    assert_eq!(manifest(&s, "com.vault.one"), Some(v1));
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    std::fs::write(&system_file, serde_json::to_vec(&v2).unwrap()).unwrap();
+    let v3_bytes = serde_json::to_vec(&v3).unwrap();
+    AFTER_DISCOVERY_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            std::fs::write(&system_file, &v3_bytes).unwrap();
+        }));
+    });
+
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::Synced
+    );
+    assert_eq!(manifest(&s, "com.vault.one"), Some(v2));
+    assert!(!s.data.join(SYNC_STAMP).exists());
+
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::Synced
+    );
+    assert_eq!(manifest(&s, "com.vault.one"), Some(v3));
+    assert!(s.data.join(SYNC_STAMP).is_file());
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+}
+
+#[test]
+fn helper_installed_after_discovery_is_not_stamped_as_empty() {
+    let s = scratch();
+    let helper_path = s.places.known[0].path.clone();
+    AFTER_DISCOVERY_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            install(&helper_path, 0o755);
+        }));
+    });
+
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe, Probe::default());
+    assert!(!s.data.join(SYNC_STAMP).exists());
+
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 1);
+    assert_eq!(
+        manifest(&s, "com.vault.one"),
+        Some(built_in_manifest(&s.places.known[0]))
+    );
+    assert!(s.data.join(SYNC_STAMP).is_file());
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    let tool = s.apps.join("Helper/helper").to_string_lossy().into_owned();
+    install(&tool, 0o644);
+    let apple = json!({
+        "name": "com.apple.passwordmanager",
+        "path": tool,
+        "type": "stdio",
+        "allowed_origins": ["chrome-extension://apple/"]
+    });
+    std::fs::write(
+        s.places.system_dir.join("com.apple.passwordmanager.json"),
+        serde_json::to_vec(&apple).unwrap(),
+    )
+    .unwrap();
+    AFTER_DISCOVERY_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }));
+    });
+
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 1);
+    assert_eq!(manifest(&s, "com.apple.passwordmanager"), None);
+    assert!(!s.data.join(SYNC_STAMP).exists());
+
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 2);
+    assert_eq!(manifest(&s, "com.apple.passwordmanager"), Some(apple));
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+}
+
+#[test]
+fn transient_source_manifest_read_failure_stays_retryable_while_absent_source_stays_warm() {
+    let absent = scratch();
+    std::fs::remove_dir_all(&absent.places.system_dir).unwrap();
+    assert_eq!(
+        sync_hosts_if_stale(&absent.data, &absent.places),
+        (Probe::default(), LaunchSyncOutcome::Synced)
+    );
+    assert_eq!(
+        sync_hosts_if_stale(&absent.data, &absent.places),
+        (Probe::default(), LaunchSyncOutcome::WarmStampHit)
+    );
+
+    let s = scratch();
+    let tool = s.apps.join("Helper/helper").to_string_lossy().into_owned();
+    install(&tool, 0o755);
+    let apple = json!({
+        "name": "com.apple.passwordmanager",
+        "path": tool,
+        "type": "stdio",
+        "allowed_origins": ["chrome-extension://apple/"]
+    });
+    let sys_manifest = s.places.system_dir.join("com.apple.passwordmanager.json");
+    std::fs::write(&sys_manifest, serde_json::to_vec(&apple).unwrap()).unwrap();
+
+    FAILING_SYSTEM_READS.with(|names| {
+        names
+            .borrow_mut()
+            .insert("com.apple.passwordmanager".to_owned());
+    });
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 0);
+    assert!(!s.data.join(SYNC_STAMP).exists());
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::Synced
+    );
+    assert!(!s.data.join(SYNC_STAMP).exists());
+    FAILING_SYSTEM_READS.with(|names| names.borrow_mut().clear());
+
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 1);
+    assert_eq!(manifest(&s, "com.apple.passwordmanager"), Some(apple));
+    assert!(s.data.join(SYNC_STAMP).is_file());
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    if unsafe { libc::geteuid() } != 0 {
+        let fresh = scratch();
+        let fresh_tool = fresh
+            .apps
+            .join("Helper/helper")
+            .to_string_lossy()
+            .into_owned();
+        install(&fresh_tool, 0o755);
+        let fresh_apple = json!({
+            "name": "com.apple.passwordmanager",
+            "path": fresh_tool,
+            "type": "stdio",
+            "allowed_origins": ["chrome-extension://apple/"]
+        });
+        let fresh_manifest = fresh
+            .places
+            .system_dir
+            .join("com.apple.passwordmanager.json");
+        std::fs::write(&fresh_manifest, serde_json::to_vec(&fresh_apple).unwrap()).unwrap();
+        std::fs::set_permissions(&fresh_manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            std::fs::File::open(&fresh_manifest).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let (probe, outcome) = sync_hosts_if_stale(&fresh.data, &fresh.places);
+        assert_eq!(outcome, LaunchSyncOutcome::Synced);
+        assert_eq!(probe.registered, 0);
+        assert!(!fresh.data.join(SYNC_STAMP).exists());
+        assert_eq!(
+            sync_hosts_if_stale(&fresh.data, &fresh.places).1,
+            LaunchSyncOutcome::Synced
+        );
+        assert!(!fresh.data.join(SYNC_STAMP).exists());
+
+        std::fs::set_permissions(&fresh_manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (probe, outcome) = sync_hosts_if_stale(&fresh.data, &fresh.places);
+        assert_eq!(outcome, LaunchSyncOutcome::Synced);
+        assert_eq!(probe.registered, 1);
+        assert_eq!(
+            manifest(&fresh, "com.apple.passwordmanager"),
+            Some(fresh_apple)
+        );
+        assert_eq!(
+            sync_hosts_if_stale(&fresh.data, &fresh.places).1,
+            LaunchSyncOutcome::WarmStampHit
+        );
+
+        std::fs::set_permissions(&fresh_manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (_, outcome) = sync_hosts_if_stale(&fresh.data, &fresh.places);
+        assert_eq!(outcome, LaunchSyncOutcome::Synced);
+        assert!(manifest(&fresh, "com.apple.passwordmanager").is_some());
+        assert!(!fresh.data.join(SYNC_STAMP).exists());
+        std::fs::set_permissions(&fresh_manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+#[test]
+fn missing_destination_before_or_after_probe_never_produces_warm_stamp() {
+    let s = scratch();
+    install(&s.places.known[0].path, 0o755);
+    let dest_manifest = hosts_dir(&s.data).join("com.vault.one.json");
+    let remove_after_probe = dest_manifest.clone();
+    BEFORE_STAMP_SAVE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            std::fs::remove_file(&remove_after_probe).unwrap();
+        }));
+    });
+
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 1);
+    assert!(!dest_manifest.exists());
+    assert!(!s.data.join(SYNC_STAMP).exists());
+
+    let (probe, outcome) = sync_hosts_if_stale(&s.data, &s.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 1);
+    assert_eq!(
+        manifest(&s, "com.vault.one"),
+        Some(built_in_manifest(&s.places.known[0]))
+    );
+    assert!(s.data.join(SYNC_STAMP).is_file());
+    assert_eq!(
+        sync_hosts_if_stale(&s.data, &s.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+
+    let s2 = scratch();
+    install(&s2.places.known[0].path, 0o755);
+    let dest_manifest2 = hosts_dir(&s2.data).join("com.vault.one.json");
+    let remove_before_probe = dest_manifest2.clone();
+    BEFORE_OBSERVE_TARGET_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            std::fs::remove_file(&remove_before_probe).unwrap();
+        }));
+    });
+
+    let (probe, outcome) = sync_hosts_if_stale(&s2.data, &s2.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 0);
+    assert_eq!(probe.missing, 1);
+    assert!(!dest_manifest2.exists());
+    assert!(!s2.data.join(SYNC_STAMP).exists());
+
+    let (probe, outcome) = sync_hosts_if_stale(&s2.data, &s2.places);
+    assert_eq!(outcome, LaunchSyncOutcome::Synced);
+    assert_eq!(probe.registered, 1);
+    assert_eq!(probe.missing, 0);
+    assert_eq!(
+        manifest(&s2, "com.vault.one"),
+        Some(built_in_manifest(&s2.places.known[0]))
+    );
+    assert_eq!(
+        sync_hosts_if_stale(&s2.data, &s2.places).1,
+        LaunchSyncOutcome::WarmStampHit
+    );
+}

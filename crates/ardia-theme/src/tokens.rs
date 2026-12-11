@@ -768,32 +768,80 @@ pub struct SiteToolbarRoles {
 }
 
 pub const SITE_TOOLBAR_ON_LIGHT: SiteToolbarRoles = SiteToolbarRoles {
-    text: hexa(0x000000E6),
-    secondary: hexa(0x00000080),
-    icon: hexa(0x000000C6),
-    icon_disabled: hexa(0x00000040),
-    hover: black(0.07),
-    pressed: black(0.12),
-    pill: black(0.06),
-    divider: black(0.1),
+    text: black(0.8),
+    secondary: black(0.3),
+    icon: black(0.8),
+    icon_disabled: black(0.4),
+    hover: black(0.05),
+    pressed: black(0.1),
+    pill: black(0.05),
+    divider: black(0.05),
 };
 
 pub const SITE_TOOLBAR_ON_DARK: SiteToolbarRoles = SiteToolbarRoles {
-    text: RgbaColor::WHITE,
-    secondary: hexa(0xFFFFFF99),
-    icon: hexa(0xFFFFFFD9),
-    icon_disabled: hexa(0xFFFFFF4D),
-    hover: white(0.14),
-    pressed: white(0.22),
+    text: white(0.8),
+    secondary: white(0.3),
+    icon: white(0.8),
+    icon_disabled: white(0.4),
+    hover: white(0.1),
+    pressed: white(0.15),
     pill: white(0.1),
-    divider: white(0.12),
+    divider: white(0.1),
 };
 
-pub fn site_toolbar_roles(site_color: RgbaColor) -> &'static SiteToolbarRoles {
-    if site_color.is_light() {
-        &SITE_TOOLBAR_ON_LIGHT
-    } else {
-        &SITE_TOOLBAR_ON_DARK
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SiteInkAlphas {
+    pub primary: f32,
+    pub secondary: f32,
+    pub disabled: f32,
+    pub hover: f32,
+    pub pressed: f32,
+    pub divider: f32,
+}
+
+pub const SITE_TINTED_ALPHAS: SiteInkAlphas = SiteInkAlphas {
+    primary: 0.7,
+    secondary: 0.25,
+    disabled: 0.35,
+    hover: 0.5,
+    pressed: 0.75,
+    divider: 0.3,
+};
+
+pub const SITE_TINTED_LIGHTNESS: std::ops::RangeInclusive<f32> = 0.05..=0.97;
+pub const SITE_INK_LIGHTNESS_SHIFT: f32 = 0.75;
+pub const SITE_EDGE_LIGHTNESS_SHIFT: f32 = 0.1;
+pub const SITE_DARK_CONTRAST_HEADROOM: f32 = 10.5;
+
+pub fn site_toolbar_is_dark(site_color: RgbaColor) -> bool {
+    let site = site_color.opaque();
+    site.contrast_ratio(RgbaColor::WHITE) + SITE_DARK_CONTRAST_HEADROOM
+        >= site.contrast_ratio(RgbaColor::BLACK)
+}
+
+pub fn site_toolbar_roles(site_color: RgbaColor) -> SiteToolbarRoles {
+    let site = site_color.opaque();
+    let dark = site_toolbar_is_dark(site);
+    if !SITE_TINTED_LIGHTNESS.contains(&site.to_hsl().l) {
+        return if dark {
+            SITE_TOOLBAR_ON_DARK
+        } else {
+            SITE_TOOLBAR_ON_LIGHT
+        };
+    }
+    let toward_ink = if dark { 1.0 } else { -1.0 };
+    let ink = site.lightened(toward_ink * SITE_INK_LIGHTNESS_SHIFT);
+    let edge = site.lightened(toward_ink * SITE_EDGE_LIGHTNESS_SHIFT);
+    let alphas = SITE_TINTED_ALPHAS;
+    SiteToolbarRoles {
+        text: ink.with_alpha(alphas.primary),
+        secondary: ink.with_alpha(alphas.secondary),
+        icon: ink.with_alpha(alphas.primary),
+        icon_disabled: ink.with_alpha(alphas.disabled),
+        hover: edge.with_alpha(alphas.hover),
+        pressed: edge.with_alpha(alphas.pressed),
+        pill: edge.with_alpha(alphas.hover),
+        divider: edge.with_alpha(alphas.divider),
     }
 }
 
@@ -1075,8 +1123,12 @@ pub mod popover_width {
 }
 
 pub mod toast_layout {
-    pub const BOTTOM: f32 = super::space::XXXL;
     pub const EDGE: f32 = super::space::L;
+    pub const CAPSULE_HEIGHT: f32 = 32.0;
+    pub const CAPSULE_PAD: f32 = super::space::L;
+    pub const CAPSULE_ICON_INSET: f32 = super::space::ML;
+    pub const CAPSULE_GAP: f32 = super::space::S;
+    pub const STACK_GAP: f32 = super::space::S;
     pub const MAX_WIDTH: f32 = 420.0;
     pub const TWO_ACTION_MAX_WIDTH: f32 = 600.0;
 }
@@ -1141,11 +1193,37 @@ mod tests {
 
     #[test]
     fn site_toolbar_picks_ink_by_page_color() {
-        assert_eq!(site_toolbar_roles(RgbaColor::WHITE), &SITE_TOOLBAR_ON_LIGHT);
+        assert_eq!(site_toolbar_roles(RgbaColor::WHITE), SITE_TOOLBAR_ON_LIGHT);
+        assert_eq!(site_toolbar_roles(RgbaColor::BLACK), SITE_TOOLBAR_ON_DARK);
         assert_eq!(
-            site_toolbar_roles(RgbaColor::hex(0x0F1113)),
-            &SITE_TOOLBAR_ON_DARK
+            site_toolbar_roles(RgbaColor::hex(0x010409)),
+            SITE_TOOLBAR_ON_DARK
         );
+    }
+
+    fn over(ink: RgbaColor, site: u32) -> String {
+        ink.over(RgbaColor::hex(site)).to_hex_rgb()
+    }
+
+    #[test]
+    fn a_tinted_site_takes_ink_of_its_own_hue_as_dia_draws_it() {
+        let lavender = site_toolbar_roles(RgbaColor::hex(0xDDDDFA));
+        assert_eq!(over(lavender.text, 0xDDDDFA), "#4A4A81");
+        assert_eq!(over(lavender.secondary, 0xDDDDFA), "#A9A9CF");
+        assert_eq!(lavender.icon, lavender.text);
+        let github_body = site_toolbar_roles(RgbaColor::hex(0x0D1117));
+        assert_eq!(github_body.text.with_alpha(1.0).to_hex_rgb(), "#C5CFDE");
+        assert_eq!(over(github_body.text, 0x0D1117), "#8D96A2");
+    }
+
+    #[test]
+    fn mid_tones_take_light_ink_up_to_dia_s_luminance_line() {
+        assert!(site_toolbar_is_dark(RgbaColor::hex(0xFF9800)));
+        assert!(site_toolbar_is_dark(RgbaColor::hex(0x808080)));
+        assert!(site_toolbar_is_dark(RgbaColor::hex(0xC4C4C4)));
+        assert!(!site_toolbar_is_dark(RgbaColor::hex(0xC8C8C8)));
+        assert!(!site_toolbar_is_dark(RgbaColor::hex(0xFFEB3B)));
+        assert!(!site_toolbar_is_dark(RgbaColor::hex(0xDDDDFA)));
     }
 
     #[test]

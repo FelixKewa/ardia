@@ -16,10 +16,12 @@ result="$work/$from.result"
 base_zip="$work/$from.zip"
 tree="$work/$from.tree"
 started=$SECONDS
+. "$(cd "$(dirname "$0")/../lib" && pwd)/launchservices.sh"
 
 finish() {
   printf '%s\n' "$*" > "$result.part"
   mv "$result.part" "$result"
+  ardia_ls_forget "$tree"
   rm -rf "$tree"
   exit 0
 }
@@ -48,6 +50,7 @@ only_app() {
 [[ "$zip_bytes" =~ ^[1-9][0-9]*$ ]] || { echo "error: zip bytes is a positive whole number, got '$zip_bytes'" >&2; exit 2; }
 rm -f "$result"
 [ -f "$base_zip" ] || finish "failed no zip for build $from"
+ardia_ls_forget "$tree"
 rm -rf "$tree"
 mkdir -p "$tree"
 ditto -x -k "$base_zip" "$tree" 2>/dev/null || finish "failed build $from's zip doesn't unpack"

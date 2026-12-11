@@ -1,6 +1,9 @@
 use ardia_state::ProfileId;
+use ardia_state::extension_rules::{ExtensionInstallSource, is_extension_id, web_store_detail_url};
 use ardia_state::webkit_extensions::WebKitGrants;
 use serde_json::Value;
+
+use crate::platform_copy::Platform;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsQuery {
@@ -104,10 +107,9 @@ pub enum SettingsCall {
         profile: ProfileId,
         origin: String,
     },
-    SetZoom {
+    ResetZoom {
         profile: ProfileId,
         host: String,
-        level: f64,
     },
     SetExtensionEnabled {
         profile: ProfileId,
@@ -157,7 +159,16 @@ pub enum SettingsCall {
         profile: ProfileId,
         id: String,
     },
+    ReadUserFilters(ProfileId),
+    SaveUserFilters {
+        profile: ProfileId,
+        expected: String,
+        text: String,
+    },
 }
+
+pub const USER_FILTERS_CHANGED: &str = "user filters changed since they were read";
+pub const USER_FILTERS_LIMIT: usize = 1 << 18;
 
 impl SettingsCall {
     pub fn profile(&self) -> Option<&ProfileId> {
@@ -168,7 +179,8 @@ impl SettingsCall {
             | SettingsCall::ExportBookmarks(p)
             | SettingsCall::AddExtensionFromLink(p)
             | SettingsCall::ChooseUnpackedExtension(p)
-            | SettingsCall::ChooseWebKitExtension(p) => p,
+            | SettingsCall::ChooseWebKitExtension(p)
+            | SettingsCall::ReadUserFilters(p) => p,
             SettingsCall::RevealPassword { profile, .. }
             | SettingsCall::UpdatePassword { profile, .. }
             | SettingsCall::RemovePassword { profile, .. }
@@ -180,7 +192,7 @@ impl SettingsCall {
             | SettingsCall::SetSiteSetting { profile, .. }
             | SettingsCall::ResetSite { profile, .. }
             | SettingsCall::ClearSiteData { profile, .. }
-            | SettingsCall::SetZoom { profile, .. }
+            | SettingsCall::ResetZoom { profile, .. }
             | SettingsCall::SetExtensionEnabled { profile, .. }
             | SettingsCall::ConfigureExtension { profile, .. }
             | SettingsCall::ReloadExtension { profile, .. }
@@ -189,7 +201,8 @@ impl SettingsCall {
             | SettingsCall::RestoreHiddenElements { profile, .. }
             | SettingsCall::InspectWebKitExtension { profile, .. }
             | SettingsCall::LoadWebKitExtension { profile, .. }
-            | SettingsCall::DisableWebKitExtension { profile, .. } => profile,
+            | SettingsCall::DisableWebKitExtension { profile, .. }
+            | SettingsCall::SaveUserFilters { profile, .. } => profile,
             SettingsCall::ResetAnonymousId
             | SettingsCall::StopWatch
             | SettingsCall::ViewMyData
@@ -229,13 +242,15 @@ impl SettingsCall {
                     SettingsQuery::SiteOrigins(p),
                 ]
             }
-            SettingsCall::SetZoom { .. } => vec![SettingsQuery::Zooms(p)],
+            SettingsCall::ResetZoom { .. } => vec![SettingsQuery::Zooms(p)],
             SettingsCall::SetExtensionEnabled { .. }
             | SettingsCall::ConfigureExtension { .. }
             | SettingsCall::ReloadExtension { .. }
             | SettingsCall::UninstallExtension { .. }
             | SettingsCall::InstallUnpackedExtension { .. } => vec![SettingsQuery::Extensions(p)],
-            SettingsCall::RestoreHiddenElements { .. } => vec![SettingsQuery::HiddenElements(p)],
+            SettingsCall::RestoreHiddenElements { .. } | SettingsCall::SaveUserFilters { .. } => {
+                vec![SettingsQuery::HiddenElements(p)]
+            }
             SettingsCall::LoadWebKitExtension { .. }
             | SettingsCall::DisableWebKitExtension { .. } => {
                 vec![SettingsQuery::WebKitExtensions(p)]
@@ -249,6 +264,7 @@ impl SettingsCall {
             | SettingsCall::ChooseUnpackedExtension(_)
             | SettingsCall::ChooseWebKitExtension(_)
             | SettingsCall::InspectWebKitExtension { .. }
+            | SettingsCall::ReadUserFilters(_)
             | SettingsCall::ResetAnonymousId
             | SettingsCall::StopWatch
             | SettingsCall::ViewMyData
@@ -560,7 +576,7 @@ pub fn card_input(id: Option<&str>, name: &str, month: Option<u32>, year: Option
     input
 }
 
-pub const SITE_SETTINGS: [(&str, &str); 17] = [
+pub const SITE_SETTINGS: [(&str, &str); 18] = [
     ("popups", "Pop-ups and redirects"),
     ("camera", "Camera"),
     ("microphone", "Microphone"),
@@ -568,6 +584,7 @@ pub const SITE_SETTINGS: [(&str, &str); 17] = [
     ("notifications", "Notifications"),
     ("sound", "Sound"),
     ("autoplay", "Autoplay"),
+    ("autoPictureInPicture", "Automatic Picture in Picture"),
     ("javascript", "JavaScript"),
     ("images", "Images"),
     ("clipboard", "Clipboard"),
@@ -646,12 +663,21 @@ pub fn percent(level: f64) -> String {
 }
 
 pub fn cleared_status(reply: &Value) -> String {
-    match reply.get("cookies").and_then(Value::as_u64) {
-        Some(count) => format!(
+    let storage = reply
+        .get("storage")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    match (reply.get("cookies").and_then(Value::as_u64), storage) {
+        (Some(count), true) => format!(
             "Cleared {count} cookie{} and site data.",
             if count == 1 { "" } else { "s" }
         ),
-        None => "Site data cleared.".to_owned(),
+        (None, true) => "Site data cleared.".to_owned(),
+        (Some(count), false) if count > 0 => format!(
+            "Cleared {count} cookie{}, but some site data couldn't be cleared.",
+            if count == 1 { "" } else { "s" }
+        ),
+        (_, false) => "Some site data couldn't be cleared.".to_owned(),
     }
 }
 
@@ -664,6 +690,7 @@ pub struct InstalledExtension {
     pub enabled: bool,
     pub icon: String,
     pub permissions: Vec<String>,
+    pub api_permissions: Option<Vec<String>>,
     pub site_access: Option<String>,
     pub sites: Vec<String>,
     pub options_url: Option<String>,
@@ -674,7 +701,7 @@ pub struct InstalledExtension {
     pub may_modify: bool,
     pub errors: Vec<String>,
     pub path: Option<String>,
-    pub from_web_store: bool,
+    pub source: ExtensionInstallSource,
     pub web_store_url: Option<String>,
 }
 
@@ -689,6 +716,13 @@ pub fn extensions_of(value: &Value) -> Vec<InstalledExtension> {
             if id.is_empty() {
                 return None;
             }
+            let source = ExtensionInstallSource::from_engine_row(row);
+            let web_store_url = (source == ExtensionInstallSource::WebStore)
+                .then(|| {
+                    optional(row, "webStoreUrl")
+                        .or_else(|| is_extension_id(&id).then(|| web_store_detail_url(&id)))
+                })
+                .flatten();
             Some(InstalledExtension {
                 name: optional(row, "name").unwrap_or_else(|| id.clone()),
                 id,
@@ -697,6 +731,10 @@ pub fn extensions_of(value: &Value) -> Vec<InstalledExtension> {
                 enabled: flag(row, "enabled"),
                 icon: text(row, "icon"),
                 permissions: strings(row, "permissions"),
+                api_permissions: row
+                    .get("apis")
+                    .is_some_and(Value::is_array)
+                    .then(|| strings(row, "apis")),
                 site_access: optional(row, "siteAccess"),
                 sites: strings(row, "sites"),
                 options_url: optional(row, "optionsUrl"),
@@ -707,8 +745,8 @@ pub fn extensions_of(value: &Value) -> Vec<InstalledExtension> {
                 may_modify: flag(row, "mayModify"),
                 errors: strings(row, "errors"),
                 path: optional(row, "path"),
-                from_web_store: flag(row, "fromWebStore"),
-                web_store_url: optional(row, "webStoreUrl"),
+                source,
+                web_store_url,
             })
         })
         .collect()
@@ -733,10 +771,10 @@ impl InstalledExtension {
         format!(
             "  {}{}",
             self.version,
-            if self.from_web_store {
-                ""
-            } else {
+            if self.source == ExtensionInstallSource::Unpacked {
                 " · Developer"
+            } else {
+                ""
             }
         )
     }
@@ -754,10 +792,10 @@ impl InstalledExtension {
         format!(
             "Version {}{}",
             self.version,
-            if self.from_web_store {
-                " · Chrome Web Store"
-            } else {
-                " · Unpacked"
+            match self.source {
+                ExtensionInstallSource::WebStore => " · Chrome Web Store",
+                ExtensionInstallSource::Unpacked => " · Unpacked",
+                ExtensionInstallSource::Other => "",
             }
         )
     }
@@ -839,19 +877,71 @@ fn sent_copy() -> &'static SentCopy {
 }
 
 pub const SHARING_TOGGLE: &str = "Share anonymous crash reports and usage stats";
-pub const KEPT_ON_THIS_MAC: &str = "Kept on this Mac";
-pub const DAILY_COUNT_SHORT: &str = "Either way, Ardia sends one anonymous “opened today” count a day, with its version and macOS version and no persistent ID.";
-pub const SHARING_FOOTNOTE: &str = "Sent to ardia.dev with a random ID made on this Mac, and kept on our own servers. No third parties. Turning this off stops it at once and deletes anything waiting to be sent. This setting doesn't sync.";
+pub const KEPT_ON_THIS_MAC: &str =
+    crate::platform_copy::kept_on_this_computer(crate::platform_copy::PLATFORM);
+pub const DAILY_COUNT_SHORT: &str = daily_count_short(crate::platform_copy::PLATFORM);
+pub const SHARING_FOOTNOTE: &str = sharing_footnote(crate::platform_copy::PLATFORM);
 pub const LOCAL_SUMMARY: &str = "Ardia keeps the last 7 days of what it records here (at most 8 MB), whether sharing is on or off, so a problem report can include what led up to it.";
 pub const VIEW_DATA: &str = "View My Data";
-pub const VIEW_DATA_DETAIL: &str =
-    "Saves the local copy to your Downloads folder and shows it in Finder.";
+pub const VIEW_DATA_DETAIL: &str = view_data_detail(crate::platform_copy::PLATFORM);
 pub const EXPORT_FAILED: &str = "Couldn't save your data";
 pub const NO_ID: &str = "No anonymous ID yet";
 pub const NO_ID_DETAIL: &str = "One is made the first time you share or send a problem report.";
 pub const RESET_ID: &str = "Reset My Anonymous ID";
 pub const RESET_TITLE: &str = "Reset your anonymous ID?";
-pub const RESET_BODY: &str = "Ardia makes a new random ID. Anything sent from now on can't be tied to what was sent before, and the copy kept on this Mac is deleted.";
+pub const RESET_BODY: &str = reset_body(crate::platform_copy::PLATFORM);
+
+pub const fn daily_count_short(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mac => {
+            "Either way, Ardia sends one anonymous “opened today” count a day, with its version and macOS version and no persistent ID."
+        }
+        Platform::Windows => {
+            "Either way, Ardia sends one anonymous “opened today” count a day, with its version, that it runs on Windows, and no OS version or persistent ID."
+        }
+        Platform::Linux => {
+            "Either way, Ardia sends one anonymous “opened today” count a day, with its version, that it runs on Linux, and no OS version or persistent ID."
+        }
+    }
+}
+
+pub const fn sharing_footnote(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mac => {
+            "Sent to ardia.dev with a random ID made on this Mac, and kept on our own servers. No third parties. Turning this off stops it at once and deletes anything waiting to be sent. This setting doesn't sync."
+        }
+        Platform::Windows => {
+            "Sent to ardia.dev with a random ID made on this PC, and kept on our own servers. No third parties. Turning this off stops it at once and deletes anything waiting to be sent. This setting doesn't sync."
+        }
+        Platform::Linux => {
+            "Sent to ardia.dev with a random ID made on this computer, and kept on our own servers. No third parties. Turning this off stops it at once and deletes anything waiting to be sent. This setting doesn't sync."
+        }
+    }
+}
+
+pub const fn view_data_detail(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mac => "Saves the local copy to your Downloads folder and shows it in Finder.",
+        Platform::Windows => {
+            "Saves the local copy to your Downloads folder and shows it in File Explorer."
+        }
+        Platform::Linux => "Saves the local copy to your Downloads folder and shows it in Files.",
+    }
+}
+
+pub const fn reset_body(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Mac => {
+            "Ardia makes a new random ID. Anything sent from now on can't be tied to what was sent before, and the copy kept on this Mac is deleted."
+        }
+        Platform::Windows => {
+            "Ardia makes a new random ID. Anything sent from now on can't be tied to what was sent before, and the copy kept on this PC is deleted."
+        }
+        Platform::Linux => {
+            "Ardia makes a new random ID. Anything sent from now on can't be tied to what was sent before, and the copy kept on this computer is deleted."
+        }
+    }
+}
 
 pub const WATCH_ROW_TITLE: &str = "Sharing to confirm a fix";
 pub const WATCH_STOP: &str = "Stop Now";
@@ -1043,6 +1133,34 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn windows_and_linux_data_copy_has_no_mac_only_words() {
+        for platform in [Platform::Windows, Platform::Linux] {
+            for text in [
+                crate::platform_copy::kept_on_this_computer(platform),
+                daily_count_short(platform),
+                sharing_footnote(platform),
+                view_data_detail(platform),
+                reset_body(platform),
+            ] {
+                assert_eq!(
+                    crate::platform_copy::mac_only_words_in(text),
+                    Vec::<&str>::new(),
+                    "{platform:?}: {text}"
+                );
+            }
+        }
+        for platform in [Platform::Windows, Platform::Linux] {
+            assert!(daily_count_short(platform).contains("no OS version"));
+        }
+        assert!(daily_count_short(Platform::Mac).contains("macOS version"));
+        assert_eq!(
+            sharing_footnote(Platform::Mac).matches("this Mac").count(),
+            1
+        );
+        assert!(view_data_detail(Platform::Mac).ends_with("Finder."));
+    }
+
+    #[test]
     fn passwords_and_never_saved_read_the_engine_reply() {
         let list = passwords_of(&json!({"passwords": [
             {"origin": "https://a.com", "username": "me"},
@@ -1110,11 +1228,16 @@ mod tests {
         let shown = site_settings_of(&json!({
             "camera": {"value": "allow", "isDefault": false},
             "popups": {"value": "block", "isDefault": true},
-            "sensors": {"value": "allow", "isDefault": true}
+            "sensors": {"value": "allow", "isDefault": true},
+            "autoPictureInPicture": {"value": "block", "isDefault": false}
         }));
         assert_eq!(
             shown.iter().map(|s| s.label).collect::<Vec<_>>(),
-            vec!["Pop-ups and redirects", "Camera"]
+            vec![
+                "Pop-ups and redirects",
+                "Camera",
+                "Automatic Picture in Picture"
+            ]
         );
         assert_eq!(site_label("https://a.com"), "a.com");
         assert_eq!(effective_site_value("autoplay", "allow", true), "block");
@@ -1131,6 +1254,14 @@ mod tests {
             cleared_status(&json!({"cookies": false})),
             "Site data cleared."
         );
+        assert_eq!(
+            cleared_status(&json!({"cookies": 2, "storage": false})),
+            "Cleared 2 cookies, but some site data couldn't be cleared."
+        );
+        assert_eq!(
+            cleared_status(&json!({"cookies": 0, "storage": false})),
+            "Some site data couldn't be cleared."
+        );
     }
 
     #[test]
@@ -1138,7 +1269,7 @@ mod tests {
         let list = extensions_of(&json!({"extensions": [{
             "id": "abc", "name": "uBlock", "version": "1.2", "enabled": false,
             "errors": ["Broken manifest"], "description": "Blocks", "siteAccess": "ON_CLICK",
-            "fromWebStore": false
+            "location": "UNPACKED"
         }, {"name": "no id"}]}));
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].list_description(), "Broken manifest");
@@ -1150,6 +1281,49 @@ mod tests {
             site_pattern_label("https://a.com:8080/*"),
             "https://a.com:8080"
         );
+    }
+
+    #[test]
+    fn extensions_keep_chromiums_api_permissions_only_when_it_sent_them() {
+        let list = extensions_of(&json!({"extensions": [
+            {"id": "granted", "apis": ["privacy", 3, "storage"]},
+            {"id": "none", "apis": []},
+            {"id": "older"},
+            {"id": "odd", "apis": "privacy"}
+        ]}));
+        let apis: Vec<Option<Vec<String>>> =
+            list.into_iter().map(|ext| ext.api_permissions).collect();
+        assert_eq!(
+            apis,
+            vec![
+                Some(vec!["privacy".to_owned(), "storage".to_owned()]),
+                Some(Vec::new()),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn packaged_extensions_are_not_shown_as_unpacked() {
+        let id = "abcdefghijklmnopabcdefghijklmnop";
+        let list = extensions_of(&json!({"extensions": [
+            {"id": id, "location": "FROM_STORE", "version": "2"},
+            {"id": "internal", "location": "INTERNAL", "version": "2", "path": "/some/folder"},
+            {"id": "unknown", "location": "UNKNOWN", "version": "2"},
+            {"id": "explicit", "fromWebStore": true, "webStoreUrl": "https://chromewebstore.google.com/detail/abcdefghijklmnopabcdefghijklmnop"},
+            {"id": "folder", "path": "/some/folder", "version": "2"}
+        ]}));
+        assert_eq!(list[0].list_subtitle(), "  2");
+        assert_eq!(list[0].version_line(), "Version 2 · Chrome Web Store");
+        assert_eq!(list[0].web_store_url, Some(web_store_detail_url(id)));
+        for item in &list[1..3] {
+            assert_eq!(item.list_subtitle(), "  2");
+            assert_eq!(item.version_line(), "Version 2");
+            assert!(item.web_store_url.is_none());
+        }
+        assert_eq!(list[3].web_store_url, list[0].web_store_url);
+        assert_eq!(list[4].version_line(), "Version 2 · Unpacked");
     }
 
     #[test]
@@ -1184,6 +1358,29 @@ mod tests {
         assert_eq!(exported_lines(1234), "Saved 1,234 lines to Downloads");
         assert_eq!(exported_lines(1), "Saved 1 line to Downloads");
         assert!(id_detail("0123456789abcdef").starts_with("ID 01234567…,"));
+    }
+
+    #[test]
+    fn whats_sent_lists_mouse_gesture_runs_by_action_and_never_the_page() {
+        let line = whats_sent_groups()
+            .into_iter()
+            .flat_map(|(_, items)| items.iter())
+            .find(|item| item.contains("mouse gesture ran"))
+            .expect("the mouse gesture line");
+        for action in [
+            "Back",
+            "Forward",
+            "Reload",
+            "Close Tab",
+            "Reopen Closed Tab",
+            "New Tab",
+            "Previous Tab",
+            "Next Tab",
+        ] {
+            assert!(line.contains(action), "{action}");
+        }
+        assert!(line.contains("once an hour"));
+        assert!(line.contains("Never which page"));
     }
 
     #[test]

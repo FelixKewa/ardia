@@ -14,6 +14,7 @@ public final class WebEngine {
   public let downloads: DownloadManager
   public let snapshots: TabSnapshotStore
   public var shareRequest: URL?
+  @ObservationIgnored var certificateExceptions = CertificateExceptions()
   public var isInspectable = false
   @ObservationIgnored public var openExternalURL: (@MainActor (URL) -> Void)?
   @ObservationIgnored public var canMakeWebViews: @MainActor () -> Bool = { true }
@@ -23,11 +24,13 @@ public final class WebEngine {
 
   @ObservationIgnored public var openUniversalLink: (@MainActor (URL) async -> Bool)?
   @ObservationIgnored public var onVisit: (@MainActor (UUID, PageVisit) -> Void)?
+  @ObservationIgnored public var onDocumentEvent: (@MainActor (UUID, PageDocumentEvent) -> Void)?
   @ObservationIgnored public var onCloseRequested: (@MainActor (UUID) -> Void)?
   @ObservationIgnored public var onPopup: (@MainActor (_ opener: WebTab, _ popup: WebTab) -> Void)?
   @ObservationIgnored public var onOpenLink: (@MainActor (_ url: URL, _ opener: UUID, _ inBackground: Bool) -> Void)?
   @ObservationIgnored public var onPrivateBrowsingEnded: (@MainActor () -> Void)?
   @ObservationIgnored public private(set) var shownTabID: UUID?
+  @ObservationIgnored public private(set) var shownTabGeneration = 0
   @ObservationIgnored public var onPageProcess: (@MainActor (_ tab: UUID, _ outcome: PageProcessOutcome, _ isPrivate: Bool) -> Void)?
   @ObservationIgnored public var omnibox: Omnibox?
   @ObservationIgnored private let pageScriptControllers = NSHashTable<WKUserContentController>.weakObjects()
@@ -53,6 +56,9 @@ public final class WebEngine {
     self.preferences = preferences
     self.downloads = downloads
     self.snapshots = snapshots
+    self.downloads.resolveChallenge = { [weak self] challenge, isPrivate in
+      self?.certificateExceptions.serverTrustDecision(for: challenge, isPrivate: isPrivate) ?? (.performDefaultHandling, nil)
+    }
     preferences.onNightShadeChange = { [weak self] in self?.broadcastNightShade() }
     preferences.onSwipeNavigationChange = { [weak self] in self?.applySwipeNavigationPreference() }
     preferences.onPageSchemeChange = { [weak self] in self?.applyPageStyle() }
@@ -73,7 +79,7 @@ public final class WebEngine {
     observeSystem()
   }
 
-  public func webTab(for id: UUID) -> WebTab? {
+  public func webTab(for id: UUID, primed: Bool = false) -> WebTab? {
     guard let tab = tabs.tab(id), !tab.isArchived else { return nil }
     let page = roster.page(id) ?? {
       let page = WebTab(id: id, engine: self, url: URL(string: tab.url))
@@ -81,7 +87,7 @@ public final class WebEngine {
       return page
     }()
     roster.activate(id)
-    page.pageShown()
+    if !primed { page.pageShown() }
     return page
   }
 
@@ -104,9 +110,10 @@ public final class WebEngine {
   }
 
   public func download(_ url: URL, from tabID: UUID) {
-    guard let webView = roster.page(tabID)?.webView else { return }
+    guard let tab = roster.page(tabID), let webView = tab.webView else { return }
+    let isPrivate = tab.isPrivate
     webView.startDownload(using: URLRequest(url: url)) { [weak self] download in
-      self?.downloads.track(download)
+      self?.downloads.track(download, isPrivate: isPrivate)
     }
   }
 
@@ -194,6 +201,7 @@ public final class WebEngine {
   private func endPrivateBrowsing() {
     preferences.endPrivateBrowsing()
     blocker.settings.endPrivateBrowsing()
+    certificateExceptions.forgetPrivate()
     onPrivateBrowsingEnded?()
     guard let store = sharedPrivateDataStore else { return }
     sharedPrivateDataStore = nil
@@ -231,6 +239,7 @@ public final class WebEngine {
   private func rebuildUserScripts(of controller: WKUserContentController, state: NightShadeBake) {
     controller.removeAllUserScripts()
     blocker.restoreUserScripts(on: controller)
+    PagePasswordFields.install(on: controller)
     controller.addUserScript(WKUserScript(source: PageScripts.nightShade(state), injectionTime: .atDocumentStart, forMainFrameOnly: true, in: ReadableContent.world))
     for script in extraPageScripts { controller.addUserScript(script) }
   }
@@ -279,6 +288,7 @@ public final class WebEngine {
 
   public func show(_ id: UUID?) {
     guard shownTabID != id else { return }
+    shownTabGeneration += 1
     shownTabID = id
     if let id { roster.page(id)?.pageShown() }
   }
@@ -341,6 +351,12 @@ public enum PageVisitKind: String, Sendable {
     default: self = .link
     }
   }
+}
+
+public enum PageDocumentEvent: Sendable, Equatable {
+  case started
+  case committed
+  case finished
 }
 
 public struct PageVisit: Sendable, Equatable {

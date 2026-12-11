@@ -6,7 +6,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { PinnedTile, SyncedProfile } from "../../state/sync/store";
 import { pinnedFolderMenu, pinnedLinkMenu, SPACES_LARGE_TEXT, Switcher, Tiles, Unavailable } from "./SpacesParts";
 import { CrossfadeText } from "../settings/SettingsKit";
-import { haptics } from "../../state/app/haptics";
+import { haptic } from "../../state/app/haptics";
 import { countUsage } from "../../state/telemetry/telemetry";
 import { closeArchive, openArchive } from "../../state/browse/store";
 import { menuOpenedHaptic } from "../../state/browse/tabMenus";
@@ -94,7 +94,7 @@ export function SpacesView() {
   }, [index, width]);
   const select = (id: string) => {
     pagerIndex.current = view.profiles.findIndex((p) => p.syncId === id);
-    haptics.selection();
+    haptic("detent");
     setChosen(id);
     selectProfile(id);
   };
@@ -209,7 +209,7 @@ function SpacePage({ profile, isShown, onMenu, bottom }: { profile: SyncedProfil
     onMenu({ items: pinnedLinkMenu(url, title, profile.syncId, pinnedKey), at });
   };
   return (
-    <FlatList
+    <Animated.FlatList
       data={rows}
       keyExtractor={(row) => row.key}
       initialNumToRender={SPACE_ROWS_FIRST}

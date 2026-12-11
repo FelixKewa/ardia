@@ -4,6 +4,10 @@ pub const PHRASES: &[(&str, &[&str])] = &[
         &["default", "set as default", "links"],
     ),
     (
+        "general.language",
+        &["locale", "interface language", "chinese", "english", "中文"],
+    ),
+    (
         "general.openAtLogin",
         &["startup", "launch", "login items", "boot"],
     ),
@@ -270,6 +274,25 @@ pub const PHRASES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "profiles.containers",
+        &[
+            "container",
+            "isolated site data",
+            "separate cookies",
+            "sign-ins",
+        ],
+    ),
+    (
+        "profiles.containerIndicator",
+        &[
+            "tab indicator",
+            "container indicator",
+            "tint",
+            "lines",
+            "glossy",
+        ],
+    ),
+    (
         "profiles.themeColor",
         &[
             "theme",
@@ -347,6 +370,18 @@ pub const PHRASES: &[(&str, &[&str])] = &[
             "kagi",
             "ecosia",
             "default search engine",
+        ],
+    ),
+    (
+        "profiles.siteSearch",
+        &[
+            "site search",
+            "tab to search",
+            "shortcut",
+            "custom site",
+            "keyword",
+            "host",
+            "brand color",
         ],
     ),
     (
@@ -695,23 +730,6 @@ pub const PHRASES: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "tabs.keepTopAppsRunning",
-        &[
-            "top apps",
-            "pinned tiles",
-            "favorites",
-            "essentials",
-            "cmd w",
-            "close",
-            "unload",
-            "keep loaded",
-            "keep running",
-            "background",
-            "arc",
-            "notifications still arrive",
-        ],
-    ),
-    (
         "tabs.closedTopAppTiles",
         &[
             "pinned tiles",
@@ -819,6 +837,18 @@ pub const PHRASES: &[(&str, &[&str])] = &[
     (
         "tabs.autoPictureInPicture",
         &["pip", "video", "floating", "mini player"],
+    ),
+    (
+        "tabs.pipClosePausesVideo",
+        &[
+            "pip",
+            "close button",
+            "x button",
+            "pause",
+            "keeps playing",
+            "mini player",
+            "arc",
+        ],
     ),
     (
         "tabs.playingNowAcrossProfiles",
@@ -1157,7 +1187,10 @@ pub const PHRASES: &[(&str, &[&str])] = &[
             "classic",
         ],
     ),
-    ("appearance.appIcon", &["dock icon", "logo"]),
+    (
+        "appearance.appIcon",
+        &["dock icon", "taskbar icon", "window icon", "logo"],
+    ),
     (
         "appearance.windowButtons",
         &[
@@ -1209,6 +1242,22 @@ pub const PHRASES: &[(&str, &[&str])] = &[
             "display",
             "monitor",
             "density",
+            "accessibility",
+            "low vision",
+        ],
+    ),
+    (
+        "appearance.defaultPageZoom",
+        &[
+            "page zoom",
+            "default zoom",
+            "zoom level",
+            "web page size",
+            "page size",
+            "text size",
+            "bigger",
+            "smaller",
+            "larger",
             "accessibility",
             "low vision",
         ],
@@ -1723,6 +1772,19 @@ pub const PHRASES: &[(&str, &[&str])] = &[
         "shortcuts.optShiftClickOpensInGroup",
         &["option shift click", "split"],
     ),
+    (
+        "shortcuts.mouseGestures",
+        &[
+            "mouse gesture",
+            "gestures",
+            "right click drag",
+            "right drag",
+            "draw",
+            "edge",
+            "vivaldi",
+            "opera",
+        ],
+    ),
     ("advanced.showFullUrl", &["address", "url", "https"]),
     (
         "advanced.commandScrollZoom",
@@ -1744,14 +1806,11 @@ pub const PHRASES: &[(&str, &[&str])] = &[
         "advanced.chromeSettings",
         &[
             "chrome://settings",
-            "zoom",
-            "page zoom",
             "font",
             "font size",
             "fonts",
             "accessibility",
             "languages",
-            "default zoom",
             "chrome settings",
         ],
     ),
@@ -1876,6 +1935,8 @@ pub const PHRASES: &[(&str, &[&str])] = &[
             "osn+",
             "osnplus",
             "anghami",
+            "u-next",
+            "unext",
             "open streaming sites in webkit",
         ],
     ),

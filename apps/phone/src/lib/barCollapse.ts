@@ -1,3 +1,5 @@
+import { HOST_PILL_HEIGHT, materialBarPill, materialBottomBar } from "./barPillLayout.ts";
+import { FLOATING_BAR_PLACE, floatingBarCenter } from "./deckGeometry.ts";
 import type { Design } from "./design.ts";
 
 export type ScrollDirection = "up" | "down";
@@ -25,6 +27,23 @@ export function pageInsets(collapses: boolean, barHeight: number, overlap: numbe
   return collapses ? { pageBottom: 0, toneBottom: barHeight } : { pageBottom: barHeight - overlap, toneBottom: overlap };
 }
 
-export type BarCover = { insetsScroll: boolean; bar: number; collapses: boolean; cleared: boolean };
+export function collapsedPillBottom(navigationInset: number, design: Design, os: string): number {
+  if (design === "material") return navigationInset + materialBottomBar.inset + materialBarPill.height;
+  if (design === "redesigned") {
+    const center = floatingBarCenter(navigationInset, os);
+    return os === "ios" ? center + HOST_PILL_HEIGHT / 2 : center - FLOATING_BAR_PLACE.control / 2 + HOST_PILL_HEIGHT;
+  }
+  return HOST_PILL_HEIGHT;
+}
 
-export const obscuredBottom = ({ insetsScroll, bar, collapses, cleared }: BarCover) => (insetsScroll ? bar : collapses || cleared ? 0 : bar);
+export type BarCover = { insetsScroll: boolean; bar: number; pill: number; collapses: boolean; cleared: boolean };
+
+export const obscuredBottom = ({ insetsScroll, bar, pill, collapses, cleared }: BarCover) => (insetsScroll ? bar : cleared ? 0 : collapses ? pill : bar);
+
+export type FitRoom = { bar: number; cleared: boolean; underBar: boolean; collapses: boolean; overlap: number };
+
+export function fittedBottom({ bar, cleared, underBar, collapses, overlap }: FitRoom): number {
+  if (cleared) return 0;
+  if (underBar) return Math.max(bar, 0);
+  return collapses ? Math.max(bar - overlap, 0) : 0;
+}

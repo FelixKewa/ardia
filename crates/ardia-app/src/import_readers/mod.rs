@@ -1,11 +1,10 @@
+#[cfg(test)]
+mod adversarial_tests;
 pub mod arc_extras;
 pub mod arc_sidebar;
-#[cfg(target_os = "macos")]
 pub mod chromium_autofill;
-#[cfg(target_os = "macos")]
 pub mod chromium_history;
 pub mod chromium_search_engine;
-#[cfg(target_os = "macos")]
 pub mod chromium_secrets;
 pub mod chromium_sessions;
 pub mod csv;
@@ -13,20 +12,15 @@ pub mod csv;
 pub mod dia_sidebar;
 pub mod dia_tabs;
 pub mod extensions;
-#[cfg(target_os = "macos")]
 pub mod favicons;
-#[cfg(target_os = "macos")]
 pub mod firefox;
-#[cfg(target_os = "macos")]
 pub mod firefox_logins;
 pub mod plist;
 #[cfg(target_os = "macos")]
 pub mod safari;
 #[cfg(target_os = "macos")]
 pub mod safari_cookies;
-#[cfg(target_os = "macos")]
 pub mod sqlite;
-#[cfg(target_os = "macos")]
 pub mod zen;
 pub mod zip;
 
@@ -152,7 +146,14 @@ pub fn favicon_pages(
 }
 
 pub fn hex(red: f64, green: f64, blue: f64) -> String {
-    let byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let byte = |v: f64| {
+        let clamped = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (clamped * 255.0).round() as u8
+    };
     format!("#{:02X}{:02X}{:02X}", byte(red), byte(green), byte(blue))
 }
 
@@ -349,6 +350,12 @@ pub fn open_regular(path: &std::path::Path) -> std::io::Result<(std::fs::File, s
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -358,6 +365,10 @@ pub fn open_regular(path: &std::path::Path) -> std::io::Result<(std::fs::File, s
         ));
     }
     Ok((file, meta))
+}
+
+pub fn confirmed_absent(path: &std::path::Path) -> bool {
+    matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 pub fn read_regular(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
@@ -380,12 +391,17 @@ pub fn is_web_url(url: &str) -> bool {
 }
 
 pub const WEBKIT_EPOCH_OFFSET_SECONDS: i64 = 11_644_473_600;
+pub const MAXIMUM_TIMESTAMP_MS: f64 = 9.0e15;
+
+pub fn bounded_timestamp_ms(ms: f64) -> Option<f64> {
+    (ms.is_finite() && ms.abs() < MAXIMUM_TIMESTAMP_MS).then_some(ms)
+}
 
 pub fn webkit_to_unix_ms(micros: i64) -> Option<f64> {
     if micros <= 0 {
         return None;
     }
-    Some((micros as f64 / 1000.0) - (WEBKIT_EPOCH_OFFSET_SECONDS as f64 * 1000.0))
+    bounded_timestamp_ms((micros as f64 / 1000.0) - (WEBKIT_EPOCH_OFFSET_SECONDS as f64 * 1000.0))
 }
 
 pub const FULL_DISK_ACCESS_SETTINGS: &str =
@@ -419,6 +435,56 @@ pub(crate) fn fixture(path: &str) -> std::path::PathBuf {
         .join("../../packages/import/fixtures")
         .join(path)
 }
+
+#[cfg(test)]
+pub(crate) fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+fn linked(made: std::io::Result<()>) -> bool {
+    match made {
+        Ok(()) => true,
+        Err(problem) => {
+            assert!(
+                cfg!(windows) && problem.raw_os_error() == Some(1314),
+                "the test link was made: {problem}"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn link_file(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(target, link);
+    linked(made)
+}
+
+#[cfg(test)]
+pub(crate) fn link_dir(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(target, link);
+    linked(made)
+}
+
+#[cfg(test)]
+pub(crate) const WINDOWS_ARC_FOLDER: &str =
+    "AppData/Local/Packages/TheBrowserCompany.Arc_ttt1ap7aakyb4/LocalCache/Local/Arc";
 
 #[cfg(test)]
 mod card_tests {

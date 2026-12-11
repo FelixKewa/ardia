@@ -123,6 +123,17 @@ id_type!(EntryId);
 id_type!(DownloadId);
 id_type!(BookmarkId);
 id_type!(RuleId);
+id_type!(ContainerId);
+
+pub const MAX_CONTAINER_ID_BYTES: usize = 128;
+
+impl ContainerId {
+    pub fn is_usable(&self) -> bool {
+        !self.0.is_empty()
+            && self.0.len() <= MAX_CONTAINER_ID_BYTES
+            && !self.0.chars().any(char::is_control)
+    }
+}
 
 pub const DEFAULT_PROFILE_ID: &str = "default";
 pub const INCOGNITO_PREFIX: &str = "incognito:";
@@ -218,6 +229,10 @@ impl IdGen {
 
     pub fn profile(&self) -> ProfileId {
         ProfileId::from(self.next("p"))
+    }
+
+    pub fn container(&self) -> ContainerId {
+        ContainerId::from(self.next("ctr"))
     }
 
     pub fn entry(&self, prefix: &str) -> EntryId {

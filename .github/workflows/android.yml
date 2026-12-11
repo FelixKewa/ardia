@@ -10,6 +10,11 @@ on:
       - "apps/phone/package.json"
       - "apps/phone/pnpm-lock.yaml"
       - ".github/workflows/android.yml"
+      - ".github/actions/phonon-android/**"
+      - "apps/phone/scripts/build-phonon-android"
+      - "apps/phone/scripts/phonon-notices.py"
+      - "apps/phone/scripts/phonon-check.py"
+      - "packages/phone/ios/ArdiaTalk/Package.resolved"
   push:
     branches: [main]
     paths:
@@ -20,6 +25,11 @@ on:
       - "apps/phone/package.json"
       - "apps/phone/pnpm-lock.yaml"
       - ".github/workflows/android.yml"
+      - ".github/actions/phonon-android/**"
+      - "apps/phone/scripts/build-phonon-android"
+      - "apps/phone/scripts/phonon-notices.py"
+      - "apps/phone/scripts/phonon-check.py"
+      - "packages/phone/ios/ArdiaTalk/Package.resolved"
 
 permissions:
   contents: read
@@ -31,7 +41,7 @@ concurrency:
 jobs:
   gate:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -55,8 +65,8 @@ jobs:
   app:
     needs: gate
     if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -67,6 +77,8 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: apps/phone/pnpm-lock.yaml
+      - name: Room for the build
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
         with:
           distribution: temurin
@@ -79,10 +91,17 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ steps.gradle-key.outputs.key }}-${{ github.sha }}
+          key: ${{ steps.gradle-key.outputs.key }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('main-{0}', github.sha) }}
           restore-keys: |
+            ${{ steps.gradle-key.outputs.key }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}-
+            ${{ steps.gradle-key.outputs.key }}-main-
             ${{ steps.gradle-key.outputs.key }}-
             gradle-phone-
+      - id: robolectric
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-android-all-${{ hashFiles('apps/phone/android/**/*.gradle', 'packages/phone/android/build.gradle', 'apps/phone/android/**/robolectric.properties', 'packages/phone/android/**/robolectric.properties') }}
       - name: The Android SDK parts the build pins
         run: |
           set -euo pipefail
@@ -90,6 +109,8 @@ jobs:
           [ -x "$manager" ] || manager=$(command -v sdkmanager)
           yes | "$manager" --licenses > /dev/null || true
           "$manager" --install "platforms;android-37.0" "build-tools;37.0.0" "ndk;27.1.12297006" "cmake;3.22.1" > /dev/null
+      - name: Talk to Me's engine (Phonon, built from source or restored)
+        uses: ./.github/actions/phonon-android
       - name: The phone app's dependencies
         run: (cd apps/phone && pnpm install --frozen-lockfile)
       - name: Kotlin unit tests (the native module, the app, the design module)
@@ -97,14 +118,20 @@ jobs:
         env:
           ARDIA_LAB: "1"
           EXPO_PUBLIC_ARDIA_LAB: "true"
-        run: ./gradlew -PardiaLab=true --no-daemon --build-cache :ardia-phone-native:testDebugUnitTest :app:testDebugUnitTest :ardia-design:testDebugUnitTest --continue --console=plain
-      - if: ${{ !cancelled() && github.event_name == 'push' && steps.gradle.outputs.cache-hit != 'true' }}
+          JAVA_TOOL_OPTIONS: -Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2 -Drobolectric.dependency.repo.id=google-maven-central-mirror
+        run: ./gradlew -PardiaLab=true --no-daemon --build-cache --parallel :ardia-phone-native:testDebugUnitTest :app:testDebugUnitTest :ardia-design:testDebugUnitTest --continue --console=plain
+      - if: ${{ !cancelled() && steps.gradle.outputs.cache-hit != 'true' && (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && !startsWith(steps.gradle.outputs.cache-matched-key, format('{0}-', steps.gradle-key.outputs.key)))) }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ steps.gradle-key.outputs.key }}-${{ github.sha }}
+          key: ${{ steps.gradle-key.outputs.key }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('main-{0}', github.sha) }}
+      - if: ${{ !cancelled() && steps.robolectric.outputs.cache-hit != 'true' && github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: ${{ steps.robolectric.outputs.cache-primary-key }}
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

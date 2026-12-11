@@ -14,6 +14,7 @@ pub const SECRET_SERVICES: &[&str] = &[
     "ac_autofill_card_number",
     "ac_autofill_import",
     "ac_autofill_save_card",
+    "ac_cli_devtools_endpoint",
     "ac_cookies_import",
     "ac_passwords_add",
     "ac_passwords_export",
@@ -21,10 +22,12 @@ pub const SECRET_SERVICES: &[&str] = &[
     "ac_passwords_page_fill",
     "ac_passwords_page_submitted",
     "ac_passwords_page_update",
+    "ac_passwords_remove_synced",
     "ac_passwords_replace",
     "ac_passwords_reveal",
     "ac_passwords_update",
 ];
+pub const DESKTOP_SECRET_SERVICES: &[&str] = &["ac_tab_resolve_password"];
 pub const SECRET_REPLY_ERRORS: &[&str] = &[
     "Chrome didn't save the change",
     "Could not change the password",
@@ -83,6 +86,7 @@ impl ServiceName {
 
     pub fn is_secret(&self) -> bool {
         SECRET_SERVICES.contains(&self.0.as_str())
+            || DESKTOP_SECRET_SERVICES.contains(&self.0.as_str())
     }
 
     pub fn is_registered(&self) -> bool {
@@ -518,14 +522,22 @@ impl<E: BrowserEngine + ?Sized> Extensions<'_, E> {
         self.0.call("ac_extensions_list", json!({}))
     }
 
+    pub fn active_grants(&self, ids: &[String]) -> Reply<Value> {
+        self.0
+            .call("ac_extension_grants_get", json!({ "ids": ids }))
+    }
+
     pub fn install(&self, path: &str) -> Reply<Value> {
         self.0
             .call("ac_extensions_install", json!({ "path": path }))
     }
 
-    pub fn install_crx(&self, path: &str) -> Reply<Value> {
-        self.0
-            .call("ac_extensions_install_crx", json!({ "path": path }))
+    pub fn install_crx(&self, path: &str, tab_id: Option<i32>) -> Reply<Value> {
+        let args = match tab_id {
+            Some(tab_id) => json!({ "path": path, "tabId": tab_id }),
+            None => json!({ "path": path }),
+        };
+        self.0.call("ac_extensions_install_crx", args)
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Reply<Value> {
@@ -618,8 +630,23 @@ impl<E: BrowserEngine + ?Sized> Sites<'_, E> {
     }
 
     pub fn clear_data(&self, origin: &str) -> Reply<Value> {
-        self.0
-            .call("ac_site_data_clear", json!({ "origin": origin }))
+        self.clear_data_in(origin, false, false)
+    }
+
+    pub fn clear_data_in(
+        &self,
+        origin: &str,
+        off_the_record: bool,
+        every_container: bool,
+    ) -> Reply<Value> {
+        let mut args = json!({ "origin": origin });
+        if off_the_record {
+            args["offTheRecord"] = json!(true);
+        }
+        if every_container {
+            args["containers"] = json!(true);
+        }
+        self.0.call("ac_site_data_clear", args)
     }
 
     pub fn zoom_levels(&self) -> Reply<Value> {
@@ -629,6 +656,15 @@ impl<E: BrowserEngine + ?Sized> Sites<'_, E> {
     pub fn set_zoom(&self, host: &str, level: f64) -> Reply<Value> {
         self.0
             .call("ac_zoom_set", json!({ "host": host, "level": level }))
+    }
+
+    pub fn reset_zoom(&self, host: &str) -> Reply<Value> {
+        self.0
+            .call("ac_zoom_set", json!({ "host": host, "reset": true }))
+    }
+
+    pub fn set_default_zoom(&self, level: f64) -> Reply<Value> {
+        self.0.call("ac_zoom_default", json!({ "level": level }))
     }
 
     pub fn read_storage(&self, origin: &str) -> Reply<Value> {
@@ -703,13 +739,6 @@ impl<E: BrowserEngine + ?Sized> ContentBlocker<'_, E> {
         self.0.call(
             "ac_extension_dnr_update_static_rules",
             json!({ "id": extension_id, "options": options }),
-        )
-    }
-
-    pub fn watch(&self, extension_id: &str, on: bool) -> Reply<Value> {
-        self.0.call(
-            "ac_extension_dnr_watch",
-            json!({ "id": extension_id, "on": on }),
         )
     }
 }
@@ -898,6 +927,8 @@ mod tests {
         );
         for known in [
             "ac_bookmarks_tree",
+            "ac_extension_grants_get",
+            "ac_extensions_list",
             "ac_history_query",
             "ac_passwords_reveal",
             "ac_tab_diagnostics",

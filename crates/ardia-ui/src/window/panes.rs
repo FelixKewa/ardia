@@ -14,7 +14,6 @@ use gpui::{
 use crate::host::UiHost;
 use crate::look::Look;
 use crate::msg::Emit;
-use crate::plugins::model::PageBarMatch;
 use crate::primitives::text_input::TextInput;
 use crate::scale::px;
 use crate::sidebar::model::Sections;
@@ -33,6 +32,32 @@ pub struct ChromeProps {
     rename_input: Entity<TextInput>,
     sections: Rc<Sections>,
     toast_focus: Option<[FocusHandle; 2]>,
+}
+
+type PageDetailsVerdict = (Arc<BrowserState>, Arc<BrowserState>, bool);
+
+thread_local! {
+    static PAGE_DETAILS_ONLY: RefCell<Option<PageDetailsVerdict>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn page_details_only(before: &Arc<BrowserState>, after: &Arc<BrowserState>) -> bool {
+    if Arc::ptr_eq(before, after) {
+        return true;
+    }
+    let known = PAGE_DETAILS_ONLY.with_borrow(|verdict| {
+        verdict.as_ref().and_then(|(old, new, same)| {
+            (Arc::ptr_eq(old, before) && Arc::ptr_eq(new, after)).then_some(*same)
+        })
+    });
+    if let Some(same) = known {
+        return same;
+    }
+    let same = before.same_apart_from_library_and_tabs(after)
+        && before.tabs_differ_only_in_page_details(after);
+    PAGE_DETAILS_ONLY.with_borrow_mut(|verdict| {
+        *verdict = Some((Arc::clone(before), Arc::clone(after), same));
+    });
+    same
 }
 
 pub struct ChromeSource<'a> {
@@ -75,6 +100,29 @@ impl ChromeProps {
             && self.look.same(c.look)
     }
 
+    pub(crate) fn same_for_tab_keyed_parts(&self, other: &ChromeProps) -> bool {
+        Arc::ptr_eq(&self.window, &other.window)
+            && self.layout == other.layout
+            && self.ui == other.ui
+            && self.active.as_ref().map(|tab| &tab.id) == other.active.as_ref().map(|tab| &tab.id)
+            && self.look.same(&other.look)
+            && page_details_only(&self.state, &other.state)
+    }
+
+    pub(crate) fn same_for_parts(&self, other: &ChromeProps) -> bool {
+        Arc::ptr_eq(&self.window, &other.window)
+            && Rc::ptr_eq(&self.sections, &other.sections)
+            && self.layout == other.layout
+            && self.ui == other.ui
+            && match (&self.active, &other.active) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.look.same(&other.look)
+            && self.state.same_apart_from_library(&other.state)
+    }
+
     pub fn chrome(&self) -> Chrome<'_> {
         Chrome {
             state: &self.state,
@@ -90,6 +138,22 @@ impl ChromeProps {
             sections: &self.sections,
             toast_focus: self.toast_focus.as_ref(),
         }
+    }
+
+    pub fn with_window<R>(
+        &self,
+        window: &mut Window,
+        f: impl FnOnce(&Chrome<'_>, &mut Window) -> R,
+    ) -> R {
+        let mut ui = self.ui.clone();
+        ui.scale_bits = window.scale_factor().to_bits();
+        ui.snapshot_epoch = window.scene_snapshot_epoch();
+        ui.a11y_active = window.is_a11y_active();
+        let chrome = Chrome {
+            ui: &ui,
+            ..self.chrome()
+        };
+        f(&chrome, window)
     }
 }
 
@@ -135,7 +199,9 @@ impl<S: PaneSpec> Render for Pane<S> {
         let body = drawing_in(pane, || {
             self.props.as_ref().map(|(props, spec)| {
                 crate::window::parts::building_in(pane, props, stamp, || {
-                    (self.draw)(&props.chrome(), spec, window, cx)
+                    props.with_window(window, |chrome, window| {
+                        (self.draw)(chrome, spec, window, cx)
+                    })
                 })
             })
         });
@@ -216,6 +282,7 @@ impl<S: PaneSpec> Drop for Pane<S> {
     fn drop(&mut self) {
         if let Some(pane) = self.id {
             crate::window::parts::forget(pane);
+            take_holed(pane);
         }
     }
 }
@@ -251,6 +318,11 @@ impl<S: PaneSpec> PaneSlot<S> {
         self.entity.entity_id()
     }
 
+    pub fn redraw_keeping_parts(&mut self, cx: &mut App) {
+        self.notified = true;
+        cx.notify(self.entity.entity_id());
+    }
+
     pub fn invalidate(&mut self, cx: &mut App) {
         self.notified = true;
         crate::window::parts::invalidate(self.entity.entity_id(), cx);
@@ -263,7 +335,7 @@ impl<S: PaneSpec> PaneSlot<S> {
         let live = self.live && crate::window::parts::active(self.entity.entity_id());
         crate::window::parts::note_live(self.entity.entity_id(), live);
         let stirred = take_stirred(self.entity.entity_id());
-        let fresh = live || stirred || (changed && !notified);
+        let fresh = draws_fresh_now(self.entity.entity_id(), live, stirred, changed, notified);
         let view = if fresh {
             self.entity.clone().into_any_element()
         } else {
@@ -286,6 +358,44 @@ pub fn note_stirred(pane: EntityId) {
 
 fn take_stirred(pane: EntityId) -> bool {
     STIRRED.with(|stirred| stirred.borrow_mut().remove(&pane))
+}
+
+thread_local! {
+    static HOLED: RefCell<std::collections::HashSet<EntityId>> = RefCell::new(std::collections::HashSet::new());
+}
+
+pub fn drawing_pane() -> Option<EntityId> {
+    DRAWING_PANE.with(Cell::get)
+}
+
+pub fn note_hole_in(pane: Option<EntityId>) {
+    if let Some(pane) = pane.or_else(drawing_pane) {
+        HOLED.with(|holed| holed.borrow_mut().insert(pane));
+    }
+}
+
+fn take_holed(pane: EntityId) -> bool {
+    HOLED.with(|holed| holed.borrow_mut().remove(&pane))
+}
+
+pub(crate) fn draws_fresh_now(
+    pane: EntityId,
+    live: bool,
+    stirred: bool,
+    changed: bool,
+    notified: bool,
+) -> bool {
+    draws_fresh(live, stirred, take_holed(pane), changed, notified)
+}
+
+pub(crate) fn draws_fresh(
+    live: bool,
+    stirred: bool,
+    holed: bool,
+    changed: bool,
+    notified: bool,
+) -> bool {
+    live || stirred || holed || (changed && !notified)
 }
 
 thread_local! {
@@ -349,8 +459,7 @@ pub struct CardSpec {
     pub bookmarks_bar: f32,
     pub share_bar: f32,
     pub developer_bar: bool,
-    pub page_bar: Option<PageBarMatch>,
-    pub sidebar_toggle: bool,
+    pub collapsed_toolbar: bool,
     pub share_tab: Option<TabId>,
 }
 
@@ -369,20 +478,12 @@ pub fn draw_card(c: &Chrome, spec: &CardSpec, window: &mut Window, cx: &mut App)
         .h(px(card.h))
         .rounded(px(c.layout.frame.radius))
         .map(|this| crate::content::split_view::card_fill(this, c, card, c.p.card))
-        .when(toolbar_row > 0.0, |this| {
-            this.child(match (c.active, &spec.page_bar) {
-                (Some(tab), _) if spec.developer_bar => {
+        .when(toolbar_row > 0.0 && !spec.collapsed_toolbar, |this| {
+            this.child(match c.active {
+                Some(tab) if spec.developer_bar => {
                     crate::content::developer_bar::developer_bar(c, tab, card.w)
                 }
-                (Some(tab), Some(bar)) => crate::plugins::page_bar::page_bar(c, tab, bar, card.w),
-                _ => {
-                    let feed = crate::content::toolbar_extensions::feed_from_host(
-                        c.host.as_ref(),
-                        &c.window.id,
-                        c.active.map(|tab| &tab.id),
-                    );
-                    crate::content::toolbar::toolbar(c, card, spec.sidebar_toggle, &feed)
-                }
+                _ => crate::content::toolbar::toolbar(c, card, None),
             })
         })
         .when(bookmarks_bar > 0.0, |this| {
@@ -413,4 +514,37 @@ pub fn draw_card(c: &Chrome, spec: &CardSpec, window: &mut Window, cx: &mut App)
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod hole_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn a_pane_that_drew_a_page_hole_is_drawn_fresh_on_its_next_frame(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let pane = cx.new(|_| ()).entity_id();
+        note_hole_in(None);
+        assert!(
+            !take_holed(pane),
+            "a hole drawn outside any pane marks none"
+        );
+        drawing_in(pane, || note_hole_in(None));
+        let holed = take_holed(pane);
+        assert!(
+            draws_fresh(false, false, holed, false, false),
+            "an idle, unchanged pane with a hole is drawn fresh instead of from its cache"
+        );
+        let holed = take_holed(pane);
+        assert!(
+            !draws_fresh(false, false, holed, false, false),
+            "once it stops drawing a hole it can be cached again"
+        );
+        note_hole_in(Some(pane));
+        assert!(
+            take_holed(pane),
+            "a hole drawn later, in the deferred pass, still marks the pane it was built in"
+        );
+    }
 }

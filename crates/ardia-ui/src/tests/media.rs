@@ -3,6 +3,7 @@ use ardia_state::{Action, TabId};
 use gpui::AppContext as _;
 use gpui::TestAppContext;
 
+use super::support::MacGlass;
 use crate::UiHost;
 use crate::media::session::{MediaAction, NowPlaying};
 use crate::mock::HostCall;
@@ -60,6 +61,34 @@ fn leaving_a_playing_tab_shows_the_sidebar_player_and_going_back_ends_it(cx: &mu
             .any(|call| matches!(call, HostCall::MediaAction { .. })),
         "going back never touches playback"
     );
+}
+
+#[gpui::test]
+fn the_sidebar_player_has_room_above_it_with_new_tab_at_the_top(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("newTabButtonPosition", "top"),
+            from_sync: false,
+        },
+    );
+    let first = browser.active();
+    let music = browser.new_tab(cx, "https://music.example.com/play");
+    for n in 0..20 {
+        browser.new_tab(cx, &format!("https://example.com/{n}"));
+    }
+    browser.act(cx, Action::ActivateTab { tab: music.clone() });
+    browser
+        .host
+        .set_now_playing(&music, Some(playing()), crate::media::mini_player::now_ms());
+    browser.act(cx, Action::ActivateTab { tab: first });
+    browser.redraw(cx);
+
+    let list = browser.bounds(cx, "sidebar-list").expect("sidebar list");
+    let card = browser.bounds(cx, "sidebar-player").expect("media card");
+    let gap = crate::scale::points(card.top() - list.bottom());
+    assert!((gap - crate::media::sidebar_player::SLOT_PAD).abs() < 0.5);
 }
 
 #[gpui::test]
@@ -256,7 +285,10 @@ fn a_shared_tab_shows_the_share_bar_until_dismissed(cx: &mut TestAppContext) {
     assert!(browser.bounds(cx, "share-bar").is_some());
     browser
         .host
-        .dismiss_share_bar(capturer.clone(), tab.clone());
+        .screen_share_command(crate::host::ScreenShareCommand::DismissBar {
+            capturer: capturer.clone(),
+            tab: tab.clone(),
+        });
     browser.redraw(cx);
     std::thread::sleep(std::time::Duration::from_millis(200));
     browser.redraw(cx);
@@ -519,6 +551,85 @@ fn the_share_picker_offers_no_webkit_tab_to_share(cx: &mut TestAppContext) {
     );
 }
 
+fn click_share_segment(browser: &Browser, cx: &mut TestAppContext, index: usize) {
+    let strip = browser
+        .bounds(cx, "share-segments")
+        .expect("share-segments");
+    let third = strip.size.width / 3.0;
+    let point = gpui::point(
+        strip.origin.x + third * (index as f32 + 0.5),
+        strip.center().y,
+    );
+    browser.click_at(cx, point);
+}
+
+#[gpui::test]
+fn native_display_picker_offers_window_and_screen_cards_without_screen_recording(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    browser.host.set_native_display_picker(true);
+    let mut request = display_request();
+    request.audio = Some(crate::media::share::AudioOffer {
+        tab: true,
+        screen: true,
+        window: Some("application".into()),
+    });
+    browser.host.set_display_request(&tab, request.clone());
+    browser.redraw(cx);
+
+    click_share_segment(&browser, cx, 1);
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "share-card:window:pick").is_some());
+    assert!(browser.bounds(cx, "share-open-settings").is_none());
+    assert_eq!(browser.host.display_sources_calls(), 0);
+    assert_eq!(browser.host.display_thumbnails_calls(), 0);
+    browser.keys(cx, "enter");
+    assert!(browser.host.calls().contains(&HostCall::AnswerDisplay {
+        tab: tab.clone(),
+        source: Some(crate::media::share::NATIVE_WINDOW_PICK.into()),
+        audio: false,
+    }));
+
+    request.id = "req-2".into();
+    browser.host.set_display_request(&tab, request);
+    browser.redraw(cx);
+    click_share_segment(&browser, cx, 2);
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "share-card:screen:pick").is_some());
+    assert!(browser.bounds(cx, "share-open-settings").is_none());
+    assert_eq!(browser.host.display_sources_calls(), 0);
+    assert_eq!(browser.host.display_thumbnails_calls(), 0);
+    browser.keys(cx, "enter");
+    assert!(browser.host.calls().contains(&HostCall::AnswerDisplay {
+        tab,
+        source: Some(crate::media::share::NATIVE_SCREEN_PICK.into()),
+        audio: false,
+    }));
+}
+
+#[gpui::test]
+fn without_native_display_picker_windows_and_screen_show_permission_notice(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    browser.host.set_native_display_picker(false);
+    browser.host.set_display_request(&tab, display_request());
+    browser.redraw(cx);
+
+    click_share_segment(&browser, cx, 1);
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "share-open-settings").is_some());
+    assert!(browser.bounds(cx, "share-card:window:pick").is_none());
+
+    click_share_segment(&browser, cx, 2);
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "share-open-settings").is_some());
+    assert!(browser.bounds(cx, "share-card:screen:pick").is_none());
+}
+
 fn scratch_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("ardia-ui-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -568,16 +679,20 @@ fn a_drop_installs_nothing_unless_every_file_is_a_crx_on_disk(cx: &mut TestAppCo
     std::fs::write(&page, b"<p>").unwrap();
     let folder = root.join("folder.crx");
     std::fs::create_dir(&folder).unwrap();
-    let socket = root.join("socket.crx");
-    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let refused: [Vec<std::path::PathBuf>; 6] = [
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut refused: Vec<Vec<std::path::PathBuf>> = vec![
         vec![crx, page],
         vec![root.join("missing.crx")],
         vec![folder],
-        vec![socket],
         vec![std::path::PathBuf::from("relative.crx")],
         vec![],
     ];
+    #[cfg(unix)]
+    let socket = root.join("socket.crx");
+    #[cfg(unix)]
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    #[cfg(unix)]
+    refused.push(vec![socket]);
     for paths in refused {
         assert!(
             drop_paths(cx, &paths).is_empty(),
@@ -589,8 +704,7 @@ fn a_drop_installs_nothing_unless_every_file_is_a_crx_on_disk(cx: &mut TestAppCo
 #[gpui::test]
 fn the_sidebar_players_glass_shadow_is_not_cut_at_the_card(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
-    gpui::VisualTestContext::from_window(browser.handle.into(), cx)
-        .set_composites_liquid_glass(true);
+    gpui::VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(true);
     crate::look::note_liquid_glass_available(true);
     browser.act(
         cx,
@@ -868,4 +982,226 @@ fn a_pinned_calls_hover_player_shows_mute_not_pause_or_skips(cx: &mut TestAppCon
             "a call's hover player has no {gone} button"
         );
     }
+}
+
+fn card_glass(browser: &Browser, cx: &mut TestAppContext) -> Vec<u64> {
+    cx.update_window(browser.handle.into(), |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let radius = ardia_theme::tokens::radius::panel() * scale;
+        window
+            .rendered_scene()
+            .liquid_glass_regions
+            .iter()
+            .filter(|region| {
+                (region.corner_radius.0 - radius).abs() < 0.5
+                    && (region.alpha - crate::primitives::glass::CONTROL_GLASS_STRENGTH).abs()
+                        < 1e-3
+                    && (region.bounds.size.height.0 / scale
+                        - crate::media::sidebar_player::ROW_HEIGHT)
+                        .abs()
+                        < 0.5
+            })
+            .map(|region| region.id)
+            .collect()
+    })
+    .expect("open")
+}
+
+fn swipe_step(
+    at: gpui::Point<gpui::Pixels>,
+    dx: f32,
+    phase: gpui::ScrollPhase,
+) -> gpui::ScrollEvent {
+    gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(dx), gpui::px(0.))),
+        gesture_phase: phase,
+        ..gpui::ScrollEvent::default()
+    }
+}
+
+#[gpui::test]
+fn the_shared_cards_glass_stays_one_native_view_through_a_space_swipe(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    gpui::VisualTestContext::from_window(browser.handle.into(), cx).composite_mac_glass(true);
+    crate::look::note_liquid_glass_available(true);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new()
+                .set("interfaceStyle", "glass")
+                .set("playingNowAcrossProfiles", true),
+            from_sync: false,
+        },
+    );
+    let first = browser.active();
+    let music = browser.new_tab(cx, "https://music.example.com/play");
+    browser.act(cx, Action::ActivateTab { tab: music.clone() });
+    browser
+        .host
+        .set_now_playing(&music, Some(playing()), crate::media::mini_player::now_ms());
+    browser.act(cx, Action::ActivateTab { tab: first });
+    browser.act(
+        cx,
+        Action::CreateProfile {
+            name: "Work".into(),
+            color: Some(ardia_theme::ProfileColor::Green),
+            icon: None,
+        },
+    );
+    crate::sidebar::motion_clock::step_by_hand();
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    let window = browser.window.as_str().to_owned();
+    let position = || {
+        crate::sidebar::pager::with_pager(&window, |pager| {
+            pager.position(crate::sidebar::motion_clock::now())
+        })
+    };
+    let resting = card_glass(&browser, cx);
+    assert_eq!(resting.len(), 1, "one card glass at rest: {resting:?}");
+    let id = resting[0];
+    assert!(position().abs() < 1e-3);
+
+    let sidebar = browser.bounds(cx, "sidebar").expect("the sidebar");
+    let at = sidebar.center();
+    let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    visual.simulate_event(swipe_step(at, 0.0, gpui::ScrollPhase::Began));
+    let mut seen = Vec::new();
+    for _ in 0..400 {
+        crate::sidebar::motion_clock::advance(std::time::Duration::from_millis(8));
+        let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+        visual.simulate_event(swipe_step(at, -4.0, gpui::ScrollPhase::Changed));
+        visual.run_until_parked();
+        let now = position();
+        let glass = card_glass(&browser, cx);
+        assert_eq!(
+            glass,
+            vec![id],
+            "the card keeps one native glass view at position {now}"
+        );
+        seen.push(now);
+        if now >= 1.0 {
+            break;
+        }
+    }
+    assert!(
+        seen.iter().any(|p| (0.45..0.5).contains(p))
+            && seen.iter().any(|p| (0.5..0.55).contains(p)),
+        "the swipe is filmed on both sides of the handover: {seen:?}"
+    );
+    assert!(seen.last().is_some_and(|p| *p >= 0.95), "{seen:?}");
+
+    let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_event(swipe_step(at, 0.0, gpui::ScrollPhase::Ended));
+    visual.run_until_parked();
+    for _ in 0..90 {
+        crate::sidebar::motion_clock::advance(std::time::Duration::from_millis(16));
+        let glass = card_glass(&browser, cx);
+        assert_eq!(
+            glass,
+            vec![id],
+            "the card keeps its glass as the page settles"
+        );
+    }
+    crate::sidebar::motion_clock::run_freely();
+    assert_ne!(
+        browser
+            .state()
+            .window(browser.window.as_str())
+            .expect("window")
+            .profile_id,
+        browser.state().profile_order[0],
+        "the swipe lands on the next space"
+    );
+}
+
+fn card_and_room(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+) -> (gpui::Bounds<gpui::Pixels>, gpui::Bounds<gpui::Pixels>) {
+    let card = browser
+        .bounds(cx, "sidebar-player")
+        .expect("the shared card");
+    let room = browser
+        .bounds(cx, "sidebar-player-room")
+        .expect("the page's room for the card");
+    (card, room)
+}
+
+fn assert_card_on_room(
+    card: gpui::Bounds<gpui::Pixels>,
+    room: gpui::Bounds<gpui::Pixels>,
+    when: &str,
+) {
+    let near = |a: gpui::Pixels, b: gpui::Pixels| (f32::from(a) - f32::from(b)).abs() < 0.5;
+    assert!(
+        near(card.top(), room.top()) && near(card.bottom(), room.bottom()),
+        "{when}: the card {card:?} sits on its room {room:?}"
+    );
+}
+
+#[gpui::test]
+fn moving_new_tab_to_the_top_moves_the_docked_shared_card_on_that_same_frame(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new()
+                .set("playingNowAcrossProfiles", true)
+                .set("newTabButtonPosition", "bottom"),
+            from_sync: false,
+        },
+    );
+    let first = browser.active();
+    let music = browser.new_tab(cx, "https://music.example.com/play");
+    for n in 0..30 {
+        browser.new_tab(cx, &format!("https://example.com/{n}"));
+    }
+    browser.act(cx, Action::ActivateTab { tab: music.clone() });
+    browser
+        .host
+        .set_now_playing(&music, Some(playing()), crate::media::mini_player::now_ms());
+    browser.act(cx, Action::ActivateTab { tab: first });
+    browser.act(
+        cx,
+        Action::CreateProfile {
+            name: "Work".into(),
+            color: Some(ardia_theme::ProfileColor::Green),
+            icon: None,
+        },
+    );
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    browser.redraw(cx);
+    let (card, room) = card_and_room(&browser, cx);
+    let new_tab = browser.bounds(cx, "new-tab-row").expect("the new tab row");
+    assert!(
+        new_tab.top() >= card.bottom(),
+        "the new tab row is docked under the card: {new_tab:?} under {card:?}"
+    );
+    assert_card_on_room(card, room, "docked at the bottom");
+
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("newTabButtonPosition", "top"),
+            from_sync: false,
+        },
+    );
+    let (moved, room) = card_and_room(&browser, cx);
+    assert!(
+        moved.top() > card.top(),
+        "the card drops into the room the new tab row left: {moved:?} from {card:?}"
+    );
+    assert_card_on_room(
+        moved,
+        room,
+        "the first frame after New Tab moves to the top",
+    );
 }

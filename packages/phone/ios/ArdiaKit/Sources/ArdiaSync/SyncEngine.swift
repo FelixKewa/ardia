@@ -55,8 +55,9 @@ public actor SyncEngine {
   public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
   public let deviceId: String
+  public nonisolated let lease: SyncLease
   private let token: UUID
-  private let script: ScriptEngine
+  private var loadedScript: ScriptEngine?
   private let host: SyncHost
   private let now: @Sendable () -> Date
   private let coordination: SyncCoordination
@@ -72,31 +73,33 @@ public actor SyncEngine {
     folder: SyncFolderGrant,
     chainSeen: Bool = false,
     coordinationTimeout: TimeInterval = SyncFolderAccess.defaultTimeout,
+    coordinationSchedule: SyncCoordination.Schedule? = nil,
+    lease: SyncLease? = nil,
     now: @escaping @Sendable () -> Date = Date.init
   ) throws {
     let token = UUID()
+    let lease = lease ?? SyncLease()
     guard Self.live.withLock({ live in
       guard live[deviceId] == nil else { return false }
       live[deviceId] = token
       return true
     }) else { throw SyncError.engineAlreadyRunning }
-    do {
-      let keys = SyncKeys(entropy: entropy)
-      let coordination = SyncCoordination(timeout: coordinationTimeout)
-      let host = SyncHost(device: deviceId, files: SyncFiles(directory: directory), keys: keys, grant: folder, coordination: coordination)
-      host.chainSeen = chainSeen
-      let script = try ScriptEngine(scripts: [.sync])
-      host.register(on: script)
-      self.host = host
-      self.script = script
-      self.coordination = coordination
-    } catch {
-      Self.release(deviceId, token)
-      throw error
-    }
+    let keys = SyncKeys(entropy: entropy)
+    let coordination = SyncCoordination(timeout: coordinationTimeout, schedule: coordinationSchedule ?? SyncCoordination.afterDelay)
+    let host = SyncHost(device: deviceId, files: SyncFiles(directory: directory, lease: lease), keys: keys, grant: folder, coordination: coordination)
+    host.chainSeen = chainSeen
+    self.host = host
+    self.coordination = coordination
     self.deviceId = deviceId
+    self.lease = lease
     self.token = token
     self.now = now
+  }
+
+  public nonisolated func disown() {
+    lease.revoke()
+    coordination.cancelAll()
+    Self.release(deviceId, token)
   }
 
   public static func prepareFresh(directory: URL, deviceId: String, ghosts: [String]) throws {
@@ -123,9 +126,31 @@ public actor SyncEngine {
     coordination.cancelAll()
   }
 
+  private func script() throws -> ScriptEngine {
+    if let loadedScript { return loadedScript }
+    let made = try ScriptEngine(scripts: [.sync])
+    host.register(on: made, now: now)
+    made.register("now") { [now] _ in String(now().millisecondsSince1970) }
+    loadedScript = made
+    return made
+  }
+
+  public func forgetView() {
+    _ = try? loadedScript?.call(.sync, "companionForgetView")
+  }
+
   public func changeFolder(_ grant: SyncFolderGrant) throws {
     try checkLive()
+    try load()
+    let folder = String(decoding: try Self.encoder.encode(Self.folderIdentity(grant)), as: UTF8.self)
+    let json = try script().call(.sync, "companionChangeFolder", json: ["{\"folder\":\(folder)}"])
+    guard let result = try? Self.decoder.decode(Saved.self, from: Data(json.utf8)), result.saved else { throw SyncError.couldNotSave }
+    try checkLive()
     host.use(grant)
+  }
+
+  private static func folderIdentity(_ grant: SyncFolderGrant) -> String {
+    grant.folder.resolvingSymlinksInPath().standardizedFileURL.absoluteString
   }
 
   public enum CachedSnapshot: Equatable, Sendable {
@@ -148,10 +173,10 @@ public actor SyncEngine {
     try Task.checkCancellation()
     coordination.resume()
     host.timedOut = false
+    host.recoveryCancelled = false
     try load()
     let input = CycleInput(
       name: local.deviceName,
-      now: now().millisecondsSince1970,
       retiring: retiring,
       tabs: local.tabs?.map { .init(u: $0.url, t: $0.title, at: $0.lastActive.millisecondsSince1970, p: $0.profileSyncId) },
       visits: local.visits?.map { .init(u: $0.url, t: $0.title, vt: $0.visitedAt.map(\.millisecondsSince1970), p: $0.profileSyncId) },
@@ -159,8 +184,9 @@ public actor SyncEngine {
     )
     let json: String
     do {
-      json = try script.callAsync(.sync, "runCompanionCycle", json: [String(decoding: Self.encoder.encode(input), as: UTF8.self)])
+      json = try script().callAsync(.sync, "runCompanionCycle", json: [String(decoding: Self.encoder.encode(input), as: UTF8.self)])
     } catch {
+      if host.recoveryCancelled { throw CancellationError() }
       if host.timedOut { return .offline }
       throw error
     }
@@ -169,8 +195,11 @@ public actor SyncEngine {
     if var fresh = snapshot {
       fresh.syncedAt = now()
       snapshot = fresh
-      if let data = try? Self.encoder.encode(fresh) {
-        try? host.files.writeSealed(data, to: host.files.snapshotURL, keys: host.keys, fileId: SyncFiles.snapshotFile)
+      do {
+        try host.files.writeSealed(Self.encoder.encode(fresh), to: host.files.snapshotURL, keys: host.keys, fileId: SyncFiles.snapshotFile)
+      } catch {
+        forgetView()
+        throw SyncError.couldNotSave
       }
     }
     return CycleOutcome(
@@ -188,10 +217,17 @@ public actor SyncEngine {
     )
   }
 
-  public func send(url: String, title: String, to device: String, profileSyncId: String, key: UUID = UUID()) throws {
+  public func send(url: String, title: String, to device: String, profileSyncId: String, key: UUID = UUID(), createdAt: Date? = nil) throws {
     try checkLive()
     try load()
-    try mutate("companionSend", SendInput(profile: profileSyncId, key: key.uuidString.lowercased(), u: url, t: title, to: device, at: now().millisecondsSince1970))
+    try mutate("companionSend", SendInput(profile: profileSyncId, key: key.uuidString.lowercased(), u: url, t: title, to: device, at: (createdAt ?? now()).millisecondsSince1970))
+  }
+
+  public func sendState(key: UUID, profileSyncId: String? = nil) throws -> String? {
+    try checkLive()
+    try load()
+    let json = try script().call(.sync, "companionSendPublished", json: [String(decoding: Self.encoder.encode(SendStatusInput(key: key.uuidString.lowercased(), profile: profileSyncId)), as: UTF8.self)])
+    return (try? JSONDecoder().decode(SendPublished.self, from: Data(json.utf8)))?.state
   }
 
   public func acknowledge(_ tabs: [ReceivedTab]) throws {
@@ -217,6 +253,17 @@ public actor SyncEngine {
     let key = UUID().uuidString.lowercased()
     let saved = try mutate("companionAddBookmark", BookmarkInput(profile: profileSyncId, key: key, u: url, t: title, at: now().millisecondsSince1970))
     return saved.existing != true
+  }
+
+  public func sealPassword(_ password: String, origin: String, username: String) throws -> String {
+    try checkLive()
+    return try host.keys.sealPassword(password, origin: origin, username: username)
+  }
+
+  public func saveLogin(owner: String, origin: String, username: String, sealed: String, profileSyncId: String) throws {
+    try checkLive()
+    try load()
+    try mutate("companionSaveLogin", LoginInput(profile: profileSyncId, owner: owner, origin: origin, username: username, sealed: sealed, at: now().millisecondsSince1970))
   }
 
   @discardableResult
@@ -245,13 +292,14 @@ public actor SyncEngine {
   public func retire() {
     guard !retired else { return }
     retired = true
-    _ = try? script.call(.sync, "companionUnload")
+    _ = try? loadedScript?.call(.sync, "companionUnload")
     loaded = false
     Self.release(deviceId, token)
   }
 
   private func checkLive() throws {
     if retired { throw SyncError.retired }
+    guard SyncLease.permits(lease) else { throw SyncLease.Revoked() }
   }
 
   private func readWithRetry(_ url: URL, fileId: String) -> SyncFiles.SealedRead {
@@ -299,18 +347,21 @@ public actor SyncEngine {
     }
     let ghosts = String(decoding: try JSONEncoder().encode(fresh && state == nil ? marker?.ghosts ?? [] : []), as: UTF8.self)
     let device = String(decoding: try JSONEncoder().encode(deviceId), as: UTF8.self)
-    let argument = "{\"device\":\(device),\"fresh\":\(state == nil),\"ghosts\":\(ghosts),\"state\":\(state ?? "null"),\"journal\":\(host.journal.scriptJSON)}"
+    let folder = String(decoding: try Self.encoder.encode(Self.folderIdentity(host.grant)), as: UTF8.self)
+    let argument = "{\"device\":\(device),\"folder\":\(folder),\"fresh\":\(state == nil),\"ghosts\":\(ghosts),\"state\":\(state ?? "null"),\"journal\":\(host.journal.scriptJSON)}"
+    let json: String
     do {
-      _ = try script.call(.sync, "companionLoad", json: [argument])
+      json = try script().call(.sync, "companionLoad", json: [argument])
     } catch {
       throw SyncError.stateUnreadable
     }
+    guard let result = try? Self.decoder.decode(Saved.self, from: Data(json.utf8)), result.saved else { throw SyncError.stateUnavailable }
     loaded = true
   }
 
   @discardableResult
   private func mutate(_ function: String, _ input: some Encodable) throws -> Saved {
-    let json = try script.call(.sync, function, json: [String(decoding: Self.encoder.encode(input), as: UTF8.self)])
+    let json = try script().call(.sync, function, json: [String(decoding: Self.encoder.encode(input), as: UTF8.self)])
     let result = try? JSONDecoder().decode(Saved.self, from: Data(json.utf8))
     if result?.refused == true { throw SyncError.refused }
     guard let result, result.saved else { throw SyncError.couldNotSave }
@@ -345,6 +396,16 @@ private struct Saved: Decodable {
   var existing: Bool?
 }
 
+private struct SendStatusInput: Encodable {
+  var key: String
+  var profile: String?
+}
+
+private struct SendPublished: Decodable {
+  var published: Bool
+  var state: String
+}
+
 private struct CycleInput: Encodable {
   struct Tab: Encodable {
     var u: String
@@ -361,7 +422,6 @@ private struct CycleInput: Encodable {
   }
 
   var name: String
-  var now: Double
   var retiring: Bool
   var tabs: [Tab]?
   var visits: [Visit]?
@@ -418,6 +478,15 @@ private struct BookmarkInput: Encodable {
   var key: String
   var u: String
   var t: String
+  var at: Double
+}
+
+private struct LoginInput: Encodable {
+  var profile: String
+  var owner: String
+  var origin: String
+  var username: String
+  var sealed: String
   var at: Double
 }
 

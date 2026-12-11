@@ -147,7 +147,7 @@ export function prepareWebKitExtension(source, output, { kimchiDictionary = fals
   return { directory: destination, preparedScripts, dictionaryStreams: kimchiDictionary, netflixSeek: kimchiNetflixSeek, webkitMining: kimchiWebKitMining };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
   const args = process.argv.slice(2);
   const options = { kimchiDictionary: false, kimchiNetflixSeek: false, kimchiWebKitMining: false };
   const flags = { "--kimchi-dictionary": "kimchiDictionary", "--kimchi-netflix-seek": "kimchiNetflixSeek", "--kimchi-webkit-mining": "kimchiWebKitMining" };

@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
@@ -52,7 +53,7 @@ impl ControlScope {
 }
 
 pub(crate) struct PerScope<T> {
-    books: Mutex<Option<HashMap<ControlScope, T>>>,
+    books: Mutex<Option<HashMap<ControlScope, Arc<Mutex<T>>>>>,
 }
 
 impl<T: Default> PerScope<T> {
@@ -64,19 +65,52 @@ impl<T: Default> PerScope<T> {
 
     pub fn with<R>(&self, run: impl FnOnce(&mut T) -> R) -> R {
         let scope = ControlScope::current();
-        let mut books = self.books.lock();
-        run(books
-            .get_or_insert_with(HashMap::new)
-            .entry(scope)
-            .or_default())
+        let book = {
+            let mut books = self.books.lock();
+            Arc::clone(
+                books
+                    .get_or_insert_with(HashMap::new)
+                    .entry(scope)
+                    .or_insert_with(|| Arc::new(Mutex::new(T::default()))),
+            )
+        };
+        let mut guard = book.lock();
+        run(&mut guard)
+    }
+
+    pub fn each_scoped<R>(&self, mut run: impl FnMut(ControlScope, &mut T) -> R) -> Vec<R> {
+        let entries: Vec<(ControlScope, Arc<Mutex<T>>)> = {
+            let mut books = self.books.lock();
+            books
+                .get_or_insert_with(HashMap::new)
+                .iter()
+                .map(|(scope, book)| (*scope, Arc::clone(book)))
+                .collect()
+        };
+        entries
+            .into_iter()
+            .map(|(scope, book)| {
+                let mut guard = book.lock();
+                run(scope, &mut guard)
+            })
+            .collect()
     }
 
     pub fn each<R>(&self, mut run: impl FnMut(&mut T) -> R) -> Vec<R> {
-        let mut books = self.books.lock();
-        books
-            .get_or_insert_with(HashMap::new)
-            .values_mut()
-            .map(&mut run)
+        let entries: Vec<Arc<Mutex<T>>> = {
+            let mut books = self.books.lock();
+            books
+                .get_or_insert_with(HashMap::new)
+                .values()
+                .cloned()
+                .collect()
+        };
+        entries
+            .into_iter()
+            .map(|book| {
+                let mut guard = book.lock();
+                run(&mut guard)
+            })
             .collect()
     }
 }
@@ -107,6 +141,43 @@ mod tests {
         assert_eq!(carried, 1);
     }
 
+    #[test]
+    fn holding_one_scopes_book_never_blocks_another_scope() {
+        let first = ControlScope::fresh();
+        let second = ControlScope::fresh();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (release, done) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            first.run(|| {
+                COUNTS.with(|n| {
+                    *n += 1;
+                    let _ = entered.send(());
+                    let _ = done.recv();
+                });
+            });
+        });
+        waiting.recv().expect("first scope holds its book");
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let value = second.run(|| {
+                COUNTS.with(|n| {
+                    *n += 7;
+                    *n
+                })
+            });
+            let _ = got_tx.send(value);
+        });
+        let result = got_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = release.send(());
+        holder.join().expect("holder");
+        peer.join().expect("peer");
+        assert_eq!(
+            result,
+            Ok(7),
+            "second scope must not wait on the first scope's book"
+        );
+    }
+
     const KNOWN_PROCESS_WIDE: &[&str] = &[
         "app_icons.rs PATHS",
         "bookmark_engine.rs READ",
@@ -121,9 +192,10 @@ mod tests {
         "library_actions.rs DOWNLOAD_FLOWS",
         "link_sources.rs SENDERS",
         "meadow.rs EVENTS",
+        "os_secrets/secret_service.rs RETIRED_SERVICES",
         "personal/imported_stores.rs MAPPED",
+        "plugins/official.rs TREE_HASHES",
         "plugins/official.rs VERIFIED_STAMPS",
-        "plugins/service.rs PAGE_BARS_COUNTED",
         "telemetry_events.rs TOOLBAR_SHOWN",
         "webkit/autofill.rs BOOK",
         "webkit/logins.rs BOOK",
@@ -160,7 +232,7 @@ mod tests {
             };
             let relative = file
                 .strip_prefix(root)
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
             let control_file = relative.starts_with("control_") || relative == "ipc.rs";
             for line in text.lines() {
@@ -183,8 +255,15 @@ mod tests {
                 ]
                 .iter()
                 .any(|kind| ty.contains(kind));
+                let immutable_lazy = ty.contains("LazyLock<")
+                    && !ty.contains("Mutex<")
+                    && !ty.contains("RwLock<")
+                    && !ty.contains("RefCell<")
+                    && !ty.contains("Cell<")
+                    && !ty.contains("Atomic");
                 let control_atomic = control_file && ty.contains("Atomic");
-                if (collection || control_atomic) && !ty.contains("PerScope<") {
+                if ((collection && !immutable_lazy) || control_atomic) && !ty.contains("PerScope<")
+                {
                     found.push(format!("{relative} {}", name.trim()));
                 }
             }

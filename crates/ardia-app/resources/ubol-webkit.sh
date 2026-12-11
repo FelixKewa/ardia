@@ -4,9 +4,9 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 vendor="${UBOL_VENDOR_DIR:?set UBOL_VENDOR_DIR}"
 
-UBOL_VERSION="2026.1124.1811"
-UBOL_SHA256="66b8a21da4e1286d8f858c5095780ac56b0feffd3c40146e7acbe49ab5633312"
-UBOL_CHROMIUM_SHA256="b0472c07028ced638cc0ae7c57403dd95ad6cdfc7391a37f9fa7aaf6239dfc55"
+UBOL_VERSION="2026.1204.2038"
+UBOL_SHA256="beace191db109d5b82d9c18e2c660a209b84c7383599cf6dfd961133716defca"
+UBOL_CHROMIUM_SHA256="d50802f5ebbcd4b3a7d346f1e062e000db2bcf0557d9a314594383419d6038d4"
 ubol="$vendor"
 stamp="$UBOL_VERSION-$(shasum -a 256 "$here/ubol-webkit.py" | cut -c1-16)"
 installed() { [ -f "$ubol/.version" ] && [ "$(cat "$ubol/.version")" = "$stamp" ]; }
@@ -19,7 +19,7 @@ fetch() {
   if [ ! -f "$zip" ]; then
     local url="https://github.com/uBlockOrigin/uBOL-home/releases/download/$UBOL_VERSION/uBOLite_$UBOL_VERSION.$1.zip"
     echo "Downloading $url" >&2
-    curl -fL --proto '=https' --tlsv1.2 --retry 3 -o "$zip.part" "$url" || return 1
+    curl -fL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 --speed-limit 1024 --speed-time 30 --retry 3 -o "$zip.part" "$url" || return 1
     mv "$zip.part" "$zip" || return 1
   fi
   if ! echo "$2  $zip" | shasum -a 256 -c - >&2; then

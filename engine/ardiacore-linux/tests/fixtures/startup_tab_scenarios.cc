@@ -82,6 +82,11 @@ void SkipsOtherProfilesAndPrivateOrSmallWindows() {
   auto stray = Session(base::DictValue().Set("main", Window("main", "b", {"b"})),
                        base::DictValue().Set("b", Tab("other", "https://b.test/")));
   assert(!StartupTabFor(stray, "main", "default"));
+  base::DictValue walled = Tab("main", "https://b.test/");
+  walled.Set("containerId", "default-work");
+  auto container_tab = Session(base::DictValue().Set("main", Window("main", "b", {"b"})),
+                               base::DictValue().Set("b", std::move(walled)));
+  assert(!StartupTabFor(container_tab, "main", "default"));
   assert(ShellProfile("") == "default");
   assert(ShellProfile("incognito:3") == "default");
   assert(ShellProfile("work") == "work");

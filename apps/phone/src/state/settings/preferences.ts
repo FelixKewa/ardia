@@ -1,5 +1,5 @@
 import { sanitizeTheme, type ProfileTheme } from "@ardia/core/src/theme.ts";
-import type { InterfaceStyleChoice, SchemeChoice } from "../../lib/appearance.ts";
+import { BAR_TINTS, type BarTint, type InterfaceStyleChoice, type SchemeChoice } from "../../lib/appearance.ts";
 import { isAutoArchiveInterval, STANDARD_AUTO_ARCHIVE, type AutoArchiveInterval } from "../tabs/tabModels.ts";
 
 export type NightShadeMode = "disabled" | "automatic" | "always";
@@ -28,6 +28,9 @@ export type Preferences = {
   presetThemes: PresetThemes;
   dynamicColors: boolean | null;
   materialYou: boolean;
+  barMatchesPage: boolean;
+  barTint: BarTint;
+  tintsNewTabMenu: boolean;
   interfaceStyle: InterfaceStyleChoice;
   schemeChoice: SchemeChoice;
   readerStep: number;
@@ -42,6 +45,7 @@ export type Preferences = {
   miniPlayer: boolean;
   miniPlayerEverySpace: boolean;
   mediaSkipSeconds: MediaSkipSeconds;
+  clearsDataOnExit: boolean;
 };
 
 export type MediaSkipSeconds = 10 | 15 | 30;
@@ -62,12 +66,12 @@ export const clampGlassClarity = (clarity: number | null | undefined) =>
 export const DEFAULT_PREFERENCES: Preferences = {
   autoArchiveInterval: STANDARD_AUTO_ARCHIVE,
   nightShade: "disabled",
-  swipeNavigation: "anywhere",
+  swipeNavigation: "screenEdges",
   appLinks: "ardia",
   searchSuggestions: true,
   searchEngineId: "google",
   collapsesBottomBar: null,
-  autoOpensKeyboard: true,
+  autoOpensKeyboard: false,
   hasFinishedOnboarding: false,
   archiveCardShown: false,
   tabSwipeHintShown: false,
@@ -76,6 +80,9 @@ export const DEFAULT_PREFERENCES: Preferences = {
   presetThemes: {},
   dynamicColors: null,
   materialYou: false,
+  barMatchesPage: true,
+  barTint: "none",
+  tintsNewTabMenu: false,
   interfaceStyle: "glass",
   schemeChoice: "matchMac",
   readerStep: 2,
@@ -90,6 +97,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   miniPlayer: true,
   miniPlayerEverySpace: false,
   mediaSkipSeconds: 15,
+  clearsDataOnExit: false,
 };
 
 export const PREFERENCE_KEYS: Record<keyof Preferences, string> = {
@@ -109,6 +117,9 @@ export const PREFERENCE_KEYS: Record<keyof Preferences, string> = {
   presetThemes: "settings.presetThemes",
   dynamicColors: "settings.dynamicColors",
   materialYou: "settings.materialYou",
+  barMatchesPage: "settings.barMatchesPage",
+  barTint: "settings.barTint",
+  tintsNewTabMenu: "settings.tintNewTabMenu",
   interfaceStyle: "settings.interfaceStyle",
   schemeChoice: "settings.schemeChoice",
   readerStep: "reader.sizeStep",
@@ -123,6 +134,7 @@ export const PREFERENCE_KEYS: Record<keyof Preferences, string> = {
   miniPlayer: "media.miniPlayer",
   miniPlayerEverySpace: "media.miniPlayerEverySpace",
   mediaSkipSeconds: "media.skipSeconds",
+  clearsDataOnExit: "privacy.clearDataOnExit",
 };
 
 const oneOf =
@@ -153,12 +165,17 @@ function storedPresetThemes(raw: string): PresetThemes | undefined {
   }
 }
 
+const ANDROID_LEGACY_SWIPE: Record<string, SwipeNavigationMode | undefined> = { edges: "screenEdges", off: "disabled" };
+
 const flag = (raw: string) => (raw === "true" ? true : raw === "false" ? false : undefined);
 
 const PARSERS: { [K in keyof Preferences]: (raw: string) => Preferences[K] | undefined } = {
   autoArchiveInterval: (raw) => (isAutoArchiveInterval(raw) ? raw : undefined),
   nightShade: oneOf<NightShadeMode>(["disabled", "automatic", "always"]),
-  swipeNavigation: oneOf<SwipeNavigationMode>(["anywhere", "screenEdges", "disabled"]),
+  swipeNavigation: (raw) =>
+    Object.hasOwn(ANDROID_LEGACY_SWIPE, raw)
+      ? ANDROID_LEGACY_SWIPE[raw]
+      : oneOf<SwipeNavigationMode>(["anywhere", "screenEdges", "disabled"])(raw),
   appLinks: oneOf<AppLinkPreference>(["ardia", "app"]),
   searchSuggestions: flag,
   searchEngineId: (raw) => raw || undefined,
@@ -172,6 +189,9 @@ const PARSERS: { [K in keyof Preferences]: (raw: string) => Preferences[K] | und
   presetThemes: storedPresetThemes,
   dynamicColors: flag,
   materialYou: flag,
+  barMatchesPage: flag,
+  barTint: oneOf<BarTint>(BAR_TINTS),
+  tintsNewTabMenu: flag,
   interfaceStyle: oneOf<InterfaceStyleChoice>(["glass", "classic"]),
   schemeChoice: oneOf<SchemeChoice>(["matchMac", "system", "light", "dark"]),
   readerStep: (raw) => (/^\d$/.test(raw) && Number(raw) <= 6 ? Number(raw) : undefined),
@@ -186,6 +206,7 @@ const PARSERS: { [K in keyof Preferences]: (raw: string) => Preferences[K] | und
   miniPlayer: flag,
   miniPlayerEverySpace: flag,
   mediaSkipSeconds: (raw) => MEDIA_SKIP_CHOICES.find((choice) => String(choice) === raw),
+  clearsDataOnExit: flag,
 };
 
 export const acceptsPreference = (name: keyof Preferences, raw: string) => PARSERS[name](raw) !== undefined;

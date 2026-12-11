@@ -24,31 +24,39 @@ import { forgetWarmPictures } from "./warmPictures";
 import { privatePagesRefused, refuseIncognito } from "./privatePages";
 import { receiveTabs, type IncomingTab } from "./received";
 import type { AutoArchiveInterval, BrowserTab, TabPatch } from "./tabModels";
-import { countUsage } from "../telemetry/telemetry";
+import { countTabUndo, countUsage } from "../telemetry/telemetry";
 import { labTrace } from "../../platform/lab";
 import {
   archiveTabs,
   clearArchive,
   closeAllPrivateTabs,
   closeAllTabs,
+  closedBy,
+  forgetAllTabs,
   closeTab,
   deleteArchived,
   emptyTabs,
   findTab,
+  isPrivateTab,
   launchTabs,
+  moveTab as movedTab,
   moveToSpace,
   openTab,
   reopenLastClosed,
   restoreArchived,
   runAutoArchive,
   selectTab,
+  spaceTabs,
   updateTab,
   withSpaces,
+  type ClosedBy,
   type OpenRequest,
   type TabsChange,
   type TabsData,
 } from "./tabsState";
 import type { TabSpaces } from "./spaces";
+import { showToast } from "../toasts/store";
+import { actionWords, tabWords } from "../../lib/sharedWords";
 
 export type TabsStore = TabsData & { incognito: boolean; listing: number };
 
@@ -73,7 +81,7 @@ export const setTabProfile = (profileSyncId: string | null) => {
 type PendingWrites = { clearArchived: boolean; put: Map<string, BrowserTab>; remove: Set<string>; releasedPictures: Set<string>; states: Map<string, string | null> };
 
 const pendingWrites = new Map<SqlDatabase, PendingWrites>();
-let flushQueued = false;
+let flushQueued: symbol | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let failedFlushes = 0;
 let writesStalled = false;
@@ -201,7 +209,7 @@ function committed(batch: PendingWrites, put: readonly BrowserTab[], cleared: re
 }
 
 export function flushTabWrites(): boolean {
-  flushQueued = false;
+  flushQueued = null;
   let flushed = true;
   let transient = true;
   for (const [db, batch] of [...pendingWrites]) {
@@ -230,10 +238,11 @@ const nextFrame = (run: () => void) => (typeof requestAnimationFrame === "functi
 
 function flushAfterFrame() {
   if (flushQueued || !pendingWrites.size) return;
-  flushQueued = true;
+  const queued = Symbol();
+  flushQueued = queued;
   nextFrame(() =>
     setTimeout(() => {
-      if (flushQueued) flushTabWrites();
+      if (flushQueued === queued) flushTabWrites();
     }, 0),
   );
 }
@@ -323,7 +332,7 @@ function stateSaveIsCurrent(save: StateSave) {
   return true;
 }
 
-export function saveTabState(id: string, saved: string | null, save: StateSave = reserveStateSave(id)): boolean {
+export function saveTabState(id: string, saved: string | null, save: StateSave = reserveStateSave(id), timing: WriteTiming = "afterFrame"): boolean {
   if (!stateSaveIsCurrent(save)) {
     labTrace(`PAGELAB page state for ${id} dropped, a newer one or a restore came first`);
     return false;
@@ -335,7 +344,8 @@ export function saveTabState(id: string, saved: string | null, save: StateSave =
   }
   if (!data().open.some((t) => t.id === id)) return false;
   stageState(tabDatabase(), id, saved);
-  flushAfterFrame();
+  if (timing === "now") flushTabWrites();
+  else flushAfterFrame();
   return true;
 }
 
@@ -380,7 +390,6 @@ export function pruneExpiredArchive() {
 export function loadTabs() {
   flushTabWrites();
   const db = tabDatabase();
-  pruneExpiredArchive();
   const stored = readOpenTabs(db);
   const archivedCount = archivedCountThroughPending(db);
   useTabs.setState({ ...withSpaces(launchTabs(stored, archivedCount), data().spaces), incognito: false, listing: 0 });
@@ -407,33 +416,71 @@ export function applyTabSpaces(spaces: TabSpaces) {
   if (next !== data()) useTabs.setState(next);
 }
 
-export function moveTabToSpace(id: string, space: string) {
+function relocateTab(id: string, space: string | null): boolean {
   const tab = findTab(data(), id);
-  if (!tab || tab.isPrivate) return;
+  if (!tab || tab.isPrivate) return false;
   const change = moveToSpace(data(), id, space);
-  if (!change.put.length) return;
+  if (!change.put.length) return false;
   apply(change);
+  return true;
+}
+
+export function moveTabToSpace(id: string, space: string, spaceName: string | null = null) {
+  const from = findTab(data(), id)?.profileSyncId ?? null;
+  const wasFront = data().selectedId === id;
+  if (!relocateTab(id, space)) return;
   countUsage("tabs_moved_to_space");
+  if (spaceName === null) return;
+  showToast({
+    key: `moved:${id}`,
+    title: tabWords.movedToSpace(spaceName),
+    icon: "checkmark",
+    action: {
+      label: actionWords.undo,
+      run: () => {
+        if (!relocateTab(id, from)) return;
+        countTabUndo("move_to_space", useTabs.getState().incognito);
+        if (wasFront && !useTabs.getState().incognito && spaceTabs(data()).some((t) => t.id === id)) selectTabById(id);
+      },
+    },
+  });
+}
+
+export function moveTabBefore(id: string, before: string | null) {
+  const current = data();
+  const change = movedTab(current, id, before);
+  if (change.data === current) return;
+  apply(change);
+  if (!useTabs.getState().incognito && !isPrivateTab(current, id)) countUsage("grid_tabs_reordered");
 }
 
 export const selectTabById = (id: string | null) => apply(selectTab(data(), id, now()), "afterFrame");
 
 export const closeTabById = (id: string) => apply(closeTab(data(), id, now()));
 
-export const closeEveryTab = () => {
-  apply(closeAllTabs(data(), now()));
+export function closeEveryTab(): ClosedBy | null {
+  const before = data();
+  apply(closeAllTabs(before, now()));
   useTabs.setState({ incognito: false });
-};
+  return closedBy(before, data());
+}
+
+export function forgetEveryTab(): boolean {
+  apply(forgetAllTabs(data()));
+  useTabs.setState({ incognito: false });
+  return flushTabWrites();
+}
 
 export const closePrivateTabs = () => {
   apply(closeAllPrivateTabs(data()));
   useTabs.setState({ incognito: false });
 };
 
-export function reopenClosedTab(): BrowserTab | null {
-  const { change, reopened } = reopenLastClosed(data(), now());
+export function reopenClosedTab(only?: number): BrowserTab | null {
+  const before = data();
+  const { change, reopened } = reopenLastClosed(before, now(), only);
   apply(change);
-  return reopened.find((t) => t.id === change.data.selectedId) ?? reopened[reopened.length - 1] ?? null;
+  return change.data.undo.length < before.undo.length ? change.data.open.find((t) => t.id === change.data.selectedId) ?? reopened.at(-1) ?? null : null;
 }
 
 export const updateTabById = (id: string, patch: TabPatch) => apply(updateTab(data(), id, patch), patchTiming(patch));
@@ -453,7 +500,8 @@ export function setAutoArchiveInterval(interval: AutoArchiveInterval) {
 }
 
 export function setIncognito(incognito: boolean): boolean {
-  if (incognito && !useTabs.getState().incognito && privatePagesRefused()) {
+  if (incognito === useTabs.getState().incognito) return true;
+  if (incognito && privatePagesRefused()) {
     refuseIncognito();
     return false;
   }

@@ -58,7 +58,9 @@ pub fn profiles(ini: &str) -> Vec<Profile> {
 }
 
 fn unix_micros_ms(micros: i64) -> Option<f64> {
-    (micros > 0).then(|| micros as f64 / 1000.0)
+    (micros > 0)
+        .then(|| micros as f64 / 1000.0)
+        .and_then(super::bounded_timestamp_ms)
 }
 
 const MAX_BOOKMARK_ROWS: usize = 250_000;
@@ -357,20 +359,33 @@ pub fn partition_site(key: &str) -> Option<String> {
     Some(format!("{}://{host}", fields[0]))
 }
 
+const SESSION_FILES: [&str; 3] = [
+    "sessionstore-backups/recovery.jsonlz4",
+    "sessionstore.jsonlz4",
+    "sessionstore-backups/previous.jsonlz4",
+];
+
+pub fn session_problem(profile: &Path) -> Option<String> {
+    SESSION_FILES
+        .iter()
+        .find_map(|name| match std::fs::metadata(profile.join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Some(format!("Couldn't read {name}: {e}"))
+            }
+            _ => None,
+        })
+}
+
 pub fn session_file(profile: &Path) -> Option<PathBuf> {
-    [
-        "sessionstore-backups/recovery.jsonlz4",
-        "sessionstore.jsonlz4",
-        "sessionstore-backups/previous.jsonlz4",
-    ]
-    .iter()
-    .map(|name| profile.join(name))
-    .filter_map(|path| {
-        let modified = std::fs::metadata(&path).ok()?.modified().ok();
-        Some((modified, path))
-    })
-    .max_by_key(|(modified, _)| *modified)
-    .map(|(_, path)| path)
+    SESSION_FILES
+        .iter()
+        .map(|name| profile.join(name))
+        .filter_map(|path| {
+            let modified = std::fs::metadata(&path).ok()?.modified().ok();
+            Some((modified, path))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path)
 }
 
 pub fn decompress_mozlz4(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -490,7 +505,10 @@ pub fn session(json: &[u8]) -> Result<OpenTabs, String> {
                     .map(str::to_owned),
                 window_index: w,
                 active: position as i64 == selected,
-                last_active: tab.get("lastAccessed").and_then(Value::as_f64),
+                last_active: tab
+                    .get("lastAccessed")
+                    .and_then(Value::as_f64)
+                    .and_then(super::bounded_timestamp_ms),
                 ..ImportedTab::default()
             });
         }
@@ -526,7 +544,9 @@ pub fn session(json: &[u8]) -> Result<OpenTabs, String> {
 }
 
 pub fn load_session(profile: &Path) -> Result<OpenTabs, String> {
-    let file = session_file(profile).ok_or("No session store in this profile")?;
+    let file = session_file(profile).ok_or_else(|| {
+        session_problem(profile).unwrap_or_else(|| "No session store in this profile".to_owned())
+    })?;
     let data =
         crate::import_readers::read_regular(&file, crate::import_readers::PROFILE_FILE_BYTES)
             .map_err(|e| e.to_string())?;
@@ -559,30 +579,19 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let source = made.path().join("cookies.sqlite");
         let copy = profile.path().join("cookies.sqlite");
-        let sql = [
-            "PRAGMA journal_mode=WAL;".to_owned(),
-            "CREATE TABLE moz_cookies(host TEXT, name TEXT, value TEXT, path TEXT, expiry INTEGER, originAttributes TEXT);".to_owned(),
-            "INSERT INTO moz_cookies VALUES ('.example.com', 'checkpointed', 'one', '/', 0, '');".to_owned(),
-            "PRAGMA wal_checkpoint(TRUNCATE);".to_owned(),
-            "INSERT INTO moz_cookies VALUES ('.example.com', 'only_in_wal', 'two', '/', 0, '');".to_owned(),
-            format!(
-                ".shell cp '{0}' '{1}' && cp '{0}-wal' '{1}-wal'",
-                source.display(),
-                copy.display()
-            ),
-        ]
-        .join("\n");
-        let status = std::process::Command::new("/usr/bin/sqlite3")
-            .arg(&source)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write;
-                child.stdin.take().unwrap().write_all(sql.as_bytes())?;
-                child.wait()
-            })
+        let sql = "PRAGMA journal_mode=WAL;\
+             CREATE TABLE moz_cookies(host TEXT, name TEXT, value TEXT, path TEXT, expiry INTEGER, originAttributes TEXT);\
+             INSERT INTO moz_cookies VALUES ('.example.com', 'checkpointed', 'one', '/', 0, '');\
+             PRAGMA wal_checkpoint(TRUNCATE);\
+             INSERT INTO moz_cookies VALUES ('.example.com', 'only_in_wal', 'two', '/', 0, '');";
+        crate::import_readers::sqlite::write_database_then(&source, sql, || {
+            std::fs::copy(&source, &copy).unwrap();
+            std::fs::copy(
+                format!("{}-wal", source.display()),
+                format!("{}-wal", copy.display()),
+            )
             .unwrap();
-        assert!(status.success());
+        });
         assert!(
             std::fs::metadata(format!("{}-wal", copy.display()))
                 .unwrap()
@@ -625,12 +634,7 @@ mod tests {
             }
         }
         sql.push_str("INSERT INTO moz_bookmarks VALUES (100, 1, 15, 0, 'Deep', 1, 0, 'deep');");
-        let made = std::process::Command::new("/usr/bin/sqlite3")
-            .arg(&places)
-            .arg(&sql)
-            .status()
-            .unwrap();
-        assert!(made.success());
+        crate::import_readers::sqlite::write_database(&places, &sql);
         let (done, answer) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = done.send(bookmarks(&places).map(|tree| tree.link_count()));

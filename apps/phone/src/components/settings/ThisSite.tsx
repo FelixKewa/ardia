@@ -1,4 +1,5 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { liveTab } from "../../state/tabs/tabIndex";
 import { openSiteSettingsRoute, resetZoom, setDesktopSite, setNightShadeOn, siteSettingsInMenu, zoomIn, zoomOut } from "../../state/page/actions";
 import { useMenuModel } from "../../state/page/hooks";
 import type { MenuModel } from "../../state/page/pageMenu";
@@ -21,7 +22,7 @@ export function useThisSite({ whileClosed = false }: { whileClosed?: boolean } =
   const tabId = useSelectedTabId() ?? "";
   const model = useMenuModel(tabId);
   const url = usePages((s) => s.navigation[tabId]?.url) ?? null;
-  const tabUrl = useTabs((s) => s.open.find((t) => t.id === tabId)?.url ?? s.privates.find((t) => t.id === tabId)?.url ?? null);
+  const tabUrl = useTabs((s) => liveTab(s, tabId)?.url ?? null);
   const inMenu = usePageUi(siteSettingsInMenu);
   if ((!inMenu && !whileClosed) || !tabId || !model.pageRows || !model.isWebPage) return null;
   const shown = url ?? tabUrl;

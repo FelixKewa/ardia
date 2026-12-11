@@ -513,6 +513,163 @@ fn typing_ardia_settings_urls_opens_settings_without_changing_tabs(cx: &mut Test
 }
 
 #[gpui::test]
+fn submitting_settings_urls_from_the_command_bar_keeps_the_typed_destination(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let tab = browser.new_tab(cx, "https://keep.example/");
+    let settings = open_settings_for(&browser.host, cx);
+    let handle = browser.handle.into();
+    for (input, expected) in [
+        ("chrome://settings", "ardia://settings"),
+        (
+            "chrome://settings/appearance",
+            "ardia://settings/appearance",
+        ),
+        ("about:settings", "ardia://settings"),
+        ("about:settings/appearance", "ardia://settings/appearance"),
+        ("chrome://settings/cookies", "ardia://settings/cookies"),
+        ("ardia://settings/cookies", "ardia://settings/cookies"),
+    ] {
+        cx.simulate_keystrokes(handle, &crate::tests::support::chord("cmd-l"));
+        cx.simulate_input(handle, input);
+        cx.simulate_keystrokes(handle, "enter");
+        cx.run_until_parked();
+        assert_ne!(
+            settings.read_with(cx, |v, _| v.pane()).unwrap(),
+            Pane::Appearance,
+            "{input}"
+        );
+        let state = browser.state();
+        let tab = state.tab(tab.as_str()).unwrap();
+        assert_eq!(
+            tab.live.navigation.as_deref().unwrap_or(&tab.url),
+            expected,
+            "{input}"
+        );
+    }
+
+    cx.simulate_keystrokes(handle, &crate::tests::support::chord("cmd-l"));
+    cx.simulate_input(handle, "ardia://settings/appearance");
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    assert_eq!(
+        settings.read_with(cx, |v, _| v.pane()).unwrap(),
+        Pane::Appearance
+    );
+    let state = browser.state();
+    let tab = state.tab(tab.as_str()).unwrap();
+    assert_eq!(
+        tab.live.navigation.as_deref().unwrap_or(&tab.url),
+        "ardia://settings/cookies"
+    );
+}
+
+#[gpui::test]
+fn alternate_command_bar_dispositions_still_route_native_app_urls(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let _tab = browser.new_tab(cx, "https://keep.example/");
+    let settings = open_settings_for(&browser.host, cx);
+    let handle = browser.handle.into();
+    let initial_windows = browser.state().windows.len();
+    let initial_tabs = browser.state().tabs.len();
+
+    for key in ["shift-enter", "alt-enter"] {
+        for (input, expected) in [
+            ("ardia://welcome", UtilityWindowKind::Onboarding),
+            ("ardia://onboarding", UtilityWindowKind::Onboarding),
+            ("ardia://settings", UtilityWindowKind::Settings),
+        ] {
+            let _ = browser.host.take_calls();
+            cx.simulate_keystrokes(handle, &crate::tests::support::chord("cmd-l"));
+            cx.simulate_input(handle, input);
+            cx.simulate_keystrokes(handle, key);
+            cx.run_until_parked();
+            assert!(
+                browser
+                    .host
+                    .take_calls()
+                    .contains(&HostCall::Utility(expected)),
+                "{input} with {key}"
+            );
+            assert_eq!(
+                browser.state().windows.len(),
+                initial_windows,
+                "{input} with {key}"
+            );
+            assert_eq!(
+                browser.state().tabs.len(),
+                initial_tabs,
+                "{input} with {key}"
+            );
+            assert!(browser.state().splits.is_empty(), "{input} with {key}");
+        }
+
+        let _ = browser.host.take_calls();
+        cx.simulate_keystrokes(handle, &crate::tests::support::chord("cmd-l"));
+        cx.simulate_input(handle, "ardia://settings/appearance");
+        cx.simulate_keystrokes(handle, key);
+        cx.run_until_parked();
+        assert_eq!(
+            settings.read_with(cx, |v, _| v.pane()).unwrap(),
+            Pane::Appearance,
+            "ardia://settings/appearance with {key}"
+        );
+        assert_eq!(browser.state().windows.len(), initial_windows, "{key}");
+        assert_eq!(browser.state().tabs.len(), initial_tabs, "{key}");
+        assert!(browser.state().splits.is_empty(), "{key}");
+    }
+
+    cx.simulate_keystrokes(handle, &crate::tests::support::chord("cmd-l"));
+    cx.simulate_input(handle, "about:settings");
+    cx.simulate_keystrokes(handle, "shift-enter");
+    cx.run_until_parked();
+    assert_eq!(browser.state().windows.len(), initial_windows + 1);
+
+    cx.simulate_keystrokes(handle, &crate::tests::support::chord("cmd-l"));
+    cx.simulate_input(handle, "chrome://settings");
+    cx.simulate_keystrokes(handle, "alt-enter");
+    cx.run_until_parked();
+    assert_eq!(browser.state().splits.len(), 1);
+}
+
+#[gpui::test]
+fn settings_buttons_open_chromium_webui_tabs(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let settings = open_settings_for(&browser.host, cx);
+    let before = browser.state().tabs.len();
+    for (index, (command, url)) in [
+        (
+            "settings:openUrl:chrome://extensions/shortcuts",
+            "ardia://extensions/shortcuts",
+        ),
+        ("settings:openUrl:chrome://settings", "ardia://settings"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        settings
+            .update(cx, |view, window, cx| {
+                view.handle(
+                    Msg::Command(gpui::SharedString::new_static(command)),
+                    window,
+                    cx,
+                );
+            })
+            .expect("open");
+        cx.run_until_parked();
+        let state = browser.state();
+        assert_eq!(state.tabs.len(), before + index + 1);
+        assert_eq!(
+            state
+                .active_tab(browser.window.as_str())
+                .map(|tab| tab.url.as_str()),
+            Some(url)
+        );
+    }
+}
+
+#[gpui::test]
 fn history_back_and_forward_restore_profile_across_deep_links(cx: &mut TestAppContext) {
     let (browser, work) = second_profile_browser(cx);
     let personal = ProfileId::new("default");
@@ -703,12 +860,13 @@ fn live_folder_settings_and_warnings_open_automations() {
         None,
         0,
     );
-    let entries = live_folder_menu(&state, &folder, false);
+    let entries = live_folder_menu(&state, &folder, &ardia_state::WindowId::new("w1"), false);
     let item = find_menu_item(&entries, "live-settings");
     assert_eq!(item.msgs, vec![Msg::SettingsAt(Pane::Automations)]);
     assert_eq!(
         feed::command(
             &ardia_state::WindowId::new("w1"),
+            Some(&state),
             LiveCommand::FixError { folder },
         ),
         Some(Msg::SettingsAt(Pane::Automations))
@@ -716,5 +874,111 @@ fn live_folder_settings_and_warnings_open_automations() {
     assert_eq!(
         SettingsDestination::from_section("livefolders", None),
         Some(SettingsDestination::pane(Pane::Automations))
+    );
+}
+
+#[test]
+fn github_signed_out_warnings_open_the_login_page() {
+    let mut state = ardia_state::live::LiveState::default();
+    let folder = state.create_folder(
+        "pr-1".into(),
+        "p",
+        ardia_state::live::LiveFolderKind::PullRequests,
+        None,
+        0,
+    );
+    state.set_status(&folder, |st| {
+        st.state = ardia_state::live::FolderState::Error;
+        st.error = Some(ardia_state::live::FolderError {
+            kind: ardia_state::live::LiveErrorKind::SignedOut,
+            message: "Sign in to github.com in this profile".into(),
+            source: ardia_state::live::LiveSourceId::Github,
+        });
+    });
+    let window = ardia_state::WindowId::new("w1");
+    let msg = feed::command(
+        &window,
+        Some(&state),
+        LiveCommand::FixError {
+            folder: folder.clone(),
+        },
+    );
+    assert!(matches!(
+        msg,
+        Some(Msg::Store(ardia_state::Action::NewTab { .. }))
+    ));
+    let entries = live_folder_menu(&state, &folder, &window, false);
+    let item = find_menu_item(&entries, "fixError");
+    assert!(
+        item.msgs
+            .iter()
+            .any(|m| matches!(m, Msg::Store(ardia_state::Action::NewTab { .. })))
+    );
+}
+
+#[test]
+fn github_session_off_warnings_keep_opening_settings() {
+    let mut state = ardia_state::live::LiveState::default();
+    let folder = state.create_folder(
+        "pr-1".into(),
+        "p",
+        ardia_state::live::LiveFolderKind::PullRequests,
+        None,
+        0,
+    );
+    state.set_status(&folder, |st| {
+        st.state = ardia_state::live::FolderState::Error;
+        st.error = Some(ardia_state::live::FolderError {
+            kind: ardia_state::live::LiveErrorKind::SignedOut,
+            message: "Sign in to github.com in this profile".into(),
+            source: ardia_state::live::LiveSourceId::Github,
+        });
+    });
+    state.github_session_off = true;
+    let msg = feed::command(
+        &ardia_state::WindowId::new("w1"),
+        Some(&state),
+        LiveCommand::FixError { folder },
+    );
+    assert_eq!(msg, Some(Msg::SettingsAt(Pane::Automations)));
+}
+
+#[test]
+fn github_network_errors_open_settings_not_the_login_page() {
+    let mut state = ardia_state::live::LiveState::default();
+    let folder = state.create_folder(
+        "pr-1".into(),
+        "p",
+        ardia_state::live::LiveFolderKind::PullRequests,
+        None,
+        0,
+    );
+    state.set_status(&folder, |st| {
+        st.state = ardia_state::live::FolderState::Error;
+        st.error = Some(ardia_state::live::FolderError {
+            kind: ardia_state::live::LiveErrorKind::Network,
+            message: "github.com is unreachable".into(),
+            source: ardia_state::live::LiveSourceId::Github,
+        });
+    });
+    let window = ardia_state::WindowId::new("w1");
+    assert_eq!(
+        feed::command(
+            &window,
+            Some(&state),
+            LiveCommand::FixError {
+                folder: folder.clone()
+            },
+        ),
+        Some(Msg::SettingsAt(Pane::Automations))
+    );
+    let entries = live_folder_menu(&state, &folder, &window, false);
+    let item = find_menu_item(&entries, "fixError");
+    assert_eq!(
+        item.msgs,
+        vec![
+            Msg::Count("live_folder_warning_resolves"),
+            Msg::SettingsAt(Pane::Automations)
+        ]
     );
 }

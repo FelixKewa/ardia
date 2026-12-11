@@ -1,4 +1,4 @@
-use ardia_state::{BrowserState, TabId};
+use ardia_state::{Action, BrowserState, TabId};
 use gpui::{TestAppContext, point, px};
 
 use super::support::Browser;
@@ -8,6 +8,25 @@ use crate::msg::{MenuTarget, Msg};
 use crate::popovers::context_menu::{MenuEntry, MenuItem, key_equivalent, native_menu};
 use crate::popovers::menu_items::tab_or_selection;
 use crate::sidebar::overflow_menu::overflow_menu;
+
+fn remove_default_containers(browser: &Browser, cx: &mut TestAppContext) {
+    let profile = browser.state().profile_order[0].clone();
+    let containers = browser
+        .state()
+        .profile(profile.as_str())
+        .expect("profile")
+        .containers
+        .clone();
+    for container in containers {
+        browser.act(
+            cx,
+            Action::DeleteContainer {
+                profile: profile.clone(),
+                container: container.id,
+            },
+        );
+    }
+}
 
 fn window_of(browser: &Browser, state: &BrowserState) -> ardia_state::windows::BrowserWindow {
     state
@@ -23,6 +42,7 @@ fn find<'a>(items: &'a [NativeMenuItem], title: &str) -> &'a NativeMenuItem {
         .unwrap_or_else(|| panic!("no {title} in {items:?}"))
 }
 
+#[cfg(target_os = "macos")]
 fn lines(items: &[NativeMenuItem]) -> Vec<String> {
     items
         .iter()
@@ -111,6 +131,7 @@ fn only_items_that_do_something_can_be_picked() {
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn the_tab_menu_carries_the_old_symbols_and_shortcuts(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let tab = browser.active();
@@ -127,6 +148,7 @@ fn the_tab_menu_carries_the_old_symbols_and_shortcuts(cx: &mut TestAppContext) {
         "Duplicate [plus.square.on.square]",
         "Move to [arrow.up.forward.square]",
         "Customize [slider.horizontal.3]",
+        "Sleep Other Tabs [moon.zzz]",
         "Close Tab [xmark]",
         "Close Tabs [xmark.square]",
     ] {
@@ -150,6 +172,7 @@ fn the_tab_menu_carries_the_old_symbols_and_shortcuts(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn the_overflow_menu_matches_the_old_one(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let state = browser.state();
@@ -284,8 +307,10 @@ fn render(items: &[NativeMenuItem], depth: usize, out: &mut Vec<String>) {
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn the_shown_tabs_native_menu_matches_the_old_reference_dump(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
+    remove_default_containers(&browser, cx);
     browser.new_tab(cx, "https://b.com/");
     let shown = browser.new_tab(cx, "https://c.com/");
     let state = browser.state();
@@ -335,6 +360,7 @@ fn the_shown_tabs_native_menu_matches_the_old_reference_dump(cx: &mut TestAppCon
     }
     expected.extend(
         [
+            "Sleep Other Tabs [moon.zzz] (off)",
             "---",
             "Close Tab [xmark] ⌘W",
             "Close Tabs [xmark.square] ›",
@@ -475,62 +501,6 @@ fn a_pinned_calendar_gets_the_old_calendar_menu() {
     );
 }
 
-#[test]
-fn plugin_rows_honour_both_whens_and_fold_past_two() {
-    use crate::plugins::model::PluginMenuEntry;
-    use crate::plugins::when::WhenContext;
-    use crate::popovers::tab_menu_extras::plugin_entries;
-    let entry = |plugin: &str, command: &str, when: Option<&str>| PluginMenuEntry {
-        plugin: plugin.into(),
-        plugin_title: format!("{plugin} title"),
-        plugin_icon: None,
-        command: command.into(),
-        title: format!("Run {command}"),
-        icon: Some("puzzlepiece".into()),
-        when: None,
-        command_when: when.map(str::to_owned),
-    };
-    let https = WhenContext {
-        url_scheme: "https".into(),
-        ..WhenContext::default()
-    };
-    let entries = vec![
-        entry("reader", "summarize", Some("urlScheme == 'https'")),
-        entry("many", "a", None),
-        entry("many", "b", None),
-        entry("many", "c", None),
-    ];
-    let rows = plugin_entries("tab", &entries, &https, &serde_json::Map::new());
-    assert_eq!(
-        deep(&rows),
-        [
-            "Run summarize [puzzlepiece]",
-            "many title [puzzlepiece] ›",
-            "  Run a [puzzlepiece]",
-            "  Run b [puzzlepiece]",
-            "  Run c [puzzlepiece]",
-        ]
-    );
-    match &rows[0] {
-        MenuEntry::Item(item) => match &item.msgs[0] {
-            Msg::PluginMenu { context, .. } => {
-                assert_eq!(context["from"], "menu");
-                assert_eq!(context["slot"], "tab");
-            }
-            other => panic!("{other:?}"),
-        },
-        other => panic!("{other:?}"),
-    }
-    let http = WhenContext {
-        url_scheme: "http".into(),
-        ..WhenContext::default()
-    };
-    assert_eq!(
-        plugin_entries("tab", &entries[..1], &http, &serde_json::Map::new()).len(),
-        0
-    );
-}
-
 #[gpui::test]
 fn clear_recently_closed_is_offered_and_empties_the_list(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
@@ -565,6 +535,7 @@ fn clear_recently_closed_is_offered_and_empties_the_list(cx: &mut TestAppContext
 fn a_top_apps_tile_matches_the_old_reference_dump(cx: &mut TestAppContext) {
     use ardia_state::model::TabPin;
     let browser = Browser::open(cx);
+    remove_default_containers(&browser, cx);
     let a = browser.new_tab(cx, "https://a.com/");
     browser.new_tab(cx, "https://b.com/");
     browser.act(
@@ -623,6 +594,7 @@ fn a_top_apps_tile_matches_the_old_reference_dump(cx: &mut TestAppContext) {
         expected.push("  ---".into());
         expected.push("  Open in WebKit [globe]".into());
     }
+    expected.push("Unload [moon.zzz]".into());
     assert_eq!(lines, expected);
 }
 

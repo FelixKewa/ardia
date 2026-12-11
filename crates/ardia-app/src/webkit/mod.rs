@@ -17,9 +17,12 @@ pub mod notification_workers;
 pub mod notifications;
 pub mod page;
 pub mod page_events;
+pub mod page_file;
 pub mod page_text;
 pub mod passkeys;
 pub mod permissions;
+#[cfg(target_os = "macos")]
+pub mod plugin_scripts;
 pub mod retiring;
 pub mod services;
 pub mod site_answers;
@@ -38,7 +41,23 @@ use std::sync::Arc;
 use ardia_state::TabId;
 
 pub const ZOOM_LEVELS: [f64; 17] = [
-    0.25, 0.333, 0.5, 0.667, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
+    0.25,
+    1.0 / 3.0,
+    0.5,
+    2.0 / 3.0,
+    0.75,
+    0.8,
+    0.9,
+    1.0,
+    1.1,
+    1.25,
+    1.5,
+    1.75,
+    2.0,
+    2.5,
+    3.0,
+    4.0,
+    5.0,
 ];
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -56,7 +75,11 @@ pub struct WebKitNavigation {
 pub enum WebKitEvent {
     Navigation(WebKitNavigation),
     Progress(f64),
-    Committed,
+    Committed {
+        url: String,
+        finished_pending: bool,
+    },
+    PendingLoadEnded,
     Zoom(f64),
     Icons(Vec<String>),
     FindMatches(Option<u32>, u32),
@@ -65,6 +88,9 @@ pub enum WebKitEvent {
         audible: bool,
     },
     Fullscreen(bool),
+    ActivateForPictureInPicture {
+        from_other_app: bool,
+    },
     OpenPopup {
         held: String,
         url: String,
@@ -82,6 +108,8 @@ pub enum WebKitEvent {
     Unsaved(bool),
     Message(services::PageMessage),
     Menu(context_menu::MenuCommand),
+    UnclaimedEscape,
+    PersonInput,
 }
 
 pub type WebKitSink = Arc<dyn Fn(TabId, WebKitEvent) + Send + Sync>;

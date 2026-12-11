@@ -3,14 +3,18 @@ import { StyleSheet, View } from "react-native";
 import { BottomSheet, Host, NavigationDestination, NavigationStack, RNHostView, VStack } from "@expo/ui/swift-ui";
 import { accessibilityHidden, ignoreSafeArea, navigationBarTitleDisplayMode, navigationTitle } from "@expo/ui/swift-ui/modifiers";
 import { refreshSettings } from "../../state/settings/actions";
+import { useAppIconOffered } from "../../state/settings/appIcon";
 import { useSettingsNav } from "../../state/settings/hooks";
 import { closeSettingsFrom, followSettingsPath, settingsDestinationKeys, settingsPath, settingsRouteFromKey, type SettingsRoute } from "../../state/settings/nav";
+import { noteToastHostSettings, useToastHost } from "../../state/toasts/store";
 import { nativeLookColors } from "../../lib/profileLook";
 import { PHONE_SHARING_COPY } from "../../lib/telemetryCopy";
 import { destinationWords, syncWords } from "../../lib/sharedWords";
 import { LookBackdrop, modifierList, profileLook, neverBounces, settingsChrome, settingsUIAvailable, useProfileLook, useTheme } from "../ui";
 import { useNativeChromeUsesGlass, usePublishNativeChromeLook } from "./nativeChromeLook";
 import { ExpoAppearancePage } from "./ExpoAppearancePage";
+import { ExpoAppIconPage } from "./ExpoAppIconPage";
+import { APP_ICON_COPY } from "../../lib/appIcons";
 import { ExpoSiteSettingsPage } from "./ExpoSiteSettingsPage";
 import { ExpoSyncPage } from "./ExpoSyncPage";
 import { ExpoSyncConnectPage } from "./ExpoSyncConnectPage";
@@ -19,9 +23,10 @@ import { ExpoSearchEnginePage } from "./ExpoSearchEnginePage";
 import { ExpoBrowseForMePage } from "./ExpoBrowseForMePage";
 import { ExpoFilterListPage, ExpoFilterListsPage, ExpoMyFiltersPage, ExpoTrustedSitesPage } from "./ExpoBlockingPages";
 import { ExpoClearDataPage } from "./ExpoClearDataPage";
-import { ExpoAboutPage, ExpoLicensesPage } from "./ExpoAboutPages";
+import { ExpoAboutPage, ExpoLicensesPage, ExpoTalkToMeNoticesPage } from "./ExpoAboutPages";
 import { ExpoDefaultBrowserPage, ExpoWhatsSentPage } from "./ExpoInfoPages";
 import { ExpoSettingsRoot } from "./ExpoSettingsRoot";
+import { ExpoPasswordsPage } from "./ExpoPasswordsPage";
 import { ExpoExperimentalPane, ExpoGeneralPane, ExpoPictureInPicturePane, ExpoSearchPane, ExpoTabsPane } from "./ExpoSettingsPanes";
 import { PICTURE_IN_PICTURE_COPY } from "../../state/media/copy";
 import { ExpoSettingsDone } from "./ExpoSettingsDone";
@@ -36,6 +41,7 @@ const CONVERTED: Partial<Record<SettingsRoute["page"], (props: { route: Settings
   search: ExpoSearchPane,
   experimental: ExpoExperimentalPane,
   appearance: ExpoAppearancePage,
+  appIcon: ExpoAppIconPage,
   siteSettings: ExpoSiteSettingsPage,
   sync: ExpoSyncPage,
   syncConnect: ExpoSyncConnectPage,
@@ -48,8 +54,10 @@ const CONVERTED: Partial<Record<SettingsRoute["page"], (props: { route: Settings
   myFilters: ExpoMyFiltersPage,
   clearData: ExpoClearDataPage,
   defaultBrowser: ExpoDefaultBrowserPage,
+  passwords: ExpoPasswordsPage,
   about: ExpoAboutPage,
   licenses: ExpoLicensesPage,
+  talkToMeNotices: ExpoTalkToMeNoticesPage,
   whatsSent: ExpoWhatsSentPage,
 };
 
@@ -62,6 +70,7 @@ const TITLES: Record<SettingsRoute["page"], string> = {
   experimental: "Experimental",
   appearance: "Appearance",
   theme: "Theme",
+  appIcon: APP_ICON_COPY.title,
   searchEngine: "Search Engine",
   browseForMe: "Browse for Me",
   pageSummary: "Pinch to Summarize",
@@ -73,11 +82,13 @@ const TITLES: Record<SettingsRoute["page"], string> = {
   clearData: "Clear Browsing Data",
   sync: destinationWords.sync,
   defaultBrowser: "Default Browser",
+  passwords: "Passwords",
   syncConnect: syncWords.connect,
   syncWords: syncWords.enterRecoveryPhrase,
   syncScan: syncWords.scanCode,
   about: "About Ardia",
   licenses: "Open Source Licenses",
+  talkToMeNotices: "Talk to Me’s Engine",
   whatsSent: PHONE_SHARING_COPY.whatsSent,
 };
 
@@ -100,6 +111,7 @@ export function ExpoSettingsSheet() {
   const generation = useSettingsNav((s) => s.generation);
   useRefreshWhileOpen(open);
   usePublishNativeChromeLook();
+  useEffect(() => () => useToastHost.setState({ settingsToken: null }), []);
   return (
     <Host testID="expoSettingsSheet" style={styles.anchor} pointerEvents="none">
       <BottomSheet isPresented={open} presentationToken={generation} onIsPresentedChange={presentationIgnored} onPresentation={settingsSheetPresentation}>
@@ -113,6 +125,7 @@ const presentationIgnored = () => undefined;
 
 function settingsSheetPresentation({ phase, token }: { phase: "appear" | "disappear" | "release" | "dismiss"; token: number }) {
   if (phase === "release" || phase === "dismiss") closeSettingsFrom(token);
+  if (phase === "appear" || phase === "dismiss") noteToastHostSettings(phase, token);
 }
 
 function useRefreshWhileOpen(open: boolean) {
@@ -128,6 +141,7 @@ export function SettingsNavigation() {
   const dark = useTheme().dark;
   const glass = useNativeChromeUsesGlass();
   const generation = useSettingsNav((s) => s.generation);
+  useAppIconOffered();
   const kept = useRef({ stack, generation });
   if (open && stack.length) kept.current = { stack, generation };
   const shown = open ? stack : kept.current.stack;
@@ -168,7 +182,7 @@ export const HERO_TITLED = new Set<SettingsRoute["page"]>(["sync", "syncConnect"
 
 export const placeholderTitle = (page: SettingsRoute["page"]) => (HERO_TITLED.has(page) ? "" : TITLES[page]);
 
-const HELD_UNTIL_PUSHED = new Set<SettingsRoute["page"]>(["sync", "syncConnect", "syncWords", "clearData", "trustedSites", "myFilters"]);
+const HELD_UNTIL_PUSHED = new Set<SettingsRoute["page"]>(["sync", "syncConnect", "syncWords", "clearData", "trustedSites", "myFilters", "talkToMeNotices"]);
 
 export const drawnBeforePush = (page: SettingsRoute["page"]) => CONVERTED[page] !== undefined && !HELD_UNTIL_PUSHED.has(page);
 

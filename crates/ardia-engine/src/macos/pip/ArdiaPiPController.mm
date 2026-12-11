@@ -17,6 +17,13 @@ namespace ardia_pip {
 
 NSString *const kZoomDefault = @"ACPictureInPictureZoom";
 
+void StyleVideoClip(CALayer *layer) {
+  layer.cornerCurve = kCACornerCurveCircular;
+  layer.masksToBounds = YES;
+  layer.borderWidth = 1;
+  layer.borderColor = [NSColor colorWithWhite:1 alpha:0.17].CGColor;
+}
+
 }
 
 namespace {
@@ -222,15 +229,7 @@ NSString *CornerName(int corner) {
 - (void)roundCorners {
   NSView *content = _window.contentView;
   content.wantsLayer = YES;
-  CALayer *layer = content.layer;
-  if (layer.cornerCurve != kCACornerCurveCircular || !layer.masksToBounds) {
-    layer.cornerCurve = kCACornerCurveCircular;
-    layer.masksToBounds = YES;
-  }
-  CALayer *rim = _overlay.layer;
-  rim.cornerCurve = kCACornerCurveCircular;
-  rim.borderWidth = 1;
-  rim.borderColor = [NSColor colorWithWhite:1 alpha:kRimAlpha].CGColor;
+  StyleVideoClip(content.layer);
   [self fitCorners:NO];
   _window.opaque = NO;
   _window.backgroundColor = NSColor.clearColor;
@@ -246,26 +245,23 @@ NSString *CornerName(int corner) {
 }
 
 - (void)bendCornersTo:(CGFloat)radius animated:(BOOL)animated {
-  CALayer *content = _window.contentView.layer, *rim = _overlay.layer;
-  if (!content || !rim) return;
-  if (animated && content.cornerRadius == radius && rim.cornerRadius == radius) return;
+  CALayer *layer = _window.contentView.layer;
+  if (!layer || (animated && layer.cornerRadius == radius)) return;
   __weak NSWindow *window = _window;
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
   [CATransaction setCompletionBlock:^{ [window invalidateShadow]; }];
-  for (CALayer *layer in @[ content, rim ]) {
-    if (animated) {
-      CABasicAnimation *bend = [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
-      bend.fromValue = @((layer.presentationLayer ?: layer).cornerRadius);
-      bend.toValue = @(radius);
-      bend.duration = kCornerBendDuration;
-      bend.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-      [layer addAnimation:bend forKey:@"cornerRadius"];
-    } else {
-      [layer removeAnimationForKey:@"cornerRadius"];
-    }
-    layer.cornerRadius = radius;
+  if (animated) {
+    CABasicAnimation *bend = [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
+    bend.fromValue = @((layer.presentationLayer ?: layer).cornerRadius);
+    bend.toValue = @(radius);
+    bend.duration = kCornerBendDuration;
+    bend.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [layer addAnimation:bend forKey:@"cornerRadius"];
+  } else {
+    [layer removeAnimationForKey:@"cornerRadius"];
   }
+  layer.cornerRadius = radius;
   [CATransaction commit];
 }
 
@@ -293,10 +289,17 @@ NSString *CornerName(int corner) {
 
 - (void)backToTabFromMenu:(id)sender { [self backToTab]; }
 
-- (void)backToTab {
+- (void)backToTab { [self backToTabBecause:@"Back to Tab (menu)"]; }
+
+- (void)backToTabFromDoubleClick {
+  [self.view emit:@"pictureInPictureDoubleClickedBack" payload:[(_dragStamp ?: ACPiPStamp.begin) onto:@{}]];
+  [self backToTabBecause:@"Back to Tab (double click)"];
+}
+
+- (void)backToTabBecause:(NSString *)why {
   ACPiPSource *view = self.view;
   if (!view) return;
-  const BOOL fromOtherApp = ActivateApp(@"Back to Tab (menu)");
+  const BOOL fromOtherApp = ActivateApp(why);
   [view emit:@"activateRequest" payload:@{@"reason" : @"pictureInPicture", @"fromOtherApp" : @(fromOtherApp)}];
   [view exitPictureInPicture];
 }
@@ -355,7 +358,9 @@ NSString *CornerName(int corner) {
 }
 
 - (NSScreen *)gestureHome {
-  return _stashedEdge != ArdiaPiPEdgeNone && _stashScreen ? _stashScreen : [self homeScreen];
+  NSScreen *stashScreen = _stashScreen;
+  const BOOL connected = stashScreen && [NSScreen.screens indexOfObjectIdenticalTo:stashScreen] != NSNotFound;
+  return _stashedEdge != ArdiaPiPEdgeNone && connected ? stashScreen : [self homeScreen];
 }
 
 - (void)rescueIfLost {
@@ -382,7 +387,7 @@ NSString *CornerName(int corner) {
 }
 
 - (void)unstash {
-  if (_stashedEdge != ArdiaPiPEdgeNone) [self leaveTuckAt:_stashedEdge on:[self homeScreen].visibleFrame velocity:NSZeroPoint];
+  if (_stashedEdge != ArdiaPiPEdgeNone) [self leaveTuckAt:_stashedEdge on:[self gestureHome].visibleFrame velocity:NSZeroPoint];
 }
 
 - (NSRect)leaveTuckAt:(ArdiaPiPEdge)edge on:(NSRect)visible velocity:(NSPoint)velocity {

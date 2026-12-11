@@ -32,6 +32,7 @@ pub const OPEN_PASSWORDS: &str = "settings:sub:open:passwords";
 pub const OPEN_ADDRESSES: &str = "settings:sub:open:addresses";
 pub const OPEN_CARDS: &str = "settings:sub:open:cards";
 pub const OPEN_SITES: &str = "settings:sub:open:sites";
+pub const OPEN_SITE_SEARCH: &str = "settings:sub:open:siteSearch";
 pub const OPEN_OTHER_ENGINES: &str = "settings:sub:open:otherEngines";
 pub const EXPORT_BOOKMARKS: &str = "settings:sub:exportBookmarks";
 pub const SECTION_TOP: f32 = 20.0;
@@ -48,6 +49,7 @@ pub enum Detail {
     Cards,
     Sites,
     Site(String),
+    SiteSearch,
     OtherEngines,
     Extension(String),
     FilterLists,
@@ -63,6 +65,7 @@ impl Detail {
             Detail::Cards => "cards".into(),
             Detail::Sites => "sites".into(),
             Detail::Site(origin) => format!("site:{origin}"),
+            Detail::SiteSearch => "siteSearch".into(),
             Detail::OtherEngines => "otherEngines".into(),
             Detail::Extension(id) => format!("extension:{id}"),
             Detail::FilterLists => "filterLists".into(),
@@ -77,6 +80,7 @@ impl Detail {
             "addresses" => Detail::Addresses,
             "cards" => Detail::Cards,
             "sites" => Detail::Sites,
+            "siteSearch" => Detail::SiteSearch,
             "otherEngines" => Detail::OtherEngines,
             "filterLists" => Detail::FilterLists,
             "crashDetails" => Detail::CrashDetails,
@@ -116,6 +120,10 @@ pub enum Sheet {
         error: Option<String>,
     },
     Engine {
+        id: Option<String>,
+        error: Option<String>,
+    },
+    SiteSearch {
         id: Option<String>,
         error: Option<String>,
     },
@@ -167,6 +175,13 @@ pub struct SubState {
     pub list_typed: String,
     pub list_tried: bool,
     pub list_note: Option<(String, bool)>,
+    pub filters_input: Option<Entity<TextInput>>,
+    pub filters_loaded: Option<(ProfileId, String)>,
+    pub filters_profile: Option<ProfileId>,
+    pub filters_typed: String,
+    pub filters_busy: bool,
+    pub filters_conflict: bool,
+    pub filters_note: Option<(String, bool)>,
     pub data_status: Option<String>,
     pub data_busy: bool,
     pub blocker_asked: std::cell::Cell<bool>,
@@ -175,6 +190,8 @@ pub struct SubState {
     pub engine_pending: Option<ardia_state::settings::EngineMode>,
     pub(crate) reveal_ticket: u64,
     pub(crate) list_watch: Option<Subscription>,
+    pub(crate) filters_ticket: u64,
+    pub(crate) filters_watch: Option<Subscription>,
     pub(crate) memo: crate::settings::memo::Memos,
     subscriptions: Vec<Subscription>,
     search_watch: Option<Subscription>,
@@ -183,6 +200,25 @@ pub struct SubState {
 impl SubState {
     pub fn sheet_open(&self) -> bool {
         self.sheet.is_some()
+    }
+
+    pub fn set_style(
+        &self,
+        style: crate::primitives::text_input::InputStyle,
+        cx: &mut Context<SettingsWindowView>,
+    ) {
+        if let Some(search) = &self.search {
+            search.update(cx, |input, cx| input.set_style(style, cx));
+        }
+        if let Some(list_input) = &self.list_input {
+            list_input.update(cx, |input, cx| input.set_style(style, cx));
+        }
+        if let Some(filters_input) = &self.filters_input {
+            filters_input.update(cx, |input, cx| input.set_style(style, cx));
+        }
+        for field in &self.fields {
+            field.update(cx, |input, cx| input.set_style(style, cx));
+        }
     }
 }
 
@@ -215,7 +251,7 @@ pub fn prepare_detail(
         let search = view
             .sub
             .search
-            .get_or_insert_with(|| cx.new(|cx| TextInput::new("Search", cx)));
+            .get_or_insert_with(|| cx.new(|cx| TextInput::new("Search", cx).tab_to_next()));
         let search = search.clone();
         let style = text_field_style(&view.look);
         search.update(cx, |input, cx| {
@@ -225,6 +261,7 @@ pub fn prepare_detail(
         view.sub.search_watch =
             Some(
                 cx.subscribe_in(&search, window, |view, input, event: &InputEvent, _, cx| {
+                    view.away = false;
                     if matches!(event, InputEvent::Changed { .. }) {
                         view.sub.query = input.read(cx).text().to_owned();
                         cx.notify();
@@ -234,12 +271,23 @@ pub fn prepare_detail(
     }
     if detail == Some(&Detail::FilterLists) {
         crate::settings::general_subpages::prepare_list_input(view, window, cx);
+        crate::settings::general_subpages::prepare_filters_input(view, window, cx);
         view.host
             .content_blocker_command(crate::site::model::ContentBlockerCommand::Refresh);
     }
     if detail == Some(&Detail::CrashDetails) {
         view.sub.data_status = None;
     }
+}
+
+pub(crate) fn drop_search(
+    view: &mut SettingsWindowView,
+    cx: &mut Context<SettingsWindowView>,
+) -> bool {
+    if let Some(search) = &view.sub.search {
+        search.update(cx, |input, cx| input.clear(cx));
+    }
+    !std::mem::take(&mut view.sub.query).is_empty()
 }
 
 pub fn open_detail(
@@ -274,6 +322,7 @@ fn profile_detail(view: &SettingsWindowView, detail: Detail) -> Option<AnyElemen
         Detail::Cards => cards_page(view, &profile),
         Detail::Sites => sites_page(view, &profile),
         Detail::Site(origin) => site_page(view, &profile, &origin),
+        Detail::SiteSearch => site_search_page(view),
         Detail::OtherEngines => other_engines_page(view),
         Detail::Extension(id) => extension_page(view, &profile, &id),
         Detail::FilterLists | Detail::CrashDetails | Detail::Plugin(_) => return None,
@@ -484,7 +533,7 @@ pub fn menu_popup(
                 gpui::deferred(
                     popover(
                         SharedString::from(format!("popup-menu:{id}")),
-                        false,
+                        p.glass,
                         width,
                         &p,
                     )
@@ -519,18 +568,40 @@ fn unlocked(view: &SettingsWindowView, profile: &ProfileId) -> bool {
         .unwrap_or(false)
 }
 
-pub fn password_manager_apps_note(in_applications: bool) -> &'static str {
-    if in_applications {
-        "1Password, Bitwarden, KeePassXC and Proton Pass extensions connect to their Mac apps. For 1Password, add Ardia once: in the 1Password app, open Settings › Browser › Add Browser and choose Ardia."
-    } else {
-        "1Password, Bitwarden, KeePassXC and Proton Pass extensions connect to their Mac apps. For 1Password, move Ardia to your Applications folder and reopen it (1Password only connects to browsers there), then in the 1Password app open Settings › Browser › Add Browser and choose it."
+pub fn password_manager_apps_note(
+    platform: crate::platform_copy::Platform,
+    in_applications: bool,
+) -> &'static str {
+    use crate::platform_copy::Platform;
+    match platform {
+        Platform::Linux => {
+            "1Password, Bitwarden, KeePassXC and Proton Pass extensions connect to their desktop apps. For 1Password, add ardia on its own line to /etc/1password/custom_allowed_browsers (owned by root, writable only by root), then quit and reopen 1Password."
+        }
+        Platform::Windows => {
+            "1Password, Bitwarden, KeePassXC and Proton Pass extensions connect to their desktop apps."
+        }
+        Platform::Mac if in_applications => {
+            "1Password, Bitwarden, KeePassXC and Proton Pass extensions connect to their Mac apps. For 1Password, add Ardia once: in the 1Password app, open Settings › Browser › Add Browser and choose Ardia."
+        }
+        Platform::Mac => {
+            "1Password, Bitwarden, KeePassXC and Proton Pass extensions connect to their Mac apps. For 1Password, move Ardia to your Applications folder and reopen it (1Password only connects to browsers there), then in the 1Password app open Settings › Browser › Add Browser and choose it."
+        }
     }
 }
 
-fn in_applications_folder() -> bool {
-    std::env::current_exe()
-        .map(|path| path.starts_with("/Applications"))
-        .unwrap_or(true)
+pub const fn passwords_detail(platform: crate::platform_copy::Platform) -> &'static str {
+    use crate::platform_copy::Platform;
+    match platform {
+        Platform::Mac => {
+            "Saved on this Mac, separately for each profile, and encrypted with a key in your Keychain."
+        }
+        Platform::Windows => {
+            "Saved on this PC, separately for each profile, and encrypted with a key in Windows protected storage."
+        }
+        Platform::Linux => {
+            "Saved on this computer, separately for each profile, and encrypted with a key in your keyring."
+        }
+    }
 }
 
 fn passwords_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement {
@@ -538,9 +609,9 @@ fn passwords_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement 
     let mut out: Vec<AnyElement> = vec![first_header(
         &p,
         "Passwords",
-        Some(SharedString::new_static(
-            "Saved on this Mac, separately for each profile, and encrypted with a key in your Keychain.",
-        )),
+        Some(SharedString::new_static(passwords_detail(
+            crate::platform_copy::PLATFORM,
+        ))),
         None,
     )];
     out.push(
@@ -584,7 +655,10 @@ fn passwords_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement 
                             .child(icon(Icon::QuestionCircle, 15., p.icon)),
                     )
                     .title_line("Password manager apps")
-                    .description(password_manager_apps_note(in_applications_folder()))
+                    .description(password_manager_apps_note(
+                        crate::platform_copy::PLATFORM,
+                        crate::settings::extras::in_applications_folder(),
+                    ))
                     .into_any_element(),
             ],
         )
@@ -604,13 +678,15 @@ fn passwords_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement 
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::title()))
                         .font_weight(FontWeight::MEDIUM)
-                        .child("Passwords are locked"),
+                        .child(crate::i18n::t("Passwords are locked")),
                 )
                 .child(
                     div()
                         .text_size(px(crate::primitives::tokens::type_size::small()))
                         .text_color(p.text_secondary)
-                        .child("Unlock with Touch ID or your login password to see them."),
+                        .child(crate::i18n::t(
+                            "Unlock with Touch ID or your login password to see them.",
+                        )),
                 )
                 .child(tagged(
                     "passwords-unlock".into(),
@@ -693,7 +769,7 @@ fn passwords_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement 
             &p,
             format!("settings:passwords:{profile}"),
             &view.scroll,
-            shown.items.clone(),
+            &shown,
             |ix| {
                 let index = shown.rows[ix];
                 let saved = &saved_rows[index].saved;
@@ -742,7 +818,7 @@ fn passwords_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement 
             &p,
             format!("settings:neverSaved:{profile}"),
             &view.scroll,
-            never.items.clone(),
+            &never,
             |ix| {
                 let origin = &never.rows[ix];
                 row(format!("never:{origin}"), &p)
@@ -956,7 +1032,7 @@ fn sites_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement {
             &p,
             format!("settings:sites:{profile}"),
             &view.scroll,
-            list.items.clone(),
+            list,
             |ix| {
                 let origin = &list.rows[ix];
                 let emit = view.emit.clone();
@@ -989,7 +1065,7 @@ fn sites_page(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement {
             &p,
             format!("settings:zooms:{profile}"),
             &view.scroll,
-            zooms.items.clone(),
+            &zooms,
             |ix| {
                 let (host, level) = &zooms.rows[ix];
                 row(format!("zoom:{host}"), &p)
@@ -1130,6 +1206,91 @@ fn site_page(view: &SettingsWindowView, profile: &ProfileId, origin: &str) -> An
         .into_any_element()
 }
 
+fn brand_swatch(hex: &str, size: f32, p: &Palette) -> Option<AnyElement> {
+    let color = ardia_theme::RgbaColor::parse_hex_rgb(hex)?;
+    Some(
+        div()
+            .flex_none()
+            .size(px(size))
+            .rounded_full()
+            .bg(crate::primitives::theme_bridge::hsla(color))
+            .border_1()
+            .border_color(p.control_border)
+            .into_any_element(),
+    )
+}
+
+fn site_search_page(view: &SettingsWindowView) -> AnyElement {
+    let p = view.look.p;
+    let default_profile = panes::default_profile(view);
+    let sites = &view.state.settings.custom_site_searches;
+    let rows: Vec<AnyElement> = if sites.is_empty() {
+        vec![
+            row("site-search-none", &p)
+                .title_line("No custom site searches")
+                .description("Add a site with a URL where %s stands for the search terms.")
+                .into_any_element(),
+        ]
+    } else {
+        sites
+            .iter()
+            .map(|site| site_search_row(view, &default_profile, site))
+            .collect()
+    };
+    div()
+        .child(first_header(
+            &p,
+            "Site search",
+            Some(SharedString::new_static(
+                "Type a site address or shortcut and press Tab to search directly, while keeping your default search engine.",
+            )),
+            Some(
+                button(
+                    view,
+                    "site-search-add",
+                    "Add…",
+                    cmd(format!("{COMMAND}siteSearch:new")),
+                )
+                .icon(Icon::Plus)
+                .into_any_element(),
+            ),
+        ))
+        .child(group(&p, rows))
+        .into_any_element()
+}
+
+fn site_search_row(
+    view: &SettingsWindowView,
+    profile: &ProfileId,
+    site: &ardia_state::omnibox::CustomSiteSearch,
+) -> AnyElement {
+    let p = view.look.p;
+    let mut line = row(format!("site-search:{}", site.id), &p)
+        .icon(site_icon(
+            view,
+            profile,
+            &format!("https://{}", site.host()),
+            16.,
+        ))
+        .title_line(site.name.clone())
+        .description(format!("{} · {}", site.keyword, site.url));
+    if let Some(swatch) = site
+        .brand_color
+        .as_deref()
+        .and_then(|hex| brand_swatch(hex, 12., &p))
+    {
+        line = line.child(swatch);
+    }
+    line.child(glyph_button(
+        view,
+        format!("site-search-edit:{}", site.id),
+        Icon::Pencil,
+        "Edit",
+        cmd(format!("{COMMAND}siteSearch:edit:{}", site.id)),
+    ))
+    .into_any_element()
+}
+
 fn other_engines_page(view: &SettingsWindowView) -> AnyElement {
     let p = view.look.p;
     let settings = &view.state.settings;
@@ -1160,7 +1321,7 @@ fn other_engines_page(view: &SettingsWindowView) -> AnyElement {
             &p,
             "Other search engines",
             Some(SharedString::new_static(
-                "Type a shortcut and press Tab to search a site directly.",
+                "Additional search engines you can set as default or search with a shortcut.",
             )),
             Some(
                 button(
@@ -1252,6 +1413,13 @@ fn engine_row(
         ))
         .title_line(engine.name.clone())
         .description(engine_description(engine));
+    if let Some(swatch) = engine
+        .brand_color
+        .as_deref()
+        .and_then(|hex| brand_swatch(hex, 12., &p))
+    {
+        line = line.child(swatch);
+    }
     if editable {
         line = line.child(glyph_button(
             view,
@@ -1274,7 +1442,7 @@ fn engine_row(
                 div()
                     .text_size(px(crate::primitives::tokens::type_size::small()))
                     .text_color(p.text_secondary)
-                    .child("Default"),
+                    .child(crate::i18n::t("Default")),
             )
             .into_any_element()
     } else {
@@ -1387,7 +1555,9 @@ pub fn installed_extensions_list(view: &SettingsWindowView, profile: &ProfileId)
         return div().into_any_element();
     };
     virtual_list(format!("settings:extensions:{profile}"), &view.scroll)
-        .items(listed.items.clone())
+        .items_with(listed.revision, listed.items.len(), |ix| {
+            listed.items[ix].clone()
+        })
         .render(|ix, _| {
             let ExtensionRow {
                 ext,
@@ -1575,11 +1745,14 @@ fn extension_page(view: &SettingsWindowView, profile: &ProfileId, id: &str) -> A
         settings_rows.push(
             row("ext-options", &p)
                 .title_line("Extension options")
-                .child(button(
-                    view,
-                    "ext-options-open",
-                    "Open",
-                    panes::open_page_owned(view, url.clone()),
+                .child(tagged(
+                    "ext-options-open".into(),
+                    button(
+                        view,
+                        "ext-options-open",
+                        "Open",
+                        panes::open_page_in_profile(profile, url.clone()),
+                    ),
                 ))
                 .into_any_element(),
         );
@@ -1588,16 +1761,19 @@ fn extension_page(view: &SettingsWindowView, profile: &ProfileId, id: &str) -> A
         settings_rows.push(
             row("ext-store", &p)
                 .title_line("View in Chrome Web Store")
-                .child(button(
-                    view,
-                    "ext-store-open",
-                    "Open",
-                    panes::open_page_owned(view, url.clone()),
+                .child(tagged(
+                    "ext-store-open".into(),
+                    button(
+                        view,
+                        "ext-store-open",
+                        "Open",
+                        panes::open_page_in_profile(profile, url.clone()),
+                    ),
                 ))
                 .into_any_element(),
         );
     }
-    if !ext.from_web_store {
+    if ext.source == ardia_state::extension_rules::ExtensionInstallSource::Unpacked {
         let mut reload = row("ext-reload", &p).title_line("Reload");
         if let Some(path) = &ext.path {
             reload = reload.description(path.clone());
@@ -1738,7 +1914,7 @@ fn new_field(
 ) -> Entity<TextInput> {
     let style = text_field_style(&view.look);
     let placeholder = placeholder.to_owned();
-    let input = cx.new(|cx| TextInput::new(placeholder, cx));
+    let input = cx.new(|cx| TextInput::new(placeholder, cx).tab_to_next());
     let text = text.to_owned();
     input.update(cx, |input, cx| {
         input.set_style(style, cx);
@@ -1749,12 +1925,12 @@ fn new_field(
         window,
         |view, _, event: &InputEvent, window, cx| match event {
             InputEvent::Submit(_) => save_sheet(view, window, cx),
-            InputEvent::Cancel => close_sheet(view, window, cx),
+            InputEvent::Cancel => view.dismiss_top(window, cx),
             InputEvent::Changed { .. } => {
                 match view.sub.sheet.as_mut() {
-                    Some(Sheet::Card { error, .. }) | Some(Sheet::Engine { error, .. }) => {
-                        *error = None
-                    }
+                    Some(Sheet::Card { error, .. })
+                    | Some(Sheet::Engine { error, .. })
+                    | Some(Sheet::SiteSearch { error, .. }) => *error = None,
                     Some(Sheet::AddSite {
                         error,
                         offer,
@@ -2081,7 +2257,15 @@ fn save_sheet(
             let name = field_text(view, 0, cx);
             let keyword = field_text(view, 1, cx);
             let url = field_text(view, 2, cx);
-            match engine_patch(view, id.as_deref(), &name, &keyword, &url) {
+            let brand_color = field_text(view, 3, cx);
+            match engine_patch_with_color(
+                &view.state.settings,
+                id.as_deref(),
+                &name,
+                &keyword,
+                &url,
+                &brand_color,
+            ) {
                 Ok(patch) => {
                     view.host.dispatch(Action::UpdateSettings {
                         patch,
@@ -2097,12 +2281,44 @@ fn save_sheet(
                 }
             }
         }
+        Some(Sheet::SiteSearch { id, .. }) => {
+            let name = field_text(view, 0, cx);
+            let keyword = field_text(view, 1, cx);
+            let url = field_text(view, 2, cx);
+            let brand_color = field_text(view, 3, cx);
+            match site_search_patch_for(
+                &view.state.settings,
+                id.as_deref(),
+                &name,
+                &keyword,
+                &url,
+                &brand_color,
+            ) {
+                Ok(patch) => {
+                    view.host.dispatch(Action::UpdateSettings {
+                        patch,
+                        from_sync: false,
+                    });
+                    close_sheet(view, window, cx);
+                }
+                Err(message) => {
+                    if let Some(Sheet::SiteSearch { error, .. }) = view.sub.sheet.as_mut() {
+                        *error = Some(message);
+                    }
+                    cx.notify();
+                }
+            }
+        }
         _ => {}
     }
 }
 
 pub fn new_engine_id(now_ms: u64, counter: u64) -> String {
     format!("engine-{}-{}", radix36(now_ms), radix36(counter))
+}
+
+pub fn new_site_search_id(now_ms: u64, counter: u64) -> String {
+    format!("site-{}-{}", radix36(now_ms), radix36(counter))
 }
 
 fn radix36(mut n: u64) -> String {
@@ -2120,6 +2336,7 @@ fn radix36(mut n: u64) -> String {
 }
 
 static ENGINE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SITE_SEARCH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn engine_patch(
     view: &SettingsWindowView,
@@ -2138,7 +2355,18 @@ pub fn engine_patch_for(
     keyword: &str,
     url: &str,
 ) -> Result<ardia_state::settings::SettingsPatch, String> {
-    use ardia_state::omnibox::engines::{all_engines, validate_engine};
+    engine_patch_with_color(settings, id, name, keyword, url, "")
+}
+
+pub fn engine_patch_with_color(
+    settings: &ardia_state::settings::Settings,
+    id: Option<&str>,
+    name: &str,
+    keyword: &str,
+    url: &str,
+    brand_color: &str,
+) -> Result<ardia_state::settings::SettingsPatch, String> {
+    use ardia_state::omnibox::engines::{all_engines, validate_engine_with_color};
     let mut list = settings.custom_search_engines.clone();
     if let Some(id) = id
         && !list.iter().any(|e| e.id == id)
@@ -2146,7 +2374,17 @@ pub fn engine_patch_for(
         return Err("This search engine no longer exists.".to_owned());
     }
     let engines = all_engines(&list, &settings.extension_search_engines, "");
-    let mut engine = validate_engine(name, keyword, url, &engines, id)?;
+    let mut engine = validate_engine_with_color(name, keyword, url, brand_color, &engines, id)?;
+    if settings
+        .custom_site_searches
+        .iter()
+        .any(|s| ardia_state::omnibox::site_search::same_shortcut(&s.keyword, &engine.keyword))
+    {
+        return Err(format!(
+            "“{}” is already used by another site search.",
+            engine.keyword
+        ));
+    }
     match id {
         Some(id) => {
             engine.id = id.to_owned();
@@ -2166,6 +2404,66 @@ pub fn engine_patch_for(
         "customSearchEngines",
         serde_json::to_value(&list).unwrap_or(Value::Array(Vec::new())),
     ))
+}
+
+pub fn site_search_patch_for(
+    settings: &ardia_state::settings::Settings,
+    id: Option<&str>,
+    name: &str,
+    keyword: &str,
+    url: &str,
+    brand_color: &str,
+) -> Result<ardia_state::settings::SettingsPatch, String> {
+    use ardia_state::omnibox::engines::all_engines;
+    use ardia_state::omnibox::site_search::validate_site_search;
+    let mut list = settings.custom_site_searches.clone();
+    if let Some(id) = id
+        && !list.iter().any(|s| s.id == id)
+    {
+        return Err("This site search no longer exists.".to_owned());
+    }
+    let engines = all_engines(
+        &settings.custom_search_engines,
+        &settings.extension_search_engines,
+        &settings.custom_search_url,
+    );
+    let mut site = validate_site_search(name, keyword, url, brand_color, &list, &engines, id)?;
+    match id {
+        Some(id) => {
+            site.id = id.to_owned();
+            for existing in list.iter_mut() {
+                if existing.id == id {
+                    *existing = site.clone();
+                }
+            }
+        }
+        None => {
+            let counter =
+                SITE_SEARCH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            site.id = new_site_search_id(ardia_state::store::now_ms() as u64, counter);
+            list.push(site);
+        }
+    }
+    Ok(ardia_state::settings::SettingsPatch::new().set(
+        "customSiteSearches",
+        serde_json::to_value(&list).unwrap_or(Value::Array(Vec::new())),
+    ))
+}
+
+pub fn remove_site_search_patch(
+    settings: &ardia_state::settings::Settings,
+    id: &str,
+) -> ardia_state::settings::SettingsPatch {
+    let list: Vec<_> = settings
+        .custom_site_searches
+        .iter()
+        .filter(|s| s.id != id)
+        .cloned()
+        .collect();
+    ardia_state::settings::SettingsPatch::new().set(
+        "customSiteSearches",
+        serde_json::to_value(&list).unwrap_or(Value::Array(Vec::new())),
+    )
 }
 
 pub fn remove_engine_patch(
@@ -2444,6 +2742,7 @@ pub fn run(
                     origin: saved.origin,
                     username: saved.username,
                 },
+                window,
                 cx,
             );
         }
@@ -2456,6 +2755,7 @@ pub fn run(
                     profile,
                     id: saved.id,
                 },
+                window,
                 cx,
             ),
             Some(Sheet::Card {
@@ -2468,6 +2768,7 @@ pub fn run(
                     profile,
                     id: saved.id,
                 },
+                window,
                 cx,
             ),
             _ => {}
@@ -2530,6 +2831,7 @@ pub fn run(
                     view,
                     question,
                     SettingsCall::UninstallExtension { profile, id },
+                    window,
                     cx,
                 );
             }
@@ -2647,15 +2949,16 @@ fn run_parameterised(
     } else if let Some(host) = rest.strip_prefix("zoomReset:") {
         fire(
             view,
-            SettingsCall::SetZoom {
+            SettingsCall::ResetZoom {
                 profile,
                 host: host.to_owned(),
-                level: 1.0,
             },
             cx,
         );
     } else if let Some(rest) = rest.strip_prefix("engine:") {
         run_engine(view, rest, window, cx);
+    } else if let Some(rest) = rest.strip_prefix("siteSearch:") {
+        run_site_search(view, rest, window, cx);
     } else if let Some(rest) = rest.strip_prefix("ext:enable:") {
         if let Some((on, id)) = rest.split_once(':') {
             fire(
@@ -2962,6 +3265,19 @@ pub fn install_sheet_for(result: &Result<Value, String>) -> Option<Sheet> {
     }
 }
 
+const SEARCH_FIELD_NAMES: [&str; 4] = [
+    "Name",
+    "Shortcut",
+    "URL with %s in place of the query",
+    "Brand colour (optional)",
+];
+
+fn name_search_fields(view: &SettingsWindowView, cx: &mut Context<SettingsWindowView>) {
+    for (field, name) in view.sub.fields.iter().zip(SEARCH_FIELD_NAMES) {
+        field.update(cx, |input, _| input.set_label(name));
+    }
+}
+
 fn run_engine(
     view: &mut SettingsWindowView,
     rest: &str,
@@ -2982,10 +3298,12 @@ fn run_engine(
                     "https://en.wikipedia.org/w/index.php?search=%s",
                     String::new(),
                 ),
+                ("#D97757", String::new()),
             ],
             window,
             cx,
         );
+        name_search_fields(view, cx);
     } else if let Some(id) = rest.strip_prefix("edit:") {
         let Some(engine) = view
             .state
@@ -3007,21 +3325,86 @@ fn run_engine(
                 ("Wikipedia", engine.name),
                 ("w", engine.keyword),
                 ("https://en.wikipedia.org/w/index.php?search=%s", engine.url),
+                ("#D97757", engine.brand_color.unwrap_or_default()),
             ],
             window,
             cx,
         );
+        name_search_fields(view, cx);
     } else if rest == "delete"
         && let Some(Sheet::Engine { id: Some(id), .. }) = view.sub.sheet.clone()
     {
-        {
-            let patch = remove_engine_patch(&view.state.settings, &id);
-            view.host.dispatch(Action::UpdateSettings {
-                patch,
-                from_sync: false,
-            });
-            close_sheet(view, window, cx);
-        }
+        let patch = remove_engine_patch(&view.state.settings, &id);
+        view.host.dispatch(Action::UpdateSettings {
+            patch,
+            from_sync: false,
+        });
+        close_sheet(view, window, cx);
+    }
+}
+
+fn run_site_search(
+    view: &mut SettingsWindowView,
+    rest: &str,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindowView>,
+) {
+    if rest == "new" {
+        open_sheet(
+            view,
+            Sheet::SiteSearch {
+                id: None,
+                error: None,
+            },
+            &[
+                ("Wikipedia", String::new()),
+                ("w or wiki", String::new()),
+                (
+                    "https://en.wikipedia.org/w/index.php?search=%s",
+                    String::new(),
+                ),
+                ("#D97757", String::new()),
+            ],
+            window,
+            cx,
+        );
+        name_search_fields(view, cx);
+    } else if let Some(id) = rest.strip_prefix("edit:") {
+        let Some(site) = view
+            .state
+            .settings
+            .custom_site_searches
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        open_sheet(
+            view,
+            Sheet::SiteSearch {
+                id: Some(site.id.clone()),
+                error: None,
+            },
+            &[
+                ("Wikipedia", site.name),
+                ("w or wiki", site.keyword),
+                ("https://en.wikipedia.org/w/index.php?search=%s", site.url),
+                ("#D97757", site.brand_color.unwrap_or_default()),
+            ],
+            window,
+            cx,
+        );
+        name_search_fields(view, cx);
+    } else if rest == "delete"
+        && let Some(Sheet::SiteSearch { id: Some(id), .. }) = view.sub.sheet.clone()
+    {
+        let patch = remove_site_search_patch(&view.state.settings, &id);
+        view.host.dispatch(Action::UpdateSettings {
+            patch,
+            from_sync: false,
+        });
+        close_sheet(view, window, cx);
     }
 }
 
@@ -3091,6 +3474,7 @@ fn ask_delete(
     title: String,
     message: &str,
     settings_call: SettingsCall,
+    window: &mut Window,
     cx: &mut Context<SettingsWindowView>,
 ) {
     let question = crate::host::Confirmation {
@@ -3099,19 +3483,17 @@ fn ask_delete(
         confirm: "Delete".to_owned(),
         destructive: true,
     };
-    confirm_then(view, question, settings_call, cx);
+    confirm_then(view, question, settings_call, window, cx);
 }
 
 fn confirm_then(
     view: &mut SettingsWindowView,
     question: crate::host::Confirmation,
     settings_call: SettingsCall,
+    window: &mut Window,
     cx: &mut Context<SettingsWindowView>,
 ) {
-    let Some(window) = view.state.main_window_for(None).cloned() else {
-        return;
-    };
-    let answer = view.host.confirm_in_window(window, question);
+    let answer = view.host.confirm_attached(window, cx, question);
     let host = view.host.clone();
     cx.spawn(async move |this, cx| {
         if !answer.await.unwrap_or(false) {
@@ -3228,7 +3610,7 @@ pub fn sheet(view: &SettingsWindowView, cx: &gpui::App) -> Option<AnyElement> {
                         .mb(px(4.))
                         .text_size(px(crate::primitives::tokens::type_size::caption()))
                         .text_color(p.text_secondary)
-                        .child("Site"),
+                        .child(crate::i18n::t("Site")),
                 )
                 .child(
                     field_box(&p)
@@ -3613,7 +3995,8 @@ pub fn sheet(view: &SettingsWindowView, cx: &gpui::App) -> Option<AnyElement> {
                 ))
                 .into_any_element()
         }
-        Sheet::Engine { id, error } => {
+        Sheet::Engine { id, error } | Sheet::SiteSearch { id, error } => {
+            let is_site = matches!(view.sub.sheet, Some(Sheet::SiteSearch { .. }));
             let label = |text: &'static str| {
                 div()
                     .mt(px(12.))
@@ -3630,38 +4013,62 @@ pub fn sheet(view: &SettingsWindowView, cx: &gpui::App) -> Option<AnyElement> {
                         .children(fields.get(index).cloned()),
                 )
             };
+            let color_preview = fields
+                .get(3)
+                .and_then(|input| brand_swatch(input.read(cx).text(), 14., &p));
+            let color_field = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(div().flex_1().min_w_0().child(field(3)))
+                .when_some(color_preview, |this, swatch| this.child(swatch));
+            let delete_cmd = if is_site {
+                format!("{COMMAND}siteSearch:delete")
+            } else {
+                format!("{COMMAND}engine:delete")
+            };
+            let delete_id = if is_site {
+                "site-search-delete"
+            } else {
+                "engine-delete"
+            };
             let delete = id.as_ref().map(|_| {
-                button(
-                    view,
-                    "engine-delete",
-                    "Delete",
-                    cmd(format!("{COMMAND}engine:delete")),
-                )
-                .kind(ButtonKind::Destructive)
-                .into_any_element()
+                button(view, delete_id, "Delete", cmd(delete_cmd))
+                    .kind(ButtonKind::Destructive)
+                    .into_any_element()
             });
-            Dialog::sheet("engine-sheet", SheetSize::M, &p)
+            let sheet_id = if is_site {
+                "site-search-sheet"
+            } else {
+                "engine-sheet"
+            };
+            let error_id = if is_site {
+                "site-search-error"
+            } else {
+                "engine-error"
+            };
+            let title = match (is_site, id.is_some()) {
+                (true, true) => "Edit Site Search",
+                (true, false) => "Add Site Search",
+                (false, true) => "Edit Search Engine",
+                (false, false) => "Add Search Engine",
+            };
+            Dialog::sheet(sheet_id, SheetSize::M, &p)
                 .on_dismiss(dismiss)
-                .child(dialog_title(
-                    if id.is_some() {
-                        "Edit Search Engine"
-                    } else {
-                        "Add Search Engine"
-                    },
-                    None,
-                    None,
-                    &p,
-                ))
-                .child(label("Name"))
+                .child(dialog_title(title, None, None, &p))
+                .child(label(SEARCH_FIELD_NAMES[0]))
                 .child(field(0))
-                .child(label("Shortcut"))
+                .child(label(SEARCH_FIELD_NAMES[1]))
                 .child(field(1))
-                .child(label("URL with %s in place of the query"))
+                .child(label(SEARCH_FIELD_NAMES[2]))
                 .child(field(2))
+                .child(label(SEARCH_FIELD_NAMES[3]))
+                .child(color_field)
                 .when_some(error, |this, error| {
                     this.child(
                         div()
-                            .debug_selector(|| "engine-error".into())
+                            .debug_selector(move || error_id.into())
                             .mt(px(10.))
                             .text_size(px(crate::primitives::tokens::type_size::caption()))
                             .text_color(p.destructive)
@@ -3758,7 +4165,7 @@ fn install_dialog(
                     .mt(px(space::XL))
                     .mb(px(space::S))
                     .text_size(px(TypeSize::Body.points()))
-                    .child("It can:"),
+                    .child(crate::i18n::t("It can:")),
             )
             .child(
                 div()

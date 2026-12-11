@@ -27,11 +27,14 @@ object PageSwipe {
         canScrollRight: Boolean,
         closesPastBack: Boolean = false,
         reopensPastForward: Boolean = false,
+        systemLeft: Float = 0f,
+        systemRight: Float = 0f,
     ): SwipeDirection? {
         if (abs(dx) <= abs(dy) * DOMINANCE) return null
+        if (startsInSystemStrip(startX, width, systemLeft, systemRight)) return null
         val wanted = if (dx > 0) SwipeDirection.Back else SwipeDirection.Forward
         if (edgesOnly) {
-            val fromEdge = if (wanted == SwipeDirection.Back) startX <= edge else startX >= width - edge
+            val fromEdge = if (wanted == SwipeDirection.Back) startX <= systemLeft + edge else startX >= width - systemRight - edge
             if (!fromEdge) return null
         }
         return when (wanted) {
@@ -39,6 +42,9 @@ object PageSwipe {
             SwipeDirection.Forward -> SwipeDirection.Forward.takeIf { (canGoForward || reopensPastForward) && !canScrollRight }
         }
     }
+
+    fun startsInSystemStrip(startX: Float, width: Float, systemLeft: Float, systemRight: Float): Boolean =
+        systemLeft + systemRight >= width || startX < systemLeft || startX > width - systemRight
 
     fun isPastHistory(direction: SwipeDirection, canGoBack: Boolean, canGoForward: Boolean): Boolean =
         if (direction == SwipeDirection.Back) !canGoBack else !canGoForward

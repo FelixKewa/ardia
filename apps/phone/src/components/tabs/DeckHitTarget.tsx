@@ -1,18 +1,33 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
-import type { LayoutChangeEvent, StyleProp, ViewStyle } from "react-native";
-import Animated, { runOnJS, useAnimatedStyle } from "react-native-reanimated";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { View, type LayoutChangeEvent, type StyleProp, type ViewStyle } from "react-native";
+import { runOnJS } from "react-native-reanimated";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { deckHitAccepted } from "../../state/browse/store";
 import { revealStandbyFromDeck } from "../../state/search/standbyReveal";
-import { DECK_PRESS_SLOP, deckPressed, deckPressHolds, dropDeckPress, liftDeckControl, placeDeckControl, presentDeckControl, pressDeckControl, type DeckControl } from "../../state/browse/deckTurn";
+import { DECK_PRESS_SLOP, deckPressHolds, dropDeckPress, liftDeckControl, placeDeckControl, presentDeckControl, pressDeckControl, type DeckControl } from "../../state/browse/deckTurn";
 
 type Props = { control: DeckControl; live: boolean; originX?: number; originY: number; style?: StyleProp<ViewStyle>; children: ReactNode };
 
 type Laid = { x: number; y: number; width: number; height: number };
 
-export const DECK_PRESSED_SCALE = 0.94;
-
 const DECK_HIT_MS = 500;
+
+export function useGroupHitOrigin(groupNative: boolean, insetLeft: number, rowTop: number) {
+  const [measured, setMeasured] = useState<{ inset: number; x: number; y: number } | null>(null);
+  const onGroupLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const { x, y } = event.nativeEvent.layout;
+      setMeasured((prev) => (prev && prev.inset === insetLeft && prev.x === x && prev.y === y ? prev : { inset: insetLeft, x, y }));
+    },
+    [insetLeft],
+  );
+  const active = groupNative && measured && measured.inset === insetLeft ? measured : null;
+  return {
+    originX: groupNative ? (active ? active.x : insetLeft) : 0,
+    originY: rowTop + (active ? active.y : 0),
+    onGroupLayout: groupNative ? onGroupLayout : undefined,
+  };
+}
 
 export function DeckHitTarget({ control, live, originX = 0, originY, style, children }: Props) {
   const laid = useRef<Laid | null>(null);
@@ -62,12 +77,11 @@ export function DeckHitTarget({ control, live, originX = 0, originY, style, chil
         }),
     [control, live],
   );
-  const pressed = useAnimatedStyle(() => ({ transform: [{ scale: deckPressed.value === control ? DECK_PRESSED_SCALE : 1 }] }));
   return (
     <GestureDetector gesture={gesture}>
-      <Animated.View testID={`deckHit-${control}`} collapsable={false} onLayout={laidOut} style={[style, pressed]}>
+      <View testID={`deckHit-${control}`} collapsable={false} onLayout={laidOut} style={style}>
         {children}
-      </Animated.View>
+      </View>
     </GestureDetector>
   );
 }

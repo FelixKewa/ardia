@@ -2,8 +2,8 @@ use ardia_state::Action;
 use ardia_state::settings::SettingsPatch;
 use ardia_theme::tokens::{TypeSize, space};
 use gpui::{
-    AnyElement, FontWeight, IntoElement, ObjectFit, ParentElement, SharedString, Styled, div, img,
-    prelude::*,
+    AnyElement, Corners, FontWeight, IntoElement, ObjectFit, ParentElement, Pixels, SharedString,
+    Styled, div, img, prelude::*,
 };
 
 use std::cell::RefCell;
@@ -36,6 +36,14 @@ pub fn panel_width(saved: f64) -> f32 {
         (saved as f32).clamp(MIN_WIDTH, MAX_WIDTH)
     } else {
         DEFAULT_WIDTH
+    }
+}
+
+pub fn body_corners(radius: f32) -> Corners<Pixels> {
+    Corners {
+        bottom_left: px(radius),
+        bottom_right: px(radius),
+        ..Default::default()
     }
 }
 

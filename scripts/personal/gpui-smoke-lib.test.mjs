@@ -34,7 +34,7 @@ test('a client that hangs up mid-request is a finished request, and any other ha
         setTimeout(() => { link.destroy(); done(); }, 100);
       });
     });
-    await new Promise(done => setTimeout(done, 300));
+    for (let waited = 0; waited < 30; waited++) await new Promise(done => setTimeout(done, 10));
     assert.deepEqual(server.failures, []);
     assert.deepEqual(await get(port, '/ok').then(({ status }) => status), 200);
     const exploded = await get(port, '/explode');

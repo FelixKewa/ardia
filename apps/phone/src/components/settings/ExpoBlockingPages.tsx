@@ -36,7 +36,6 @@ import { popSettings, pushSettings, settingsRouteKey, type SettingsRoute } from 
 import { FILTER_LIST_ADDRESS, filterListAddress, formatNumber, listFacts, listIsBusy, listsStatus, listStatus, listsText, listUpdatedAt, myFiltersCount, myFiltersSummary, resetMessage, rulesText } from "../../state/settings/settingsRules";
 import { PasteAction, SYSTEM_PASTE_SIZE } from "../sync/SyncPage";
 import { bouncesWhenLong, FilterTextEditor, legibleInk, modifierList, navigationBarBackButtonHidden, neverBounces, settingsChrome, settingsLayout, settingsPage, settingsSwitchStyle } from "../ui";
-import { haptics } from "../../state/app/haptics";
 import { ExpoBusyButton, ExpoBusyToolbarAction, ExpoHero } from "./ExpoSettingsParts";
 import { actionWords, blockingWords, dismissWords } from "../../lib/sharedWords";
 
@@ -320,7 +319,6 @@ export function ExpoMyFiltersPage() {
     applyingNow.current = false;
     setApplying(false);
     setDraft(null);
-    haptics.success();
   };
   return (
     <Toolbar>

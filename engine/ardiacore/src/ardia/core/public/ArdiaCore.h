@@ -74,6 +74,7 @@ ARDIACORE_EXPORT
 + (void)closeCastDialog:(int)dialogId;
 + (void)terminateCastRoute:(NSString*)routeId;
 + (void)setAutoPictureInPicture:(BOOL)enabled;
++ (void)setPictureInPictureClosePausesVideo:(BOOL)pauses;
 + (void)setVideoUpscaling:(BOOL)enabled;
 + (void)setVideoUpscalingTestConditions:(NSDictionary<NSString*, NSNumber*>*)conditions;
 @property(class, readonly) NSDictionary<NSString*, id>* videoUpscalingState;
@@ -95,6 +96,10 @@ ARDIACORE_EXPORT
                       audio:(nullable NSString*)audio;
 @property(class, readonly) NSDictionary<NSString*, NSNumber*>* desktopCaptureAudio;
 @property(class) BOOL pagesPickDisplayMedia;
+@property(class, readonly) BOOL nativeDisplayPicker;
++ (void)pickNativeDisplaySource:(BOOL)window
+                     completion:(void (^)(NSString* _Nullable sourceId))completion;
++ (void)closeNativeDisplaySource:(NSString*)sourceId;
 - (void)offTheRecordProfileFor:(ArdiaCoreProfile*)profile
                     completion:(void (^)(ArdiaCoreProfile* _Nullable offTheRecord,
                                          NSString* _Nullable error))completion;
@@ -142,6 +147,14 @@ ARDIACORE_EXPORT
 - (void)clearBrowsingData:(NSArray<NSString*>*)types
                     since:(nullable NSDate*)since
                completion:(nullable void (^)(void))completion;
+- (void)clearContainer:(NSString*)container
+                 types:(NSArray<NSString*>*)types
+               sinceMs:(double)sinceMs
+               untilMs:(double)untilMs
+                origin:(nullable NSString*)origin
+            completion:(void (^)(BOOL))completion;
+- (void)deleteContainer:(NSString*)container
+             completion:(void (^)(BOOL))completion;
 @end
 
 @interface ArdiaCoreProfile (Icons)
@@ -200,6 +213,10 @@ ARDIACORE_EXPORT
 - (ArdiaCoreTab*)openTab:(NSString*)url
               profile:(ArdiaCoreProfile*)profile
            foreground:(BOOL)foreground;
+- (nullable ArdiaCoreTab*)openTab:(NSString*)url
+                       profile:(ArdiaCoreProfile*)profile
+                    foreground:(BOOL)foreground
+                     container:(NSString*)container;
 - (nullable ArdiaCoreTab*)openExtensionView:(NSString*)url
                                  profile:(ArdiaCoreProfile*)profile
                                     kind:(NSString*)kind;
@@ -218,9 +235,17 @@ ARDIACORE_EXPORT
 - (nullable ArdiaCoreTab*)restoreTab:(nullable NSString*)state
                           profile:(ArdiaCoreProfile*)profile
                        foreground:(BOOL)foreground;
+- (nullable ArdiaCoreTab*)restoreTab:(nullable NSString*)state
+                          profile:(ArdiaCoreProfile*)profile
+                       foreground:(BOOL)foreground
+                       container:(NSString*)container;
 - (nullable ArdiaCoreTab*)duplicateTab:(ArdiaCoreTab*)source
                             profile:(ArdiaCoreProfile*)profile
                          foreground:(BOOL)foreground;
+- (nullable ArdiaCoreTab*)duplicateTab:(ArdiaCoreTab*)source
+                               profile:(ArdiaCoreProfile*)profile
+                            foreground:(BOOL)foreground
+                            container:(NSString*)container;
 - (void)placeTab:(ArdiaCoreTab*)tab index:(int)index pinned:(BOOL)pinned;
 @property(nonatomic) BOOL internal;
 @property(nonatomic) BOOL automation;
@@ -259,6 +284,7 @@ ARDIACORE_EXPORT
 - (void)tabDidChangeZoom:(ArdiaCoreTab*)tab;
 - (void)tab:(ArdiaCoreTab*)tab didBlockPopup:(NSDictionary<NSString*, NSString*>*)popup;
 - (void)tab:(ArdiaCoreTab*)tab preferredSizeDidChange:(NSSize)size;
+- (void)tab:(ArdiaCoreTab*)tab resizeAcknowledgedAfter:(double)milliseconds;
 - (void)tab:(ArdiaCoreTab*)tab externalAppRequest:(NSDictionary<NSString*, id>*)request;
 - (void)tab:(ArdiaCoreTab*)tab requestsActivation:(NSString*)reason;
 - (void)tab:(ArdiaCoreTab*)tab didChangePictureInPicture:(NSDictionary<NSString*, id>*)state;
@@ -272,6 +298,7 @@ ARDIACORE_EXPORT
     contextMenuCommand:(NSString*)itemId
                   text:(NSString*)selection
              modifiers:(NSDictionary<NSString*, NSNumber*>*)modifiers;
+- (nullable NSString*)tab:(ArdiaCoreTab*)tab linkToCopy:(NSString*)url;
 - (void)tab:(ArdiaCoreTab*)tab shareFromContextMenu:(NSDictionary<NSString*, id>*)share;
 - (void)tab:(ArdiaCoreTab*)tab didShowContextMenu:(NSArray<NSDictionary*>*)items;
 - (nullable NSDictionary<NSString*, id>*)tab:(ArdiaCoreTab*)tab
@@ -281,6 +308,8 @@ ARDIACORE_EXPORT
 - (void)tabBecameUnresponsive:(ArdiaCoreTab*)tab;
 - (void)tabBecameResponsive:(ArdiaCoreTab*)tab;
 - (void)tab:(ArdiaCoreTab*)tab didChangeMediaAccess:(NSDictionary<NSString*, NSNumber*>*)access;
+- (nullable NSArray<NSString*>*)tab:(ArdiaCoreTab*)tab
+                  answerFileChooser:(NSDictionary<NSString*, id>*)chooser;
 @end
 
 ARDIACORE_EXPORT
@@ -315,6 +344,7 @@ ARDIACORE_EXPORT
 @property(nonatomic) BOOL muted;
 @property(readonly) int browserId;
 @property(readonly, nullable) NSString* committedOrigin;
+@property(readonly, nullable) NSString* documentOrigin;
 + (nullable NSString*)originForURL:(NSString*)url;
 @property(readonly) BOOL initialDocumentAccessed;
 @property(readonly) BOOL committedInitial;
@@ -355,6 +385,10 @@ ARDIACORE_EXPORT
 
 @interface ArdiaCoreTab (Page)
 - (void)executeJavaScript:(NSString*)code frame:(nullable NSString*)frameId;
+- (BOOL)pageWindowDragDocumentCurrentAt:(NSTimeInterval)press;
+- (void)pageWindowDragHit:(NSString*)hitTest
+                 pressAt:(NSTimeInterval)press
+              completion:(void (^)(BOOL eligible))completion;
 - (void)evaluate:(NSString*)code completion:(void (^)(NSString* _Nullable json))completion;
 - (BOOL)hasLiveFrame:(NSString*)frameId;
 - (void)callPage:(NSString*)kind json:(NSString*)json;

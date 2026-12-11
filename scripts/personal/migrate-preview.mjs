@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
+import { existsSync, realpathSync } from "node:fs";
 import { lstat, mkdir, readdir, realpath, rename, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -448,4 +449,4 @@ async function main(args) {
   console.log(JSON.stringify({ mode: options.recover ? "recover" : options.apply ? "apply" : "plan", alreadyImported: !!result.alreadyImported, recovered: !!result.recovered, counts: result.counts, ...(result.backupHash ? { backupHash: result.backupHash } : {}) }));
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main(process.argv.slice(2)).catch((error) => { console.error(error.message); process.exitCode = 1; });
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) main(process.argv.slice(2)).catch((error) => { console.error(error.message); process.exitCode = 1; });

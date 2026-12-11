@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { cancelAnimation, defineAnimation, runOnJS, useSharedValue, type AnimationObject, type SharedValue } from "react-native-reanimated";
-import { IDLE_WASH, IDLE_WASH_INPUT, stepWash, washRests, type WashInput, type WashState } from "../../lib/loadWash";
+import { IDLE_WASH, IDLE_WASH_INPUT, stepWash, washRests, watchNativeLoadReveal, type WashInput, type WashState } from "../../lib/loadWash";
 import { launchArguments } from "../../state/app/launchFlags";
 import { watchPageLoad } from "../../state/browse/hooks";
 import { countUsage } from "../../state/telemetry/telemetry";
-import { useReduceMotion, type LoadWashValues, type LoadWatch } from "../ui";
+import { loadingLineIsNative, useReduceMotion, type LoadWashValues, type LoadWatch } from "../ui";
 
 export function pageLoadWatch(tabId: string): LoadWatch {
   const loadFreeze = launchArguments().loadFreeze;
@@ -41,7 +41,8 @@ function washFrames(generation: number, drive: WashDrive): number {
   }) as unknown as number;
 }
 
-export function useBarLoadWash(tabId: string, isPrivate: boolean, enabled: boolean): LoadWashValues | null {
+export function useBarLoadWash(tabId: string, isPrivate: boolean, shown: boolean, counts = true): LoadWashValues | null {
+  const enabled = shown && !loadingLineIsNative();
   const reduced = useReduceMotion();
   const fill = useSharedValue(0);
   const alpha = useSharedValue(0);
@@ -51,19 +52,29 @@ export function useBarLoadWash(tabId: string, isPrivate: boolean, enabled: boole
   const frames = useSharedValue(0);
   const generation = useRef(0);
   const snap = useRef(0);
-  const privately = useRef(isPrivate);
-  privately.current = isPrivate;
+  const countsNow = useRef(counts);
+  countsNow.current = counts;
   const revealed = useCallback(() => {
-    if (!privately.current) countUsage("bar_load_washes");
-  }, []);
+    if (!isPrivate && countsNow.current) countUsage("bar_load_washes");
+  }, [isPrivate]);
   const latest = useRef({ progress: 0, loading: false });
   const push = useCallback((reducedNow: boolean, trickles: boolean) => {
     input.value = { progress: latest.current.progress, loading: latest.current.loading, snap: snap.current, trickles, reduced: reducedNow };
     generation.current += 1;
     frames.value = washFrames(generation.current, { state, input, fill, alpha, lastFrame, revealed });
-  }, []);
+  }, [revealed]);
   const reducedNow = useRef(reduced);
   reducedNow.current = reduced;
+  useEffect(() => {
+    if (!shown || enabled || isPrivate || !counts) return;
+    return watchNativeLoadReveal(
+      tabId,
+      (show) => watchPageLoad(tabId, show),
+      () => {
+        if (countsNow.current) countUsage("bar_load_washes");
+      },
+    );
+  }, [shown, enabled, isPrivate, counts, tabId]);
   useEffect(() => {
     if (!enabled) return;
     const trickles = launchArguments().loadFreeze === null;
@@ -85,5 +96,6 @@ export function useBarLoadWash(tabId: string, isPrivate: boolean, enabled: boole
     alpha.value = 0;
   }, [enabled]);
   useEffect(() => () => cancelAnimation(frames), []);
-  return enabled ? { fill, alpha } : null;
+  const values = useMemo(() => ({ pageId: tabId, fill, alpha }), [tabId]);
+  return shown ? values : null;
 }

@@ -5,10 +5,9 @@ on:
     paths: &inputs
       - ".gitattributes"
       - "apps/browser/**"
-      - "apps/desktop/**"
+      - "crates/**"
       - "apps/site/**"
       - "apps/phone/**"
-      - "apps/ios/**"
       - "apps/cli/**"
       - "apps/docs/**"
       - "packages/**"
@@ -16,12 +15,12 @@ on:
       - "scripts/**"
       - "extras/**"
       - "tests/**"
-      - "docs/plugin.schema.json"
-      - "docs/plugins.md"
-      - "docs/privacy.md"
-      - "docs/engine-build.md"
-      - "docs/release-notes/**"
+      - "spec/privacy.md"
+      - "spec/engine/build.md"
+      - "scripts/benchmarks/perf/vs-browsers.md"
+      - "apps/site/src/content/release-notes/**"
       - "infra/site/**"
+      - ".agents/**"
       - ".claude/**"
       - ".github/**"
       - "package.json"
@@ -31,7 +30,7 @@ on:
       - "tsconfig.base.json"
       - ".nvmrc"
       - "patches/**"
-      - "docs/dia-feature-parity.md"
+      - "spec/dia-parity.md"
       - "**/*.test.*"
       - "**/*-test.mjs"
       - "**/*Tests.swift"
@@ -49,18 +48,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  gate:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.vouch.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github
+      - id: vouch
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        with:
+          retries: 3
+          script: |
+            const vouch = require(`${process.env.GITHUB_WORKSPACE}/.github/vouch/vouch.cjs`);
+            await vouch.gate({ github, context, core });
+
   changes:
     name: which checks run
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    needs: gate
+    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
     outputs:
       code: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.code == 'true' }}
-      browser: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.browser == 'true' }}
       repo: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.repo == 'true' }}
       phone: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.phone == 'true' }}
+      pin: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.pin == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: github.event_name == 'push'
@@ -75,7 +99,6 @@ jobs:
             code:
               - ".gitattributes"
               - "apps/browser/**"
-              - "apps/desktop/**"
               - "apps/phone/scripts/**"
               - "apps/site/src/assets/**"
               - "apps/site/src/scripts/meadowApp.ts"
@@ -87,38 +110,10 @@ jobs:
               - "engine/ardiacore-linux/src/**"
               - "engine/ardiacore-desktop/src/**"
               - "engine/patches/**"
-              - "docs/engine-build.md"
+              - "spec/engine/build.md"
               - "scripts/lib/**"
               - "scripts/security/**"
               - "tests/**"
-              - "package.json"
-              - "pnpm-lock.yaml"
-              - "pnpm-workspace.yaml"
-              - "turbo.json"
-              - "tsconfig.base.json"
-              - ".nvmrc"
-              - "patches/**"
-              - ".github/workflows/checks.yml"
-            browser:
-              - "apps/browser/**"
-              - "apps/desktop/src/**"
-              - "apps/desktop/package.json"
-              - "apps/site/public/switches.json"
-              - "packages/**"
-              - "engine/ardiacore/src/**"
-              - "engine/chromium/src/**"
-              - "engine/ardiacore-desktop/src/**"
-              - "engine/ardiacore-linux/src/**"
-              - "engine/ardiacore-linux/content-blocker/**"
-              - "engine/patches/**"
-              - "scripts/lib/**"
-              - "scripts/security/**"
-              - "scripts/windows/**"
-              - "tests/**"
-              - "docs/plugin.schema.json"
-              - "docs/plugins.md"
-              - "docs/privacy.md"
-              - ".github/workflows/windows.yml"
               - "package.json"
               - "pnpm-lock.yaml"
               - "pnpm-workspace.yaml"
@@ -128,42 +123,31 @@ jobs:
               - "patches/**"
               - ".github/workflows/checks.yml"
             repo:
+              - "packages/**"
+              - "spec/privacy.md"
+              - "scripts/benchmarks/perf/vs-browsers.md"
+              - "apps/browser/src/**"
+              - "crates/**"
               - "scripts/**"
               - "extras/**"
-              - "apps/ios/**"
               - "apps/site/**"
               - "apps/cli/**"
               - "apps/docs/**"
-              - "apps/desktop/scripts/**"
-              - "apps/browser/scripts/consentReach.mjs"
-              - "apps/browser/scripts/perf/**"
               - "apps/phone/scripts/**"
               - "apps/phone/package.json"
               - "apps/browser/official-plugins.json"
               - "apps/browser/official-plugins-history.json"
-              - "packages/sync/ios/Core/LegacyMigration.swift"
-              - "packages/import/ios/Core/ZipArchive.swift"
-              - "packages/ardiacore/ios/page_script.js"
-              - "packages/ardiacore/prebuilt-engines.tsv"
-              - "packages/ardiacore/prebuilt-engines-linux.tsv"
-              - "packages/ardiacore/scripts/**"
-              - "packages/shaders/scripts/meadow.mjs"
-              - "packages/shaders/assets/meadow/**"
-              - "apps/browser/src/conventions-baseline.json"
-              - "apps/browser/scripts/conventions/**"
-              - "packages/ardiacore/src/engine/generated/manifest.json"
               - "apps/browser/assets/offline-game/**"
               - "apps/browser/assets/offline-game-pipeline/**"
-              - "apps/browser/windows/Ardia/EngineApi.h"
-              - "apps/browser/windows/Ardia/Ardia.ico"
               - "engine/**"
-              - "docs/release-notes/**"
+              - "apps/site/src/content/release-notes/**"
               - "infra/site/**"
+              - ".agents/**"
               - ".claude/**"
               - ".github/**"
               - "package.json"
               - ".nvmrc"
-              - "docs/dia-feature-parity.md"
+              - "spec/dia-parity.md"
               - "**/*.test.*"
               - "**/*-test.mjs"
               - "**/*Tests.swift"
@@ -174,16 +158,20 @@ jobs:
               - "packages/phone/**"
               - "packages/core/**"
               - ".github/workflows/checks.yml"
+            pin:
+              - "apps/browser/official-plugins.json"
+              - "scripts/release/official-plugins.py"
+              - ".github/workflows/checks.yml"
 
   check:
     name: typecheck and tests
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
+    needs: [gate, changes]
+    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
     concurrency:
       group: checks-code-${{ github.ref }}
       cancel-in-progress: true
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -196,71 +184,22 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Typecheck
         run: pnpm typecheck
-      - name: Tests that need no Mac, the browser's aside
+      - name: Portable workspace tests
         if: ${{ !cancelled() }}
-        run: pnpm run test:portable:packages --filter=!@ardia/browser
+        run: pnpm run test:portable:packages
       - name: The packages' portable tests
         if: ${{ !cancelled() }}
         run: pnpm run test:portable:mac
-      - name: Store simulator, the CI seed set
-        if: ${{ !cancelled() }}
-        run: pnpm --filter @ardia/browser sim
-
-  browser:
-    name: browser tests, share ${{ matrix.shard }} of 6
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.browser == 'true') }}
-    concurrency:
-      group: checks-browser-${{ matrix.shard }}-${{ github.ref }}
-      cancel-in-progress: true
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: The TSX this share transpiled last time
-        id: tsx
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: apps/browser/node_modules/.cache/ardia-test-tsx
-          key: ardia-test-tsx-${{ matrix.shard }}-of-6-${{ hashFiles('apps/browser/src/test-loader.mjs', 'pnpm-lock.yaml') }}-${{ github.sha }}
-          restore-keys: ardia-test-tsx-${{ matrix.shard }}-of-6-${{ hashFiles('apps/browser/src/test-loader.mjs', 'pnpm-lock.yaml') }}-
-      - name: The uBlock Origin release ubo.sh pins
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: apps/browser/node_modules/.cache/ublock/*.zip
-          key: ublock-${{ hashFiles('packages/ardiacore/scripts/ubo.sh') }}
-      - name: This share of the browser's tests
-        env:
-          NODE_OPTIONS: --test-shard=${{ matrix.shard }}/6
-        run: pnpm --filter @ardia/browser test
-      - name: Keep the TSX for the next run on main
-        if: ${{ !cancelled() && github.event_name == 'push' && steps.tsx.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: apps/browser/node_modules/.cache/ardia-test-tsx
-          key: ardia-test-tsx-${{ matrix.shard }}-of-6-${{ hashFiles('apps/browser/src/test-loader.mjs', 'pnpm-lock.yaml') }}-${{ github.sha }}
 
   repo:
     name: repository, vouch and stale tests
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.repo == 'true') }}
+    needs: [gate, changes]
+    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) && (needs.changes.result != 'success' || needs.changes.outputs.repo == 'true') }}
     concurrency:
       group: checks-repo-${{ github.ref }}
       cancel-in-progress: true
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -273,19 +212,31 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Repository tests
         run: node --run test:root
+      - name: Verify pinned official plugin artifacts
+        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.pin == 'true') }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import json; [print(p["name"], k) for p in json.load(open("apps/browser/official-plugins.json"))["plugins"] for k, a in p["artifacts"].items() if a.get("sha256")]' | while read -r name key; do
+            python3 scripts/release/official-plugins.py fetch "$name" "$key" "$RUNNER_TEMP/official-$name-$key"
+          done
+      - name: ArdiaCore prerender posts C++ test
+        if: ${{ !cancelled() }}
+        run: |
+          c++ -std=c++20 -Wall -Werror packages/ardiacore/tests/prerender-posts.test.cc -o "$RUNNER_TEMP/ardiacore-prerender-posts-test"
+          "$RUNNER_TEMP/ardiacore-prerender-posts-test"
       - name: Vouch and stale tests
         if: ${{ !cancelled() }}
-        run: node --test .github/vouch/vouch.test.cjs .github/vouch/engine.test.cjs .github/stale/stale.test.cjs .github/cla/cla.test.cjs .github/land/gate.test.cjs .github/land/json-merge.test.cjs .github/land/merge-main.test.cjs .github/land/shepherd.test.cjs
+        run: node --test .github/vouch/vouch.test.cjs .github/vouch/engine.test.cjs .github/stale/stale.test.cjs .github/cla/cla.test.cjs .github/land/gate.test.cjs .github/land/json-merge.test.cjs .github/land/merge-main.test.cjs .github/land/shepherd.test.cjs .github/land/nudge.test.cjs
 
   phone:
     name: phone typecheck and node tests
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.phone == 'true') }}
+    needs: [gate, changes]
+    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) && (needs.changes.result != 'success' || needs.changes.outputs.phone == 'true') }}
     concurrency:
       group: checks-phone-${{ github.ref }}
       cancel-in-progress: true
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: apps/phone

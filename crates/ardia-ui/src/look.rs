@@ -206,6 +206,7 @@ pub struct Palette {
     pub popover_shadow: Hsla,
     pub tooltip_shadow: Hsla,
     pub glass_panel_tint: Hsla,
+    pub glass: bool,
 }
 
 impl Palette {
@@ -324,6 +325,7 @@ impl Palette {
                 POPOVER_SHADOW_LIGHT
             })),
             glass_panel_tint: c(panel_glass_tint(theme, roles.panel, 0.0)),
+            glass: false,
             tooltip_shadow: c(RgbaColor::black(if roles.dark {
                 TOOLTIP_SHADOW_DARK
             } else {
@@ -418,15 +420,29 @@ fn shown_profile(state: &BrowserState, window: &str) -> Option<Arc<Profile>> {
 
 impl Look {
     pub fn new(state: &BrowserState, window: &str, appearance: WindowAppearance) -> Self {
+        Look::built(state, window, appearance, true)
+    }
+
+    pub fn uncounted(state: &BrowserState, window: &str, appearance: WindowAppearance) -> Self {
+        Look::built(state, window, appearance, false)
+    }
+
+    fn built(
+        state: &BrowserState,
+        window: &str,
+        appearance: WindowAppearance,
+        counted: bool,
+    ) -> Self {
         let key = LookKey::of(state, window, appearance);
         let theme = state.theme(window, key.system_dark, key.increase_contrast);
-        if theme.custom.is_some()
+        if counted
+            && theme.custom.is_some()
             && theme.roles.go_button
                 != ardia_theme::theme_file::base_roles(theme.roles.dark).go_button
         {
             ardia_telemetry::counts::count("theme_go_button_tints");
         }
-        Look::with_theme(state, key, theme)
+        Look::with_theme(state, key, theme, counted)
     }
 
     pub fn of_profile(&self, state: &BrowserState, profile: &ProfileId) -> Rc<Look> {
@@ -444,19 +460,22 @@ impl Look {
                 return Rc::clone(look);
             }
             let theme = state.profile_theme(profile, false, key.system_dark, key.increase_contrast);
-            let look = Rc::new(Look::with_theme(state, key, theme));
+            let look = Rc::new(Look::with_theme(state, key, theme, true));
             looks.insert(profile.clone(), Rc::clone(&look));
             look
         })
     }
 
-    fn with_theme(state: &BrowserState, key: LookKey, theme: Theme) -> Self {
+    fn with_theme(state: &BrowserState, key: LookKey, theme: Theme, counted: bool) -> Self {
         let ink = theme.sidebar_ink();
         let mut look = Look::painted(state, key.clone(), theme);
-        if ink != look.theme {
+        if counted && ink.dark() != look.dark {
             ardia_telemetry::counts::count("sidebar_ink_flips");
+        }
+        if ink != look.theme {
             let mut tinted = Look::painted(state, key, ink);
             tinted.p.surface_dark = look.p.surface_dark;
+            tinted.p.glass_panel_tint = look.p.glass_panel_tint;
             tinted.surface = Some(Rc::new(look.clone()));
             look.ink = Some(Rc::new(tinted));
         }
@@ -478,7 +497,9 @@ impl Look {
             p.pinned_resting_stroke = gpui::transparent_black();
         }
         let glass_tint = GlassLook::of(&state.settings).tint;
+        let glass = glass_shown(&state.settings, liquid_glass_available());
         p.glass_panel_tint = hsla(panel_glass_tint(&theme, theme.roles.panel, glass_tint));
+        p.glass = glass;
         Look {
             glass_tint,
             key,
@@ -487,7 +508,7 @@ impl Look {
             treatment,
             p,
             dark,
-            glass: glass_shown(&state.settings, liquid_glass_available()),
+            glass,
             text_size: state.settings.sidebar_text_size,
             ink: None,
             surface: None,
@@ -544,6 +565,14 @@ impl Look {
 
     pub fn backdrop_in(&self, active: bool, size: [f32; 2], focus: [f32; 2]) -> BackdropLayerSpec {
         backdrop_spec_sized(&self.treatment, active, size, focus)
+    }
+
+    pub fn system_dark(&self) -> bool {
+        self.key.system_dark
+    }
+
+    pub fn app_dark(&self, state: &BrowserState) -> bool {
+        state.app_dark(self.key.system_dark)
     }
 
     pub fn points(&self, value: f32) -> f32 {
@@ -629,7 +658,8 @@ mod tests {
                 .set("spacesFollowAppearance", false),
             from_sync: false,
         });
-        let green = serde_json::json!({"a": 1, "r": 0.239, "g": 0.741, "b": 0.471});
+        let green =
+            serde_json::json!({"a": 1, "r": 86.0 / 255.0, "g": 164.0 / 255.0, "b": 112.0 / 255.0});
         let theme: ardia_theme::ProfileTheme = serde_json::from_value(serde_json::json!({
             "intensity": 1, "translucency": 0, "mode": "dark",
             "stops": [{"color": green, "x": 0.3, "y": 0.3}, {"color": green, "x": 0.7, "y": 0.7}]
@@ -651,13 +681,25 @@ mod tests {
         );
         let ink = look.ink();
         assert!(look.dark && look.p.text.l > 0.9, "the window stays dark");
-        assert!(
-            !ink.dark && ink.p.text.l < 0.1,
-            "sidebar text turns dark on the bright green"
-        );
+        assert!(!ink.dark, "folders take the dark sidebar ink");
+        for color in [
+            ink.p.text,
+            ink.p.text_tab,
+            ink.p.text_secondary,
+            ink.p.text_selected,
+            ink.p.icon,
+            ink.p.mark,
+            ink.p.divider,
+        ] {
+            assert!(color.l < 0.1, "sidebar ink stays dark: {color:?}");
+        }
         assert!(
             ink.p.surface_dark && look.p.surface_dark,
             "tooltips and popover tints opened from the sidebar keep the window's dark appearance"
+        );
+        assert_eq!(
+            ink.p.glass_panel_tint, look.p.glass_panel_tint,
+            "liquid glass tooltips and popovers opened from the sidebar keep the window surface tint"
         );
         assert_eq!(
             ink.surface().p,

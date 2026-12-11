@@ -20,9 +20,10 @@ use crate::media::mini_player::{
     tabular_label, ticker, time_bar, toggle_mute,
 };
 use crate::media::session::{MediaAction, Session, format_time, transport_icons};
+use crate::media::volume::{VOLUME_ROW, VolumeSlider, volume_dragging};
 use crate::msg::Msg;
 use crate::primitives::a11y::Accessible;
-use crate::primitives::controls::tooltip;
+use crate::primitives::controls::{focus_ring, keyboard_focus, keyboard_only, tooltip};
 use crate::primitives::favicon::render_favicon;
 use crate::scale::px;
 use crate::window::chrome::Chrome;
@@ -45,7 +46,8 @@ const CONTROLS_ROW: f32 = 32.0;
 const CONTROLS_GAP: f32 = space::S;
 const CONTROLS_LIFT: f32 = space::S;
 const EXPANDED_BOTTOM: f32 = space::XS;
-pub const EXPANDED_HEIGHT: f32 = ROW_HEIGHT + SEEK_ROW + CONTROLS_ROW + EXPANDED_BOTTOM;
+pub const EXPANDED_HEIGHT: f32 =
+    ROW_HEIGHT + SEEK_ROW + CONTROLS_ROW + VOLUME_ROW + EXPANDED_BOTTOM;
 pub const GROWTH: f32 = EXPANDED_HEIGHT - ROW_HEIGHT;
 const HOVER_SLOP: f32 = space::M;
 pub const EXPAND_MS: f32 = 220.0;
@@ -55,11 +57,25 @@ pub const UNPIN_MS: f32 = 150.0;
 const MARQUEE_PASSES_AT_REST: i32 = 1;
 pub const SLOT_PAD: f32 = space::M;
 pub const SIDEBAR_PLAYER_HEIGHT: f32 = ROW_HEIGHT + SLOT_PAD;
+pub const CHIP: f32 = ROW_HEIGHT;
+pub const CHIP_GAP: f32 = space::S;
+pub const MAX_CHIPS: usize = 2;
+pub const MIN_PILL: f32 = 120.0;
+pub const STACK_ROW: f32 = 34.0;
+pub const STACK_GAP: f32 = space::S;
+pub const MAX_STACK: usize = 3;
+const STACK_ART: f32 = 22.0;
+const CHIP_DRIFT: f32 = space::M;
+const OPENER_HOLD: usize = u8::BITS as usize - 1;
+const VOLUME_HOLD: usize = OPENER_HOLD - 1;
+pub const SWITCH_MS: f32 = 160.0;
+const SWITCH_FROM: f32 = 0.4;
 
 #[derive(Clone, Debug)]
 pub struct Motion {
     hovered: bool,
     trailing_hovered: bool,
+    held_rows: u8,
     expanded: bool,
     slot_expanded: bool,
     collapse_from: Option<Instant>,
@@ -68,7 +84,11 @@ pub struct Motion {
     started: Option<Instant>,
     span_ms: f32,
     pinned: bool,
-    unpinned_at: Option<Instant>,
+    pin_from: f32,
+    pin_to: f32,
+    pin_started: Option<Instant>,
+    pin_span_ms: f32,
+    switched: Option<Instant>,
 }
 
 impl Default for Motion {
@@ -76,6 +96,7 @@ impl Default for Motion {
         Motion {
             hovered: false,
             trailing_hovered: false,
+            held_rows: 0,
             expanded: false,
             slot_expanded: false,
             collapse_from: None,
@@ -84,7 +105,11 @@ impl Default for Motion {
             started: None,
             span_ms: 0.0,
             pinned: false,
-            unpinned_at: None,
+            pin_from: 0.0,
+            pin_to: 0.0,
+            pin_started: None,
+            pin_span_ms: 0.0,
+            switched: None,
         }
     }
 }
@@ -154,14 +179,31 @@ impl Motion {
             self.slot_expanded = true;
         }
         if self.trailing_hovered && !self.slot_expanded && !self.pinned {
+            let interrupting = self.pin_moving(now);
+            let current = if interrupting { self.pin(now) } else { 1.0 };
             self.pinned = true;
-            self.unpinned_at = None;
+            self.pin_from = current;
+            self.pin_to = 1.0;
+            self.pin_started = Some(now);
+            self.pin_span_ms = if !interrupting || crate::sidebar::motion_clock::still() {
+                0.0
+            } else {
+                UNPIN_MS * (1.0 - current).clamp(0.0, 1.0)
+            };
         } else if !self.trailing_hovered && self.pinned {
+            let current = self.pin(now);
             self.pinned = false;
-            self.unpinned_at = Some(now);
+            self.pin_from = current;
+            self.pin_to = 0.0;
+            self.pin_started = Some(now);
+            self.pin_span_ms = if crate::sidebar::motion_clock::still() {
+                0.0
+            } else {
+                UNPIN_MS * current.clamp(0.0, 1.0)
+            };
         }
         if crate::sidebar::motion_clock::still() {
-            self.unpinned_at = None;
+            self.pin_span_ms = 0.0;
         }
         if instant && self.expanded && self.settled(now) {
             self.slot_expanded = true;
@@ -169,19 +211,41 @@ impl Motion {
     }
 
     pub fn pin(&self, now: Instant) -> f32 {
-        if self.pinned {
-            return 1.0;
+        let Some(started) = self.pin_started else {
+            return self.pin_to;
+        };
+        if self.pin_span_ms <= 0.0 {
+            return self.pin_to;
         }
-        self.unpinned_at
-            .map_or(0.0, |at| 1.0 - fade(elapsed_ms(at, now) / UNPIN_MS))
+        let t = elapsed_ms(started, now) / self.pin_span_ms;
+        if t >= 1.0 {
+            return self.pin_to;
+        }
+        self.pin_from + (self.pin_to - self.pin_from) * fade(t)
+    }
+
+    fn pin_moving(&self, now: Instant) -> bool {
+        self.pin_started
+            .is_some_and(|at| self.pin_span_ms > 0.0 && elapsed_ms(at, now) < self.pin_span_ms)
     }
 
     pub fn moving(&self, now: Instant) -> bool {
         !self.settled(now)
             || self.collapse_from.is_some()
+            || self.pin_moving(now)
             || self
-                .unpinned_at
-                .is_some_and(|at| elapsed_ms(at, now) < UNPIN_MS)
+                .switched
+                .is_some_and(|at| elapsed_ms(at, now) < SWITCH_MS)
+    }
+
+    pub fn note_switch(&mut self, now: Instant) {
+        self.switched = (!crate::sidebar::motion_clock::still()).then_some(now);
+    }
+
+    pub fn switch_fade(&self, now: Instant) -> f32 {
+        self.switched.map_or(1.0, |at| {
+            SWITCH_FROM + (1.0 - SWITCH_FROM) * fade(elapsed_ms(at, now) / SWITCH_MS)
+        })
     }
 
     pub fn slot_expanded(&self) -> bool {
@@ -194,6 +258,37 @@ impl Motion {
 
     pub fn pinned(&self) -> bool {
         self.pinned
+    }
+
+    pub fn set_trailing_hovered(&mut self, hovered: bool) {
+        self.trailing_hovered = hovered;
+    }
+
+    pub fn hold_row(&mut self, index: usize, focused: bool) -> bool {
+        let bit = u32::try_from(index)
+            .ok()
+            .and_then(|shift| 1u8.checked_shl(shift))
+            .unwrap_or(0);
+        let before = self.held_rows;
+        if focused {
+            self.held_rows |= bit;
+        } else {
+            self.held_rows &= !bit;
+        }
+        before != self.held_rows
+    }
+
+    pub fn keep_rows(&mut self, rows: usize, opener: bool) {
+        for index in rows..VOLUME_HOLD {
+            self.hold_row(index, false);
+        }
+        if !opener {
+            self.hold_row(OPENER_HOLD, false);
+        }
+    }
+
+    pub fn row_focused(&self) -> bool {
+        self.held_rows != 0
     }
 }
 
@@ -226,9 +321,15 @@ pub fn reveal(p: f32, pin: f32) -> Reveal {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SlotTop {
+    points: f32,
+    window: gpui::Pixels,
+}
+
 thread_local! {
     static MOTIONS: RefCell<HashMap<String, Motion>> = RefCell::new(HashMap::new());
-    static PLAYER_TOPS: RefCell<HashMap<(String, ProfileId), f32>> = RefCell::new(HashMap::new());
+    static PLAYER_SLOTS: RefCell<HashMap<(String, ProfileId), SlotTop>> = RefCell::new(HashMap::new());
     static SHOWN_PROFILE: RefCell<HashMap<String, ProfileId>> = RefCell::new(HashMap::new());
 }
 
@@ -237,8 +338,8 @@ pub(crate) fn forget_window(window: &str) {
         m.borrow_mut()
             .retain(|key, _| !crate::window::forget::owns_after(key, "sidebar-player:", window))
     });
-    PLAYER_TOPS
-        .with(|tops| crate::window::forget::drop_window_pairs(&mut tops.borrow_mut(), window));
+    PLAYER_SLOTS
+        .with(|slots| crate::window::forget::drop_window_pairs(&mut slots.borrow_mut(), window));
     SHOWN_PROFILE
         .with(|shown| crate::window::forget::drop_window_keys(&mut shown.borrow_mut(), window));
 }
@@ -256,9 +357,9 @@ pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
             }),
         ),
         (
-            "sidebar_player::PLAYER_TOPS",
-            PLAYER_TOPS
-                .with(|tops| crate::window::forget::count_window_pairs(&tops.borrow(), window)),
+            "sidebar_player::PLAYER_SLOTS",
+            PLAYER_SLOTS
+                .with(|slots| crate::window::forget::count_window_pairs(&slots.borrow(), window)),
         ),
         (
             "sidebar_player::SHOWN_PROFILE",
@@ -284,8 +385,6 @@ pub fn motion_key(window: &str, profile: &ProfileId, shared: bool) -> String {
     }
 }
 
-const HANDOFF: f32 = 0.001;
-
 fn interpolate(x: f32, from: &[f32], to: &[f32]) -> f32 {
     if x <= from[0] {
         return to[0];
@@ -306,7 +405,7 @@ fn interpolate(x: f32, from: &[f32], to: &[f32]) -> f32 {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stationary {
-    pub opacity: f32,
+    pub visible: bool,
     pub dx: f32,
     pub dy: f32,
 }
@@ -319,29 +418,9 @@ pub fn stationary_player(
     (shift_before, shift_after): (f32, f32),
 ) -> Stationary {
     let s = slot as f32;
-    let before_shown = if before { 0.0 } else { 1.0 };
-    let after_shown = if after { 0.0 } else { 1.0 };
     let across = [s - 1.0, s, s + 1.0];
     Stationary {
-        opacity: interpolate(
-            position,
-            &[
-                s - 1.0,
-                s - 0.5 - HANDOFF,
-                s - 0.5,
-                s + 0.5,
-                s + 0.5 + HANDOFF,
-                s + 1.0,
-            ],
-            &[
-                before_shown,
-                before_shown,
-                1.0,
-                1.0,
-                after_shown,
-                after_shown,
-            ],
-        ),
+        visible: (!before || position >= s - 0.5) && (!after || position < s + 0.5),
         dx: interpolate(
             position,
             &across,
@@ -363,50 +442,40 @@ pub fn stationary_player(
     }
 }
 
-struct Placement {
-    shared: bool,
-    stationary: Option<Stationary>,
+pub fn shares_card(c: &Chrome) -> bool {
+    let order = &c.state.profile_order;
+    c.state.settings.playing_now_across_profiles
+        && c.window.kind != ardia_state::windows::WindowKind::Incognito
+        && order.len() > 1
+        && order.contains(&c.window.profile_id)
 }
 
-fn placement(c: &Chrome, profile: &ProfileId) -> Placement {
+fn stationary_at(c: &Chrome, profile: &ProfileId, slot: usize, position: f32) -> Stationary {
     let window = c.window.id.as_str();
     let order = &c.state.profile_order;
-    let shared = c.state.settings.playing_now_across_profiles
-        && c.window.kind != ardia_state::windows::WindowKind::Incognito
-        && order.len() > 1;
-    let slot = order.iter().position(|id| id == profile);
-    let stationary = slot.filter(|_| shared).and_then(|slot| {
-        let before = slot.checked_sub(1).and_then(|at| order.get(at));
-        let after = order.get(slot + 1);
-        if before.is_none() && after.is_none() {
-            return None;
-        }
-        let current = order
-            .iter()
-            .position(|id| *id == c.window.profile_id)
-            .unwrap_or(slot) as f32;
-        let position =
-            crate::sidebar::pager::pager_position(window, crate::sidebar::motion_clock::now())
-                .unwrap_or(current);
-        let shift = |other: Option<&ProfileId>| {
-            PLAYER_TOPS
-                .with(|tops| {
-                    let tops = tops.borrow();
-                    let own = tops.get(&(window.to_owned(), profile.clone()))?;
-                    let theirs = tops.get(&(window.to_owned(), other?.clone()))?;
-                    Some(theirs - own)
-                })
-                .unwrap_or(0.0)
-        };
-        Some(stationary_player(
-            position,
-            slot,
-            c.layout.sidebar_width,
-            (before.is_some(), after.is_some()),
-            (shift(before), shift(after)),
-        ))
-    });
-    Placement { shared, stationary }
+    let before = slot.checked_sub(1).and_then(|at| order.get(at));
+    let after = order.get(slot + 1);
+    let shift = |other: Option<&ProfileId>| {
+        PLAYER_SLOTS
+            .with(|slots| {
+                let slots = slots.borrow();
+                let own = slots.get(&(window.to_owned(), profile.clone()))?;
+                let theirs = slots.get(&(window.to_owned(), other?.clone()))?;
+                Some(theirs.points - own.points)
+            })
+            .unwrap_or(0.0)
+    };
+    stationary_player(
+        position,
+        slot,
+        c.layout.sidebar_width,
+        (before.is_some(), after.is_some()),
+        (shift(before), shift(after)),
+    )
+}
+
+pub fn lead_slot(position: f32, pages: usize) -> usize {
+    ((position + 0.5).floor().max(0.0) as usize).min(pages.saturating_sub(1))
 }
 
 fn note_shown_profile(window: &str, profile: &ProfileId, stationary: bool) {
@@ -420,32 +489,169 @@ fn note_shown_profile(window: &str, profile: &ProfileId, stationary: bool) {
     }
 }
 
-fn forget_player_top(window: &str, profile: &ProfileId) {
-    PLAYER_TOPS.with(|tops| {
-        tops.borrow_mut()
+fn forget_player_slot(window: &str, profile: &ProfileId) {
+    PLAYER_SLOTS.with(|slots| {
+        slots
+            .borrow_mut()
             .remove(&(window.to_owned(), profile.clone()))
     });
 }
 
-fn player_top_probe(window: &str, profile: &ProfileId) -> AnyElement {
+fn player_slot_probe(window: &str, profile: &ProfileId) -> AnyElement {
     let key = (window.to_owned(), profile.clone());
     gpui::canvas(
         move |bounds, _, _| {
-            let top = crate::scale::points(bounds.origin.y);
-            PLAYER_TOPS.with(|tops| tops.borrow_mut().insert(key, top));
+            let top = SlotTop {
+                points: crate::scale::points(bounds.top()),
+                window: bounds.top(),
+            };
+            PLAYER_SLOTS.with(|slots| slots.borrow_mut().insert(key, top));
         },
         |_, _, _, _| {},
     )
     .absolute()
-    .top_0()
-    .left_0()
-    .size_0()
+    .inset_0()
     .into_any_element()
 }
 
-pub fn player_height(c: &Chrome, profile: &ProfileId) -> f32 {
+struct OnSlot {
+    slot: (String, ProfileId),
+    card: AnyElement,
+}
+
+impl gpui::Element for OnSlot {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        (self.card.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let shift = PLAYER_SLOTS
+            .with(|slots| slots.borrow().get(&self.slot).map(|top| top.window))
+            .map_or(gpui::Pixels::ZERO, |top| top - bounds.top());
+        window.with_element_offset(gpui::point(gpui::Pixels::ZERO, shift), |window| {
+            self.card.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: gpui::Bounds<gpui::Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.card.paint(window, cx);
+    }
+}
+
+fn card_height(p: f32, slot_expanded: bool) -> f32 {
+    if slot_expanded {
+        EXPANDED_HEIGHT
+    } else {
+        ROW_HEIGHT + GROWTH * p
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Siblings {
+    pub chips: usize,
+    pub overflow: usize,
+    pub stacked: usize,
+}
+
+impl Siblings {
+    pub fn of(others: usize, width: f32) -> Siblings {
+        let room = ((width - MIN_PILL) / (CHIP + CHIP_GAP)).floor();
+        let slots = if room.is_finite() && room > 0.0 {
+            (room as usize).min(MAX_CHIPS)
+        } else {
+            0
+        };
+        let (chips, overflow) = if others <= slots {
+            (others, 0)
+        } else if slots == 0 {
+            (0, 0)
+        } else {
+            (slots - 1, others - (slots - 1))
+        };
+        Siblings {
+            chips,
+            overflow,
+            stacked: others.min(MAX_STACK),
+        }
+    }
+
+    pub fn slots(self) -> usize {
+        self.chips + usize::from(self.overflow > 0)
+    }
+
+    pub fn chips_width(self) -> f32 {
+        self.slots() as f32 * (CHIP + CHIP_GAP)
+    }
+
+    pub fn stack_height(self) -> f32 {
+        self.stacked as f32 * (STACK_ROW + STACK_GAP)
+    }
+}
+
+fn stack_reveal(p: f32, slot_expanded: bool) -> f32 {
+    if slot_expanded { 1.0 } else { p }
+}
+
+pub fn group_height(p: f32, slot_expanded: bool, siblings: Siblings) -> f32 {
+    card_height(p, slot_expanded) + siblings.stack_height() * stack_reveal(p, slot_expanded)
+}
+
+pub fn stack_row_bottom(index: usize, card: f32, reveal: f32) -> f32 {
+    card + (STACK_GAP + index as f32 * (STACK_ROW + STACK_GAP)) * reveal
+}
+
+fn card_width(c: &Chrome) -> f32 {
+    (c.layout.sidebar_width - 2.0 * ardia_theme::layout::sidebar::INSET).max(0.0)
+}
+
+fn slot_frame(window: &str, profile: &ProfileId, docked: bool, inner: AnyElement) -> AnyElement {
+    div()
+        .flex_none()
+        .relative()
+        .pt(px(SLOT_PAD))
+        .when(!docked, |this| this.pb(px(SLOT_PAD)))
+        .child(player_slot_probe(window, profile))
+        .child(inner)
+        .into_any_element()
+}
+
+pub fn player_height(c: &Chrome, profile: &ProfileId, docked: bool) -> f32 {
     if c.host.sidebar_player_tab(&c.window.id, profile).is_some() {
-        SIDEBAR_PLAYER_HEIGHT
+        SIDEBAR_PLAYER_HEIGHT + if docked { 0.0 } else { SLOT_PAD }
     } else {
         0.0
     }
@@ -468,18 +674,433 @@ fn group_stroke(dark: bool) -> Hsla {
     }
 }
 
-fn glass_fill(c: &Chrome, lit: bool) -> AnyElement {
+fn surface(c: &Chrome, corner: f32, lit: bool) -> AnyElement {
     use crate::primitives::glass::{GlassState, control_glass};
-    control_glass(
-        c.look,
-        radius::panel(),
-        if lit {
-            GlassState::Lit
-        } else {
-            GlassState::Rest
-        },
-    )
+    if c.look.glass {
+        control_glass(
+            c.look,
+            corner,
+            if lit {
+                GlassState::Lit
+            } else {
+                GlassState::Rest
+            },
+        )
+        .into_any_element()
+    } else {
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(corner))
+            .bg(group_fill(c.p.dark, lit))
+            .border(px(0.5))
+            .border_color(group_stroke(c.p.dark))
+            .into_any_element()
+    }
+}
+
+fn press_overlay(c: &Chrome, group: SharedString, corner: f32) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(corner))
+        .bg(c.p.toolbar_hover)
+        .opacity(0.0)
+        .group_hover(group, |s| s.opacity(1.0))
+        .into_any_element()
+}
+
+fn session_title(tab: &Tab, session: &Session) -> String {
+    if session.now.title.is_empty() {
+        tab.display_title()
+    } else {
+        session.now.title.clone()
+    }
+}
+
+fn session_artist(tab: &Tab, session: &Session) -> String {
+    if session.now.artist.is_empty() {
+        ardia_state::omnibox::url::host_of(&tab.url)
+    } else {
+        session.now.artist.clone()
+    }
+}
+
+fn art_tile(c: &Chrome, tab: &Tab, session: &Session, side: f32, corner: f32) -> AnyElement {
+    let tokens = media_tokens(c);
+    let glyph = (side * 0.58).round();
+    div()
+        .flex_none()
+        .size(px(side))
+        .rounded(px(corner))
+        .overflow_hidden()
+        .bg(tokens.art_placeholder)
+        .flex()
+        .items_center()
+        .justify_center()
+        .map(|this| match artwork(c, tab, session) {
+            Some(image) => this.child(
+                img(image)
+                    .size(px(side))
+                    .rounded(px(corner))
+                    .object_fit(ObjectFit::Cover),
+            ),
+            None => this.child(render_favicon(&c.favicon(tab), glyph, c.p)),
+        })
+        .into_any_element()
+}
+
+fn switch_to(
+    c: &Chrome,
+    motion_key: &str,
+    profile: &ProfileId,
+    tab: &TabId,
+) -> impl Fn(&mut Window, &mut App) + 'static {
+    let host = Arc::clone(c.host);
+    let window_id = c.window.id.clone();
+    let profile = profile.clone();
+    let tab = tab.clone();
+    let motion_key = motion_key.to_owned();
+    move |window, _| {
+        with_motion(&motion_key, |m| {
+            m.note_switch(crate::sidebar::motion_clock::now())
+        });
+        host.choose_sidebar_player(&window_id, &profile, tab.clone());
+        window.refresh();
+    }
+}
+
+type Player = (TabId, Arc<Tab>, Session);
+
+#[derive(IntoElement)]
+struct KeyboardSwitch {
+    id: gpui::ElementId,
+    element: gpui::Stateful<gpui::Div>,
+    enabled: bool,
+    corner: f32,
+    ring: Hsla,
+    holds: Option<(String, usize)>,
+}
+
+impl RenderOnce for KeyboardSwitch {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = keyboard_focus(&self.id, self.enabled, window, cx);
+        let focused = focus.is_focused(window);
+        if let Some((motion_key, index)) = &self.holds
+            && with_motion(motion_key, |m| m.hold_row(*index, focused))
+        {
+            window.request_animation_frame();
+        }
+        let ringed = self.enabled && focused;
+        keyboard_only(self.element, &focus).when(ringed, |this| {
+            this.child(focus_ring(self.ring, self.corner, false))
+        })
+    }
+}
+
+fn keyboard_switch(
+    c: &Chrome,
+    id: gpui::ElementId,
+    element: gpui::Stateful<gpui::Div>,
+    enabled: bool,
+    corner: f32,
+    holds: Option<(String, usize)>,
+) -> AnyElement {
+    KeyboardSwitch {
+        id,
+        element,
+        enabled,
+        corner,
+        ring: c.p.form_accent,
+        holds,
+    }
     .into_any_element()
+}
+
+#[derive(IntoElement)]
+struct StackOpener {
+    id: gpui::ElementId,
+    target: gpui::Stateful<gpui::Div>,
+    motion_key: String,
+    ring: Hsla,
+}
+
+impl RenderOnce for StackOpener {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = keyboard_focus(&self.id, true, window, cx);
+        let focused = focus.is_focused(window);
+        if with_motion(&self.motion_key, |m| m.hold_row(OPENER_HOLD, focused)) {
+            window.request_animation_frame();
+        }
+        div()
+            .debug_selector(|| "sidebar-player-opener".into())
+            .absolute()
+            .inset_0()
+            .child(keyboard_only(self.target, &focus))
+            .when(focused, |this| {
+                this.child(focus_ring(self.ring, radius::panel(), false))
+            })
+    }
+}
+
+fn stack_opener(
+    c: &Chrome,
+    key: &str,
+    motion_key: &str,
+    profile: &ProfileId,
+    count: usize,
+    (tab_id, tab, session): &Player,
+) -> AnyElement {
+    let title = session_title(tab, session);
+    let run = switch_to(c, motion_key, profile, tab_id);
+    let id = gpui::ElementId::from(SharedString::from(format!("{key}:opener")));
+    let target = div()
+        .id(id.clone())
+        .debug_selector(|| "sidebar-player-opener-focus".into())
+        .a11y_button(format!("{count} more playing, switch to {title}"))
+        .absolute()
+        .left_0()
+        .bottom_0()
+        .w(px(0.0))
+        .h(px(0.0))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            run(window, cx);
+        });
+    StackOpener {
+        id,
+        target,
+        motion_key: motion_key.to_owned(),
+        ring: c.p.form_accent,
+    }
+    .into_any_element()
+}
+
+fn chip(
+    c: &Chrome,
+    key: &str,
+    motion_key: &str,
+    profile: &ProfileId,
+    index: usize,
+    (tab_id, tab, session): &Player,
+    enabled: bool,
+) -> AnyElement {
+    let title = session_title(tab, session);
+    let group = SharedString::from(format!("{key}:chip-press:{index}"));
+    let selector = format!("sidebar-player-chip-{index}");
+    let run = switch_to(c, motion_key, profile, tab_id);
+    let id = gpui::ElementId::from(SharedString::from(format!("{key}:chip:{index}")));
+    let element = div()
+        .id(id.clone())
+        .debug_selector(move || selector)
+        .a11y_button(format!("Switch to {title}"))
+        .aria_disabled(!enabled)
+        .relative()
+        .flex_none()
+        .size(px(CHIP))
+        .rounded_full()
+        .group(group.clone())
+        .tooltip(tooltip(title.into(), c.p))
+        .child(surface(c, CHIP / 2.0, false))
+        .child(press_overlay(c, group.clone(), CHIP / 2.0))
+        .child(
+            div()
+                .id("chip-art")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(!crate::sidebar::motion_clock::still(), |this| {
+                    this.cursor_pointer().group_active(group, |s| {
+                        s.scale(crate::primitives::tokens::press_scale::CONTROL)
+                    })
+                })
+                .child(art_tile(c, tab, session, ART, ART / 2.0)),
+        )
+        .when(enabled, |this| {
+            this.cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    run(window, cx);
+                })
+        });
+    keyboard_switch(c, id, element, enabled, CHIP / 2.0, None)
+}
+
+fn overflow_chip(
+    c: &Chrome,
+    key: &str,
+    motion_key: &str,
+    profile: &ProfileId,
+    count: usize,
+    (tab_id, tab, session): &Player,
+    enabled: bool,
+) -> AnyElement {
+    let title = session_title(tab, session);
+    let group = SharedString::from(format!("{key}:chip-more-press"));
+    let run = switch_to(c, motion_key, profile, tab_id);
+    let id = gpui::ElementId::from(SharedString::from(format!("{key}:chip-more")));
+    let element = div()
+        .id(id.clone())
+        .debug_selector(|| "sidebar-player-chip-more".into())
+        .a11y_button(format!("{count} more playing, switch to {title}"))
+        .aria_disabled(!enabled)
+        .relative()
+        .flex_none()
+        .size(px(CHIP))
+        .rounded_full()
+        .group(group.clone())
+        .tooltip(tooltip(title.into(), c.p))
+        .child(surface(c, CHIP / 2.0, false))
+        .child(press_overlay(c, group.clone(), CHIP / 2.0))
+        .child(
+            div()
+                .id("chip-more-count")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(!crate::sidebar::motion_clock::still(), |this| {
+                    this.cursor_pointer().group_active(group, |s| {
+                        s.scale(crate::primitives::tokens::press_scale::CONTROL)
+                    })
+                })
+                .child(tabular_label(
+                    format!("+{count}"),
+                    11.0,
+                    14.0,
+                    c.p.text_secondary,
+                )),
+        )
+        .when(enabled, |this| {
+            this.cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    run(window, cx);
+                })
+        });
+    keyboard_switch(c, id, element, enabled, CHIP / 2.0, None)
+}
+
+fn state_glyph(c: &Chrome, tab: &Tab, session: &Session) -> AnyElement {
+    let name = if muted(c, tab) {
+        "speaker.slash.fill"
+    } else if session.now.is_playing() {
+        "speaker.wave.2.fill"
+    } else {
+        "pause.fill"
+    };
+    symbol(
+        c.host.as_ref(),
+        name,
+        9.0,
+        14.0,
+        SymbolWeight::Regular,
+        c.p.text_secondary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stack_row(
+    c: &Chrome,
+    key: &str,
+    motion_key: &str,
+    profile: &ProfileId,
+    index: usize,
+    (tab_id, tab, session): &Player,
+    enabled: bool,
+) -> AnyElement {
+    let title = session_title(tab, session);
+    let artist = session_artist(tab, session);
+    let group = SharedString::from(format!("{key}:stack-press:{index}"));
+    let selector = format!("sidebar-player-stack-{index}");
+    let run = switch_to(c, motion_key, profile, tab_id);
+    let id = gpui::ElementId::from(SharedString::from(format!("{key}:stack:{index}")));
+    let element = div()
+        .id(id.clone())
+        .debug_selector(move || selector)
+        .a11y_button(format!("Switch to {title}"))
+        .aria_disabled(!enabled)
+        .relative()
+        .size_full()
+        .group(group.clone())
+        .child(surface(c, radius::panel(), false))
+        .child(press_overlay(c, group.clone(), radius::panel()))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .pl(px(ROW_INSET + 1.0))
+                .pr(px(ROW_INSET + 2.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(space::S))
+                .child(
+                    div()
+                        .id("stack-art")
+                        .flex_none()
+                        .when(!crate::sidebar::motion_clock::still(), |this| {
+                            this.cursor_pointer().group_active(group, |s| {
+                                s.scale(crate::primitives::tokens::press_scale::CONTROL)
+                            })
+                        })
+                        .child(art_tile(c, tab, session, STACK_ART, radius::control())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(space::S))
+                        .child(
+                            div()
+                                .flex_shrink(1.0)
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .line_height(px(TITLE_HEIGHT))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.p.text)
+                                .child(title),
+                        )
+                        .when(!artist.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .flex_shrink(1.0)
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .line_height(px(ARTIST_HEIGHT))
+                                    .text_color(c.p.text_secondary)
+                                    .child(artist),
+                            )
+                        }),
+                )
+                .child(state_glyph(c, tab, session)),
+        )
+        .when(enabled, |this| {
+            this.cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    run(window, cx);
+                })
+        });
+    keyboard_switch(
+        c,
+        id,
+        element,
+        enabled,
+        radius::panel(),
+        Some((motion_key.to_owned(), index)),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -495,8 +1116,11 @@ fn icon_button(
 ) -> AnyElement {
     let (hover, pressed) = (c.p.toolbar_hover, c.p.toolbar_pressed);
     let selector = id.clone();
+    let optical_x = if name == "play.fill" { 1.0 } else { 0.0 };
     div()
         .id(gpui::SharedString::from(id))
+        .a11y_button(tip)
+        .aria_disabled(!enabled)
         .debug_selector(move || selector)
         .flex_none()
         .size(px(side))
@@ -514,14 +1138,14 @@ fn icon_button(
                 })
         })
         .tooltip(tooltip(tip.into(), c.p))
-        .child(symbol(
+        .child(div().relative().left(px(optical_x)).child(symbol(
             c.host.as_ref(),
             name,
             glyph,
             side,
             SymbolWeight::Regular,
             c.p.icon,
-        ))
+        )))
         .into_any_element()
 }
 
@@ -675,18 +1299,37 @@ fn controls(
         .into_any_element()
 }
 
+fn volume_slider(
+    c: &Chrome,
+    key: &str,
+    motion_key: &str,
+    tab: &Tab,
+    session: &Session,
+    enabled: bool,
+) -> AnyElement {
+    let tokens = media_tokens(c);
+    let motion_key = motion_key.to_owned();
+    VolumeSlider {
+        host: Arc::clone(c.host),
+        key: key.to_owned(),
+        tab: tab.id.clone(),
+        page_volume: session.now.volume,
+        silenced: muted(c, tab),
+        enabled,
+        tokens,
+        icon: tokens.secondary,
+        ring: c.p.form_accent,
+        hold: Box::new(move |focused| {
+            with_motion(&motion_key, |m| m.hold_row(VOLUME_HOLD, focused))
+        }),
+    }
+    .into_any_element()
+}
+
 fn row(c: &Chrome, key: &str, tab: &Tab, session: &Session, r: Reveal, want: bool) -> AnyElement {
     let tokens = media_tokens(c);
-    let title = if session.now.title.is_empty() {
-        tab.display_title()
-    } else {
-        session.now.title.clone()
-    };
-    let artist = if session.now.artist.is_empty() {
-        ardia_state::omnibox::url::host_of(&tab.url)
-    } else {
-        session.now.artist.clone()
-    };
+    let title = session_title(tab, session);
+    let artist = session_artist(tab, session);
     let reset = format!("{title}|{artist}");
     let iterations = if want { -1 } else { MARQUEE_PASSES_AT_REST };
     let art = artwork(c, tab, session);
@@ -707,6 +1350,7 @@ fn row(c: &Chrome, key: &str, tab: &Tab, session: &Session, r: Reveal, want: boo
         .child(
             div()
                 .id(gpui::SharedString::from(format!("{key}:art")))
+                .debug_selector(|| "sidebar-player-art".into())
                 .flex_none()
                 .size(px(ART))
                 .rounded(px(radius::control()))
@@ -822,73 +1466,209 @@ fn time_left(c: &Chrome, key: &str, tab: &TabId, session: &Session, enabled: boo
         .into_any_element()
 }
 
-pub fn sidebar_player(c: &Chrome, profile: &ProfileId, docked: bool) -> Option<AnyElement> {
-    let key = format!("sidebar-player:{}:{}", c.window.id, profile);
-    let Placement { shared, stationary } = placement(c, profile);
-    let motion_key = motion_key(c.window.id.as_str(), profile, shared);
-    let current = *profile == c.window.profile_id;
-    let leads = !shared || current;
-    let shown = c
-        .host
-        .sidebar_player_tab(&c.window.id, profile)
-        .and_then(|tab_id| {
+fn shown_players(c: &Chrome, profile: &ProfileId) -> Vec<Player> {
+    c.host
+        .sidebar_player_tabs(&c.window.id, profile)
+        .into_iter()
+        .filter_map(|tab_id| {
             let tab = c.state.tab(tab_id.as_str())?.clone();
             let session = c.host.media_session(&tab_id)?;
             Some((tab_id, tab, session))
-        });
-    let Some((tab_id, tab, session)) = shown else {
-        end_seek(&format!("{key}:seek"));
-        forget_player_top(c.window.id.as_str(), profile);
-        if leads {
-            settle_motion(&motion_key);
-        }
-        if current {
-            SHOWN_PROFILE.with(|shown| shown.borrow_mut().remove(c.window.id.as_str()));
-        }
-        return None;
-    };
-    if current {
-        note_shown_profile(c.window.id.as_str(), profile, stationary.is_some());
+        })
+        .collect()
+}
+
+fn forget_shown(c: &Chrome, profile: &ProfileId, motion_key: &str) {
+    forget_player_slot(c.window.id.as_str(), profile);
+    if *profile == c.window.profile_id {
+        settle_motion(motion_key);
+        SHOWN_PROFILE.with(|shown| shown.borrow_mut().remove(c.window.id.as_str()));
     }
-    let now = Instant::now();
-    let seeking = seek_dragging(&format!("{key}:seek"));
-    let (p, pin, expanded, slot_expanded, pinned, moving, want) = with_motion(&motion_key, |m| {
-        let want = m.hovered || seeking;
-        m.step(want, now);
-        (
-            m.progress(now),
-            m.pin(now),
-            m.expanded(),
-            m.slot_expanded(),
-            m.pinned(),
-            m.moving(now),
-            want,
-        )
+}
+
+pub fn sidebar_player(c: &Chrome, profile: &ProfileId, docked: bool) -> Option<AnyElement> {
+    let window = c.window.id.as_str();
+    if shares_card(c) {
+        return reserved_slot(c, profile, docked);
+    }
+    let key = format!("sidebar-player:{window}:{profile}");
+    let motion_key = motion_key(window, profile, false);
+    let players = shown_players(c, profile);
+    if players.is_empty() {
+        end_seek(&format!("{key}:seek"));
+        crate::media::volume::end_drag(&key);
+        forget_shown(c, profile, &motion_key);
+        return None;
+    }
+    if *profile == c.window.profile_id {
+        note_shown_profile(window, profile, false);
+    }
+    let body = card(c, &key, motion_key, docked, profile, players, true);
+    Some(slot_frame(window, profile, docked, body))
+}
+
+fn reserved_slot(c: &Chrome, profile: &ProfileId, docked: bool) -> Option<AnyElement> {
+    let window = c.window.id.as_str();
+    let motion_key = motion_key(window, profile, true);
+    let players = shown_players(c, profile);
+    if players.is_empty() {
+        forget_shown(c, profile, &motion_key);
+        return None;
+    }
+    if *profile == c.window.profile_id {
+        note_shown_profile(window, profile, true);
+    }
+    let siblings = Siblings::of(players.len() - 1, card_width(c));
+    let now = crate::sidebar::motion_clock::now();
+    let height = MOTIONS.with(|m| {
+        m.borrow().get(&motion_key).map_or(ROW_HEIGHT, |m| {
+            group_height(m.progress(now), m.slot_expanded(), siblings)
+        })
     });
+    let room = div()
+        .debug_selector(|| "sidebar-player-room".into())
+        .w_full()
+        .h(px(height))
+        .into_any_element();
+    Some(slot_frame(window, profile, docked, room))
+}
+
+pub fn shared_card(
+    c: &Chrome,
+    position: f32,
+    docked_of: impl Fn(&ProfileId) -> bool,
+) -> Option<AnyElement> {
+    if !shares_card(c) {
+        return None;
+    }
+    let window = c.window.id.as_str();
+    let order = &c.state.profile_order;
+    let slot = lead_slot(position, order.len());
+    let profile = order.get(slot)?;
+    let key = motion_key(window, profile, true);
+    let players = shown_players(c, profile);
+    if players.is_empty() {
+        end_seek(&format!("{key}:seek"));
+        crate::media::volume::end_drag(&key);
+        return None;
+    }
+    let docked = docked_of(profile);
+    let at = stationary_at(c, profile, slot, position);
+    let width = c.layout.sidebar_width;
+    let inset = ardia_theme::layout::sidebar::INSET;
+    let below = if docked {
+        crate::sidebar::docked_footer()
+    } else {
+        0.0
+    };
+    let body = card(c, &key, key.clone(), docked, profile, players, at.visible);
+    let placed = div()
+        .id("sidebar-shared-player")
+        .absolute()
+        .left(px(inset + (slot as f32 - position) * width + at.dx))
+        .w(px((width - 2.0 * inset).max(0.0)))
+        .bottom(px(below))
+        .pt(px(SLOT_PAD))
+        .when(!docked, |this| this.pb(px(SLOT_PAD)))
+        .child(
+            div()
+                .relative()
+                .top(px(at.dy))
+                .opacity(if at.visible { 1.0 } else { 0.0 })
+                .child(body),
+        )
+        .into_any_element();
+    Some(
+        OnSlot {
+            slot: (window.to_owned(), profile.clone()),
+            card: placed,
+        }
+        .into_any_element(),
+    )
+}
+
+pub fn step_shared_motion(c: &Chrome) {
+    if !shares_card(c) {
+        return;
+    }
+    let key = motion_key(c.window.id.as_str(), &c.window.profile_id, true);
+    stepped(&key, &key, crate::sidebar::motion_clock::now());
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Stepped {
+    p: f32,
+    pin: f32,
+    expanded: bool,
+    slot_expanded: bool,
+    pinned: bool,
+    moving: bool,
+    want: bool,
+    switch: f32,
+}
+
+fn stepped(key: &str, motion_key: &str, now: Instant) -> Stepped {
+    let seeking = seek_dragging(&format!("{key}:seek")) || volume_dragging(key);
+    with_motion(motion_key, |m| {
+        let want = m.hovered || seeking || m.row_focused();
+        m.step(want, now);
+        Stepped {
+            p: m.progress(now),
+            pin: m.pin(now),
+            expanded: m.expanded(),
+            slot_expanded: m.slot_expanded(),
+            pinned: m.pinned(),
+            moving: m.moving(now),
+            want,
+            switch: m.switch_fade(now),
+        }
+    })
+}
+
+fn card(
+    c: &Chrome,
+    key: &str,
+    motion_key: String,
+    docked: bool,
+    profile: &ProfileId,
+    players: Vec<Player>,
+    visible: bool,
+) -> AnyElement {
+    let now = crate::sidebar::motion_clock::now();
+    let mut players = players.into_iter();
+    let Some((tab_id, tab, session)) = players.next() else {
+        return div().into_any_element();
+    };
+    let others: Vec<Player> = players.collect();
+    let siblings = Siblings::of(others.len(), card_width(c));
+    let opens_by_keyboard = visible && siblings.slots() == 0 && siblings.stacked > 0;
+    with_motion(&motion_key, |m| {
+        m.keep_rows(siblings.stacked, opens_by_keyboard)
+    });
+    let step = stepped(key, &motion_key, now);
+    let Stepped {
+        p,
+        pin,
+        expanded,
+        slot_expanded,
+        pinned,
+        moving,
+        want,
+        switch,
+    } = step;
     let r = reveal(p, pin);
     let settled = expanded && slot_expanded;
     let playing = session.now.is_playing();
     let call = session.now.is_call(c.host.media_access(&tab_id));
     let below = if docked { 0.0 } else { HOVER_SLOP };
-    let height = if slot_expanded {
-        EXPANDED_HEIGHT
-    } else {
-        ROW_HEIGHT + GROWTH * p
-    };
+    let height = card_height(p, slot_expanded);
+    let unfold = stack_reveal(p, slot_expanded);
+    let stack_height = siblings.stack_height();
+    let chips_width = siblings.chips_width();
+    let shrink = chips_width * (1.0 - p.clamp(0.0, 1.0));
     let hover_key = motion_key.clone();
-    let trailing_key = motion_key;
-    let fill = if c.look.glass {
-        glass_fill(c, want)
-    } else {
-        div()
-            .absolute()
-            .inset_0()
-            .rounded(px(radius::panel()))
-            .bg(group_fill(c.p.dark, want))
-            .border(px(0.5))
-            .border_color(group_stroke(c.p.dark))
-            .into_any_element()
-    };
+    let trailing_key = motion_key.clone();
+    let fill = visible.then(|| surface(c, radius::panel(), want));
     let close_host = Arc::clone(c.host);
     let close_tab = tab_id.clone();
     let room = if playing && session.now.duration.is_some() {
@@ -904,46 +1684,28 @@ pub fn sidebar_player(c: &Chrome, profile: &ProfileId, docked: bool) -> Option<A
     } else {
         div().w(px(BUTTON)).into_any_element()
     };
-    let body = div()
+    let primary = div()
         .debug_selector(|| "sidebar-player".into())
-        .relative()
-        .w_full()
+        .absolute()
+        .left_0()
+        .bottom_0()
+        .right(px(shrink))
         .h(px(height))
-        .child(animating(moving))
-        .child(
-            div()
-                .id(gpui::SharedString::from(format!("{key}:hover")))
-                .absolute()
-                .left(px(-HOVER_SLOP))
-                .right(px(-HOVER_SLOP))
-                .bottom(px(-below))
-                .h(px(if expanded {
-                    EXPANDED_HEIGHT
-                } else {
-                    ROW_HEIGHT
-                } + HOVER_SLOP
-                    + below))
-                .on_hover(move |hovered, window, _| {
-                    if leads {
-                        with_motion(&hover_key, |m| m.hovered = *hovered);
-                    }
-                    window.refresh();
-                }),
-        )
-        .child(fill)
+        .children(fill)
         .child(
             div()
                 .absolute()
                 .inset_0()
                 .rounded(px(radius::panel()))
                 .overflow_hidden()
+                .opacity(switch)
                 .child(
                     div()
                         .absolute()
                         .left_0()
                         .right_0()
                         .top(px(ROW_HEIGHT + r.controls_lift))
-                        .child(controls(c, &key, &tab, &session, r, pinned, settled)),
+                        .child(controls(c, key, &tab, &session, r, pinned, settled)),
                 )
                 .child(
                     div()
@@ -957,7 +1719,7 @@ pub fn sidebar_player(c: &Chrome, profile: &ProfileId, docked: bool) -> Option<A
                         .flex()
                         .flex_row()
                         .items_center()
-                        .child(row(c, &key, &tab, &session, r, want))
+                        .child(row(c, key, &tab, &session, r, want))
                         .child(
                             div()
                                 .debug_selector(|| "sidebar-player-close-slot".into())
@@ -1002,44 +1764,155 @@ pub fn sidebar_player(c: &Chrome, profile: &ProfileId, docked: bool) -> Option<A
                 .flex()
                 .items_center()
                 .justify_end()
-                .opacity(r.trailing)
+                .opacity(r.trailing * switch)
                 .on_hover(move |hovered, window, _| {
-                    if leads {
-                        with_motion(&trailing_key, |m| m.trailing_hovered = *hovered);
-                    }
+                    with_motion(&trailing_key, |m| m.trailing_hovered = *hovered);
                     window.refresh();
                 })
                 .map(|this| {
                     let enabled = pinned || !settled;
                     if call {
-                        this.child(mute_button(c, &key, "call-mute", &tab, true, enabled))
+                        this.child(mute_button(c, key, "call-mute", &tab, true, enabled))
                     } else if playing && session.now.duration.is_some() {
-                        this.child(time_left(c, &key, &tab_id, &session, enabled))
+                        this.child(time_left(c, key, &tab_id, &session, enabled))
                     } else {
-                        this.child(play_button(c, &key, &tab_id, playing, false, enabled))
+                        this.child(play_button(c, key, &tab_id, playing, false, enabled))
                     }
                 }),
         );
-    let placed = match stationary {
-        Some(at) => div()
-            .relative()
-            .left(px(at.dx))
-            .top(px(at.dy))
-            .opacity(at.opacity)
-            .child(body)
-            .into_any_element(),
-        None => body.into_any_element(),
-    };
-    Some(
+    let stack_alpha = ramp(unfold, 0.35, 1.0) * switch;
+    let stack = (visible && stack_alpha > 0.0).then(|| {
+        others
+            .iter()
+            .take(siblings.stacked)
+            .enumerate()
+            .map(|(index, other)| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(stack_row_bottom(index, height, unfold)))
+                    .h(px(STACK_ROW))
+                    .opacity(stack_alpha)
+                    .child(stack_row(
+                        c,
+                        key,
+                        &motion_key,
+                        profile,
+                        index,
+                        other,
+                        expanded,
+                    ))
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>()
+    });
+    let opener = opens_by_keyboard
+        .then(|| others.first())
+        .flatten()
+        .map(|next| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(height))
+                .child(stack_opener(
+                    c,
+                    key,
+                    &motion_key,
+                    profile,
+                    others.len(),
+                    next,
+                ))
+        });
+    let chips_alpha = (1.0 - ramp(p, 0.0, 0.45)) * switch;
+    let chips = (visible && siblings.slots() > 0 && chips_alpha > 0.0).then(|| {
         div()
-            .flex_none()
-            .relative()
-            .when(docked, |this| this.pt(px(SLOT_PAD)))
-            .when(!docked, |this| this.pb(px(SLOT_PAD)))
-            .child(player_top_probe(c.window.id.as_str(), profile))
-            .child(placed)
-            .into_any_element(),
-    )
+            .debug_selector(|| "sidebar-player-chips".into())
+            .absolute()
+            .right(px(-CHIP_DRIFT * ramp(p, 0.0, 0.45)))
+            .bottom_0()
+            .h(px(ROW_HEIGHT))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(CHIP_GAP))
+            .opacity(chips_alpha)
+            .children(
+                others
+                    .iter()
+                    .take(siblings.chips)
+                    .enumerate()
+                    .map(|(index, other)| {
+                        chip(c, key, &motion_key, profile, index, other, !expanded)
+                    }),
+            )
+            .children(
+                others
+                    .get(siblings.chips)
+                    .filter(|_| siblings.overflow > 0)
+                    .map(|next| {
+                        overflow_chip(
+                            c,
+                            key,
+                            &motion_key,
+                            profile,
+                            siblings.overflow,
+                            next,
+                            !expanded,
+                        )
+                    }),
+            )
+    });
+    let volume_bottom =
+        height - (ROW_HEIGHT + r.controls_lift + SEEK_ROW + CONTROLS_ROW + VOLUME_ROW);
+    let volume = visible.then(|| {
+        div()
+            .absolute()
+            .left(px(ROW_INSET + 2.0))
+            .right(px(shrink + ROW_INSET + 2.0))
+            .bottom(px(volume_bottom))
+            .h(px(VOLUME_ROW))
+            .flex()
+            .opacity(r.controls * switch)
+            .child(volume_slider(c, key, &motion_key, &tab, &session, settled))
+    });
+    let zone_right = if expanded || siblings.slots() == 0 {
+        -HOVER_SLOP
+    } else {
+        chips_width
+    };
+    div()
+        .debug_selector(|| "sidebar-player-group".into())
+        .relative()
+        .w_full()
+        .h(px(height + stack_height * unfold))
+        .child(animating(moving))
+        .child(
+            div()
+                .id(gpui::SharedString::from(format!("{key}:hover")))
+                .absolute()
+                .left(px(-HOVER_SLOP))
+                .right(px(zone_right))
+                .bottom(px(-below))
+                .h(px(if expanded {
+                    EXPANDED_HEIGHT + stack_height
+                } else {
+                    ROW_HEIGHT
+                } + HOVER_SLOP
+                    + below))
+                .on_hover(move |hovered, window, _| {
+                    with_motion(&hover_key, |m| m.hovered = *hovered);
+                    window.refresh();
+                }),
+        )
+        .children(opener)
+        .children(stack.into_iter().flatten())
+        .child(primary)
+        .children(chips)
+        .children(volume)
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -1072,30 +1945,19 @@ mod tests {
     }
 
     #[test]
-    fn the_cards_hand_over_at_the_midpoint_never_two_half_faded() {
+    fn only_one_card_draws_throughout_the_swipe_including_its_midpoint() {
         let width = 240.0;
         for step in 0..=1000 {
             let position = 1.0 + step as f32 / 1000.0;
             let outgoing = stationary_player(position, 1, width, (true, true), (0.0, 0.0));
             let incoming = stationary_player(position, 2, width, (true, true), (0.0, 0.0));
-            let shown = [outgoing.opacity, incoming.opacity];
-            let near_middle = (position - 1.5).abs() <= HANDOFF;
-            if !near_middle {
-                assert!(
-                    shown.iter().all(|o| *o == 0.0 || *o == 1.0),
-                    "at {position}: {shown:?}"
-                );
-                assert_eq!(
-                    shown.iter().sum::<f32>(),
-                    1.0,
-                    "at {position}: one card shows"
-                );
-            }
+            assert_ne!(outgoing.visible, incoming.visible, "at {position}");
         }
         let first = stationary_player(0.4, 0, width, (false, true), (0.0, 0.0));
-        assert_eq!(first.opacity, 1.0);
+        assert!(first.visible);
         let banded = stationary_player(-0.3, 0, width, (false, true), (0.0, 0.0));
-        assert_eq!((banded.opacity, banded.dx), (1.0, 0.0));
+        assert!(banded.visible);
+        assert_eq!(banded.dx, 0.0);
     }
 
     #[test]
@@ -1109,9 +1971,89 @@ mod tests {
     }
 
     #[test]
-    fn the_player_grows_by_the_seek_and_control_rows() {
-        assert_eq!(EXPANDED_HEIGHT, 94.0);
-        assert_eq!(GROWTH, 54.0);
+    fn siblings_fit_beside_the_pill_and_overflow_into_a_count() {
+        let roomy = MIN_PILL + 2.0 * (CHIP + CHIP_GAP);
+        assert_eq!(
+            Siblings::of(0, roomy),
+            Siblings {
+                chips: 0,
+                overflow: 0,
+                stacked: 0
+            }
+        );
+        assert_eq!(Siblings::of(1, roomy).chips, 1);
+        assert_eq!(Siblings::of(2, roomy).chips, 2);
+        let crowded = Siblings::of(4, roomy);
+        assert_eq!((crowded.chips, crowded.overflow), (1, 3));
+        assert_eq!(crowded.slots(), MAX_CHIPS);
+        assert_eq!(crowded.stacked, MAX_STACK);
+        let narrow = MIN_PILL + CHIP + CHIP_GAP;
+        assert_eq!(Siblings::of(1, narrow).chips, 1);
+        let squeezed = Siblings::of(2, narrow);
+        assert_eq!((squeezed.chips, squeezed.overflow), (0, 2));
+        let tiny = Siblings::of(3, MIN_PILL + CHIP);
+        assert_eq!(tiny.slots(), 0, "no chip ever squeezes the pill");
+        assert_eq!(tiny.stacked, 3, "they stay reachable from the open card");
+        assert_eq!(Siblings::of(2, f32::NAN).slots(), 0);
+        for others in 0..8 {
+            for width in [120.0, 180.0, 220.0, 260.0, 400.0] {
+                let siblings = Siblings::of(others, width);
+                assert!(
+                    siblings.slots() == 0 || width - siblings.chips_width() >= MIN_PILL,
+                    "{others} at {width}"
+                );
+                assert!(siblings.slots() <= MAX_CHIPS);
+                assert!(siblings.chips + siblings.overflow <= others);
+            }
+        }
+    }
+
+    #[test]
+    fn the_stack_unfolds_from_the_cards_top_edge() {
+        let siblings = Siblings::of(2, 400.0);
+        assert_eq!(group_height(0.0, false, siblings), ROW_HEIGHT);
+        assert_eq!(
+            group_height(1.0, true, siblings),
+            EXPANDED_HEIGHT + 2.0 * (STACK_ROW + STACK_GAP)
+        );
+        assert_eq!(stack_row_bottom(0, ROW_HEIGHT, 0.0), ROW_HEIGHT);
+        assert_eq!(stack_row_bottom(1, ROW_HEIGHT, 0.0), ROW_HEIGHT);
+        assert_eq!(
+            stack_row_bottom(1, EXPANDED_HEIGHT, 1.0),
+            EXPANDED_HEIGHT + STACK_GAP + STACK_ROW + STACK_GAP
+        );
+        let mut last = 0.0;
+        for step in 0..=20 {
+            let p = step as f32 / 20.0;
+            let h = group_height(p, false, siblings);
+            assert!(h >= last, "the group only grows while opening");
+            last = h;
+        }
+    }
+
+    #[test]
+    fn switching_dims_then_settles_and_reduced_motion_skips_it() {
+        let t0 = Instant::now();
+        let mut m = Motion::default();
+        assert_eq!(m.switch_fade(t0), 1.0);
+        m.note_switch(t0);
+        assert_eq!(m.switch_fade(t0), SWITCH_FROM);
+        assert!(m.moving(t0));
+        let done = t0 + Duration::from_millis(SWITCH_MS as u64 + 1);
+        assert_eq!(m.switch_fade(done), 1.0);
+        assert!(!m.moving(done));
+        crate::sidebar::motion_clock::note_still(true);
+        let mut still = Motion::default();
+        still.note_switch(t0);
+        crate::sidebar::motion_clock::note_still(false);
+        assert_eq!(still.switch_fade(t0), 1.0);
+        assert!(!still.moving(t0));
+    }
+
+    #[test]
+    fn the_player_grows_by_the_seek_control_and_volume_rows() {
+        assert_eq!(EXPANDED_HEIGHT, 114.0);
+        assert_eq!(GROWTH, 74.0);
         assert_eq!(SIDEBAR_PLAYER_HEIGHT, 48.0);
     }
 
@@ -1145,6 +2087,28 @@ mod tests {
             unpinned, 0.0,
             "the trailing control lets go at once, without the unpin fade"
         );
+    }
+
+    #[test]
+    fn a_focused_stack_row_is_held_until_it_blurs_or_its_row_goes_away() {
+        let mut m = Motion::default();
+        assert!(!m.row_focused());
+        assert!(m.hold_row(1, true));
+        assert!(!m.hold_row(1, true), "holding again changes nothing");
+        assert!(m.row_focused());
+        assert!(m.hold_row(1, false));
+        assert!(!m.row_focused(), "a blurred row lets the card collapse");
+        m.hold_row(2, true);
+        m.keep_rows(3, false);
+        assert!(m.row_focused(), "a row still shown keeps its hold");
+        m.keep_rows(2, false);
+        assert!(!m.row_focused(), "a row no longer shown drops its hold");
+        m.hold_row(OPENER_HOLD, true);
+        m.keep_rows(0, true);
+        assert!(m.row_focused(), "a shown opener keeps its hold");
+        m.keep_rows(0, false);
+        assert!(!m.row_focused(), "an opener no longer shown drops its hold");
+        assert!(!m.hold_row(usize::MAX, true));
     }
 
     #[test]
@@ -1223,7 +2187,7 @@ mod tests {
         let rest = reveal(0.0, 0.0);
         assert_eq!(rest.trailing, 1.0);
         assert_eq!(rest.title_drop, 7.0);
-        assert_eq!(rest.controls_lift, -48.0);
+        assert_eq!(rest.controls_lift, -68.0);
         assert_eq!(rest.closing, 0.0);
         let open = reveal(1.0, 0.0);
         assert_eq!(open.trailing, 0.0);

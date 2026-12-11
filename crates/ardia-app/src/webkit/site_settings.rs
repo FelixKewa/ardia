@@ -305,7 +305,6 @@ mod mac {
     thread_local! {
         static COOKIE_LISTS: RefCell<HashMap<String, Retained<WKContentRuleList>>> = RefCell::new(HashMap::new());
         static ATTACHED: RefCell<HashMap<usize, CookieBlocks>> = RefCell::new(HashMap::new());
-        static GUARDS: RefCell<HashMap<usize, Retained<WKUserScript>>> = RefCell::new(HashMap::new());
         static RULE_STORE: RefCell<Option<Retained<WKContentRuleListStore>>> = const { RefCell::new(None) };
     }
 
@@ -397,39 +396,31 @@ mod mac {
     }
 
     fn set_clipboard_guard(controller: &WKUserContentController, on: bool) {
-        let key = controller as *const WKUserContentController as usize;
-        GUARDS.with(|guards| {
-            let mut guards = guards.borrow_mut();
-            let installed = guards.contains_key(&key);
-            if installed == on {
-                return;
-            }
-            if on {
-                let mtm = MainThreadMarker::from(controller);
-                let script = unsafe {
-                    WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
-                        WKUserScript::alloc(mtm),
-                        &NSString::from_str(CLIPBOARD_GUARD),
-                        WKUserScriptInjectionTime::AtDocumentStart,
-                        false,
-                    )
-                };
-                unsafe { controller.addUserScript(&script) };
-                guards.insert(key, script);
-                return;
-            }
-            let Some(guard) = guards.remove(&key) else {
-                return;
+        let guard = NSString::from_str(CLIPBOARD_GUARD);
+        let is_guard = |script: &WKUserScript| unsafe { script.source() }.isEqualToString(&guard);
+        let scripts = unsafe { controller.userScripts() };
+        if scripts.iter().any(|script| is_guard(&script)) == on {
+            return;
+        }
+        if on {
+            let mtm = MainThreadMarker::from(controller);
+            let script = unsafe {
+                WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                    WKUserScript::alloc(mtm),
+                    &guard,
+                    WKUserScriptInjectionTime::AtDocumentStart,
+                    false,
+                )
             };
-            let kept: Vec<Retained<WKUserScript>> = unsafe { controller.userScripts() }
-                .iter()
-                .filter(|script| !std::ptr::eq(&**script, &*guard))
-                .collect();
-            unsafe { controller.removeAllUserScripts() };
-            for script in kept {
-                unsafe { controller.addUserScript(&script) };
-            }
-        });
+            unsafe { controller.addUserScript(&script) };
+            return;
+        }
+        let kept: Vec<Retained<WKUserScript>> =
+            scripts.iter().filter(|script| !is_guard(script)).collect();
+        unsafe { controller.removeAllUserScripts() };
+        for script in kept {
+            unsafe { controller.addUserScript(&script) };
+        }
     }
 
     fn with_cookie_list(
@@ -487,7 +478,14 @@ mod mac {
         WAITING.with(|w| w.borrow().len())
     }
 
-    fn finish_waiting(id: u64) {
+    pub fn drain_on_exit() {
+        let waiting: Vec<Waiting> = WAITING
+            .try_with(|w| std::mem::take(&mut *w.borrow_mut()).into_values().collect())
+            .unwrap_or_default();
+        drop(waiting);
+    }
+
+    pub fn finish_waiting(id: u64) {
         let Some(waiting) = WAITING.with(|w| w.borrow_mut().remove(&id)) else {
             return;
         };
@@ -498,6 +496,32 @@ mod mac {
             &waiting.url,
             waiting.then,
         );
+    }
+
+    pub fn park(
+        web: &WKWebView,
+        preferences: &WKWebpagePreferences,
+        profile: &str,
+        url: &str,
+        then: Applied,
+    ) -> u64 {
+        let id = NEXT_WAITING.with(|next| {
+            next.set(next.get() + 1);
+            next.get()
+        });
+        WAITING.with(|w| {
+            w.borrow_mut().insert(
+                id,
+                Waiting {
+                    web: web.retain(),
+                    preferences: preferences.retain(),
+                    profile: profile.to_owned(),
+                    url: url.to_owned(),
+                    then,
+                },
+            )
+        });
+        id
     }
 
     pub fn apply(
@@ -516,22 +540,7 @@ mod mac {
         let Some(coordinator) = coordinator else {
             return configure(web, preferences, profile, url, then);
         };
-        let id = NEXT_WAITING.with(|next| {
-            next.set(next.get() + 1);
-            next.get()
-        });
-        WAITING.with(|w| {
-            w.borrow_mut().insert(
-                id,
-                Waiting {
-                    web: web.retain(),
-                    preferences: preferences.retain(),
-                    profile: profile.to_owned(),
-                    url: url.to_owned(),
-                    then,
-                },
-            )
-        });
+        let id = park(web, preferences, profile, url, then);
         let profile = profile.to_owned();
         coordinator
             .post(move |c| c.load_webkit_policy(&profile, &origin, move || finish_waiting(id)));
@@ -590,7 +599,7 @@ mod mac {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{apply, waiting_count};
+pub use mac::{apply, drain_on_exit, finish_waiting, park, waiting_count};
 
 impl crate::coordinator::AppCoordinator {
     pub(crate) fn load_webkit_policies(&self) {

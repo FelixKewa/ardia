@@ -104,6 +104,13 @@ impl SettingsDestination {
         }
     }
 
+    pub fn site_search(profile: ProfileId) -> Self {
+        SettingsDestination {
+            detail: Some(Detail::SiteSearch),
+            ..Self::profile(profile)
+        }
+    }
+
     pub fn plugin(name: &str) -> Self {
         SettingsDestination {
             detail: Some(Detail::Plugin(name.to_owned())),
@@ -134,9 +141,21 @@ impl SettingsDestination {
                 detail: Some(Detail::Sites),
                 ..Self::profiles_with(profile)
             },
-            "searchengines" => SettingsDestination {
+            "searchengines" | "otherengines" => SettingsDestination {
                 detail: Some(Detail::OtherEngines),
                 ..Self::profiles_with(profile)
+            },
+            "sitesearch" => SettingsDestination {
+                detail: Some(Detail::SiteSearch),
+                ..Self::profiles_with(profile)
+            },
+            "filterlists" => SettingsDestination {
+                detail: Some(Detail::FilterLists),
+                ..Self::pane(Pane::General)
+            },
+            "crashdetails" => SettingsDestination {
+                detail: Some(Detail::CrashDetails),
+                ..Self::pane(Pane::Advanced)
             },
             _ => match Pane::from_section(&lower)? {
                 Pane::Profiles => Self::profiles_with(profile),
@@ -200,6 +219,7 @@ impl SettingsDestination {
             (Some(Detail::Addresses), _) => "settings_opens_to_addresses",
             (Some(Detail::Cards), _) => "settings_opens_to_cards",
             (Some(Detail::OtherEngines), _) => "settings_opens_to_search_engines",
+            (Some(Detail::SiteSearch), _) => "settings_opens_to_site_search",
             (Some(Detail::Plugin(_)), _) => "settings_opens_to_plugin",
             (_, Some(EXTENSIONS_ROW)) => "settings_opens_to_extensions",
             (None, _) if self.profile.is_some() => "settings_opens_to_profile",
@@ -226,6 +246,18 @@ pub(crate) fn take_requested(cx: &mut App) -> Option<SettingsDestination> {
     let destination = cx.try_global::<SettingsDestination>().cloned()?;
     cx.remove_global::<SettingsDestination>();
     Some(destination)
+}
+
+struct KeptProfile(ProfileId);
+
+impl gpui::Global for KeptProfile {}
+
+pub(crate) fn keep_profile(profile: &ProfileId, cx: &mut App) {
+    cx.set_global(KeptProfile(profile.clone()));
+}
+
+pub(crate) fn kept_profile(cx: &App) -> Option<ProfileId> {
+    cx.try_global::<KeptProfile>().map(|kept| kept.0.clone())
 }
 
 #[cfg(test)]

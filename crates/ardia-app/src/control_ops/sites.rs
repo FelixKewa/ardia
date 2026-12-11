@@ -11,7 +11,6 @@ use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 
 const NOT_HERE_YET: &str = "This Ardia can't change the ad blocker's trusted sites from the ardia command yet; turn off Block Ads & Trackers in Site Controls for the site instead.";
-const ZOOM_FACTOR_BASE: f64 = 1.2;
 
 fn origin_of(value: Option<&Value>) -> Result<String, ControlError> {
     let text = value.and_then(Value::as_str).unwrap_or_default();
@@ -69,7 +68,7 @@ fn zoom_factors(reply: &Value) -> Value {
             .into_iter()
             .flatten()
             .filter_map(|(host, level)| {
-                let factor = ZOOM_FACTOR_BASE.powf(level.as_f64()?);
+                let factor = crate::page_zoom::ZOOM_FACTOR_BASE.powf(level.as_f64()?);
                 Some((
                     host.clone(),
                     ardia_state::json::js_number((factor * 1e6).round() / 1e6),
@@ -178,11 +177,19 @@ fn clear_data(c: &AppCoordinator, _: u64, p: Value, done: Done) {
     let Some((t, done)) = with_target(c, &p, done) else {
         return;
     };
-    let reply = Services::new(t.engine.as_ref(), &t.dir)
-        .sites()
-        .clear_data(&format!("https://{site}"));
+    let carry_profile = c.store().snapshot().engine_profile(&t.profile);
+    let reply = c.clear_one_site(
+        t.engine,
+        t.dir,
+        carry_profile,
+        format!("https://{site}"),
+        crate::webkit::site_data::SiteReach::EveryContainer,
+    );
     later(c, done, async move {
-        let cleared = reply.await.map_err(engine_failed)?;
+        let cleared = reply
+            .await
+            .map_err(|_| failed("clear did not finish"))?
+            .map_err(engine_failed)?;
         Ok(json!({
             "site": site,
             "cookies": cleared.get("cookies").cloned().unwrap_or(json!(false)),
@@ -268,6 +275,7 @@ fn allow_ads(c: &AppCoordinator, _: u64, p: Value, done: Done) {
             .upgrade()
             .ok_or_else(|| failed(crate::ipc::LEFT_BEFORE_ANSWER))?;
         let (enabled, mut allowed) = ad_blocker_now(&c)?;
+        let _write = crate::request_ticket::admit_write()?;
         let written = c.content_blocker_command(ContentBlockerCommand::SetAllowed {
             host: site.clone(),
             allowed: true,
@@ -357,7 +365,7 @@ fn set_zoom(c: &AppCoordinator, _: u64, p: Value, done: Done) {
         return;
     };
     let zoom = p["zoom"].as_f64().unwrap_or(1.0);
-    let level = zoom.ln() / ZOOM_FACTOR_BASE.ln();
+    let level = crate::page_zoom::zoom_level(zoom);
     let write = Services::new(t.engine.as_ref(), &t.dir)
         .sites()
         .set_zoom(&host, level);

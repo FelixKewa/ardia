@@ -9,6 +9,27 @@ pub trait Durable: Send + Sync {
     fn read_cap(&self) -> u64 {
         MAX_READ
     }
+    fn read_up_to(&self, path: &Path, cap: u64) -> io::Result<Option<Vec<u8>>> {
+        let bytes = self.read(path)?;
+        match bytes {
+            Some(bytes) if bytes.len() as u64 > cap => Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!(
+                    "{} is {} bytes, over the {cap} a sync file may be",
+                    path.display(),
+                    bytes.len()
+                ),
+            )),
+            other => Ok(other),
+        }
+    }
+    fn present(&self, path: &Path) -> io::Result<bool> {
+        match self.read_up_to(path, 0) {
+            Ok(found) => Ok(found.is_some()),
+            Err(problem) if too_large(&problem) => Ok(true),
+            Err(problem) => Err(problem),
+        }
+    }
     fn list(&self, dir: &Path) -> io::Result<Vec<String>>;
     fn exists(&self, path: &Path) -> bool;
     fn create_dir(&self, path: &Path) -> io::Result<()>;
@@ -78,6 +99,9 @@ pub fn write_visible(
 pub struct RealFs;
 
 pub const MAX_READ: u64 = 2_147_483_648;
+pub const MAX_WRITE: u64 = 1_073_741_824;
+pub const MAX_LOADED_STATE: u64 = 268_435_456;
+const _: () = assert!(MAX_LOADED_STATE < MAX_WRITE);
 
 pub fn too_large(problem: &io::Error) -> bool {
     problem.kind() == io::ErrorKind::FileTooLarge
@@ -201,6 +225,42 @@ fn full_fsync(file: &std::fs::File) -> io::Result<()> {
     file.sync_all()
 }
 
+#[cfg(windows)]
+fn flush_dir(dir: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const ACCESS_DENIED: i32 = 5;
+    const INVALID_FUNCTION: i32 = 1;
+    const INVALID_PARAMETER: i32 = 87;
+    let flushed = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .and_then(|folder| folder.sync_all());
+    match flushed {
+        Err(problem)
+            if matches!(
+                problem.raw_os_error(),
+                Some(ACCESS_DENIED | INVALID_FUNCTION | INVALID_PARAMETER)
+            ) =>
+        {
+            Err(not_supported())
+        }
+        other => other,
+    }
+}
+
+#[cfg(windows)]
+fn open_to_flush(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).open(path)
+}
+
+#[cfg(not(windows))]
+fn open_to_flush(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+#[cfg(not(windows))]
 fn flush_dir(dir: &Path) -> io::Result<()> {
     match std::fs::File::open(dir).and_then(|d| full_fsync(&d)) {
         Err(problem) if problem.raw_os_error().is_some_and(full_flush_may_fall_back) => {
@@ -250,6 +310,18 @@ impl Durable for RealFs {
         read_regular_capped(path, self.read_cap())
     }
 
+    fn read_up_to(&self, path: &Path, cap: u64) -> io::Result<Option<Vec<u8>>> {
+        read_capped(path, cap.min(self.read_cap()))
+    }
+
+    fn present(&self, path: &Path) -> io::Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(problem) if problem.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(problem) => Err(problem),
+        }
+    }
+
     fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
@@ -280,7 +352,7 @@ impl Durable for RealFs {
     }
 
     fn fsync(&self, path: &Path) -> io::Result<()> {
-        full_fsync(&std::fs::File::open(path)?)
+        full_fsync(&open_to_flush(path)?)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -388,10 +460,7 @@ mod tests {
     fn a_read_refuses_a_file_over_its_cap_before_reading_it() {
         let at = tempfile::tempdir().unwrap();
         let huge = at.path().join("sync-state.nns");
-        std::fs::File::create(&huge)
-            .unwrap()
-            .set_len(1 << 40)
-            .unwrap();
+        crate::sparse_files::grow(&std::fs::File::create(&huge).unwrap(), 1 << 40).unwrap();
         let started = std::time::Instant::now();
         let read = RealFs.read(&huge);
         assert!(read.as_ref().is_err_and(too_large), "{read:?}");

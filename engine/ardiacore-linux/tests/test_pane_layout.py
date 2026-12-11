@@ -174,8 +174,7 @@ int main(int argc, char** argv) {
     assert(p.tools()->web_contents() == &p.frontend);
     return 0;
   }
-  if (mode == "tab-return" || mode == "tab-return-unmanaged") {
-    views::manages_layers = mode == "tab-return";
+  if (mode == "tab-return") {
     Pane p;
     p.Dock();
     p.host.Show(p.binding, true);
@@ -304,27 +303,6 @@ int main(int argc, char** argv) {
     assert(!view->ClipsContent() && view->holder()->bounds() == gfx::Rect(0, 0, 500, 580));
     return 0;
   }
-  if (mode == "clipped-content-unmanaged") {
-    views::manages_layers = false;
-    Pane p;
-    p.binding->pane_radii = desktop_window_corners::Corners{0, 0, 10, 10};
-    p.binding->pane_bounds = gfx::Rect(100, 70, 800, 580);
-    p.binding->content_bounds = gfx::Rect(100, 70, 800, 600);
-    p.binding->pane_visible = true;
-    p.host.LayoutPane(p.binding);
-    ViewportView* view = p.binding->viewport();
-    assert(!view->layer());
-    assert(view->ClipsContent() && view->holder()->clip_installed);
-    assert(view->holder()->GetNativeViewContainer()->layer()->radii == gfx::RoundedCornersF(0, 0, 10, 10));
-    assert(view->holder()->applied_radii == gfx::RoundedCornersF());
-    p.binding->pane_bounds = gfx::Rect(100, 50, 800, 600);
-    p.binding->content_bounds = gfx::Rect(100, 50, 800, 600);
-    p.host.LayoutPane(p.binding);
-    assert(!view->ClipsContent() && !view->holder()->clip_installed);
-    assert(view->holder()->GetNativeViewContainer()->layer()->radii == gfx::RoundedCornersF());
-    assert(view->holder()->applied_radii == gfx::RoundedCornersF(0, 0, 10, 10));
-    return 0;
-  }
   assert(false);
 }
 '''
@@ -385,17 +363,11 @@ class PaneLayoutTests(unittest.TestCase):
     def test_returning_to_a_tab_takes_its_frontend_back_from_chromes_container(self):
         self.run_case('tab-return')
 
-    def test_returning_to_a_tab_takes_its_frontend_back_when_views_do_not_manage_layers(self):
-        self.run_case('tab-return-unmanaged')
-
     def test_taking_the_frontend_back_keeps_keyboard_focus_where_it_was(self):
         self.run_case('tab-return-focus')
 
     def test_clipped_content_keeps_pane_bounds_and_falls_back_when_devtools_is_docked(self):
         self.run_case('clipped-content')
-
-    def test_clipped_content_clears_container_corners_when_views_do_not_manage_layers(self):
-        self.run_case('clipped-content-unmanaged')
 
 if __name__ == '__main__':
     unittest.main()

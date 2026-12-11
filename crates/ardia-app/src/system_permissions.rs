@@ -97,6 +97,15 @@ pub(crate) fn location_answered(access: SystemAccess) {
 }
 static TOLD_ABOUT_NOTIFICATIONS: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn notifications_allowed(answer: Box<dyn FnOnce(bool) + Send>) {
+    let answer = parking_lot::Mutex::new(Some(answer));
+    system::notification_access(move |access| {
+        if let Some(answer) = answer.lock().take() {
+            answer(access == SystemAccess::Granted);
+        }
+    });
+}
+
 impl AppCoordinator {
     pub(crate) fn ensure_location_permission(&self, window: Option<WindowId>) {
         if crate::screen_capture::background() {

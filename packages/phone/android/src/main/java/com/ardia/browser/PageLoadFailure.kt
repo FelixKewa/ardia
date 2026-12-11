@@ -32,6 +32,7 @@ sealed interface PageLoadFailure {
         when {
             this is Crashed -> R.string.failure_crashed_title
             this is Network && reason == NetworkFailure.Offline -> R.string.failure_offline_title
+            this is Network && reason == NetworkFailure.NotPrivate -> R.string.failure_not_private_title
             else -> R.string.failure_network_title
         },
     )

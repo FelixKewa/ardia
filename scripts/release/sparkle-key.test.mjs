@@ -52,7 +52,7 @@ test("appcast.sh stops before generate_appcast runs when its key file is missing
 });
 
 test("no script runs a Sparkle tool that can reach the login keychain", () => {
-  const found = spawnSync("git", ["-C", root, "grep", "-n", "-I", "-E", "generate_keys|sign_update|generate_appcast", "--", ".", ":!*.md", ":!docs", ":!scripts/release/sparkle-key.test.mjs"], { encoding: "utf8" });
+  const found = spawnSync("git", ["-C", root, "grep", "-n", "-I", "-E", "generate_keys|sign_update|generate_appcast", "--", ".", ":!*.md", ":!docs", ":!scripts/release/sparkle-key.test.mjs", ":!scripts/personal"], { encoding: "utf8" });
   assert.ok(found.status === 0 || found.status === 1, found.stderr);
   const problems = [];
   for (const hit of found.stdout.split("\n").filter(Boolean)) {
@@ -63,6 +63,10 @@ test("no script runs a Sparkle tool that can reach the login keychain", () => {
     if (/\/generate_appcast("\s|\s+-)/.test(line) && !/--ed-key-file\s|(^|\s)-f\s/.test(line)) problems.push(`${at} runs generate_appcast without --ed-key-file: ${line.trim()}`);
   }
   assert.deepEqual(problems, []);
+  const personal = spawnSync("git", ["-C", root, "grep", "-n", "-I", "-E", "run\\(.*(sign_update|generate_keys|generate_appcast)", "--", "scripts/personal", ":!scripts/personal/*.test.mjs"], { encoding: "utf8" });
+  assert.ok(personal.status === 0 || personal.status === 1, personal.stderr);
+  const keyless = personal.stdout.split("\n").filter(Boolean).filter((hit) => /generate_keys/.test(hit) || !/--ed-key-file/.test(hit));
+  assert.deepEqual(keyless, [], "a personal script runs a Sparkle tool without --ed-key-file");
   const release = readFileSync(join(root, "scripts/release.sh"), "utf8");
   assert.match(release, /sparkle_key_file_ok "\$sparkle_key_file"/, "release.sh checks its key file before it signs");
 });

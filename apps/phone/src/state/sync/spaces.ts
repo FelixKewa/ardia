@@ -1,6 +1,7 @@
 import { landingKey } from "../../lib/url.ts";
 import type { BookmarkItem, PinnedSection, PinnedTile, SyncedDevice, SyncedHistoryItem, SyncedProfile, SyncedView } from "../../platform/sync.ts";
 import { destinationWords } from "../../lib/sharedWords.ts";
+import type { SourceBookmark } from "../search/sources.ts";
 
 export const COLLAPSED_LIMIT = 8;
 export const IDLE_MAC_TABS = 3;
@@ -87,11 +88,21 @@ export function pinnedKeyAt(tiles: readonly PinnedTile[], url: string): string |
   return null;
 }
 
+const bookmarkKeys = new WeakMap<readonly BookmarkItem[], ReadonlySet<string>>();
+
+function bookmarkedLandings(bookmarks: readonly BookmarkItem[]): ReadonlySet<string> {
+  let keys = bookmarkKeys.get(bookmarks);
+  if (!keys) {
+    keys = new Set(bookmarkUrls(bookmarks).map(landingKey));
+    bookmarkKeys.set(bookmarks, keys);
+  }
+  return keys;
+}
+
 export function isPinnedOnMac(profile: SyncedProfile | null, url: string, onTheirWay: readonly string[] = []): boolean {
   if (!profile) return false;
   if (onTheirWay.includes(pinKey(profile.syncId, url))) return true;
-  const key = landingKey(url);
-  return bookmarkUrls(profile.bookmarks).some((bookmark) => landingKey(bookmark) === key);
+  return bookmarkedLandings(profile.bookmarks).has(landingKey(url));
 }
 
 export function pinsStillOnTheirWay(onTheirWay: readonly string[], view: Pick<SyncedView, "profiles" | "pendingPins">): string[] {
@@ -107,19 +118,39 @@ export function pinsOnTheirWay(view: Pick<SyncedView, "pendingPins">, sentHere: 
 
 export type HistoryRowLike = { url: string; title: string; favicon: string | null; visits: number; lastVisit: number };
 
+const syncedOnlyRows = new WeakMap<SyncedHistoryItem, HistoryRowLike>();
+const mergedRows = new WeakMap<HistoryRowLike, { item: SyncedHistoryItem; row: HistoryRowLike }>();
+
+function syncedOnlyRow(item: SyncedHistoryItem): HistoryRowLike {
+  let row = syncedOnlyRows.get(item);
+  if (!row) syncedOnlyRows.set(item, (row = { url: item.url, title: item.title, favicon: null, visits: item.visits, lastVisit: item.lastVisit }));
+  return row;
+}
+
+function mergedRow(known: HistoryRowLike, item: SyncedHistoryItem): HistoryRowLike {
+  const made = mergedRows.get(known);
+  if (made?.item === item) return made.row;
+  const row = { ...known, title: known.title || item.title, visits: known.visits + item.visits, lastVisit: Math.max(known.lastVisit, item.lastVisit) };
+  mergedRows.set(known, { item, row });
+  return row;
+}
+
 export function mergeSyncedHistory(local: readonly HistoryRowLike[], synced: readonly SyncedHistoryItem[]): HistoryRowLike[] {
   const merged = new Map<string, HistoryRowLike>();
-  for (const row of local) merged.set(row.url, { ...row });
+  for (const row of local) merged.set(row.url, row);
   for (const item of synced) {
     const known = merged.get(item.url);
-    if (known) merged.set(item.url, { ...known, title: known.title || item.title, visits: known.visits + item.visits, lastVisit: Math.max(known.lastVisit, item.lastVisit) });
-    else merged.set(item.url, { url: item.url, title: item.title, favicon: null, visits: item.visits, lastVisit: item.lastVisit });
+    merged.set(item.url, known ? mergedRow(known, item) : syncedOnlyRow(item));
   }
   return [...merged.values()];
 }
 
-export function syncedBookmarks(profile: SyncedProfile): { url: string; title: string; favicon: string | null }[] {
-  const out: { url: string; title: string; favicon: string | null }[] = [];
+const bookmarksByProfile = new WeakMap<SyncedProfile, readonly SourceBookmark[]>();
+
+export function syncedBookmarks(profile: SyncedProfile): readonly SourceBookmark[] {
+  const made = bookmarksByProfile.get(profile);
+  if (made) return made;
+  const out: SourceBookmark[] = [];
   const walk = (items: readonly BookmarkItem[]) => {
     for (const item of items) {
       if (item.url) out.push({ url: item.url, title: item.title, favicon: null });
@@ -131,12 +162,18 @@ export function syncedBookmarks(profile: SyncedProfile): { url: string; title: s
     out.push({ url: tile.url, title: tile.title, favicon: tile.icon });
     for (const tab of tile.folder ?? []) out.push({ url: tab.url, title: tab.title, favicon: tab.icon });
   }
+  bookmarksByProfile.set(profile, out);
   return out;
 }
 
-export function macTabIndex(profile: SyncedProfile | null, devices: readonly SyncedDevice[]): Map<string, string> {
+const macTabIndexes = new WeakMap<SyncedProfile, { devices: readonly SyncedDevice[]; index: ReadonlyMap<string, string> }>();
+
+export function macTabIndex(profile: SyncedProfile | null, devices: readonly SyncedDevice[]): ReadonlyMap<string, string> {
+  if (!profile) return new Map();
+  const made = macTabIndexes.get(profile);
+  if (made?.devices === devices) return made.index;
   const index = new Map<string, string>();
-  if (!profile) return index;
+  macTabIndexes.set(profile, { devices, index });
   const current = new Set(devices.filter((d) => d.isCurrent).map((d) => d.id));
   for (const device of profile.deviceTabs) {
     if (device.kind !== "mac" || current.has(device.deviceId)) continue;
@@ -179,4 +216,15 @@ export function spaceGroupColor(name: string | null): string | null {
   if (!key) return null;
   if (key.startsWith("#")) return /^#[0-9a-f]{6}$/.test(key) ? key.toUpperCase() : null;
   return SPACE_COLORS[key] ?? null;
+}
+
+const spaceNaming = (profile: SyncedProfile) => `${profile.syncId}\u0000${profile.name}\u0000${profile.icon ?? ""}`;
+let namedSpaces: { naming: string; profiles: readonly SyncedProfile[] } | null = null;
+
+export function spacesByName(profiles: readonly SyncedProfile[]): readonly SyncedProfile[] {
+  if (namedSpaces?.profiles === profiles) return profiles;
+  const naming = profiles.map(spaceNaming).join("\u0001");
+  if (namedSpaces?.naming === naming) return namedSpaces.profiles;
+  namedSpaces = { naming, profiles };
+  return profiles;
 }

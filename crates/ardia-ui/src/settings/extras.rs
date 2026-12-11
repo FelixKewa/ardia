@@ -13,7 +13,7 @@ use gpui::{
 use crate::host::{OfficialPlugin, OfficialPluginState, PluginCommand, PluginDetail, UiHost};
 use crate::msg::Msg;
 use crate::onboarding::setup_code::{self, SetupChoices};
-use crate::plugins::model::{ConsentOwner, PluginPrograms, ProgramsStatus};
+use crate::plugins::model::{PluginPrograms, ProgramsStatus};
 use crate::primitives::controls::{
     ButtonKind, MenuRow, PopUp, PushButton, TextButton, TextLook, Toggle, field_box, popover,
     separator, spinner,
@@ -24,6 +24,7 @@ use crate::primitives::shapes::{IconTile, IconTileSize};
 use crate::primitives::text_input::{InputEvent, InputStyle, TextInput};
 use crate::scale::px;
 use crate::settings::SettingsWindowView;
+use crate::settings::data::{InstalledExtension, SettingsQuery};
 use crate::settings::panes::{POPUP_HEIGHT, menu_command};
 use crate::settings::rows::Pane;
 use crate::settings::subpages::{self, Detail};
@@ -55,7 +56,6 @@ pub struct Extras {
     pub removal_notes: HashMap<String, RemovalNote>,
     pub official_busy: Vec<String>,
     pub copied: Option<(String, Instant)>,
-    pub plugin_values: crate::settings::plugin_values::PluginValues,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -66,7 +66,7 @@ impl Extras {
         cx: &mut Context<SettingsWindowView>,
     ) -> Extras {
         let placeholder = format!("{}…", setup_code::SETUP_CODE_PREFIX);
-        let setup_input = cx.new(|cx| TextInput::new(placeholder, cx));
+        let setup_input = cx.new(|cx| TextInput::new(placeholder, cx).tab_to_next());
         setup_input.update(cx, |input, cx| input.set_style(style, cx));
         let subscription = cx.subscribe_in(
             &setup_input,
@@ -93,9 +93,13 @@ impl Extras {
             removal_notes: HashMap::new(),
             official_busy: Vec::new(),
             copied: None,
-            plugin_values: crate::settings::plugin_values::PluginValues::default(),
             _subscriptions: vec![subscription],
         }
+    }
+
+    pub fn set_style(&self, style: InputStyle, cx: &mut Context<SettingsWindowView>) {
+        self.setup_input
+            .update(cx, |input, cx| input.set_style(style, cx));
     }
 }
 
@@ -269,6 +273,12 @@ pub fn official_in_settings(plugins: &[OfficialPlugin]) -> bool {
         .any(|p| p.state != OfficialPluginState::Unsupported)
 }
 
+pub fn official_offered(plugins: &[OfficialPlugin], name: &str) -> bool {
+    plugins
+        .iter()
+        .any(|p| p.name == name && p.state != OfficialPluginState::Unsupported)
+}
+
 pub fn official_plugins(view: &SettingsWindowView) -> Vec<OfficialPlugin> {
     view.host
         .official_plugins()
@@ -440,7 +450,6 @@ pub fn official_view(
 
 fn programs_of(view: &SettingsWindowView, name: &str) -> Option<ProgramsStatus> {
     view.host
-        .plugins()?
         .plugin_programs()
         .into_iter()
         .find(|entry| entry.plugin == name)
@@ -459,7 +468,8 @@ fn official_row(view: &SettingsWindowView, plugin: &OfficialPlugin) -> AnyElemen
     let name = plugin.name.clone();
     let programs = programs_of(view, &name);
     let busy = view.extras.official_busy.contains(&name);
-    let unsaved = view.host.plugin_detail(&name).is_some_and(|d| d.unsaved);
+    let detail = view.host.plugin_detail(&name);
+    let unsaved = detail.as_ref().is_some_and(|d| d.unsaved);
     let failure = view
         .extras
         .official_failures
@@ -468,10 +478,7 @@ fn official_row(view: &SettingsWindowView, plugin: &OfficialPlugin) -> AnyElemen
         .or(unsaved.then_some(UNSAVED));
     let progress = view.host.official_install_progress(name.clone());
     let shown = official_view(plugin, programs.as_ref(), busy, failure, progress);
-    let full_control = view
-        .host
-        .plugin_detail(&name)
-        .is_some_and(|d| d.full_control);
+    let full_control = detail.as_ref().is_some_and(|d| d.full_control);
     let line: Vec<String> = full_control
         .then(|| FULL_CONTROL_SUMMARY.to_owned())
         .into_iter()
@@ -544,7 +551,7 @@ fn official_row(view: &SettingsWindowView, plugin: &OfficialPlugin) -> AnyElemen
                 div()
                     .text_size(px(crate::primitives::tokens::type_size::small()))
                     .text_color(p.text_tertiary)
-                    .child("Coming soon"),
+                    .child(crate::i18n::t("Coming soon")),
             )
         })
         .when_some(shown.first_command.clone(), |this, command| {
@@ -799,6 +806,42 @@ pub fn plugin_list_rows(view: &SettingsWindowView) -> Vec<AnyElement> {
     vec![tagged("plugins-none".into(), none)]
 }
 
+pub fn access_cards(view: &SettingsWindowView) -> Option<AnyElement> {
+    let disclosures = view.host.access_disclosures();
+    if disclosures.is_empty() {
+        return None;
+    }
+    let p = view.look.p;
+    let emit = view.emit.clone();
+    let on_toggle: crate::plugins::disclosure::OnToggle =
+        std::rc::Rc::new(move |change, window, cx| {
+            emit.send(
+                cmd(format!(
+                    "access:{}",
+                    crate::plugins::disclosure::toggle_command(&change)
+                )),
+                window,
+                cx,
+            )
+        });
+    Some(
+        div()
+            .debug_selector(|| "plugins-access".to_owned())
+            .child(section(&p, "Plugin Access"))
+            .child(
+                TextButton::new("plugins-open-inspector", "Open Plugin Inspector", &p)
+                    .look(TextLook::Link)
+                    .on_click(view.emit.click(cmd("inspector"))),
+            )
+            .children(
+                disclosures
+                    .iter()
+                    .map(|found| crate::plugins::disclosure::card(found, &p, on_toggle.clone())),
+            )
+            .into_any_element(),
+    )
+}
+
 pub fn plugin_title(view: &SettingsWindowView) -> Option<SharedString> {
     let Some(Detail::Plugin(name)) = view.sub.detail.as_ref() else {
         return None;
@@ -898,12 +941,11 @@ pub fn plugin_page(view: &SettingsWindowView, name: &str) -> AnyElement {
         ));
     }
     if detail.active && !detail.programs.is_empty() {
-        let entry = view.host.plugins().and_then(|plugins| {
-            plugins
-                .plugin_programs()
-                .into_iter()
-                .find(|e| e.plugin == name)
-        });
+        let entry = view
+            .host
+            .plugin_programs()
+            .into_iter()
+            .find(|e| e.plugin == name);
         let line = entry
             .as_ref()
             .map(programs_text)
@@ -927,9 +969,6 @@ pub fn plugin_page(view: &SettingsWindowView, name: &str) -> AnyElement {
         top.push(tagged("plugin-programs".into(), programs));
     }
     blocks.push(rows_group(&p, top));
-    if detail.active {
-        blocks.extend(crate::settings::plugin_values::section(view, name));
-    }
     if detail.password_manager && detail.active {
         blocks.push(section(&p, "Password manager"));
         let using = profiles_using(view, name);
@@ -1293,6 +1332,69 @@ pub fn handed_over(view: &SettingsWindowView, profile: &ProfileId) -> Option<Str
     handed_over_note(&effective_choice(stored.as_deref(), &plugins), &plugins)
 }
 
+pub fn kept_off_by_extensions_note(names: &[&str]) -> Option<String> {
+    Some(match names {
+        [] => return None,
+        [one] => crate::i18n::tf(
+            "{name} can change this setting. If it won't stay on, turn off {name} in Extensions.",
+            &[("name", one)],
+        ),
+        [first, second] => crate::i18n::tf(
+            "{first} and {second} can change this setting. If it won't stay on, turn them off in Extensions.",
+            &[("first", first), ("second", second)],
+        ),
+        [first, rest @ ..] => crate::i18n::tf(
+            "{first} and {count} others can change this setting. If it won't stay on, turn them off in Extensions.",
+            &[("first", first), ("count", &rest.len().to_string())],
+        ),
+    })
+}
+
+pub fn privacy_controlling_extensions(extensions: &[InstalledExtension]) -> Vec<&str> {
+    extensions
+        .iter()
+        .filter(|ext| ext.enabled && can_change_privacy_settings(ext))
+        .map(|ext| ext.name.as_str())
+        .collect()
+}
+
+fn can_change_privacy_settings(ext: &InstalledExtension) -> bool {
+    match &ext.api_permissions {
+        Some(apis) => apis.iter().any(|api| api == "privacy"),
+        None => ext
+            .permissions
+            .iter()
+            .any(|p| p == ardia_state::extension_rules::PRIVACY_WARNING),
+    }
+}
+
+pub fn passwords_kept_off_note(view: &SettingsWindowView, profile: &ProfileId) -> Option<String> {
+    let kept_off = view
+        .host
+        .profile_flags(profile)
+        .is_some_and(|flags| !flags.passwords_offered);
+    if !kept_off {
+        return None;
+    }
+    let keepers = view.sub.memo.password_keepers.get(
+        view.host.as_ref(),
+        SettingsQuery::Extensions(profile.clone()),
+        |value| {
+            value
+                .as_ref()
+                .map(|value| {
+                    privacy_controlling_extensions(&crate::settings::data::extensions_of(value))
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        },
+    );
+    let names: Vec<&str> = keepers.iter().map(String::as_str).collect();
+    kept_off_by_extensions_note(&names)
+}
+
 pub fn password_manager_popup(view: &SettingsWindowView, profile: &ProfileId) -> AnyElement {
     let p = view.look.p;
     let plugins = manager_plugins(view);
@@ -1343,36 +1445,39 @@ pub fn password_manager_popup(view: &SettingsWindowView, profile: &ProfileId) ->
         .when(open, |this| {
             this.child(
                 gpui::deferred(
-                    popover("popup-menu:passwordManager", false, MANAGER_POPUP_WIDTH, &p)
-                        .debug_selector(|| "popup-menu:passwordManager".into())
-                        .absolute()
-                        .top(px(POPUP_HEIGHT + 2.))
-                        .right_0()
-                        .children(options.into_iter().enumerate().flat_map(
-                            |(index, (choice, title, split))| {
-                                let emit = view.emit.clone();
-                                let msg = cmd(format!("manager:{}:{choice}", id.as_str()));
-                                let item = MenuRow::new(
-                                    SharedString::from(format!(
-                                        "popup-item:passwordManager:{index}"
-                                    )),
-                                    title,
-                                    &p,
-                                )
-                                .checked(choice == value)
-                                .on_click(move |_, window, cx| {
-                                    emit.send(Msg::CloseOverlays, window, cx);
-                                    emit.send(msg.clone(), window, cx);
-                                })
-                                .into_any_element();
-                                let mut out: Vec<AnyElement> = Vec::new();
-                                if split {
-                                    out.push(separator(&p).into_any_element());
-                                }
-                                out.push(item);
-                                out
-                            },
-                        )),
+                    popover(
+                        "popup-menu:passwordManager",
+                        p.glass,
+                        MANAGER_POPUP_WIDTH,
+                        &p,
+                    )
+                    .debug_selector(|| "popup-menu:passwordManager".into())
+                    .absolute()
+                    .top(px(POPUP_HEIGHT + 2.))
+                    .right_0()
+                    .children(options.into_iter().enumerate().flat_map(
+                        |(index, (choice, title, split))| {
+                            let emit = view.emit.clone();
+                            let msg = cmd(format!("manager:{}:{choice}", id.as_str()));
+                            let item = MenuRow::new(
+                                SharedString::from(format!("popup-item:passwordManager:{index}")),
+                                title,
+                                &p,
+                            )
+                            .checked(choice == value)
+                            .on_click(move |_, window, cx| {
+                                emit.send(Msg::CloseOverlays, window, cx);
+                                emit.send(msg.clone(), window, cx);
+                            })
+                            .into_any_element();
+                            let mut out: Vec<AnyElement> = Vec::new();
+                            if split {
+                                out.push(separator(&p).into_any_element());
+                            }
+                            out.push(item);
+                            out
+                        },
+                    )),
                 )
                 .with_priority(2),
             )
@@ -1388,18 +1493,37 @@ pub const ONE_PASSWORD_EXTENSIONS: &[&str] = &[
     "dppgmdbiimibapkepcbdbmkaabgiofem",
 ];
 pub const ONE_PASSWORD_APP: &str = "/Applications/1Password.app";
+pub const ONE_PASSWORD_LINUX_APPS: &[&str] = &["/opt/1Password/1password", "/usr/bin/1password"];
+pub const LINUX_ALLOWED_BROWSERS_DIR: &str = "/etc/1password";
+pub const LINUX_ALLOWED_BROWSERS_FILE: &str = "custom_allowed_browsers";
+pub const LINUX_ALLOWED_BROWSERS: &str = "/etc/1password/custom_allowed_browsers";
+pub const LINUX_BROWSER_NAME: &str = "ardia";
+pub const ALLOWED_BROWSERS_LIMIT: u64 = 64 * 1024;
 pub const PAIRING_TITLE: &str = "Connect to the 1Password app";
+const PAIRING_TRUST: &str = "The 1Password app unlocks its extension only in browsers it trusts. Until it trusts Ardia, the extension locks itself on its own timer.";
 
 pub fn pairing_steps(in_applications: bool) -> String {
-    let trust = "The 1Password app unlocks its extension only in browsers it trusts. Until it trusts Ardia, the extension locks itself on its own timer.";
     if in_applications {
         format!(
-            "{trust} In the 1Password app, open Settings › Browser › Add Browser and choose Ardia."
+            "{PAIRING_TRUST} In the 1Password app, open Settings › Browser › Add Browser and choose Ardia."
         )
     } else {
         format!(
-            "{trust} Move Ardia to your Applications folder and reopen it (1Password only connects to browsers there), then in the 1Password app open Settings › Browser › Add Browser and choose Ardia."
+            "{PAIRING_TRUST} Move Ardia to your Applications folder and reopen it (1Password only connects to browsers there), then in the 1Password app open Settings › Browser › Add Browser and choose Ardia."
         )
+    }
+}
+
+pub fn linux_pairing_steps() -> String {
+    format!(
+        "{PAIRING_TRUST} On Linux, 1Password trusts a browser once its name, {LINUX_BROWSER_NAME}, is in {LINUX_ALLOWED_BROWSERS}. Copy the command, run it in a terminal, then quit and reopen 1Password."
+    )
+}
+
+pub fn pairing_steps_on(platform: crate::platform_copy::Platform, in_applications: bool) -> String {
+    match platform {
+        crate::platform_copy::Platform::Linux => linux_pairing_steps(),
+        _ => pairing_steps(in_applications),
     }
 }
 
@@ -1409,13 +1533,153 @@ pub fn in_applications_folder() -> bool {
         .unwrap_or(true)
 }
 
-pub fn pairing_rows(view: &SettingsWindowView, extension_id: &str) -> Vec<AnyElement> {
-    let p = view.look.p;
-    if !ONE_PASSWORD_EXTENSIONS.contains(&extension_id)
-        || !std::path::Path::new(ONE_PASSWORD_APP).exists()
+pub fn linux_allow_script(dir: &str, as_root: bool) -> String {
+    let own_dir = if as_root { " -o root -g root" } else { "" };
+    let own_file = if as_root {
+        "chown root:root \"$f\" && "
+    } else {
+        ""
+    };
+    format!(
+        "d={dir}; f=$d/{LINUX_ALLOWED_BROWSERS_FILE}; u=$(id -u) || exit 1; \
+         refuse() {{ echo \"refusing $1\" >&2; exit 1; }}; \
+         safe() {{ [ \"$(find \"$1\" -prune -type \"$2\" -user \"$u\" ! -perm -020 ! -perm -002 -links \"$3\" -print)\" = \"$1\" ]; }}; \
+         if [ -L \"$d\" ] || [ -e \"$d\" ]; then safe \"$d\" d +0 || refuse \"$d\"; chmod 0755 \"$d\" || exit 1; \
+         else install -d{own_dir} -m 0755 \"$d\" && safe \"$d\" d +0 || refuse \"$d\"; fi; \
+         if [ -L \"$f\" ] || [ -e \"$f\" ]; then safe \"$f\" f 1 || refuse \"$f\"; fi; \
+         touch \"$f\" && \
+         if ! grep -qx {LINUX_BROWSER_NAME} \"$f\"; then \
+         if [ -s \"$f\" ] && [ \"$(tail -c 1 \"$f\" | od -An -tx1 | tr -d \" \\n\")\" != 0a ]; then echo >> \"$f\"; fi; \
+         echo {LINUX_BROWSER_NAME} >> \"$f\"; fi && \
+         {own_file}chmod 0644 \"$f\""
+    )
+}
+
+pub fn linux_allow_command() -> String {
+    format!(
+        "sudo sh -c '{}'",
+        linux_allow_script(LINUX_ALLOWED_BROWSERS_DIR, true)
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryFacts {
+    pub symlink: bool,
+    pub dir: bool,
+    pub file: bool,
+    pub uid: u32,
+    pub mode: u32,
+}
+
+pub fn trusted_entry(facts: &EntryFacts, want_dir: bool, require_root: bool) -> bool {
+    let kind = if want_dir { facts.dir } else { facts.file };
+    let others_may = if want_dir { 0o005 } else { 0o004 };
+    !facts.symlink
+        && kind
+        && (!require_root || facts.uid == 0)
+        && facts.mode & 0o022 == 0
+        && facts.mode & others_may == others_may
+}
+
+#[cfg(unix)]
+fn entry_facts(meta: &std::fs::Metadata) -> EntryFacts {
+    use std::os::unix::fs::MetadataExt;
+    EntryFacts {
+        symlink: meta.file_type().is_symlink(),
+        dir: meta.is_dir(),
+        file: meta.is_file(),
+        uid: meta.uid(),
+        mode: meta.mode(),
+    }
+}
+
+#[cfg(unix)]
+pub fn read_allowed_browsers(dir: &std::path::Path, require_root: bool) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir_meta = std::fs::symlink_metadata(dir).ok()?;
+    if !trusted_entry(&entry_facts(&dir_meta), true, require_root) {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(dir.join(LINUX_ALLOWED_BROWSERS_FILE))
+        .ok()?;
+    let opened = file.metadata().ok()?;
+    if !trusted_entry(&entry_facts(&opened), false, require_root)
+        || opened.len() > ALLOWED_BROWSERS_LIMIT
     {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(ALLOWED_BROWSERS_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > ALLOWED_BROWSERS_LIMIT {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(not(unix))]
+pub fn read_allowed_browsers(_dir: &std::path::Path, _require_root: bool) -> Option<String> {
+    None
+}
+
+pub fn linux_allows_ardia(allowed_browsers: &str) -> bool {
+    allowed_browsers
+        .lines()
+        .any(|line| line.trim() == LINUX_BROWSER_NAME)
+}
+
+pub fn password_app_needs_pairing_on(
+    platform: crate::platform_copy::Platform,
+    exists: impl Fn(&str) -> bool,
+    read: impl FnOnce(&str) -> Option<String>,
+) -> bool {
+    use crate::platform_copy::Platform;
+    match platform {
+        Platform::Mac => exists(ONE_PASSWORD_APP),
+        Platform::Linux => {
+            ONE_PASSWORD_LINUX_APPS.iter().any(|app| exists(app))
+                && !read(LINUX_ALLOWED_BROWSERS).is_some_and(|listed| linux_allows_ardia(&listed))
+        }
+        Platform::Windows => false,
+    }
+}
+
+pub fn password_app_needs_pairing() -> bool {
+    password_app_needs_pairing_on(
+        crate::platform_copy::PLATFORM,
+        |path| std::path::Path::new(path).exists(),
+        |_| read_allowed_browsers(std::path::Path::new(LINUX_ALLOWED_BROWSERS_DIR), true),
+    )
+}
+
+pub fn pairing_rows(view: &SettingsWindowView, extension_id: &str) -> Vec<AnyElement> {
+    use crate::platform_copy::{PLATFORM, Platform};
+    let p = view.look.p;
+    if !ONE_PASSWORD_EXTENSIONS.contains(&extension_id) || !password_app_needs_pairing() {
         return Vec::new();
     }
+    let button = if PLATFORM == Platform::Linux {
+        let command = linux_allow_command();
+        let copied = view
+            .extras
+            .copied
+            .as_ref()
+            .is_some_and(|(text, at)| *text == command && at.elapsed() < COPIED_FOR);
+        PushButton::new(
+            "pairing-copy",
+            if copied { "Copied" } else { "Copy Command" },
+            &p,
+        )
+        .on_click(view.emit.click(cmd(format!("copy:{command}"))))
+    } else {
+        PushButton::new("pairing-open", "Open 1Password", &p)
+            .on_click(view.emit.click(cmd(format!("openApp:{ONE_PASSWORD_APP}"))))
+    };
     vec![
         section(&p, "Desktop app"),
         rows_group(
@@ -1424,11 +1688,8 @@ pub fn pairing_rows(view: &SettingsWindowView, extension_id: &str) -> Vec<AnyEle
                 "pairing".into(),
                 row("pairing", &p)
                     .title(PAIRING_TITLE)
-                    .description(pairing_steps(in_applications_folder()))
-                    .child(
-                        PushButton::new("pairing-open", "Open 1Password", &p)
-                            .on_click(view.emit.click(cmd(format!("openApp:{ONE_PASSWORD_APP}")))),
-                    ),
+                    .description(pairing_steps_on(PLATFORM, in_applications_folder()))
+                    .child(button),
             )],
         ),
     ]
@@ -1449,19 +1710,22 @@ pub fn run(
         "howToAdd" => {
             view.extras.how_to_add = true;
         }
+        "inspector" => view
+            .host
+            .open_utility_window(crate::host::UtilityWindowKind::PluginInspector),
         "open" => {
             if !argument.is_empty() {
                 subpages::open_detail(view, Some(Detail::Plugin(argument.to_owned())), window, cx);
             }
         }
-        "on" => {
-            if let Some(plugins) = view.host.plugins()
-                && !plugins.turn_on_approved(argument)
-            {
-                plugins.ask_consent(argument, ConsentOwner::Settings);
+        "on" => view.host.turn_plugin_on(argument.to_owned()),
+        "off" => view.host.turn_plugin_off(argument.to_owned()),
+        "access" => {
+            if let Some(change) = crate::plugins::disclosure::parse_toggle_command(argument) {
+                ardia_telemetry::counts::count("plugin_access_toggled");
+                view.host.set_access_toggle(change);
             }
         }
-        "off" => view.host.turn_plugin_off(argument.to_owned()),
         "log" => view.host.plugin_command(argument, PluginCommand::ShowLog),
         "restart" => view.host.plugin_command(argument, PluginCommand::Restart),
         "remove" => remove_plugin(view, argument.to_owned(), window, cx),
@@ -1500,9 +1764,6 @@ pub fn run(
             ardia_telemetry::counts::count("password_app_pairing_opened");
             view.host.open_path(argument.to_owned())
         }
-        verb if crate::settings::plugin_values::VERBS.contains(&verb) => {
-            crate::settings::plugin_values::run(view, verb, argument, window, cx);
-        }
         _ => {}
     }
     cx.notify();
@@ -1525,10 +1786,7 @@ fn install_official(
             .as_ref()
             .is_some_and(|status| !matches!(status, ProgramsStatus::Linking))
     {
-        let _ = view
-            .host
-            .plugins()
-            .map(|plugins| plugins.relink_programs(&name));
+        let _ = view.host.relink_programs(&name);
         return;
     }
     let Some(reply) = view.host.install_official_plugin(name.clone()) else {
@@ -1576,29 +1834,25 @@ fn remove_plugin(
     let title = detail.title.clone();
     let consent = ardia_telemetry::counts::consent_in_scope();
     view.extras.removal_notes.remove(&name);
-    let confirmed = view
-        .host
-        .plugins()
-        .and_then(|plugins| plugins.removal_identity(&name));
+    let confirmed = view.host.plugin_removal_identity(&name);
     let answer = view
         .host
-        .confirm_attached(window, removal_question(&detail));
+        .confirm_attached(window, cx, removal_question(&detail));
     cx.spawn(async move |this, cx| {
         if !answer.await.unwrap_or(false) {
             ardia_telemetry::counts::add_for(consent.as_ref(), "plugin_removals_cancelled", 1);
             return;
         }
         let _ = this.update(cx, |view, cx| {
-            let removal = match (view.host.plugins(), &confirmed) {
-                (Some(plugins), Some(confirmed)) => {
-                    let removal = plugins.remove_plugin(&name, confirmed);
+            let removal = match &confirmed {
+                Some(confirmed) => {
+                    let removal = view.host.remove_confirmed_plugin(&name, confirmed);
                     if removal.removed {
                         ardia_telemetry::counts::add_for(consent.as_ref(), "plugin_removals", 1);
                     }
                     removal
                 }
-                (Some(_), None) => crate::plugins::model::PluginRemoval::default(),
-                (None, _) => {
+                None => {
                     view.host.plugin_command(&name, PluginCommand::Remove);
                     crate::plugins::model::PluginRemoval {
                         removed: true,
@@ -1651,6 +1905,161 @@ pub fn removal_question(detail: &PluginDetail) -> crate::host::Confirmation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform_copy::Platform;
+
+    #[test]
+    fn linux_pairs_1password_through_its_allowed_browsers_file() {
+        let installed = |path: &str| path == "/opt/1Password/1password";
+        let missing = |_: &str| false;
+        assert!(password_app_needs_pairing_on(
+            Platform::Linux,
+            installed,
+            |_| None
+        ));
+        assert!(password_app_needs_pairing_on(
+            Platform::Linux,
+            installed,
+            |_| Some("vivaldi-bin\n".into())
+        ));
+        assert!(!password_app_needs_pairing_on(
+            Platform::Linux,
+            installed,
+            |_| Some("vivaldi-bin\n  ardia  \n".into())
+        ));
+        assert!(!password_app_needs_pairing_on(
+            Platform::Linux,
+            missing,
+            |_| None
+        ));
+        assert!(!password_app_needs_pairing_on(
+            Platform::Linux,
+            |path: &str| path == ONE_PASSWORD_APP,
+            |_| None
+        ));
+        assert!(!linux_allows_ardia("ardia-beta\n# ardia\n"));
+        let steps = pairing_steps_on(Platform::Linux, false);
+        assert!(steps.contains(LINUX_ALLOWED_BROWSERS));
+        assert!(!steps.contains("Applications folder"));
+        let command = linux_allow_command();
+        assert!(command.starts_with("sudo sh -c 'd=/etc/1password; "));
+        assert!(command.ends_with("chown root:root \"$f\" && chmod 0644 \"$f\"'"));
+        assert!(command.contains("install -d -o root -g root -m 0755 \"$d\""));
+        let folder_checked = command.find("safe \"$d\" d").expect("checks the folder");
+        let folder_chmod = command
+            .find("chmod 0755 \"$d\"")
+            .expect("opens a trusted folder");
+        let first_file_look = command.find("[ -L \"$f\" ]").expect("checks the file");
+        assert!(
+            folder_checked < folder_chmod && folder_chmod < first_file_look,
+            "the folder is trusted before it is opened and before its entries are checked"
+        );
+        assert_eq!(command.matches('\'').count(), 2);
+    }
+
+    #[test]
+    fn the_allowlist_counts_only_when_root_owns_it_and_others_cannot_write() {
+        let file = EntryFacts {
+            symlink: false,
+            dir: false,
+            file: true,
+            uid: 0,
+            mode: 0o100644,
+        };
+        let dir = EntryFacts {
+            dir: true,
+            file: false,
+            mode: 0o040755,
+            ..file
+        };
+        assert!(trusted_entry(&file, false, true));
+        assert!(trusted_entry(&dir, true, true));
+        assert!(
+            !trusted_entry(&file, true, true),
+            "a file is not the folder"
+        );
+        assert!(
+            !trusted_entry(&dir, false, true),
+            "a folder is not the file"
+        );
+        assert!(!trusted_entry(
+            &EntryFacts { uid: 501, ..file },
+            false,
+            true
+        ));
+        assert!(trusted_entry(
+            &EntryFacts { uid: 501, ..file },
+            false,
+            false
+        ));
+        assert!(!trusted_entry(
+            &EntryFacts {
+                mode: 0o100664,
+                ..file
+            },
+            false,
+            true
+        ));
+        assert!(!trusted_entry(
+            &EntryFacts {
+                mode: 0o100646,
+                ..file
+            },
+            false,
+            true
+        ));
+        assert!(!trusted_entry(
+            &EntryFacts {
+                mode: 0o100640,
+                ..file
+            },
+            false,
+            true
+        ));
+        assert!(!trusted_entry(
+            &EntryFacts {
+                mode: 0o040750,
+                ..dir
+            },
+            true,
+            true
+        ));
+        assert!(!trusted_entry(
+            &EntryFacts {
+                mode: 0o040775,
+                ..dir
+            },
+            true,
+            true
+        ));
+        assert!(!trusted_entry(
+            &EntryFacts {
+                symlink: true,
+                ..file
+            },
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn mac_pairs_1password_when_its_app_is_installed() {
+        assert!(password_app_needs_pairing_on(
+            Platform::Mac,
+            |path: &str| path == ONE_PASSWORD_APP,
+            |_| None
+        ));
+        assert!(!password_app_needs_pairing_on(
+            Platform::Mac,
+            |_: &str| false,
+            |_| None
+        ));
+        assert!(!password_app_needs_pairing_on(
+            Platform::Windows,
+            |_: &str| true,
+            |_| None
+        ));
+        assert_eq!(pairing_steps_on(Platform::Mac, true), pairing_steps(true));
+    }
 
     fn official(state: OfficialPluginState) -> OfficialPlugin {
         OfficialPlugin {
@@ -1663,6 +2072,19 @@ mod tests {
             update: None,
             example: Some("ardia tabs".into()),
         }
+    }
+
+    #[test]
+    fn each_official_plugin_is_offered_by_its_own_entry() {
+        let mut ai = official(OfficialPluginState::ComingSoon);
+        ai.name = "ai".into();
+        let windows = [official(OfficialPluginState::Unsupported), ai];
+        assert!(official_in_settings(&windows));
+        assert!(!official_offered(&windows, "cli"));
+        assert!(official_offered(&windows, "ai"));
+        let linux = [official(OfficialPluginState::Available)];
+        assert!(official_offered(&linux, "cli"));
+        assert!(!official_offered(&linux, "ai"));
     }
 
     #[test]
@@ -1758,6 +2180,127 @@ mod tests {
         assert_eq!(
             setup_code_description(Some(&Err(setup_code::ERROR_SHAPE))),
             setup_code::ERROR_SHAPE
+        );
+    }
+
+    #[test]
+    fn an_extension_that_can_keep_passwords_off_is_named() {
+        assert_eq!(kept_off_by_extensions_note(&[]), None);
+        assert_eq!(
+            kept_off_by_extensions_note(&["iCloud Passwords"]).as_deref(),
+            Some(
+                "iCloud Passwords can change this setting. If it won't stay on, turn off iCloud Passwords in Extensions."
+            )
+        );
+        assert_eq!(
+            kept_off_by_extensions_note(&["A", "B"]).as_deref(),
+            Some(
+                "A and B can change this setting. If it won't stay on, turn them off in Extensions."
+            )
+        );
+        assert_eq!(
+            kept_off_by_extensions_note(&["A", "B", "C"]).as_deref(),
+            Some(
+                "A and 2 others can change this setting. If it won't stay on, turn them off in Extensions."
+            )
+        );
+    }
+
+    #[test]
+    fn the_kept_off_note_is_translated_and_keeps_extension_names() {
+        let note = crate::i18n::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+            kept_off_by_extensions_note(&["iCloud Passwords", "B", "C"])
+        })
+        .unwrap();
+        assert_eq!(
+            note,
+            "iCloud Passwords 和其他 2 个扩展程序可以更改此设置。如果此项无法保持开启，请在“扩展程序”中停用它们。"
+        );
+        let one = crate::i18n::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+            kept_off_by_extensions_note(&["iCloud Passwords"])
+        });
+        assert_eq!(
+            one.as_deref(),
+            Some(
+                "iCloud Passwords 可以更改此设置。如果此项无法保持开启，请在“扩展程序”中停用 iCloud Passwords。"
+            )
+        );
+    }
+
+    #[test]
+    fn only_enabled_extensions_with_the_privacy_permission_are_named() {
+        let extension = |name: &str, enabled: bool, permissions: &[&str]| InstalledExtension {
+            id: name.to_owned(),
+            name: name.to_owned(),
+            enabled,
+            permissions: permissions.iter().map(|p| (*p).to_owned()).collect(),
+            ..InstalledExtension::default()
+        };
+        let extensions = [
+            extension(
+                "iCloud Passwords",
+                true,
+                &[
+                    "Read and change your bookmarks",
+                    ardia_state::extension_rules::PRIVACY_WARNING,
+                ],
+            ),
+            extension(
+                "Paused",
+                false,
+                &[ardia_state::extension_rules::PRIVACY_WARNING],
+            ),
+            extension("Reader", true, &["Read and change your bookmarks"]),
+        ];
+        assert_eq!(
+            privacy_controlling_extensions(&extensions),
+            vec!["iCloud Passwords"]
+        );
+        assert_eq!(privacy_controlling_extensions(&[]), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn chromiums_granted_apis_outrank_the_permission_wording() {
+        let extension =
+            |name: &str, apis: Option<&[&str]>, permissions: &[&str]| InstalledExtension {
+                id: name.to_owned(),
+                name: name.to_owned(),
+                enabled: true,
+                permissions: permissions.iter().map(|p| (*p).to_owned()).collect(),
+                api_permissions: apis.map(|apis| apis.iter().map(|a| (*a).to_owned()).collect()),
+                ..InstalledExtension::default()
+            };
+        let extensions = [
+            extension(
+                "German iCloud",
+                Some(&["nativeMessaging", "privacy"]),
+                &["Ändern Ihrer datenschutzbezogenen Einstellungen"],
+            ),
+            extension(
+                "Lookalike",
+                Some(&["storage"]),
+                &[ardia_state::extension_rules::PRIVACY_WARNING],
+            ),
+            extension(
+                "Older Engine",
+                None,
+                &[ardia_state::extension_rules::PRIVACY_WARNING],
+            ),
+            extension("Unread", None, &["更改您的隐私相关设置"]),
+        ];
+        assert_eq!(
+            privacy_controlling_extensions(&extensions),
+            vec!["German iCloud", "Older Engine"]
+        );
+    }
+
+    #[test]
+    fn an_extension_name_that_looks_like_a_placeholder_stays_verbatim() {
+        assert_eq!(
+            kept_off_by_extensions_note(&["{second}", "B"]).as_deref(),
+            Some(
+                "{second} and B can change this setting. If it won't stay on, turn them off in Extensions."
+            )
         );
     }
 

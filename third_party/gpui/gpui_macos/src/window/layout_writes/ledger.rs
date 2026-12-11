@@ -1,0 +1,377 @@
+use super::crash_note;
+use std::collections::HashMap;
+
+pub(super) const BURST_AFTER: u32 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writer {
+    TrafficLights,
+    LiquidGlass,
+    VisualEffect,
+    PageView,
+    Appearance,
+    AppearanceNotice,
+    Callback,
+}
+
+impl Writer {
+    pub const ALL: [Writer; 7] = [
+        Writer::TrafficLights,
+        Writer::LiquidGlass,
+        Writer::VisualEffect,
+        Writer::PageView,
+        Writer::Appearance,
+        Writer::AppearanceNotice,
+        Writer::Callback,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Writer::TrafficLights => "traffic",
+            Writer::LiquidGlass => "glass",
+            Writer::VisualEffect => "effect",
+            Writer::PageView => "page",
+            Writer::Appearance => "appearance",
+            Writer::AppearanceNotice => "appearance_changes",
+            Writer::Callback => "callbacks",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Writes {
+    pub(super) traffic: u32,
+    pub(super) glass: u32,
+    pub(super) effect: u32,
+    pub(super) page: u32,
+    pub(super) appearance: u32,
+    pub(super) appearance_changes: u32,
+    pub(super) callbacks: u32,
+    pub(super) reentrant: u32,
+}
+
+impl Writes {
+    fn count(mut self, writer: Writer) -> u32 {
+        *self.count_mut(writer)
+    }
+
+    fn count_mut(&mut self, writer: Writer) -> &mut u32 {
+        match writer {
+            Writer::TrafficLights => &mut self.traffic,
+            Writer::LiquidGlass => &mut self.glass,
+            Writer::VisualEffect => &mut self.effect,
+            Writer::PageView => &mut self.page,
+            Writer::Appearance => &mut self.appearance,
+            Writer::AppearanceNotice => &mut self.appearance_changes,
+            Writer::Callback => &mut self.callbacks,
+        }
+    }
+
+    pub(super) fn total(&self) -> u32 {
+        Writer::ALL
+            .iter()
+            .fold(0, |total, writer| total.saturating_add(self.count(*writer)))
+    }
+
+    pub(super) fn busiest_writer(&self, fallback: Writer) -> Writer {
+        let mut best = fallback;
+        let mut best_count = self.count(fallback);
+        for writer in Writer::ALL {
+            let count = self.count(writer);
+            if count > best_count {
+                best = writer;
+                best_count = count;
+            }
+        }
+        best
+    }
+
+    pub(super) fn line(&self) -> String {
+        format!(
+            "ardia-layout-writes traffic={} glass={} effect={} page={} appearance={} appearance_changes={} callbacks={} reentrant={}",
+            self.traffic,
+            self.glass,
+            self.effect,
+            self.page,
+            self.appearance,
+            self.appearance_changes,
+            self.callbacks,
+            self.reentrant,
+        )
+    }
+
+    pub(super) fn line_with_exception(&self, exception: &str, dirty: &str) -> String {
+        format!("{} exc={} dirty={}", self.line(), exception, dirty)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Outcome {
+    pub(super) writes: Writes,
+    pub(super) publish: bool,
+    pub(super) burst: Option<Writer>,
+}
+
+#[derive(Default)]
+struct Tally {
+    writes: Writes,
+    reported: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Ledger {
+    turn: u64,
+    windows: HashMap<usize, Tally>,
+    published_window: Option<usize>,
+    published_total: u32,
+    last_writes: Writes,
+}
+
+impl Ledger {
+    fn reset_if_new_turn(&mut self, turn: u64) {
+        if self.turn != turn {
+            self.turn = turn;
+            self.windows.clear();
+            self.published_window = None;
+            self.published_total = 0;
+            self.last_writes = Writes::default();
+        }
+    }
+
+    pub(super) fn note(
+        &mut self,
+        turn: u64,
+        window: usize,
+        writer: Writer,
+        reentrant: bool,
+        on_first_burst: Option<fn(Writer)>,
+    ) {
+        let outcome = self.record(turn, window, writer, reentrant);
+        if outcome.publish {
+            crash_note::publish(&outcome.writes.line());
+        }
+        if let (Some(on_first_burst), Some(busiest)) = (on_first_burst, outcome.burst) {
+            on_first_burst(busiest);
+        }
+    }
+
+    pub(super) fn note_exception(&mut self, turn: u64, exception: &str, dirty: &str) {
+        self.reset_if_new_turn(turn);
+        crash_note::publish(&self.last_writes.line_with_exception(exception, dirty));
+    }
+
+    fn record(&mut self, turn: u64, window: usize, writer: Writer, reentrant: bool) -> Outcome {
+        self.reset_if_new_turn(turn);
+        let tally = self.windows.entry(window).or_default();
+        let count = tally.writes.count_mut(writer);
+        *count = count.saturating_add(1);
+        if reentrant {
+            tally.writes.reentrant = tally.writes.reentrant.saturating_add(1);
+        }
+        let total = tally.writes.total();
+        let publish = self.published_window == Some(window) || total >= self.published_total;
+        if publish {
+            self.published_window = Some(window);
+            self.published_total = total;
+            self.last_writes = tally.writes;
+        }
+        let burst = if total > BURST_AFTER && !tally.reported {
+            tally.reported = true;
+            Some(tally.writes.busiest_writer(writer))
+        } else {
+            None
+        };
+        Outcome {
+            writes: tally.writes,
+            publish,
+            burst,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static BURSTS_SEEN: AtomicU32 = AtomicU32::new(0);
+    static LAST_BURST_BY: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    fn count_burst(writer: Writer) {
+        BURSTS_SEEN.fetch_add(1, Ordering::SeqCst);
+        LAST_BURST_BY.store(writer as u32, Ordering::SeqCst);
+    }
+
+    fn note_many(ledger: &mut Ledger, turn: u64, window: usize, writer: Writer, times: u32) {
+        for _ in 0..times {
+            ledger.note(turn, window, writer, false, Some(count_burst));
+        }
+    }
+
+    fn write_many(ledger: &mut Ledger, turn: u64, window: usize, writer: Writer, times: u32) {
+        for _ in 0..times {
+            ledger.record(turn, window, writer, false);
+        }
+    }
+
+    #[test]
+    fn writes_publish_from_the_first_write_and_burst_past_the_limit() {
+        let mut ledger = Ledger::default();
+        for index in 1..=BURST_AFTER {
+            let outcome = ledger.record(1, 7, Writer::LiquidGlass, false);
+            assert!(outcome.publish);
+            assert_eq!(outcome.burst, None);
+            assert_eq!(outcome.writes.glass, index);
+        }
+        let first = ledger.record(1, 7, Writer::LiquidGlass, false);
+        assert!(first.publish);
+        assert_eq!(first.burst, Some(Writer::LiquidGlass));
+        assert_eq!(first.writes.glass, BURST_AFTER + 1);
+
+        let second = ledger.record(1, 7, Writer::LiquidGlass, false);
+        assert!(second.publish);
+        assert_eq!(second.burst, None);
+        assert_eq!(second.writes.glass, BURST_AFTER + 2);
+    }
+
+    #[test]
+    fn sub_limit_writes_across_multiple_writers_publish_and_burst_when_total_passes_limit() {
+        let _guard = crash_note::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crash_note::clear();
+        BURSTS_SEEN.store(0, Ordering::SeqCst);
+        let mut ledger = Ledger::default();
+
+        note_many(&mut ledger, 1, 7, Writer::TrafficLights, 4);
+        assert_eq!(
+            crash_note::published(),
+            Some(
+                "ardia-layout-writes traffic=4 glass=0 effect=0 page=0 appearance=0 appearance_changes=0 callbacks=0 reentrant=0"
+                    .to_owned()
+            )
+        );
+        assert_eq!(BURSTS_SEEN.load(Ordering::SeqCst), 0);
+
+        note_many(&mut ledger, 1, 7, Writer::LiquidGlass, 6);
+        note_many(&mut ledger, 1, 7, Writer::VisualEffect, 5);
+        note_many(&mut ledger, 1, 7, Writer::PageView, 1);
+        assert_eq!(BURSTS_SEEN.load(Ordering::SeqCst), 0);
+
+        note_many(&mut ledger, 1, 7, Writer::Callback, 1);
+        assert_eq!(BURSTS_SEEN.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            LAST_BURST_BY.load(Ordering::SeqCst),
+            Writer::LiquidGlass as u32
+        );
+        assert_eq!(
+            crash_note::published(),
+            Some(
+                "ardia-layout-writes traffic=4 glass=6 effect=5 page=1 appearance=0 appearance_changes=0 callbacks=1 reentrant=0"
+                    .to_owned()
+            )
+        );
+        crash_note::clear();
+    }
+
+    #[test]
+    fn a_quieter_window_never_overwrites_a_busier_windows_crash_note() {
+        let _guard = crash_note::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crash_note::clear();
+        let mut ledger = Ledger::default();
+
+        note_many(&mut ledger, 1, 7, Writer::LiquidGlass, 5);
+        note_many(&mut ledger, 1, 8, Writer::PageView, 1);
+        assert_eq!(
+            crash_note::published(),
+            Some(
+                "ardia-layout-writes traffic=0 glass=5 effect=0 page=0 appearance=0 appearance_changes=0 callbacks=0 reentrant=0"
+                    .to_owned()
+            )
+        );
+
+        note_many(&mut ledger, 1, 8, Writer::PageView, 5);
+        assert_eq!(
+            crash_note::published(),
+            Some(
+                "ardia-layout-writes traffic=0 glass=0 effect=0 page=6 appearance=0 appearance_changes=0 callbacks=0 reentrant=0"
+                    .to_owned()
+            )
+        );
+        crash_note::clear();
+    }
+
+    #[test]
+    fn reentrant_writes_and_exception_breadcrumbs_are_recorded() {
+        let _guard = crash_note::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crash_note::clear();
+        let mut ledger = Ledger::default();
+
+        ledger.note(1, 7, Writer::Callback, true, None);
+        ledger.note(1, 7, Writer::TrafficLights, true, None);
+        ledger.note_exception(1, "layout_loop", "titlebar");
+        assert_eq!(
+            crash_note::published(),
+            Some(
+                "ardia-layout-writes traffic=1 glass=0 effect=0 page=0 appearance=0 appearance_changes=0 callbacks=1 reentrant=2 exc=layout_loop dirty=titlebar"
+                    .to_owned()
+            )
+        );
+        crash_note::clear();
+    }
+
+    #[test]
+    fn windows_are_counted_apart() {
+        let mut ledger = Ledger::default();
+        write_many(&mut ledger, 1, 7, Writer::LiquidGlass, BURST_AFTER);
+        write_many(&mut ledger, 1, 8, Writer::LiquidGlass, BURST_AFTER);
+        assert_eq!(
+            ledger.record(1, 7, Writer::LiquidGlass, false).burst,
+            Some(Writer::LiquidGlass)
+        );
+        assert_eq!(
+            ledger.record(1, 8, Writer::LiquidGlass, false).burst,
+            Some(Writer::LiquidGlass)
+        );
+    }
+
+    #[test]
+    fn a_new_turn_starts_every_count_again() {
+        let mut ledger = Ledger::default();
+        write_many(&mut ledger, 1, 7, Writer::LiquidGlass, BURST_AFTER + 5);
+        assert_eq!(ledger.record(2, 7, Writer::LiquidGlass, false).burst, None);
+        write_many(&mut ledger, 2, 7, Writer::LiquidGlass, BURST_AFTER - 1);
+        assert_eq!(
+            ledger.record(2, 7, Writer::LiquidGlass, false).burst,
+            Some(Writer::LiquidGlass)
+        );
+    }
+
+    #[test]
+    fn every_writer_has_its_own_crash_note_key_and_longest_line_fits() {
+        let keys: Vec<&str> = Writer::ALL.iter().map(|writer| writer.name()).collect();
+        assert_eq!(
+            keys,
+            [
+                "traffic",
+                "glass",
+                "effect",
+                "page",
+                "appearance",
+                "appearance_changes",
+                "callbacks",
+            ]
+        );
+        let mut all = Writes::default();
+        for writer in Writer::ALL {
+            *all.count_mut(writer) = u32::MAX;
+        }
+        all.reentrant = u32::MAX;
+        let line = all.line_with_exception("constraints_loop", "bridged_content");
+        assert!(line.len() < crash_note::NOTE_CAPACITY, "{}", line.len());
+    }
+}
