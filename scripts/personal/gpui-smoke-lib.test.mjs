@@ -299,3 +299,23 @@ test('the uBO scripts are idempotent, ask the dashboard for readyToFilter and ca
   const inPage = source.slice(source.indexOf('async function inPage'), source.indexOf('const window ='));
   assert.match(inPage, /Date\.now\(\) \+ 90_000/);
 });
+
+test('a smoke holds the Mac awake while it runs, so a sleeping laptop cannot turn a deadline into a failure', { skip: process.platform !== 'darwin' }, async () => {
+  const library = fileURLToPath(new URL('./gpui-smoke-lib.mjs', import.meta.url));
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(library)}); setTimeout(() => {}, 30000);`], { stdio: 'ignore' });
+  const holders = () => spawnSync('pgrep', ['-P', String(child.pid), 'caffeinate'], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean);
+  const until = async (done, seconds) => {
+    for (let waited = 0; waited < seconds * 10 && !done(); waited++) await new Promise(resolve => setTimeout(resolve, 100));
+    return done();
+  };
+  try {
+    assert.ok(await until(() => holders().length === 1, 10), 'the smoke library starts one caffeinate');
+    const [holder] = holders();
+    const command = spawnSync('ps', ['-o', 'command=', '-p', holder], { encoding: 'utf8' }).stdout.trim();
+    assert.match(command, new RegExp(`caffeinate -i -s -w ${child.pid}$`));
+    child.kill('SIGKILL');
+    assert.ok(await until(() => spawnSync('kill', ['-0', holder], { stdio: 'ignore' }).status !== 0, 10), 'caffeinate ends with the smoke that started it');
+  } finally {
+    child.kill('SIGKILL');
+  }
+});

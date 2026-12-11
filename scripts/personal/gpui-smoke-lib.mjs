@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
@@ -9,6 +9,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+export const stayAwake = () => {
+  if (process.platform !== "darwin") return null;
+  const holder = spawn("caffeinate", ["-i", "-s", "-w", String(process.pid)], { stdio: "ignore" });
+  holder.on("error", () => {});
+  holder.unref();
+  return holder;
+};
+stayAwake();
 export const sleep = ms => new Promise(done => setTimeout(done, ms));
 export const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 export const run = (command, args, options = {}) => execFileSync(command, args, { encoding: "utf8", timeout: 300_000, stdio: ["ignore", "pipe", "pipe"], ...options });
