@@ -45,7 +45,7 @@ export async function api(path, method = 'GET', body) {
   });
   if (!response.ok) {
     const detail = await githubRefusal(response);
-    throw new Error(`GitHub ${method} ${path} failed (${response.status})${detail ? `: ${detail}` : ''}.`);
+    throw Object.assign(new Error(`GitHub ${method} ${path} failed (${response.status})${detail ? `: ${detail}` : ''}.`), { status: response.status });
   }
   return response.status === 204 ? null : response.json();
 }
@@ -159,6 +159,34 @@ export async function uploadAsset(uploadURL, name, path, token) {
   const asset = await response.json();
   if (asset.digest && asset.digest !== `sha256:${await sha256(path)}`) throw new Error('Uploaded asset digest mismatch. The feed was not changed.');
 }
+const reason = error => String(error?.stderr || error?.message || error).trim().split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 300);
+async function undoPublication(tag, candidate) {
+  const done = [];
+  const problems = [];
+  let releases = null;
+  try { releases = await api('releases?per_page=100'); } catch (error) { problems.push(`could not list the releases, so ${tag} is kept (${reason(error)})`); }
+  const named = (releases ?? []).filter(item => item.tag_name === tag);
+  const live = named.find(item => item.draft !== true);
+  for (const draft of named.filter(item => item.draft === true)) {
+    try { await api(`releases/${draft.id}`, 'DELETE'); done.push(`deleted the draft release ${draft.id}`); } catch (error) { problems.push(`could not delete the draft release ${draft.id} (${reason(error)})`); }
+  }
+  if (live) done.push(`kept ${tag} because release ${live.id} is published`);
+  else if (releases) {
+    try {
+      githubGit(root, ['push', `--force-with-lease=refs/tags/${tag}:${candidate}`, remote, `:refs/tags/${tag}`]);
+      done.push(`deleted ${tag}`);
+    } catch (error) { problems.push(`could not delete ${tag} (${reason(error)})`); }
+  }
+  return { done, problems };
+}
+async function abandonPublication(error, tag, candidate) {
+  const { done, problems } = await undoPublication(tag, candidate);
+  const message = problems.length
+    ? `${error.message} The rollback is incomplete: ${[...done, ...problems].join('; ')}. Check ${tag} and its release by hand before the next run.`
+    : `${error.message} Rolled back: ${done.join('; ') || `${tag} and its release had not been created`}.`;
+  summary(message);
+  return new Error(message, { cause: error });
+}
 async function publish(folder, planFolder, proofFile) {
   controllerGuard();
   const plan = validatePlan(json(join(planFolder, 'plan.json')));
@@ -182,24 +210,32 @@ async function publish(folder, planFolder, proofFile) {
     if (/refusing to allow[\s\S]*workflow|workflow[\s\S]*(?:permission|scope)/i.test(error.stderr?.toString() ?? '')) return skip('GitHub requires an owner-approved source merge for changed workflow files. Push that reviewed merge to the personal branch, then retry. Atomic publication stopped before any release or feed changed.');
     throw error;
   }
-  const made = await api('releases', 'POST', { tag_name: release.tag, name: `Ardia Personal ${release.build}`, draft: true, prerelease: true,
-    body: `Source: ${plan.candidate}\nUpstream: ${plan.upstream}\nController: ${plan.controller}\nEngine: ${release.engine ?? 'recorded in signed app metadata'}\nArchive SHA-256: ${release.sha256}\nActual signed Sparkle update proof: ${proof.previousBuild} → ${proof.installedBuild}.` });
-  const uploads = [archive, join(folder, 'release.json'), join(folder, 'updates/appcast.xml'), proofFile];
-  for (const path of uploads) await uploadAsset(made.upload_url, path === proofFile ? 'update-proof.json' : basename(path), path, process.env.GH_TOKEN);
-  await api(`releases/${made.id}`, 'PATCH', { draft: false, make_latest: 'false' });
-  githubGit(root, ['fetch', '--no-tags', remote, `refs/heads/${feedBranch}:refs/remotes/personal-publish/feed`]);
-  if (git(root, ['rev-parse', 'refs/remotes/personal-publish/feed']) !== plan.feedHead) throw new Error('Feed branch moved; release exists but feed remains unchanged.');
-  const index = join(folder, 'feed.index');
-  const indexEnv = { GIT_INDEX_FILE: index };
-  git(root, ['read-tree', '--empty'], { env: indexEnv });
-  for (const [name, path] of [['appcast.xml', join(folder, 'updates/appcast.xml')], ['release.json', join(folder, 'release.json')]]) {
-    const blob = git(root, ['hash-object', '-w', '--stdin'], { input: readFileSync(path) });
-    git(root, ['update-index', '--add', '--cacheinfo', `100644,${blob},${name}`], { env: indexEnv });
+  try {
+    githubGit(root, ['fetch', '--no-tags', remote, `refs/heads/${feedBranch}:refs/remotes/personal-publish/feed`]);
+    if (git(root, ['rev-parse', 'refs/remotes/personal-publish/feed']) !== plan.feedHead) throw new Error('Feed branch moved before the release was created; the feed remains unchanged.');
+    const made = await api('releases', 'POST', { tag_name: release.tag, name: `Ardia Personal ${release.build}`, draft: true, prerelease: true,
+      body: `Source: ${plan.candidate}\nUpstream: ${plan.upstream}\nController: ${plan.controller}\nEngine: ${release.engine ?? 'recorded in signed app metadata'}\nArchive SHA-256: ${release.sha256}\nActual signed Sparkle update proof: ${proof.previousBuild} → ${proof.installedBuild}.` });
+    const uploads = [archive, join(folder, 'release.json'), join(folder, 'updates/appcast.xml'), proofFile];
+    for (const path of uploads) await uploadAsset(made.upload_url, path === proofFile ? 'update-proof.json' : basename(path), path, process.env.GH_TOKEN);
+    await api(`releases/${made.id}`, 'PATCH', { draft: false, make_latest: 'false' });
+  } catch (error) {
+    throw await abandonPublication(error, release.tag, plan.candidate);
   }
-  const tree = git(root, ['write-tree'], { env: indexEnv });
-  const commit = git(root, ['commit-tree', tree, '-p', plan.feedHead, '-m', `Publish verified personal build ${release.build}`]);
-  githubGit(root, ['push', `--force-with-lease=refs/heads/${feedBranch}:${plan.feedHead}`, remote, `${commit}:refs/heads/${feedBranch}`]);
-  console.log(`Published ${release.tag}; signed feed advanced last to ${commit}.`);
+  try {
+    const index = join(folder, 'feed.index');
+    const indexEnv = { GIT_INDEX_FILE: index };
+    git(root, ['read-tree', '--empty'], { env: indexEnv });
+    for (const [name, path] of [['appcast.xml', join(folder, 'updates/appcast.xml')], ['release.json', join(folder, 'release.json')]]) {
+      const blob = git(root, ['hash-object', '-w', '--stdin'], { input: readFileSync(path) });
+      git(root, ['update-index', '--add', '--cacheinfo', `100644,${blob},${name}`], { env: indexEnv });
+    }
+    const tree = git(root, ['write-tree'], { env: indexEnv });
+    const commit = git(root, ['commit-tree', tree, '-p', plan.feedHead, '-m', `Publish verified personal build ${release.build}`]);
+    githubGit(root, ['push', `--force-with-lease=refs/heads/${feedBranch}:${plan.feedHead}`, remote, `${commit}:refs/heads/${feedBranch}`]);
+    console.log(`Published ${release.tag}; signed feed advanced last to ${commit}.`);
+  } catch (error) {
+    throw new Error(`${release.tag} is published and stays, but the feed was not advanced: ${reason(error)}`, { cause: error });
+  }
 }
 
 async function dispatch([command, ...args]) {

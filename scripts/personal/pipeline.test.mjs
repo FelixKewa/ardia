@@ -10,6 +10,7 @@ import test from 'node:test';
 import { api, uploadAsset } from './pipeline.mjs';
 import { assertPublishable, buildFloor, entitlementsKept, hasPublishedEngine, installedKind, nextBuild, runsExactEngine, upstreamLimit, validatePlan, validateRelease, verifySignedFeed } from './release-policy.mjs';
 
+if (process.platform === 'darwin') spawn('caffeinate', ['-i', '-s', '-w', String(process.pid)], { stdio: 'ignore' }).on('error', () => {}).unref();
 const config = JSON.parse(readFileSync(new URL('./release-config.json', import.meta.url)));
 const hash = letter => letter.repeat(40);
 const plan = { schema: 1, repository: config.repository, controller: hash('a'), personal: hash('b'), upstream: hash('c'), candidate: hash('d'), feedHead: hash('e'), build: 1002, previous: { build: '1001' }, bundleSHA256: 'f'.repeat(64) };
@@ -21,7 +22,7 @@ test('a refused GitHub request reports the reason GitHub gave, on one line', asy
   const realFetch = globalThis.fetch;
   try {
     globalThis.fetch = async () => new Response(JSON.stringify({ message: 'Resource not accessible by integration\nsecond line', errors: [{ code: 'custom', message: 'workflows permission' }], documentation_url: 'https://docs.github.com/rest/releases/releases#create-a-release' }), { status: 403 });
-    await assert.rejects(api('releases', 'POST', { tag_name: 'personal-1002' }), { message: 'GitHub POST releases failed (403): Resource not accessible by integration second line | workflows permission | https://docs.github.com/rest/releases/releases#create-a-release.' });
+    await assert.rejects(api('releases', 'POST', { tag_name: 'personal-1002' }), { message: 'GitHub POST releases failed (403): Resource not accessible by integration second line | workflows permission | https://docs.github.com/rest/releases/releases#create-a-release.', status: 403 });
     globalThis.fetch = async () => new Response('upstream gateway text', { status: 502 });
     await assert.rejects(api('releases'), { message: 'GitHub GET releases failed (502): upstream gateway text.' });
     globalThis.fetch = async () => new Response('', { status: 404 });
@@ -455,7 +456,7 @@ test('the pipeline still runs its command when started directly or through a lin
   } finally { rmSync(work, { recursive: true, force: true }); }
 });
 
-test('prepare and publish authenticate every GitHub git call, as a throttled hosted runner requires', async () => {
+async function githubFixture() {
   const work = mkdtempSync(join(tmpdir(), 'ardia-personal-github-fixture-'));
   const token = 'fixture-token';
   const credential = Buffer.from(`x-access-token:${token}`).toString('base64');
@@ -471,11 +472,15 @@ test('prepare and publish authenticate every GitHub git call, as a throttled hos
   };
   const requests = [];
   const releaseBodies = [];
+  const releases = [];
+  let lastReleaseId = 0;
+  const apiCalls = [];
+  const hooks = {};
   let base;
   const server = createServer((request, response) => {
     const url = new URL(request.url, base);
     const chunks = [];
-    const reply = (status, value) => response.writeHead(status).end(JSON.stringify(value));
+    const reply = (status, value) => (status === 204 ? response.writeHead(204).end() : response.writeHead(status).end(JSON.stringify(value)));
     if (url.pathname.startsWith('/git/')) {
       requests.push({ path: url.pathname, authorization: request.headers.authorization });
       if (request.headers.authorization !== `basic ${credential}`) return response.writeHead(403).end();
@@ -493,17 +498,46 @@ test('prepare and publish authenticate every GitHub git call, as a throttled hos
     }
     request.on('data', chunk => chunks.push(chunk));
     request.on('end', () => {
+      const route = url.pathname.replace(/^\/repos\/[^/]+\/[^/]+\//, '').replace(/^\//, '');
+      const key = `${request.method} ${route.replace(/\/\d+$/, '/:id')}`;
+      const body = Buffer.concat(chunks);
+      const id = Number(/\/(\d+)$/.exec(route)?.[1]);
+      apiCalls.push(key);
+      const hooked = hooks[key]?.(request, body);
+      if (hooked) return reply(...hooked);
       if (url.pathname.endsWith('/environments/personal-signing')) return reply(200, { deployment_branch_policy: { protected_branches: false, custom_branch_policies: true } });
       if (url.pathname.endsWith('/deployment-branch-policies')) return reply(200, { branch_policies: [{ name: 'main', type: 'branch' }] });
-      if (url.pathname.endsWith('/releases') && request.method === 'POST') { releaseBodies.push(JSON.parse(Buffer.concat(chunks).toString() || '{}')); return reply(201, { id: 1, upload_url: `${base}/uploads{?name,label}` }); }
-      if (url.pathname === '/uploads') return reply(201, { digest: `sha256:${createHash('sha256').update(Buffer.concat(chunks)).digest('hex')}` });
-      if (url.pathname.endsWith('/releases/1') && request.method === 'PATCH') return reply(200, {});
+      if (key === 'POST releases') {
+        const parsed = JSON.parse(body.toString() || '{}');
+        releaseBodies.push(parsed);
+        releases.push({ id: ++lastReleaseId, tag_name: parsed.tag_name, draft: parsed.draft === true });
+        return reply(201, { id: releases.at(-1).id, upload_url: `${base}/uploads{?name,label}` });
+      }
+      if (key === 'GET releases') return reply(200, releases);
+      if (url.pathname === '/uploads') return reply(201, { digest: `sha256:${createHash('sha256').update(body).digest('hex')}` });
+      if (key === 'PATCH releases/:id') {
+        const target = releases.find(item => item.id === id);
+        if (!target) return reply(404, {});
+        target.draft = JSON.parse(body.toString() || '{}').draft === true;
+        return reply(200, {});
+      }
+      if (key === 'DELETE releases/:id') {
+        const at = releases.findIndex(item => item.id === id);
+        if (at < 0) return reply(404, {});
+        releases.splice(at, 1);
+        return reply(204);
+      }
       return reply(404, {});
     });
   });
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  base = `http://127.0.0.1:${server.address().port}`;
+  const close = () => {
+    server.closeAllConnections();
+    server.close();
+    rmSync(work, { recursive: true, force: true });
+  };
   try {
-    await new Promise(done => server.listen(0, '127.0.0.1', done));
-    base = `http://127.0.0.1:${server.address().port}`;
     const keys = generateKeyPairSync('ed25519');
     const fixtureConfig = { ...config, updatePublicKey: Buffer.from(keys.publicKey.export({ format: 'jwk' }).x, 'base64url').toString('base64') };
     const feed = build => {
@@ -570,31 +604,70 @@ globalThis.fetch = (input, options) => {
 };
 `);
     let printed = '';
-    const runPipeline = extra => async (...args) => {
+    const execute = (extra, args) => new Promise(done => {
+      const started = Date.now();
       const child = spawn(process.execPath, ['--import', join(work, 'local-github-api.mjs'), join(controller, 'scripts/personal/pipeline.mjs'), ...args], {
         cwd: controller, timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'],
         env: { PATH: `${join(work, 'bin')}:${process.env.PATH}`, HOME: work, GIT_ALLOW_PROTOCOL: 'file:http', GITHUB_REPOSITORY: config.repository, GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: 'schedule', GITHUB_SHA: controllerCommit, GH_TOKEN: token, ...extra },
       });
       let output = '';
       for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
-      const status = await new Promise(done => child.on('close', done));
-      printed += output;
-      assert.equal(status, 0, output);
-    };
+      child.on('close', (status, signal) => {
+        printed += output;
+        done({ status, signal, output, seconds: Math.round((Date.now() - started) / 1000) });
+      });
+    });
+    const runPipeline = extra => Object.assign(async (...args) => {
+      const { status, signal, output, seconds } = await execute(extra, args);
+      assert.equal(status, 0, `${output}\n[${args[0]} ended with status ${status}, signal ${signal}, after ${seconds} s of wall time]`);
+      return output;
+    }, {
+      fails: async (...args) => {
+        const { status, signal, output, seconds } = await execute(extra, args);
+        assert.ok(typeof status === 'number' && status !== 0, `${output}\n[${args[0]} should have failed but ended with status ${status}, signal ${signal}, after ${seconds} s of wall time]`);
+        return output;
+      },
+    });
     const pipeline = Object.assign(runPipeline({}), { with: runPipeline });
+    const bare = (...args) => spawnSync(realGit, args, { cwd: personalRepository, env: isolated, encoding: 'utf8' });
+    const revision = name => { const result = bare('rev-parse', '--verify', '--quiet', name); return result.status === 0 ? result.stdout.trim() : null; };
+    const signedFor = (frozen, name) => {
+      const folder = join(work, name);
+      mkdirSync(join(folder, 'updates'), { recursive: true });
+      const archive = Buffer.from('signed archive');
+      const candidate = described(String(frozen.build), frozen.candidate, archive);
+      writeFileSync(join(folder, 'updates', candidate.archive), archive);
+      writeFileSync(join(folder, 'updates/appcast.xml'), feed(String(frozen.build)));
+      writeFileSync(join(folder, 'release.json'), JSON.stringify(candidate));
+      const proofFile = join(work, `${name}-update-proof.json`);
+      writeFileSync(proofFile, JSON.stringify({ ...proof, previousBuild: String(frozen.previous.build), installedBuild: String(frozen.build), archiveSHA256: candidate.sha256, source: frozen.candidate }));
+      return { folder, proofFile };
+    };
+    const planned = async (name, extra) => {
+      const folder = join(work, name);
+      await pipeline.with({ PERSONAL_FORCE: 'true', ...extra })('prepare', folder);
+      return { folder, frozen: JSON.parse(readFileSync(join(folder, 'plan.json'))) };
+    };
+    return {
+      work, token, credential, realGit, isolated, git, engineCommit, engineKeys, personal, feedHead, newestPublished, unpublished, personalRepository, upstreamRepository,
+      requests, releaseBodies, releases, apiCalls, hooks, calls, pipeline, printed: () => printed, bare, revision, signedFor, planned, described, feed, controller, close,
+    };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
+test('prepare and publish authenticate every GitHub git call, as a throttled hosted runner requires', async () => {
+  const fixture = await githubFixture();
+  const { work, token, credential, realGit, isolated, git, engineCommit, engineKeys, personal, feedHead, newestPublished, unpublished, personalRepository, upstreamRepository, requests, releaseBodies, calls, pipeline, controller } = fixture;
+  try {
     const planFolder = join(work, 'plan');
     await pipeline('prepare', planFolder);
     const frozen = JSON.parse(readFileSync(join(planFolder, 'plan.json')));
     assert.deepEqual([frozen.build, frozen.personal, frozen.feedHead, frozen.upstream], [1002, personal, feedHead, newestPublished]);
-    const signed = join(work, 'signed');
-    mkdirSync(join(signed, 'updates'), { recursive: true });
-    const archive = Buffer.from('signed archive');
-    const candidate = described('1002', frozen.candidate, archive);
-    writeFileSync(join(signed, 'updates', candidate.archive), archive);
-    writeFileSync(join(signed, 'updates/appcast.xml'), feed('1002'));
-    writeFileSync(join(signed, 'release.json'), JSON.stringify(candidate));
-    writeFileSync(join(work, 'update-proof.json'), JSON.stringify({ ...proof, archiveSHA256: candidate.sha256, source: frozen.candidate }));
-    await pipeline('publish', signed, planFolder, join(work, 'update-proof.json'));
+    const { folder: signed, proofFile } = fixture.signedFor(frozen, 'signed');
+    await pipeline('publish', signed, planFolder, proofFile);
     const published = name => execFileSync(realGit, ['rev-parse', name], { cwd: personalRepository, env: isolated, encoding: 'utf8' }).trim();
     assert.equal(published('refs/tags/personal-1002'), frozen.candidate);
     assert.deepEqual(releaseBodies.map(body => [body.tag_name, 'target_commitish' in body, body.draft, body.prerelease]), [['personal-1002', false, true, true]], 'the release names the tag pushed with the source, so GitHub never has to create a ref');
@@ -610,7 +683,7 @@ globalThis.fetch = (input, options) => {
     assert.ok(requests.length >= online.length);
     for (const request of requests) assert.equal(request.authorization, `basic ${credential}`, request.path);
     const secret = new RegExp(`${token}|${credential}`);
-    assert.doesNotMatch(printed + JSON.stringify(logged.map(call => call.args)), secret);
+    assert.doesNotMatch(fixture.printed() + JSON.stringify(logged.map(call => call.args)), secret);
     const written = folder => readdirSync(folder, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name));
     for (const path of [planFolder, signed, join(controller, '.git')].flatMap(written)) assert.doesNotMatch(readFileSync(path, 'latin1'), secret, path);
     const floored = join(work, 'floored');
@@ -621,11 +694,7 @@ globalThis.fetch = (input, options) => {
     git('checkout', '--quiet', 'upstream');
     const fourth = engineCommit('upstream-fourth', engineKeys[3], [engineKeys[0], engineKeys[1], engineKeys[3]]);
     git('push', '--quiet', upstreamRepository, 'upstream:main');
-    const planned = async (name, extra) => {
-      const folder = join(work, name);
-      await pipeline.with({ PERSONAL_FORCE: 'true', ...extra })('prepare', folder);
-      return JSON.parse(readFileSync(join(folder, 'plan.json')));
-    };
+    const planned = async (name, extra) => (await fixture.planned(name, extra)).frozen;
     const stepped = await planned('newer', {});
     assert.equal(stepped.upstream, fourth);
     assert.notEqual(stepped.candidate, stepped.personal);
@@ -636,8 +705,96 @@ globalThis.fetch = (input, options) => {
     const reached = await planned('reached', { PERSONAL_UPSTREAM: fourth });
     assert.equal(reached.upstream, fourth);
   } finally {
-    server.closeAllConnections();
-    server.close();
-    rmSync(work, { recursive: true, force: true });
+    fixture.close();
+  }
+});
+
+test('a publish that fails before the feed moves takes its tag and draft release back, and never a published release', async () => {
+  const fixture = await githubFixture();
+  const { releases, hooks, apiCalls, pipeline, revision, bare, feedHead } = fixture;
+  const refused = () => [403, { message: 'Resource not accessible by integration', errors: [{ message: 'workflows permission' }], documentation_url: 'https://docs.github.com/rest/releases/releases#create-a-release' }];
+  const tag = build => `refs/tags/personal-${build}`;
+  const feedAt = () => revision('refs/heads/personal-updates');
+  const dropDrafts = () => releases.splice(0, releases.length, ...releases.filter(item => !item.draft));
+  try {
+    const first = await fixture.planned('first', { PERSONAL_UPSTREAM: 'none' });
+    assert.equal(first.frozen.candidate, first.frozen.personal);
+    const build = first.frozen.build;
+    const { folder, proofFile } = fixture.signedFor(first.frozen, 'first-signed');
+    const publish = () => pipeline('publish', folder, first.folder, proofFile);
+    const publishFails = () => pipeline.fails('publish', folder, first.folder, proofFile);
+
+    hooks['POST releases'] = refused;
+    const refusedOutput = await publishFails();
+    assert.match(refusedOutput, /GitHub POST releases failed \(403\): Resource not accessible by integration \| workflows permission \| https:\/\/docs\.github\.com/);
+    assert.match(refusedOutput, new RegExp(`Rolled back: deleted personal-${build}\\.`));
+    assert.equal(revision(tag(build)), null, 'the refused release leaves no tag that would make the next run skip this build number');
+    assert.equal(revision(`refs/heads/${config.branch}`), first.frozen.candidate, 'the source branch stays at the candidate it was fast-forwarded to');
+    assert.equal(feedAt(), feedHead);
+    assert.deepEqual(releases, []);
+    delete hooks['POST releases'];
+
+    hooks['POST uploads'] = () => [500, {}];
+    const uploadOutput = await publishFails();
+    assert.match(uploadOutput, /Release asset upload failed \(500\)/);
+    assert.match(uploadOutput, new RegExp(`Rolled back: deleted the draft release 1; deleted personal-${build}\\.`));
+    assert.equal(revision(tag(build)), null);
+    assert.deepEqual(releases, []);
+
+    hooks['DELETE releases/:id'] = () => [500, { message: 'a draft that will not go' }];
+    const stuckOutput = await publishFails();
+    assert.match(stuckOutput, /The rollback is incomplete: deleted personal-\d+; could not delete the draft release 2 \(.*a draft that will not go/);
+    assert.match(stuckOutput, new RegExp(`Check personal-${build} and its release by hand`));
+    assert.equal(revision(tag(build)), null, 'a draft that will not go does not keep the tag, which is what blocks the next run');
+    assert.equal(releases.filter(item => item.draft).length, 1);
+    delete hooks['DELETE releases/:id'];
+    dropDrafts();
+
+    const elsewhere = revision('refs/heads/main');
+    assert.notEqual(elsewhere, first.frozen.candidate);
+    hooks['POST uploads'] = () => { bare('update-ref', tag(build), elsewhere); return [500, {}]; };
+    const movedOutput = await publishFails();
+    assert.match(movedOutput, new RegExp(`The rollback is incomplete: deleted the draft release \\d+; could not delete personal-${build} \\(.*stale info`));
+    assert.equal(revision(tag(build)), elsewhere, 'a tag somebody else moved is never deleted');
+    bare('update-ref', '-d', tag(build));
+    delete hooks['POST uploads'];
+    dropDrafts();
+
+    await publish();
+    assert.equal(revision(tag(build)), first.frozen.candidate, 'the same plan publishes once the cause is gone');
+    assert.deepEqual(releases.map(item => [item.tag_name, item.draft]), [[`personal-${build}`, false]]);
+    assert.equal(revision('refs/heads/personal-updates^'), feedHead);
+
+    const second = await fixture.planned('second', { PERSONAL_UPSTREAM: 'none' });
+    const secondBuild = second.frozen.build;
+    assert.equal(secondBuild, build + 1);
+    const secondSigned = fixture.signedFor(second.frozen, 'second-signed');
+    const secondFeed = feedAt();
+    hooks['PATCH releases/:id'] = () => { releases.at(-1).draft = false; return [500, { message: 'the answer was lost' }]; };
+    const deletesBefore = apiCalls.filter(call => call.startsWith('DELETE')).length;
+    const publishedOutput = await pipeline.fails('publish', secondSigned.folder, second.folder, secondSigned.proofFile);
+    assert.match(publishedOutput, /GitHub PATCH releases\/\d+ failed \(500\)/);
+    assert.match(publishedOutput, new RegExp(`kept personal-${secondBuild} because release ${releases.at(-1).id} is published`));
+    assert.doesNotMatch(publishedOutput, /Rolled back: deleted/);
+    assert.equal(revision(tag(secondBuild)), second.frozen.candidate, 'a tag with a published release stays');
+    assert.equal(apiCalls.filter(call => call.startsWith('DELETE')).length, deletesBefore, 'a published release is never deleted');
+    assert.equal(feedAt(), secondFeed);
+    delete hooks['PATCH releases/:id'];
+
+    const third = await fixture.planned('third', { PERSONAL_UPSTREAM: 'none' });
+    const thirdBuild = third.frozen.build;
+    assert.equal(thirdBuild, secondBuild + 1);
+    const thirdSigned = fixture.signedFor(third.frozen, 'third-signed');
+    hooks['PATCH releases/:id'] = () => {
+      const moved = bare('commit-tree', `${feedAt()}^{tree}`, '-p', feedAt(), '-m', 'somebody else published').stdout.trim();
+      bare('update-ref', 'refs/heads/personal-updates', moved);
+    };
+    const feedOutput = await pipeline.fails('publish', thirdSigned.folder, third.folder, thirdSigned.proofFile);
+    assert.match(feedOutput, new RegExp(`personal-${thirdBuild} is published and stays, but the feed was not advanced`));
+    assert.equal(revision(tag(thirdBuild)), third.frozen.candidate);
+    assert.equal(releases.at(-1).draft, false);
+    assert.equal(apiCalls.filter(call => call.startsWith('DELETE')).length, deletesBefore);
+  } finally {
+    fixture.close();
   }
 });
