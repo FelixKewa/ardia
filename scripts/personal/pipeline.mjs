@@ -247,4 +247,4 @@ async function dispatch([command, ...args]) {
   else if (command === 'publish' && args.length === 3) await publish(resolve(args[0]), resolve(args[1]), resolve(args[2]));
   else throw new Error('Usage: pipeline.mjs prepare|materialize|verify-build|previous|publish <paths>');
 }
-if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) await dispatch(process.argv.slice(2));
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) await dispatch(process.argv.slice(2));

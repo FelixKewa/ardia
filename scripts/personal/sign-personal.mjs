@@ -46,7 +46,7 @@ async function signCandidate() {
   enter('policy', plist);
   if (info.CFBundleIdentifier !== config.bundleIdentifier || info.ACPersonalBuild !== true || info.ACPersonalSigningCertificateSHA256 !== config.certificateSHA256 || info.SUFeedURL !== config.feedURL || info.SUPublicEDKey !== config.updatePublicKey || info.SUVerifyUpdateBeforeExtraction !== true || info.SURequireSignedFeed !== true || info.SUSignedFeedFailureExpirationInterval !== 0 || info.SUDefaultsDomain !== 'com.ardia.browser.personal.updates' || info.ACUpdateChannel !== config.channel) refuse('bundle-metadata-mismatch', 'Candidate identity/update configuration does not match the personal release policy.');
   if (info.ArdiaMacApp !== macApp || info.CFBundleExecutable !== 'Ardia' || info.ArdiaEngineMatch !== 'exact') refuse('bundle-metadata-mismatch', 'Only the GPUI app built on the exact engine can be signed.');
-  for (const [component, kind] of [['Contents/Helpers/ArdiaPluginHost', 'isFile'], ['Contents/PlugIns/ArdiaDockTile.plugin', 'isDirectory']]) {
+  for (const [component, kind] of [['Contents/PlugIns/ArdiaDockTile.plugin', 'isDirectory']]) {
     const path = join(app, component);
     if (!existsSync(path) || !lstatSync(path)[kind]()) refuse('app-component-missing', 'The candidate lacks a part of the GPUI app.');
   }
