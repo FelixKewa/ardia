@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { fixtureServer, installTimeoutShim, pythonTiming, readBody } from './gpui-smoke-lib.mjs';
+import { fixtureServer, installTimeoutShim, olderBuildSession, pythonTiming, readBody, sessionVersion } from './gpui-smoke-lib.mjs';
 import { READ_UBO, READY_UBO, UBO_WANT, WRITE_UBO, describeMade, makeUbo, uboWhenReady } from '../../.claude/skills/release/scripts/lib/ubo-made.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -318,4 +318,33 @@ test('a smoke holds the Mac awake while it runs, so a sleeping laptop cannot tur
   } finally {
     child.kill('SIGKILL');
   }
+});
+
+test('a session written by a newer format is what makes going back expect the older build\'s own session', () => {
+  const work = mkdtempSync(join(tmpdir(), 'ardia-session-format-fixture-'));
+  try {
+    const write = (name, text) => { writeFileSync(join(work, name), text); return join(work, name); };
+    assert.equal(sessionVersion(write('v12.json', JSON.stringify({ version: 12, tabs: [] }))), 12);
+    assert.equal(sessionVersion(write('text.json', JSON.stringify({ version: '11' }))), 11);
+    for (const text of ['{', '[]', JSON.stringify({}), JSON.stringify({ version: 'x' }), JSON.stringify({ version: 1.5 })]) assert.equal(sessionVersion(write('bad.json', text)), 0, text);
+    assert.equal(sessionVersion(join(work, 'absent.json')), 0);
+    assert.equal(olderBuildSession('gpui', 11, 12), 'session-older-build-v11.json');
+    assert.equal(olderBuildSession('gpui', 12, 12), null);
+    assert.equal(olderBuildSession('gpui', 12, 11), null);
+    assert.equal(olderBuildSession('gpui', 0, 12), null, 'an unreadable previous session is never taken for an older format');
+    assert.equal(olderBuildSession('react-native', 11, 12), null);
+  } finally { rmSync(work, { recursive: true, force: true }); }
+});
+
+test('the carryover smoke asks the previous gpui build for the session it wrote, the data the candidate wrote and an untouched candidate session when the format changed', () => {
+  const smoke = readFileSync(new URL('./gpui-carryover-smoke.mjs', import.meta.url), 'utf8');
+  assert.match(smoke, /previousVersion = sessionVersion\(join\(data, "session\.json"\)\)/);
+  assert.match(smoke, /candidateVersion = sessionVersion\(join\(data, "session\.json"\)\)/);
+  assert.match(smoke, /going back across the session format change \(v\$\{candidateVersion\} to v\$\{previousVersion\}\)/);
+  assert.match(smoke, /readAll\("back", Object\.fromEntries\(pages\.map\(page => \[page\.tab, page\.path\]\)\), \{ pc: \["pfresh"\], pk: \["kfresh"\] \}\)/);
+  assert.match(smoke, /the previous app changed the candidate's session\.json/);
+  assert.match(smoke, /the previous app kept no \$\{older\} beside the candidate's session/);
+  assert.match(smoke, /going back, the previous \$\{previousKind\} build restores every window and reads everything, the candidate's writes included/);
+  assert.match(smoke, /pages that reported while \$\{phase\} was served/);
+  assert.match(smoke, /INFO Chromium in the previous app/);
 });

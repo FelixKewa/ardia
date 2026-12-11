@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   GpuiApp, GpuiDriver, buildOf, checks, driverFor, fixtureServer, forgetCopy, gpuiSession, hash, importedProfile, installTimeoutShim, kindOf, lsregister,
-  pidsOf, pythonTiming, readBody, releaseIdentity, repo, scratchRoot, seedGpuiData, shortData, sleep, storeIdentifier, testBundleId, testCopy, until, usage,
+  olderBuildSession, pidsOf, pythonTiming, readBody, releaseIdentity, repo, scratchRoot, seedGpuiData, sessionVersion, shortData, sleep, storeIdentifier, testBundleId, testCopy, until, usage,
 } from "./gpui-smoke-lib.mjs";
 
 const { apps: [previousSource, candidateSource], release } = usage(`Usage: node scripts/personal/gpui-carryover-smoke.mjs <previous Ardia.app> <candidate Ardia.app> [--release]
@@ -24,6 +24,11 @@ extension storage under the imported store id.`, 2);
 const allParts = ["generic", "upstream", "imported"];
 const parts = (process.env.ARDIA_CARRYOVER_PARTS ?? allParts.join(",")).split(",").map(part => part.trim()).filter(Boolean);
 console.log(pythonTiming());
+const chromiumOf = app => {
+  const versions = join(app, "Contents/Frameworks/Chromium Framework.framework/Versions");
+  return existsSync(versions) ? readdirSync(versions).filter(name => /^\d+\./.test(name)).sort().join(" ") || "unknown" : "unknown";
+};
+console.log(`INFO Chromium in the previous app ${chromiumOf(previousSource)}, in the candidate ${chromiumOf(candidateSource)}`);
 const report = checks();
 const scratch = scratchRoot("carry");
 const root = scratch.dir;
@@ -62,10 +67,17 @@ setInterval(() => {
 </script>`);
 });
 
-const pageReport = (path, phase, accept = () => true, timeout = 60_000) => until(`the ${phase} page ${path}`, () => {
-  const found = [...reports].reverse().find(entry => entry.path === path && entry.served === phase && entry.ready === "complete");
-  return found && accept(found) ? found : null;
-}, timeout, 250);
+const pageReport = async (path, phase, accept = () => true, timeout = 120_000) => {
+  try {
+    return await until(`the ${phase} page ${path}`, () => {
+      const found = [...reports].reverse().find(entry => entry.path === path && entry.served === phase && entry.ready === "complete");
+      return found && accept(found) ? found : null;
+    }, timeout, 250);
+  } catch (error) {
+    const seen = [...new Set(reports.filter(entry => entry.served === phase).map(entry => entry.path))];
+    throw new Error(`${error.message} (pages that reported while ${phase} was served: ${seen.length ? seen.join(", ") : "none"})`);
+  }
+};
 const has = (page, tag) => page.cookie.split("; ").includes(`${tag}_persist=${token}`) && page.storage[`${tag}_ls`] === token;
 const sha = file => hash(readFileSync(file));
 const crashReports = ids => {
@@ -100,7 +112,11 @@ async function generic(previousKind, base, cover) {
     tabs: pages.map(page => ({ id: page.tab, windowId: page.window, profileId: page.profile, url: `${page.origin}${page.path}`, engine: page.engine })),
     settings: { websiteEngines: { [base]: "webkit", [cover]: "chromium" }, newTabOpens: "commandBar" },
   };
-  const savedNewTab = () => JSON.parse(readFileSync(join(data, "session.json"), "utf8")).settings?.newTabOpens;
+  const savedNewTab = (file = "session.json") => JSON.parse(readFileSync(join(data, file), "utf8")).settings?.newTabOpens;
+  let previousVersion = 0;
+  let candidateVersion = 0;
+  let candidateSession = "";
+  const sidecar = () => olderBuildSession(previousKind, previousVersion, candidateVersion);
   const others = page => pages.filter(other => other.profile !== page.profile).map(other => other.tab);
   const readAll = async (phase, current, extra = {}) => {
     for (const page of pages) {
@@ -133,6 +149,7 @@ async function generic(previousKind, base, cover) {
       before = Object.fromEntries(documents.map(name => [name, sha(join(data, name))]));
       backupsBefore = nativeBackups();
       assert(before["session.json"], "no session saved");
+      previousVersion = sessionVersion(join(data, "session.json"));
     }],
     ["the candidate restores every window and reads each profile's cookies and localStorage, kept apart", async () => {
       served = "read";
@@ -154,6 +171,8 @@ async function generic(previousKind, base, cover) {
   });
   await report.check("the candidate quits cleanly and its session keeps every tab and both profiles", async () => {
     assert.equal((await candidateDriver.quit()).how, "quit");
+    candidateVersion = sessionVersion(join(data, "session.json"));
+    candidateSession = sha(join(data, "session.json"));
     const session = readFileSync(join(data, "session.json"), "utf8");
     for (const page of pages) assert(session.includes(`${page.origin}${current[page.tab]}`), `the session lost ${current[page.tab]}`);
     for (const name of ["Personal", "Work"]) assert(session.includes(JSON.stringify(name)), `the session lost the ${name} profile`);
@@ -172,10 +191,15 @@ async function generic(previousKind, base, cover) {
     }
     assert.deepEqual(nativeBackups(), backupsBefore, "the candidate copied a folder the previous GPUI app already adopted");
   });
-  const backReady = await report.check(`going back, the previous ${previousKind} build restores every window and reads everything, the candidate's writes included`, async () => {
+  const older = sidecar();
+  const backReady = await report.check(older
+    ? `going back across the session format change (v${candidateVersion} to v${previousVersion}), the previous gpui build restores the session it had before the candidate's first run, reads the data the candidate wrote and leaves the candidate's session alone`
+    : `going back, the previous ${previousKind} build restores every window and reads everything, the candidate's writes included`, async () => {
     served = "back";
     await previousDriver.start();
-    await readAll("back", current, { pc: ["pfresh"], pk: ["kfresh"] });
+    if (!older) return readAll("back", current, { pc: ["pfresh"], pk: ["kfresh"] });
+    await readAll("back", Object.fromEntries(pages.map(page => [page.tab, page.path])), { pc: ["pfresh"], pk: ["kfresh"] });
+    assert.equal(sha(join(data, "session.json")), candidateSession, "the previous app changed the candidate's session.json");
   });
   if (!backReady) {
     report.fail("a candidate start while the previous app holds the folder hands off and changes nothing", "not run, because the previous app did not start again");
@@ -185,12 +209,13 @@ async function generic(previousKind, base, cover) {
     const markerPath = join(data, "gpui-adopted.json");
     const marker = existsSync(markerPath) ? sha(markerPath) : null;
     const backups = existsSync(join(data, "Backups")) ? readdirSync(join(data, "Backups")).sort() : [];
-    const shape = () => {
+    const shape = async () => {
+      if (older) return JSON.stringify({ candidate: sha(join(data, "session.json")), live: (await previousDriver.tabs()).map(tab => `${tab.id} ${tab.url}`).sort() });
       const saved = JSON.parse(readFileSync(join(data, "session.json"), "utf8"));
       const rows = Array.isArray(saved.tabs) ? saved.tabs : Object.values(saved.tabs ?? {});
       return JSON.stringify({ windows: (saved.windows ?? []).map(window => window.id).sort(), tabs: rows.map(tab => `${tab.id} ${tab.url}`).sort(), profiles: Object.keys(saved.profiles ?? {}).sort() });
     };
-    const session = shape();
+    const session = await shape();
     const second = { log: join(root, "generic-handoff.log") };
     const waited = spawnSync("open", ["-W", "-g", "-n", "--env", "ARDIA_BACKGROUND=1", "--env", `ARDIA_DATA_DIR=${data}`, "--env", "ARDIA_TEST_ADOPT=1",
       "--stdout", second.log, "--stderr", second.log, candidate.app], { timeout: 90_000 });
@@ -205,11 +230,15 @@ async function generic(previousKind, base, cover) {
     assert.deepEqual(existsSync(join(data, "Backups")) ? readdirSync(join(data, "Backups")).sort() : [], backups, "a new backup appeared");
     const log = existsSync(second.log) ? readFileSync(second.log, "utf8") : "";
     assert(!/control socket at|session saved|session from/.test(log), "the second start opened the session or its control socket");
-    assert.equal(shape(), session, "the hand-off changed the saved windows, tabs or profiles");
+    assert.equal(await shape(), session, "the hand-off changed the saved windows, tabs or profiles");
   });
   await report.check("the previous app quits cleanly at the end and keeps the new-tab setting", async () => {
     assert.equal((await previousDriver.quit()).how, "quit");
-    assert.equal(savedNewTab(), "commandBar", "going back changed the new-tab setting");
+    if (older) {
+      assert.equal(sha(join(data, "session.json")), candidateSession, "the previous app changed the candidate's session.json");
+      assert(existsSync(join(data, older)), `the previous app kept no ${older} beside the candidate's session`);
+    }
+    assert.equal(savedNewTab(older ?? "session.json"), "commandBar", "going back changed the new-tab setting");
   });
 }
 

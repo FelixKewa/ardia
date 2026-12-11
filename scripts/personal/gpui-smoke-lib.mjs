@@ -193,6 +193,18 @@ export function pidsOf(executable) {
   });
 }
 
+export const sessionVersion = file => {
+  try {
+    const version = Number(JSON.parse(readFileSync(file, "utf8")).version);
+    return Number.isSafeInteger(version) ? version : 0;
+  } catch {
+    return 0;
+  }
+};
+
+export const olderBuildSession = (previousKind, previousVersion, candidateVersion) =>
+  previousKind === "gpui" && previousVersion > 0 && candidateVersion > previousVersion ? `session-older-build-v${previousVersion}.json` : null;
+
 export function pythonTiming() {
   const found = spawnSync("/bin/bash", ["-c", "command -v python3"], { encoding: "utf8" }).stdout.trim() || "none";
   const started = process.hrtime.bigint();

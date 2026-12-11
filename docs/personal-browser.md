@@ -37,6 +37,8 @@ Before the first replacement, quit official Ardia and the preview. Keep an offli
 
 Sparkle never installs an older build. To go back from the GPUI app, quit Ardia and reinstall the verified React Native personal 1006 archive by hand, checked against its release record; the profile stays readable by it, and the feed can return to its 1006 commit.
 
+Between two GPUI builds, going back works because each build keeps its own session. When the candidate's session format is newer than the previous build's (build 1008 moved the session from v11 to v12), the previous build leaves the candidate's `session.json` untouched, restores its own last session from the migration backup the candidate made before its first run, and keeps its work in `session-older-build-v<N>.json`. So the older build opens the tabs it had before the newer build first ran, not the newer build's later tabs, while cookies and site data are shared and stay readable, also across a Chromium downgrade (158 reading what 159 wrote). `gpui-carryover-smoke.mjs` asserts exactly that when the formats differ, and the full "candidate's writes included" check when they match.
+
 If the preview import itself must be rolled back, quit Ardia first. Restore the original application together with the matching pre-import profile metadata; do not run the official app against a partly completed import. The migration receipt and backup journal identify the original data. `migrate-preview.mjs --recover --backup ...` verifies its inputs before undoing an interrupted transfer. It does not overwrite browser data changed after the transfer.
 
 ## Validation record
