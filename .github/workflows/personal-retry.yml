@@ -1,0 +1,41 @@
+name: Ardia Personal nightly retry
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: The nightly run whose Mac jobs GitHub dropped for lack of runners
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ardia-personal-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: github.repository == 'FelixKewa/ardia' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - env:
+          RETRY_RUN: ${{ inputs.run }}
+        run: '[[ "$RETRY_RUN" =~ ^[1-9][0-9]{5,14}$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RETRY_RUN: ${{ inputs.run }}
+        run: node scripts/personal/retry-dropped.mjs "$RETRY_RUN"
