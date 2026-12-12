@@ -1,6 +1,7 @@
 [
   ".github/workflows/personal-nightly.yml",
   ".github/workflows/personal-proof.yml",
+  ".github/workflows/personal-retry.yml",
   "scripts/personal/artifact.py",
   "scripts/personal/artifact.test.mjs",
   "scripts/personal/build-personal.sh",
@@ -14,6 +15,7 @@
   "scripts/personal/proof-feeds.mjs",
   "scripts/personal/release-config.json",
   "scripts/personal/release-policy.mjs",
+  "scripts/personal/retry-dropped.mjs",
   "scripts/personal/sign-personal.mjs",
   "scripts/personal/signing-policy.mjs",
   "scripts/personal/signing-policy.test.mjs",

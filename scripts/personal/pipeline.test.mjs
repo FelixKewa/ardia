@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { api, uploadAsset } from './pipeline.mjs';
+import { maxAttempts, nightlyPath, retryDropped } from './retry-dropped.mjs';
 import { assertPublishable, buildFloor, entitlementsKept, hasPublishedEngine, installedKind, nextBuild, runsExactEngine, upstreamLimit, validatePlan, validateRelease, verifySignedFeed } from './release-policy.mjs';
 
 if (process.platform === 'darwin') spawn('caffeinate', ['-i', '-s', '-w', String(process.pid)], { stdio: 'ignore' }).on('error', () => {}).unref();
@@ -405,7 +406,7 @@ test('the plan job reads the signing environment with a read-only workflow token
   assert.match(step, /run: node scripts\/personal\/pipeline\.mjs prepare /);
   assert.equal(jobs.plan.match(/GH_TOKEN|github\.token/g).length, 2);
   assert.doesNotMatch(jobs.plan, /secrets\.|environment:|: write|write-all/);
-  assert.deepEqual(Object.keys(jobs).filter(name => /GH_TOKEN|github\.token/.test(jobs[name])), ['plan', 'publish']);
+  assert.deepEqual(Object.keys(jobs).filter(name => /GH_TOKEN|github\.token/.test(jobs[name])), ['plan', 'publish', 'retry']);
 });
 
 test('release assets upload with the declared length GitHub requires and a wrong digest is refused', async () => {
@@ -797,4 +798,95 @@ test('a publish that fails before the feed moves takes its tag and draft release
   } finally {
     fixture.close();
   }
+});
+
+test('a nightly whose Mac jobs GitHub dropped for lack of runners is re-run, and nothing else is', async () => {
+  const dropped = [{ message: 'The job was not acquired by Runner of type hosted even after multiple attempts' }];
+  const fake = ({ status = 'completed', conclusion = 'failure', attempt = 3, path = nightlyPath, branch = 'main', jobs, notes, lateNotes = 0, running = 0 }) => {
+    const calls = [];
+    let polls = 0;
+    const noteCalls = {};
+    const call = async (path_, method = 'GET') => {
+      calls.push(`${method} ${path_}`);
+      if (path_ === 'actions/runs/48825242729') { polls += 1; return { status: polls <= running ? 'in_progress' : status, conclusion, run_attempt: attempt, path, head_branch: branch }; }
+      if (path_ === `actions/runs/48825242729/attempts/${attempt}/jobs?per_page=100`) return { jobs };
+      const note = /^check-runs\/(\d+)\/annotations$/.exec(path_);
+      if (note) { noteCalls[note[1]] = (noteCalls[note[1]] ?? 0) + 1; return noteCalls[note[1]] <= lateNotes ? [] : notes[note[1]] ?? []; }
+      if (path_ === 'actions/runs/48825242729/rerun-failed-jobs' && method === 'POST') return {};
+      throw new Error(`unexpected ${method} ${path_}`);
+    };
+    const lines = [];
+    return { calls, lines, options: { call, wait: async () => {}, log: line => lines.push(line) } };
+  };
+  const reran = calls => calls.includes('POST actions/runs/48825242729/rerun-failed-jobs');
+  const jobs = [{ id: 1, name: 'plan', conclusion: 'success' }, { id: 2, name: 'build', conclusion: 'cancelled' }, { id: 3, name: 'gate', conclusion: 'success' }, { id: 4, name: 'sign', conclusion: 'skipped' }];
+
+  const drop = fake({ jobs, notes: { 2: dropped } });
+  assert.equal(await retryDropped('48825242729', drop.options), 'retried');
+  assert.ok(reran(drop.calls));
+  assert.match(drop.lines.join('\n'), /dropped build in run 48825242729 attempt 3 .*attempt 4 is queued/);
+
+  const late = fake({ jobs, notes: { 2: dropped }, lateNotes: 2, running: 3 });
+  assert.equal(await retryDropped('48825242729', late.options), 'retried', 'waits for the run to finish and for GitHub to post its note');
+  assert.ok(reran(late.calls));
+
+  const real = fake({ jobs: [...jobs, { id: 5, name: 'proof', conclusion: 'failure' }], notes: { 2: dropped, 5: [{ message: 'Process completed with exit code 1.' }] } });
+  assert.equal(await retryDropped('48825242729', real.options), 'real');
+  assert.ok(!reran(real.calls), 'a real failure is never re-run');
+
+  const cancelledByHand = fake({ jobs, notes: { 2: [{ message: 'The operation was canceled.' }] } });
+  assert.equal(await retryDropped('48825242729', cancelledByHand.options), 'real');
+  assert.ok(!reran(cancelledByHand.calls));
+
+  for (const conclusion of ['success', 'cancelled', 'skipped']) {
+    const done = fake({ conclusion, jobs, notes: { 2: dropped } });
+    assert.equal(await retryDropped('48825242729', done.options), 'nothing', conclusion);
+    assert.ok(!reran(done.calls));
+  }
+
+  const spent = fake({ attempt: maxAttempts, jobs, notes: { 2: dropped } });
+  assert.equal(await retryDropped('48825242729', spent.options), 'exhausted');
+  assert.ok(!reran(spent.calls));
+
+  const stuck = fake({ status: 'in_progress', jobs, notes: { 2: dropped } });
+  assert.equal(await retryDropped('48825242729', stuck.options), 'unsettled');
+  assert.ok(!reran(stuck.calls));
+
+  await assert.rejects(retryDropped('48825242729', fake({ path: '.github/workflows/personal-proof.yml', jobs, notes: {} }).options), /not the personal nightly on main/);
+  await assert.rejects(retryDropped('48825242729', fake({ branch: 'codex/gpui-kimchi', jobs, notes: {} }).options), /not the personal nightly on main/);
+  for (const bad of ['', '12', '0123456', '48825242729; rm -rf /', '4882524272900000']) await assert.rejects(retryDropped(bad, fake({ jobs, notes: {} }).options), /is not a workflow run id/, bad);
+});
+
+test('the nightly hands only runner drops to the retry workflow, which can re-run nothing but the nightly', () => {
+  const read = name => readFileSync(new URL(`../../.github/workflows/${name}`, import.meta.url), 'utf8');
+  const nightly = read('personal-nightly.yml');
+  const retry = read('personal-retry.yml');
+  const jobs = Object.fromEntries([...nightly.split('\njobs:\n')[1].matchAll(/^  ([a-z]+):\n([\s\S]*?)(?=^  [a-z]+:\n|$(?![\s\S]))/gm)].map(match => [match[1], match[2]]));
+  assert.deepEqual(Object.keys(jobs), ['plan', 'build', 'gate', 'sign', 'proof', 'publish', 'retry']);
+  assert.match(jobs.retry, /^    needs: \[plan, build, gate, sign, proof, publish\]$/m);
+  assert.match(jobs.retry, /^    if: always\(\) && needs\.plan\.outputs\.ready == 'true' && \(contains\(needs\.\*\.result, 'cancelled'\) \|\| contains\(needs\.\*\.result, 'failure'\)\)$/m);
+  assert.match(jobs.retry, /^    runs-on: ubuntu-latest$/m);
+  assert.match(jobs.retry, /^    permissions:\n      actions: write\n    steps:$/m);
+  assert.equal(jobs.retry.split(/^      - /m).length - 1, 1);
+  assert.match(jobs.retry, /^        run: gh workflow run personal-retry\.yml --repo "\$GITHUB_REPOSITORY" --ref main -f run="\$GITHUB_RUN_ID"$/m);
+  assert.doesNotMatch(jobs.retry, /secrets\.|environment:|contents: write|uses: |\$\{\{ inputs\./);
+  for (const name of ['plan', 'build', 'gate', 'sign', 'proof', 'publish']) assert.doesNotMatch(jobs[name], /actions: write/, name);
+  assert.match(nightly.split('\njobs:\n')[0], /\n  schedule:\n    - cron: '17 17 \* \* \*'\n/);
+
+  const head = retry.split('\njobs:\n')[0];
+  assert.match(head, /^on:\n  workflow_dispatch:\n    inputs:\n      run:\n        description: [^\n]+\n        type: string\n        required: true\n\npermissions:\n  contents: read\n/m);
+  assert.deepEqual(head.match(/^on:\n(?:  [a-z_]+:\n)/m)[0], 'on:\n  workflow_dispatch:\n');
+  const job = retry.split('\njobs:\n')[1];
+  assert.match(job, /^    if: github\.repository == 'FelixKewa\/ardia' && github\.ref == 'refs\/heads\/main'$/m);
+  assert.match(job, /^    runs-on: ubuntu-latest$/m);
+  assert.match(job, /^    permissions:\n      contents: read\n      actions: write$/m);
+  assert.doesNotMatch(retry, /secrets\.|environment:|contents: write|write-all|continue-on-error|schedule:|workflow_run|pull_request|gh release|git push/);
+  const steps = job.split(/^      - /m).slice(1).map(step => step.trimEnd());
+  assert.match(steps[0], /RETRY_RUN: \$\{\{ inputs\.run \}\}\n        run: '\[\[ "\$RETRY_RUN" =~ \^\[1-9\]\[0-9\]\{5,14\}\$ \]\]'$/);
+  assert.match(steps.at(-1), /run: node scripts\/personal\/retry-dropped\.mjs "\$RETRY_RUN"$/);
+  for (const step of steps) assert.doesNotMatch(step.split(/^ {8}run: /m).slice(1).join('\n'), /\$\{\{ inputs\./, 'inputs reach shell only through env');
+  const pinned = text => [...text.matchAll(/uses: ([\w./-]+@[0-9a-f]{40})$/gm)].map(match => match[1]);
+  assert.ok(pinned(retry).every(action => pinned(nightly).includes(action)) && retry.match(/uses: /g).length === pinned(retry).length);
+  const listed = JSON.parse(readFileSync(new URL('./controller-files.json', import.meta.url), 'utf8'));
+  for (const file of ['.github/workflows/personal-retry.yml', 'scripts/personal/retry-dropped.mjs']) assert.ok(listed.includes(file), file);
 });
