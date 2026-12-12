@@ -11,6 +11,13 @@ When Felix invokes `ardia-upstream-fix`, or asks to fix a browser bug and contri
 this repository and apply to Claude, Codex and other agents. Keep this personal routing addition, the skill and
 contribution tracking records out of upstream bug-fix PRs. Reading the skill alone does not authorize publishing.
 
+## Testing on Felix's Mac
+
+Felix's rule (2026-12-12): never run an entire test suite, a whole smoke or proof matrix, repeated rounds, or CPU load and
+stress tests on his Mac. Fix the problem, run only the one test that covers the change, once, and stop; CI runs the rest.
+This overrides every line in this file or its guides that asks for a full suite, a matrix or a final full pass. When more
+evidence seems necessary, ask Felix first.
+
 ## Knowledge & Anti-Scatter Rule
 
 - **Everything that helps any contributor or agent belongs in this repo**, never in private scratch files or local agent memory:
