@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { fixtureServer, installTimeoutShim, olderBuildSession, pythonTiming, readBody, sessionVersion } from './gpui-smoke-lib.mjs';
+import { fixtureServer, installTimeoutShim, olderBuildSession, pythonTiming, readBody, sessionVersion, webkitCookiesOnDisk } from './gpui-smoke-lib.mjs';
 import { READ_UBO, READY_UBO, UBO_WANT, WRITE_UBO, describeMade, makeUbo, uboWhenReady } from '../../.claude/skills/release/scripts/lib/ubo-made.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -347,4 +347,23 @@ test('the carryover smoke asks the previous gpui build for the session it wrote,
   assert.match(smoke, /going back, the previous \$\{previousKind\} build restores every window and reads everything, the candidate's writes included/);
   assert.match(smoke, /pages that reported while \$\{phase\} was served/);
   assert.match(smoke, /INFO Chromium in the previous app/);
+});
+
+test('the carryover waits for a WebKit cookie to be on disk and says so when it never lands', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'ardia-cookie-home-'));
+  const saved = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const bundleId = 'dev.ardia.smoke.cookie.test';
+    const folder = join(home, 'Library', 'WebKit', bundleId, 'Cookies');
+    await assert.rejects(webkitCookiesOnDisk(bundleId, ['kfresh_persist'], 400), /Timed out waiting for the WebKit cookies kfresh_persist to reach disk/);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, 'Cookies.binarycookies'), 'pk_persist=1');
+    await assert.rejects(webkitCookiesOnDisk(bundleId, ['pk_persist', 'kfresh_persist'], 400), /kfresh_persist to reach disk/);
+    const landing = new Promise(done => setTimeout(done, 300)).then(() => writeFileSync(join(folder, 'Cookies.binarycookies'), 'pk_persist=1 kfresh_persist=2'));
+    await Promise.all([webkitCookiesOnDisk(bundleId, ['pk_persist', 'kfresh_persist'], 5000), landing]);
+  } finally {
+    if (saved === undefined) delete process.env.HOME; else process.env.HOME = saved;
+    rmSync(home, { recursive: true, force: true });
+  }
 });

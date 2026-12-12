@@ -226,6 +226,17 @@ export const until = async (name, test, timeout = 30_000, interval = 150) => {
   throw new Error(`Timed out waiting for ${name}${last ? `: ${last}` : ""}`);
 };
 
+const webkitStoresOf = bundleId => {
+  const library = join(homedir(), "Library");
+  return [join(library, "WebKit", bundleId), join(library, "HTTPStorages", bundleId), join(library, "HTTPStorages", `${bundleId}.binarycookies`)].filter(existsSync);
+};
+
+export const webkitCookiesOnDisk = (bundleId, names, timeout = 30_000) =>
+  until(`the WebKit cookies ${names.join(", ")} to reach disk`, () => {
+    const stores = webkitStoresOf(bundleId);
+    return stores.length > 0 && names.every(name => spawnSync("grep", ["-rlaF", "--", name, ...stores], { timeout: 20_000 }).status === 0);
+  }, timeout, 250);
+
 export function controlCall(data, method, params = {}, timeout = 100_000) {
   return new Promise((done, fail) => {
     const id = Math.floor(Math.random() * 1e9);

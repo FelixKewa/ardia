@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   GpuiApp, GpuiDriver, buildOf, checks, driverFor, fixtureServer, forgetCopy, gpuiSession, hash, importedProfile, installTimeoutShim, kindOf, lsregister,
-  olderBuildSession, pidsOf, pythonTiming, readBody, releaseIdentity, repo, scratchRoot, seedGpuiData, sessionVersion, shortData, sleep, storeIdentifier, testBundleId, testCopy, until, usage,
+  olderBuildSession, pidsOf, pythonTiming, readBody, releaseIdentity, repo, scratchRoot, seedGpuiData, sessionVersion, shortData, sleep, storeIdentifier, testBundleId, testCopy, until, usage, webkitCookiesOnDisk,
 } from "./gpui-smoke-lib.mjs";
 
 const { apps: [previousSource, candidateSource], release } = usage(`Usage: node scripts/personal/gpui-carryover-smoke.mjs <previous Ardia.app> <candidate Ardia.app> [--release]
@@ -143,7 +143,7 @@ async function generic(previousKind, base, cover) {
       served = "create";
       await previousDriver.start({ session: await previousDriver.session(spec) });
       for (const page of pages) await pageReport(page.path, "create", seen => has(seen, page.tab));
-      await sleep(2000);
+      await webkitCookiesOnDisk(bundleId, pages.filter(page => page.engine === "webkit").map(page => `${page.tab}_persist`));
       assert.equal((await previousDriver.quit()).how, "quit");
       const documents = readdirSync(data).filter(name => /\.(json|nns)$/.test(name) && !["instance.json", "dev-eval-result.json"].includes(name));
       before = Object.fromEntries(documents.map(name => [name, sha(join(data, name))]));
@@ -167,7 +167,7 @@ async function generic(previousKind, base, cover) {
     }
     await pageReport("/c/pfresh", "fresh", seen => has(seen, "pfresh") && has(seen, "pc"));
     await pageReport("/k/kfresh", "fresh", seen => has(seen, "kfresh") && has(seen, "pk"));
-    await sleep(2000);
+    await webkitCookiesOnDisk(bundleId, ["kfresh_persist"]);
   });
   await report.check("the candidate quits cleanly and its session keeps every tab and both profiles", async () => {
     assert.equal((await candidateDriver.quit()).how, "quit");
