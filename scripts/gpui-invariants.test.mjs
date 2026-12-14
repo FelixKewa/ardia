@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { test } from "node:test";
@@ -34,7 +35,10 @@ function requireParity(wanted, actual, exceptions = {}) {
 }
 
 const rust = (dir) => files(dir, (path) => /\.rs$/.test(path) && !/(?:^|\/)[^/]*tests?\.rs$/.test(path));
+const sync = "crates/ardia-sync/src";
 const app = "crates/ardia-app/src";
+const webkit = "crates/ardia-webkit/src";
+const counted = "crates/ardia-telemetry/src/counted.rs";
 const ui = "crates/ardia-ui/src";
 const state = "crates/ardia-state/src";
 const testModule = /^[ \t]*#\[cfg\((?:test|all\([^)]*\btest\b[^)]*\))\)\]\s*\n[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod \w+\s*\{/gm;
@@ -57,6 +61,20 @@ const production = (text) => {
   return kept + code.slice(from);
 };
 
+test("macOS frames leave the display cycle to AppKit and use guarded subtree layout", () => {
+  const dir = "third_party/gpui/gpui_macos/src";
+  for (const path of rust(dir)) {
+    const code = maskLiterals(production(read(path)));
+    assert.doesNotMatch(code, /\bCATransaction\s*(?:::\s*|\)\s*,\s*)flush\b/, path);
+    if (path.startsWith(`${dir}/window`)) {
+      assert.doesNotMatch(code, /\bCATransaction\s*(?:::\s*|\)\s*,\s*)commit\b/, path);
+    }
+    if (path !== `${dir}/window/layout_writes.rs`) {
+      assert.doesNotMatch(code, /\blayoutSubtreeIfNeeded\b/, path);
+    }
+  }
+});
+
 const settingsTargets = () => {
   const rows = read(`${ui}/settings/rows.rs`);
   const detail = read(`${ui}/settings/destination.rs`);
@@ -76,7 +94,7 @@ const isDestination = (route, native, sections) => {
 test("desktop internal URLs are routed and native routes render through the GPUI page dispatcher", () => {
   const core = read("packages/core/src/appUrls.ts");
   const appPages = quoted(block(core, /APP_PAGE_HOSTS\s*=\s*\[([^\]]+)\]/, "desktop app URL hosts"));
-  const router = read(`${state}/omnibox/url.rs`);
+  const router = read("crates/ardia-omnibox/src/url.rs");
   const appHosts = quoted(block(router, /const APP_PAGES[^=]+=[^\[]*\[([^\]]+)\]/, "GPUI app URL hosts"));
   const renderHosts = matches(block(read(`${ui}/pages/mod.rs`), /pub fn of\([\s\S]*?match [^\n]+\.as_str\(\) \{([\s\S]*?)\n        \}\)?/, "GPUI page dispatcher"), /"([a-z-]+)"\s*=>/g);
   const destinations = settingsTargets();
@@ -88,10 +106,10 @@ test("desktop internal URLs are routed and native routes render through the GPUI
   requireParity([...appPages, ...builtin], native);
   const exceptions = {
     "crates/ardia-ui/src/pages/history_model.rs#flags": "Chromium diagnostic WebUI",
-    "crates/ardia-app/src/sync_engine/adapters/mod.rs#game": "Legacy game URL retained for data migration",
+    "crates/ardia-sync/src/adapters/mod.rs#game": "Legacy game URL retained for data migration",
   };
   const unrouted = [];
-  for (const path of [...rust(ui), ...rust(app)]) {
+  for (const path of [...rust(ui), ...rust(app), ...rust(webkit), ...rust(sync)]) {
     for (const url of explicitRoutes(production(read(path)))) {
       if (exceptions[`${path}#${url}`] || isDestination(url, native, destinations)) continue;
       unrouted.push(`${path} → ardia://${url}`);
@@ -245,7 +263,7 @@ test("app and UI timers and loops never add a dedicated worker thread", () => {
     "control_events.rs#start_idle_thread": 1,
     "control_holds.rs#keep_refreshing_cli_holds": 1,
     "control_signals.rs#watch_user_idle": 1,
-    "counted.rs#start": 1,
+    "crates/ardia-telemetry/src/counted.rs#start": 1,
     "intro_music.rs#play": 1,
     "native_messaging.rs#resync_after_activation": 1,
     "plugins/official.rs#download": 1,
@@ -258,7 +276,7 @@ test("app and UI timers and loops never add a dedicated worker thread", () => {
     "webkit/notifications.rs#show_web_notification": 1,
   };
   const found = new Map();
-  for (const path of [...rust(app), ...rust(ui)]) {
+  for (const path of [...rust(app), ...rust(ui), ...rust(webkit), ...rust(sync), counted]) {
     for (const { owner, line } of threadTimers(read(path))) {
       const key = `${path.replace(/^crates\/ardia-app\/src\//, "")}#${owner}`;
       found.set(key, [...(found.get(key) ?? []), line]);
@@ -292,7 +310,7 @@ test("production code drops test modules at any indent", () => {
 });
 
 test("app and UI files that spawn threads keep their thread::sleep budget", () => {
-  const found = Object.fromEntries([...rust(app), ...rust(ui)]
+  const found = Object.fromEntries([...rust(app), ...rust(ui), ...rust(webkit), ...rust(sync), counted]
     .map((path) => [path.replace(/^crates\/ardia-app\/src\//, ""), threadSleeps(read(path))])
     .filter(([, count]) => count > 0));
   assert.deepEqual(found, {
@@ -309,10 +327,157 @@ test("app and UI files that spawn threads keep their thread::sleep budget", () =
     "scripting.rs": 1,
     "shutdown_watchdog.rs": 1,
     "symbols.rs": 1,
-    "sync_engine/drive/oauth.rs": 1,
-    "sync_engine/mod.rs": 2,
-    "webkit/page_safety.rs": 1,
+    "crates/ardia-sync/src/drive/oauth.rs": 1,
+    "crates/ardia-sync/src/lib.rs": 2,
+    "crates/ardia-webkit/src/page_safety.rs": 1,
   }, "use counted::schedule_under or counted::sleep_under instead of a sleeping thread");
+});
+
+const wallClock = /\bInstant\s*::\s*now\b|\.elapsed\s*\(\s*\)|\bSystemTime\s*::\s*now\b|\bthread\s*::\s*sleep\s*\(/;
+
+test("the wall-clock pattern catches sleeps, elapsed reads and Instant::now", () => {
+  for (const line of ["std::thread::sleep(t);", "let a = Instant::now();", "x.elapsed()", "SystemTime::now()", "s.get_or_insert_with(Instant::now)"]) {
+    assert.match(line, wallClock, line);
+  }
+  assert.doesNotMatch("let a = motion_clock::now(); motion_clock::since(a);", wallClock);
+});
+
+test("the tour, onboarding and top-strip motion tests step the motion clock instead of the wall clock", () => {
+  const paths = [`${ui}/onboarding/tour.rs`, `${ui}/tests/tool_tour.rs`, `${ui}/tests/onboarding_swipe.rs`, `${ui}/tests/pinned_folder_minus.rs`, `${ui}/tests/strip_modes.rs`];
+  const offenders = paths.filter((path) => wallClock.test(withoutComments(read(path))));
+  assert.deepEqual(offenders, [], "use motion_clock::step_by_hand and motion_clock::advance so a loaded machine cannot move the card between a click's aim and its press");
+});
+
+const clockFreeGestures = ["third_party/gpui/gpui/src/gestures.rs"];
+
+test("GPUI gesture recognizers and the scroll axis lock read time only from their caller", () => {
+  const offenders = clockFreeGestures.filter((path) => wallClock.test(production(read(path))));
+  assert.deepEqual(offenders, [], "take `now` from the caller (cx.background_executor().now()) so a test's clock, not a loaded machine, decides when a scroll gesture ends");
+});
+
+test("the gesture clock rule rejects the wall-clock wrappers it targets", () => {
+  const wrapper = "pub fn filter(&mut self, delta: &mut Point<Pixels>) {\n    self.filter_at(delta, Instant::now())\n}\n#[cfg(test)]\nmod tests {\n    fn t() { let now = Instant::now(); }\n}\n";
+  assert.match(production(wrapper), wallClock);
+  assert.doesNotMatch(production(wrapper.replace("Instant::now()", "now")), wallClock);
+});
+
+const toastTimersHome = `${ui}/popovers/toast.rs`;
+const holdsToastStack = /\btoast_stack\s*:\s*(?:crate::popovers::toast::)?ToastStack\b/;
+const usesToastTimers = /\btoast_timers\s*:\s*(?:crate::popovers::toast::)?ToastTimers\b/;
+const armedDeadline = /\bdeadline\s*<=\s*\*?armed\b/;
+
+function strayToastTimers(path, code) {
+  if (path === toastTimersHome) return armedDeadline.test(code);
+  return armedDeadline.test(code) || (holdsToastStack.test(code) && !usesToastTimers.test(code));
+}
+
+test("every toast stack expires and leaves through ToastTimers on the motion clock", () => {
+  const offenders = rust(ui).filter((path) => strayToastTimers(path, production(read(path))));
+  assert.deepEqual(offenders, [], "hold a crate::popovers::toast::ToastTimers beside each ToastStack so expiry and the leave wait for motion_clock::now_ms(), never an executor timer's armed deadline");
+});
+
+test("the toast timer rule rejects a window's own timers and the armed-deadline fallback", () => {
+  const own = "struct V {\n    toast_timers: HashMap<u64, Task<()>>,\n    toast_stack: crate::popovers::toast::ToastStack,\n}\n";
+  assert.ok(strayToastTimers(`${ui}/window/v.rs`, own));
+  assert.ok(!strayToastTimers(`${ui}/window/v.rs`, own.replace("HashMap<u64, Task<()>>", "crate::popovers::toast::ToastTimers")));
+  const fallback = "Some(deadline) if deadline <= now || armed.is_some_and(|armed| deadline <= armed) => deadline,";
+  assert.ok(strayToastTimers(toastTimersHome, fallback));
+  assert.ok(!strayToastTimers(toastTimersHome, fallback.replace(/ \|\| armed.*\) =>/, " =>")));
+});
+
+const stripClick = /\.click(?:_with)?\(\s*cx\s*,[^;]*?"strip-[^"]*"/g;
+
+function unsettledStripClicks(code) {
+  const settles = /\bsettle_strip\(\s*cx\s*\)\s*;\s*$/;
+  return [...code.matchAll(stripClick)]
+    .filter((click) => !settles.test(code.slice(0, click.index).replace(/[\w.]*$/, "")))
+    .map((click) => click[0]);
+}
+
+function attributesBefore(text) {
+  const attributes = [];
+  let rest = text.trimEnd();
+  while (rest.endsWith("]")) {
+    let depth = 0;
+    let at = rest.length - 1;
+    for (; at >= 0; at -= 1) {
+      if (rest[at] === "]") depth += 1;
+      if (rest[at] === "[" && (depth -= 1) === 0) break;
+    }
+    if (at < 1 || rest[at - 1] !== "#") break;
+    attributes.push(rest.slice(at - 1).replace(/\s+/g, " "));
+    rest = rest.slice(0, at - 1).trimEnd();
+  }
+  return attributes;
+}
+
+function rustFns(code) {
+  const lines = code.split("\n");
+  const starts = lines.flatMap((line, at) => {
+    const named = /^\s*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)/.exec(line);
+    return named ? [{ name: named[1], at }] : [];
+  });
+  return starts.map(({ name, at }, index) => {
+    const attributes = attributesBefore(lines.slice(index ? starts[index - 1].at + 1 : 0, at).join("\n"));
+    const body = lines.slice(at, index + 1 < starts.length ? starts[index + 1].at : lines.length).join("\n");
+    return { name, body, test: attributes.some((attribute) => /^#\[(?:gpui::)?test\b/.test(attribute)) };
+  });
+}
+
+function clocklessStripTests(code) {
+  const fns = rustFns(code);
+  const byName = new Map(fns.map((fn) => [fn.name, fn]));
+  const calls = (fn) => [...fn.body.slice(fn.body.indexOf("(")).matchAll(/\b(\w+)\s*\(/g)]
+    .map((call) => byName.get(call[1]))
+    .filter((callee) => callee && callee !== fn);
+  const reaches = (fn, found, seen = new Set()) => {
+    if (seen.has(fn)) return false;
+    seen.add(fn);
+    return found(fn.body) || calls(fn).some((callee) => reaches(callee, found, seen));
+  };
+  const presses = (body) => new RegExp(stripClick.source).test(body);
+  const forwardsAStripSelector = (fn) => /"strip-/.test(fn.body) && reaches(fn, (body) => /\.click(?:_with)?\(\s*cx\s*,\s*[a-z_]\w*\s*[,)]/.test(body));
+  const steps = (body) => /\bSteppedClock::start\(\)/.test(body);
+  return fns
+    .filter((fn) => fn.test && (reaches(fn, presses) || forwardsAStripSelector(fn)) && !reaches(fn, steps))
+    .map((fn) => `${fn.name}: no SteppedClock`);
+}
+
+const stripClickProblems = (code) => [...unsettledStripClicks(code), ...clocklessStripTests(code)];
+
+test("the unsettled strip click check wants a settled strip right before the press", () => {
+  assert.deepEqual(unsettledStripClicks("browser.settle_strip(cx);\n    browser.click(cx, \"strip-tab-count\");"), []);
+  assert.deepEqual(unsettledStripClicks("f.browser.click(cx, \"strip-group-close\");"), [".click(cx, \"strip-group-close\""]);
+  assert.deepEqual(unsettledStripClicks("browser.click(cx, selector(\"strip-close\", &playing));"), [".click(cx, selector(\"strip-close\""]);
+  assert.deepEqual(unsettledStripClicks("b.click(cx, &format!(\"strip-tab:{tab}\"));"), [".click(cx, &format!(\"strip-tab:{tab}\""]);
+  assert.deepEqual(unsettledStripClicks("browser.settle_strip(cx);\nbrowser.click(cx, key(\"strip-tab\", &t));"), []);
+  assert.deepEqual(unsettledStripClicks("browser.settle_strip(cx);\nbrowser.click_with(cx, \"strip-tab\", m);"), []);
+  assert.deepEqual(unsettledStripClicks("browser.click(cx, name);\nlet s = \"strip-tab\";"), []);
+  assert.deepEqual(unsettledStripClicks("browser.click(cx, \"group-close\");"), []);
+});
+
+test("the strip clock check wants each pressing test to start its own SteppedClock", () => {
+  const press = "    browser.settle_strip(cx);\n    browser.click(cx, \"strip-tab-count\");\n";
+  const borrowed = `#[gpui::test]\nfn steps_but_never_presses(cx: &mut TestAppContext) {\n    let _clock = SteppedClock::start();\n}\n\n#[gpui::test]\nfn presses_without_a_clock(cx: &mut TestAppContext) {\n${press}}\n`;
+  assert.deepEqual(clocklessStripTests(borrowed), ["presses_without_a_clock: no SteppedClock"]);
+  const own = `#[gpui::test]\nfn presses_on_its_clock(cx: &mut TestAppContext) {\n    let _clock = SteppedClock::start();\n${press}}\n`;
+  assert.deepEqual(clocklessStripTests(own), []);
+  const helpers = `fn open(cx: &mut TestAppContext) -> World {\n    let clock = SteppedClock::start();\n    World { clock }\n}\n\nimpl World {\n    fn press_count(&self, cx: &mut TestAppContext) {\n    ${press.trim()}\n    }\n}\n\n#[gpui::test]\nfn presses_through_helpers(cx: &mut TestAppContext) {\n    let w = open(cx);\n    w.press_count(cx);\n}\n\n#[gpui::test]\nfn presses_through_a_helper_without_open(cx: &mut TestAppContext) {\n    let w = World::default();\n    w.press_count(cx);\n}\n`;
+  assert.deepEqual(clocklessStripTests(helpers), ["presses_through_a_helper_without_open: no SteppedClock"]);
+  const spaced = `#[gpui::test]\n\nfn presses_after_a_blank_line(cx: &mut TestAppContext) {\n${press}}\n`;
+  assert.deepEqual(clocklessStripTests(spaced), ["presses_after_a_blank_line: no SteppedClock"]);
+  assert.deepEqual(clocklessStripTests(`#[gpui::test]\n\n#[cfg(target_os = "macos")]\n\nfn steps_after_blank_lines(cx: &mut TestAppContext) {\n    let _clock = SteppedClock::start();\n${press}}\n`), []);
+  const multiline = `#[gpui::test]\n#[cfg(any(\n    target_os = "macos",\n    target_os = "linux"\n))]\nfn presses_under_a_multiline_cfg(cx: &mut TestAppContext) {\n${press}}\n`;
+  assert.deepEqual(clocklessStripTests(multiline), ["presses_under_a_multiline_cfg: no SteppedClock"]);
+  const forwarded = `fn mute_through(browser: &Browser, cx: &mut TestAppContext, name: &'static str) {\n    browser.click(cx, name);\n}\n\n#[gpui::test]\nfn forwards_a_strip_selector(cx: &mut TestAppContext) {\n    mute_through(&browser, cx, selector("strip-pin-mute", &tab));\n}\n\n#[gpui::test]\nfn forwards_a_tile_selector(cx: &mut TestAppContext) {\n    mute_through(&browser, cx, selector("tile-mute", &tab));\n}\n`;
+  assert.deepEqual(clocklessStripTests(forwarded), ["forwards_a_strip_selector: no SteppedClock"]);
+  assert.deepEqual(clocklessStripTests(`#[test]\nfn presses_nothing() {\n    browser.click(cx, \"group-close\");\n}\n`), []);
+});
+
+test("UI tests press top-strip controls only once the strip rests on a stepped clock", () => {
+  const offenders = files(`${ui}/tests`, (path) => path.endsWith(".rs"))
+    .flatMap((path) => stripClickProblems(withoutComments(read(path))).map((problem) => `${path}: ${problem}`));
+  assert.deepEqual(offenders, [], "start a SteppedClock in each test that presses a strip-* control (directly or through a helper it calls) and call browser.settle_strip(cx) right before the click, so a loaded machine cannot glide the strip between the click's aim and its press");
 });
 
 test("UI window-rect hit tests never pick from an unordered HashMap", () => {
@@ -322,6 +487,138 @@ test("UI window-rect hit tests never pick from an unordered HashMap", () => {
       /\.(?:iter|values)\(\)\.find(?:_map)?\(/.test(code);
   });
   assert.deepEqual(offenders, []);
+});
+
+const forwardedClickCount = /\bclick_count:\s*[\w.]+\.click_count\s*,/g;
+const readsClickCount = (code) => /\.click_count\b/.test(code.replace(forwardedClickCount, ""));
+const ownClickChains = new Set([`${ui}/click_chain.rs`, `${ui}/sidebar/header.rs`, `${ui}/primitives/text_input.rs`]);
+
+test("UI double-click handlers count clicks per target through click_chain", () => {
+  const offenders = rust(ui).filter((path) => !ownClickChains.has(path) && readsClickCount(production(read(path))));
+  assert.deepEqual(offenders, [], "use click_chain::down or click_chain::click so a press on another row or button never completes a double click (#8581)");
+});
+
+test("the click chain rule rejects the raw double-click reads it targets", () => {
+  for (const code of ["if event.click_count == 2 {", "if event.click_count() >= 2 {", "2 == event.click_count", "match event.click_count {", "let clicks = click.down.click_count;"]) {
+    assert.ok(readsClickCount(code), code);
+  }
+  for (const code of ["click_count: event.click_count,", "click_count: 2,", "if crate::click_chain::down(&target, event, window) == 2 {"]) {
+    assert.ok(!readsClickCount(code), code);
+  }
+});
+
+const drawsCaptionButtons = /caption_buttons::(?:caption_buttons|window_controls|window_controls_at|strip_peek_window_controls|corner_captions)\(/;
+
+test("every UI window that draws caption buttons redraws when the desktop's button layout changes", () => {
+  const drawing = rust(ui).filter((path) => !path.endsWith("/window/caption_buttons.rs") && drawsCaptionButtons.test(production(read(path))));
+  assert.ok(drawing.length >= 3, `expected the browser, Settings and Little Ardia windows to draw caption buttons, found ${drawing}`);
+  const deaf = drawing.filter((path) => !/\.observe_button_layout_changed\(/.test(production(read(path))));
+  assert.deepEqual(deaf, []);
+  const scale = production(read(`${ui}/scale.rs`));
+  assert.match(scale, /caption_buttons::set_desktop_layout\(\s*cx\.button_layout\(\)\s*\)/, "scale::sync reads the desktop's button layout");
+});
+
+const tabPromptWiring = [
+  ["draws the tab's page prompts", /\bsite::render::page_layer\(/],
+  ["answers prompt presses", /\bMsg::Site\(/],
+  ["redraws when a prompt arrives", /\bHostTopics::SITE\b/],
+];
+const missingTabPrompts = (source) => {
+  const code = production(source);
+  if (!/\bweb_slot\(/.test(code)) return [];
+  return tabPromptWiring.filter(([, pattern]) => !pattern.test(code)).map(([need]) => need);
+};
+
+test("every UI window that shows a tab's page also shows and answers that tab's prompts", () => {
+  const pages = rust(ui).filter((path) => !path.endsWith("/content/web_slot.rs") && /\bweb_slot\(/.test(production(read(path))));
+  assert.ok(pages.length >= 2, `expected the browser and Little Ardia windows to show pages, found ${pages}`);
+  const dropping = pages.flatMap((path) => missingTabPrompts(read(path)).map((need) => `${path} never ${need}`));
+  assert.deepEqual(dropping, [], "route the window through site::render::page_layer, Msg::Site and HostTopics::SITE so prompts never wait for a hand-off");
+});
+
+test("the tab prompt rule rejects a page window that drops prompts", () => {
+  assert.deepEqual(missingTabPrompts("fn render() { web_slot(&chrome, tab, page); }"), [
+    "draws the tab's page prompts",
+    "answers prompt presses",
+    "redraws when a prompt arrives",
+  ]);
+  assert.deepEqual(missingTabPrompts("fn render() { web_slot(c); crate::site::render::page_layer(c); }\nfn handle() { Msg::Site(m) => {} }\nconst T: u8 = HostTopics::SITE;"), []);
+  assert.deepEqual(missingTabPrompts("fn render() { crate::content::web_slot::page_hole(0.0); }"), []);
+  assert.deepEqual(missingTabPrompts("#[cfg(test)]\nmod tests {\n    fn probe() { web_slot(c); }\n}\n"), []);
+});
+
+const rawPageTintReads = (source) => {
+  const code = maskLiterals(production(source));
+  return fnBodies(code)
+    .filter(({ body }) => /\.theme_color\b/.test(body))
+    .map(({ name }) => name)
+    .filter((name, at, all) => all.indexOf(name) === at);
+};
+const hueOnlyPageTints = { [`${ui}/popovers/menu_items.rs`]: ["group_site_color"] };
+
+test("chrome tints a page's colour through Adaptive Dark Mode, never the raw theme_color", () => {
+  const offenders = rust(ui).flatMap((path) =>
+    rawPageTintReads(read(path))
+      .filter((name) => !(hueOnlyPageTints[path] ?? []).includes(name))
+      .map((name) => `${path}::${name}`));
+  assert.deepEqual(offenders, [], "read a tab's tint with ardia_state::adaptive_dark::page_tint so a darkened page never leaves a light toolbar (#8761)");
+});
+
+test("the page tint rule rejects the raw reads it targets", () => {
+  assert.deepEqual(rawPageTintReads("fn ink(tab: &Tab) -> Option<RgbaColor> {\n    tab.live.theme_color\n}"), ["ink"]);
+  assert.deepEqual(rawPageTintReads("fn backdrop(tab: &Tab) {\n    let theme = tab\n        .live\n        .theme_color\n        .filter(|_| true);\n}"), ["backdrop"]);
+  assert.deepEqual(rawPageTintReads("fn ink(c: &Chrome, tab: &Tab) {\n    ardia_state::adaptive_dark::page_tint(c.state, tab, dark);\n}"), []);
+  assert.deepEqual(rawPageTintReads("fn f() {\n    let note = \"tab.live.theme_color\";\n}\n#[cfg(test)]\nmod tests {\n    fn t() { tab.live.theme_color; }\n}"), []);
+});
+
+const siteLetterCallers = (source) => {
+  const code = maskLiterals(production(source));
+  const fns = fnBodies(code);
+  return [...code.matchAll(/(?<!\bfn\s+)\btile_letter_of\s*\(/g)]
+    .map((match) => enclosingFn(fns, match.index))
+    .filter((name, at, all) => all.indexOf(name) === at);
+};
+const siteLetterOwners = {
+  [`${ui}/sidebar/tile_letters.rs`]: ["site_letter_of"],
+  [`${ui}/shell_widgets/tab_faces.rs`]: ["tile_element"],
+};
+
+test("a Top App's letter names its pinned site through site_letter_of, never the tab's current address", () => {
+  const offenders = rust(ui).flatMap((path) =>
+    siteLetterCallers(read(path))
+      .filter((name) => !(siteLetterOwners[path] ?? []).includes(name))
+      .map((name) => `${path}::${name}`));
+  assert.deepEqual(offenders, [], "draw a tab's tile letter with tile_letters::tile_letters_of or site_letter_of so a tile sent to a sign-in site keeps its pinned site's letter (#8648)");
+  assert.deepEqual(Object.entries(siteLetterOwners).flatMap(([path, names]) =>
+    names.filter((name) => !siteLetterCallers(read(path)).includes(name)).map((name) => `${path}::${name}`)), [], "remove unused site letter owners");
+});
+
+test("the site letter rule rejects the raw address reads it targets", () => {
+  assert.deepEqual(siteLetterCallers("fn dock(tab: &Tab) -> String {\n    tile_letters::tile_letter_of(&tab.url, &tab.title)\n}"), ["dock"]);
+  assert.deepEqual(siteLetterCallers("pub fn tile_letter_of(url: &str, title: &str) -> String {\n    String::new()\n}"), []);
+  assert.deepEqual(siteLetterCallers("fn dock(tab: &Tab) -> String {\n    tile_letters_of(tab)\n}"), []);
+  assert.deepEqual(siteLetterCallers("fn f() {\n    let note = \"tile_letter_of(&tab.url)\";\n}\n#[cfg(test)]\nmod tests {\n    fn t() { tile_letter_of(\"\", \"\"); }\n}"), []);
+});
+
+const rawPageTop = /\b(?:page|pane|viewport)\.y\s*\+\s*(?:(?:\w+::)*[A-Z][A-Z\d_]*\b|\d)/g;
+const rawPageTopLines = (source) => {
+  const code = production(source);
+  return [...code.matchAll(rawPageTop)].map((match) => code.slice(0, match.index).split("\n").length);
+};
+
+test("page overlays measure their top from below the window buttons' corner plate", () => {
+  const violations = rust(ui).flatMap((path) => rawPageTopLines(read(path)).map((line) => `${path}:${line}`));
+  assert.deepEqual(violations, [], "anchor page-top overlays with caption_buttons::page_top_clear_of_corner or top_below_corner_plate");
+});
+
+test("the corner plate rule rejects the raw page-top anchors it targets", () => {
+  assert.deepEqual(rawPageTopLines("fn bar() {\n    let top = page.y + FIND_TOP;\n}\n"), [2]);
+  assert.deepEqual(rawPageTopLines(".top(px(self.page.y + panel::POPOVER_MARGIN))"), [1]);
+  assert.deepEqual(rawPageTopLines(".top(px(pane.y + space::L))"), [1]);
+  assert.deepEqual(rawPageTopLines(".top(px(page.y + 12.0))"), [1]);
+  assert.deepEqual(rawPageTopLines("let edge = top_below_corner_plate(plate, left, width, page.y);\nedge + FIND_TOP"), []);
+  assert.deepEqual(rawPageTopLines("page.y + page.h - space::S"), []);
+  assert.deepEqual(rawPageTopLines("#[cfg(test)]\nmod tests {\n    fn probe() { page.y + 130.0; }\n}\n"), []);
 });
 
 function unbudgetedRows(source, horizontalByDefault = false) {
@@ -353,6 +650,266 @@ test("sidebar and toolbar rows reserve width or clip horizontal overflow", () =>
     return unbudgetedRows(read(path), header).map((line) => `${path}:${line}`);
   });
   assert.deepEqual(violations, []);
+});
+
+const opaqueWhite = new RegExp(String.raw`^(?:(?:::)?gpui::)?(?:(?:Hsla::)?white\(\)|rgb\(\s*0x[fF]{6}\s*\)|rgba\(\s*0x[fF]{8}\s*\))(?:\.into\(\))?$`);
+const surfaceCalls = /\.(?:bg|attach|set_background)\s*\(/g;
+const rustLiterals = /\bb?r(#*)"[\s\S]*?"\1|b?"(?:\\.|[^"\\])*"|b?'(?:\\.|[^'\\\n])'/g;
+const letHeads = /\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]*)?=(?![=>])/g;
+const assignments = /(?<![\w.:])(\w+)\s*=(?![=>])/g;
+
+const maskLiterals = (code) => code.replace(rustLiterals, (token) => token.replace(/[^\n]/g, " "));
+
+function topLevelArgs(call) {
+  const args = [];
+  let depth = 0;
+  let from = 1;
+  for (let at = 1; at < call.length - 1; at++) {
+    if ("([{".includes(call[at])) depth++;
+    else if (")]}".includes(call[at])) depth--;
+    else if (call[at] === "," && depth === 0) {
+      args.push(call.slice(from, at).trim());
+      from = at + 1;
+    }
+  }
+  args.push(call.slice(from, call.length - 1).trim());
+  return args;
+}
+
+function valueAt(code, from) {
+  let depth = 0;
+  for (let at = from; at < code.length; at++) {
+    if ("([{".includes(code[at])) depth++;
+    else if (")]}".includes(code[at]) && --depth < 0) return code.slice(from, at).trim();
+    else if (code[at] === ";" && depth === 0) return code.slice(from, at).trim();
+  }
+  return code.slice(from).trim();
+}
+
+function closingBrace(text, open) {
+  for (let depth = 0, at = open; at < text.length; at++) {
+    if (text[at] === "{") depth++;
+    else if (text[at] === "}" && --depth === 0) return at;
+  }
+  return text.length;
+}
+
+function lastExpression(block) {
+  let depth = 0;
+  let from = 0;
+  for (let at = 0; at < block.length; at++) {
+    if ("([{".includes(block[at])) depth++;
+    else if (")]}".includes(block[at])) depth--;
+    else if (block[at] === ";" && depth === 0) from = at + 1;
+  }
+  return block.slice(from).trim();
+}
+
+function ifArms(value) {
+  const head = /^if\b([^{]*)\{/.exec(value);
+  if (!head) return undefined;
+  const open = head[0].length - 1;
+  const close = closingBrace(value, open);
+  const arms = [lastExpression(value.slice(open + 1, close))];
+  const rest = value.slice(close + 1).trim();
+  const otherwise = /^else\b\s*/.exec(rest);
+  if (otherwise) {
+    const tail = rest.slice(otherwise[0].length);
+    arms.push(tail.startsWith("{") ? lastExpression(tail.slice(1, closingBrace(tail, 0))) : tail);
+  }
+  return { condition: head[1], arms };
+}
+
+function unthemedSurfaces(source) {
+  const code = maskLiterals(production(source));
+  const heads = [...code.matchAll(letHeads)].map((match) => ({ match, end: match.index + match[0].length }));
+  const insideHead = (at) => heads.some(({ match, end }) => match.index <= at && at < end);
+  const events = [
+    ...heads.map(({ match, end }) => ({ at: match.index, kind: "let", name: match[1], value: valueAt(code, end) })),
+    ...[...code.matchAll(assignments)].filter((match) => !insideHead(match.index))
+      .map((match) => ({ at: match.index, kind: "assign", name: match[1], value: valueAt(code, match.index + match[0].length) })),
+    ...[...code.matchAll(surfaceCalls)].map((match) => ({
+      at: match.index,
+      kind: "call",
+      args: topLevelArgs(expressionAt(code, match.index + match[0].length - 1)),
+    })),
+    ...[...code.matchAll(/[{}]/g)].map((match) => ({ at: match.index, kind: match[0] })),
+  ].sort((a, b) => a.at - b.at);
+  const scopes = [new Map()];
+  const holder = (name) => scopes.findLast((scope) => scope.has(name));
+  const branches = (value) => {
+    const parsed = ifArms(value);
+    if (!parsed) return [];
+    const { condition, arms } = parsed;
+    const flag = /^\s*(!\s*)?(?:[A-Za-z_]\w*\s*\.\s*)*([A-Za-z_]\w*)\s*$/.exec(condition);
+    const appearance = flag && /(?:^|_)(dark|night|light)(?:_|$)/i.exec(flag[2])?.[1];
+    if (!appearance || arms.length !== 2) return arms;
+    const darkFirst = /dark|night/i.test(appearance) !== Boolean(flag[1]);
+    return [arms[darkFirst ? 0 : 1]];
+  };
+  const fallback = (value) => /\.unwrap_or\(([\s\S]*)\)$/.exec(value)?.[1].trim();
+  const isWhite = (value) => opaqueWhite.test(value) || holder(value)?.get(value) === true
+    || branches(value).some(isWhite) || (fallback(value) !== undefined && isWhite(fallback(value)));
+  return events.flatMap((event) => {
+    if (event.kind === "{") scopes.push(new Map());
+    else if (event.kind === "}" && scopes.length > 1) scopes.pop();
+    else if (event.kind === "let") scopes.at(-1).set(event.name, isWhite(event.value));
+    else if (event.kind === "assign") {
+      const scope = holder(event.name);
+      const white = isWhite(event.value);
+      if (scope && (white || scope === scopes.at(-1))) scope.set(event.name, white);
+    }
+    else if (event.kind === "call" && event.args.some(isWhite)) return [code.slice(0, event.at).split("\n").length];
+    return [];
+  });
+}
+
+
+const paperSurfaces = {
+  [`${ui}/ntp/extras.rs::postage_stamp`]: { hits: 1, why: "a stamp printed on the release notes page, which is light paper in both appearances" },
+  [`${ui}/settings/sync_sheets.rs::recovery_kit_sheet`]: { hits: 1, why: "the recovery kit preview is a picture of a printed white page" },
+  [`${ui}/settings/sync_sheets.rs::connect_sheet`]: { hits: 1, why: "a QR code needs a light quiet zone to scan in either appearance" },
+  [`${ui}/import/mod.rs::radio`]: { hits: 1, why: "the dot of a selected radio button sits on the accent fill, as in AppKit" },
+  [`${ui}/theme_editor.rs::track`]: { hits: 1, why: "a slider thumb with no colour sample is a white knob, as in AppKit" },
+};
+
+test("UI surfaces paint the theme, never a hard-coded white", () => {
+  const found = rust(ui).flatMap((path) => {
+    const source = read(path);
+    const code = maskLiterals(production(source));
+    const fns = fnBodies(code);
+    const offsets = [0, ...[...code.matchAll(/\n/g)].map((match) => match.index + 1)];
+    return unthemedSurfaces(source).map((line) => ({ at: `${path}:${line}`, owner: `${path}::${enclosingFn(fns, offsets[line - 1])}` }));
+  });
+  assert.deepEqual(found.filter(({ owner }) => !paperSurfaces[owner]).map(({ at }) => at), [], "paint a palette token, or add a reasoned paperSurfaces entry for a surface that is white in both appearances");
+  const hits = Object.fromEntries(Object.keys(paperSurfaces).map((owner) => [owner, found.filter((hit) => hit.owner === owner).length]));
+  assert.deepEqual(hits, Object.fromEntries(Object.entries(paperSurfaces).map(([owner, { hits: count }]) => [owner, count])), "each paperSurfaces entry names exactly the white surfaces it allows; paint any new one from the palette and drop entries no surface matches");
+});
+
+test("hard-coded white surfaces are caught however they reach the paint call", () => {
+  assert.deepEqual(unthemedSurfaces("div().size_full().bg(gpui::white()).children(body)"), [1]);
+  assert.deepEqual(unthemedSurfaces("div()\n    .bg(\n        white(),\n    )"), [2]);
+  assert.deepEqual(unthemedSurfaces("div().bg(rgb(0xFFFFFF))\ndiv().bg(gpui::rgba(0xffffffff))"), [1, 2]);
+  assert.deepEqual(unthemedSurfaces("natives.attach(&slot, false, handle, gpui::white(), window, cx)"), [1]);
+  assert.deepEqual(unthemedSurfaces("let background = gpui::white();\nnatives\n    .attach(&slot, false, handle, background, window, cx)"), [3]);
+  assert.deepEqual(unthemedSurfaces("let fill: Hsla = white();\nview.set_background(fill, cx);"), [2]);
+  assert.deepEqual(unthemedSurfaces("div().bg(Hsla::white())\ndiv().bg(gpui::Hsla::white().into())\nview.set_background(rgb(0xffffff).into(), cx);"), [1, 2, 3]);
+  assert.deepEqual(unthemedSurfaces("div().bg(Hsla::white().opacity(0.15))"), []);
+  assert.deepEqual(unthemedSurfaces("div().bg(rgba(0xFFFFFF))\ndiv().bg(rgb(0xffffff))\ndiv().bg(rgba(0xFFFFFFFF))"), [2, 3]);
+  assert.deepEqual(unthemedSurfaces("let bg = gpui::white();\n{\n    let bg = p.card;\n    view.set_background(bg, cx);\n}\nview.set_background(bg, cx);"), [6]);
+  assert.deepEqual(unthemedSurfaces("let sample = r#\"div().bg(gpui::white())\"#;\nlet note = \"natives.attach(&s, false, h, gpui::white(), w, cx)\";\ndiv().bg(p.card)"), []);
+  assert.deepEqual(unthemedSurfaces("fn f() {\n    let bg = gpui::white();\n    let brace = '}';\n    let text = \"x\ny\";\n    view.set_background(bg, cx);\n}"), [6]);
+  assert.deepEqual(unthemedSurfaces("let mut bg = gpui::white();\nbg = p.card;\nview.set_background(bg, cx);"), []);
+  assert.deepEqual(unthemedSurfaces("let mut bg = p.card;\nif a == b {\n    bg = gpui::white();\n}\nview.set_background(bg, cx);"), [5]);
+  assert.deepEqual(unthemedSurfaces("let mut bg = gpui::white();\nif dark {\n    bg = p.card;\n}\nview.set_background(bg, cx);"), [5]);
+  assert.deepEqual(unthemedSurfaces("fn a() { let background = p.card; natives.attach(&t, false, h, background, w, cx); }\nfn b() { let background = gpui::white(); }\nfn c() { let background = p.card; natives.attach(&t, false, h, background, w, cx); }"), []);
+  assert.deepEqual(unthemedSurfaces("let background = gpui::white();\nlet background = p.card;\nview.set_background(background, cx);"), []);
+  assert.deepEqual(unthemedSurfaces("let body = {\n    let background = gpui::white();\n    natives.attach(&t, false, h, background, w, cx)\n};\nview.set_background(background, cx);"), [3]);
+  assert.deepEqual(unthemedSurfaces("div().bg(p.card)\nnatives.attach(&slot, false, handle, self.look.p.card, window, cx)"), []);
+  assert.deepEqual(unthemedSurfaces("Icon::new(glyph).color(if active { gpui::white() } else { p.icon })"), []);
+  assert.deepEqual(unthemedSurfaces("div().bg(rgba(0xFFFFFF14))\ndiv().bg(blend(gpui::white(), p.card))"), []);
+  assert.deepEqual(unthemedSurfaces("// div().bg(gpui::white())\n#[cfg(test)]\nmod tests {\n    fn t() { div().bg(gpui::white()); }\n}"), []);
+  assert.deepEqual(unthemedSurfaces("div().bg(if on { gpui::white() } else { p.control })"), [1]);
+  assert.deepEqual(unthemedSurfaces("div().bg(thumb.unwrap_or(gpui::white()))"), [1]);
+  assert.deepEqual(unthemedSurfaces("let fill = if shown { white() } else { p.group_fill };\nview.set_background(fill, cx);"), [2]);
+  assert.deepEqual(unthemedSurfaces("div().bg(if on { p.form_accent } else { p.control })\ndiv().bg(thumb.unwrap_or(p.card))"), []);
+  assert.deepEqual(unthemedSurfaces("div().bg(if highlighted { gpui::white() } else { p.row })\ndiv().bg(if is_dark { p.card } else { gpui::white() })"), [1]);
+  assert.deepEqual(unthemedSurfaces("div().bg(if is_dark { gpui::white() } else { p.card })\ndiv().bg(if !ink.dark { p.card } else { gpui::white() })\ndiv().bg(if light { p.card } else { gpui::white() })"), [1, 2, 3]);
+  assert.deepEqual(unthemedSurfaces("div().bg(if on { let _ = 1; gpui::white() } else { p.control })"), [1]);
+  assert.deepEqual(unthemedSurfaces("div().bg(if ink.dark { if active { p.card } else { gpui::white() } } else { p.light })"), [1]);
+  assert.deepEqual(unthemedSurfaces("div().bg(if ink.light || active { gpui::white() } else { p.card })\ndiv().bg(if is_dark && hover { p.card } else { gpui::white() })\ndiv().bg(if appearance == Appearance::Light { gpui::white() } else { p.card })"), [1, 2, 3]);
+  assert.deepEqual(unthemedSurfaces("div().bg(if ink.light { gpui::white() } else { p.card })\ndiv().bg(if !self.night { gpui::white() } else { p.card })\ndiv().bg(if tokens_dark { p.card } else { gpui::white() })"), []);
+  assert.deepEqual(unthemedSurfaces("div().bg(if ink.dark { if active { p.card } else { p.row } } else { gpui::white() })"), []);
+  assert.deepEqual(unthemedSurfaces("div().bg(if ink.dark { gpui::black() } else { gpui::white() })\nlet fill: Hsla = if tokens_dark { rgb(0x141617).into() } else { Hsla::white() };\ndiv().bg(fill)"), []);
+  assert.deepEqual(unthemedSurfaces("mod settings {\n    fn sheet() -> Div { div().bg(gpui::white()) }\n}\nmod ntp {\n    fn card() -> Div { div().rounded(px(6.)).bg(gpui::white()) }\n}"), [2, 5]);
+});
+
+function divChains(code) {
+  return [...code.matchAll(/\bdiv\(\)/g)].map((match) => {
+    const calls = [];
+    for (let at = match.index + match[0].length; ;) {
+      const call = /^\s*\.\s*([A-Za-z_]\w*)\s*\(/.exec(code.slice(at));
+      if (!call) break;
+      let end = at + call[0].length;
+      for (let depth = 1; end < code.length && depth; end++) {
+        if (code[end] === "(") depth++;
+        else if (code[end] === ")") depth--;
+      }
+      calls.push({ name: call[1], args: code.slice(at + call[0].length, end - 1) });
+      at = end;
+    }
+    return { at: match.index, calls };
+  });
+}
+
+function squareHoverOverlays(source) {
+  const code = blankLiterals(production(source));
+  return divChains(code).filter(({ calls }) => {
+    const names = new Set(calls.map(({ name }) => name));
+    const covers = names.has("absolute") && ["inset_0", "size", "size_full"].some((name) => names.has(name));
+    const lit = calls.some(({ name, args }) => ["hover", "group_hover"].includes(name) && /\bbg\s*\(/.test(args))
+      || (names.has("group_hover") && names.has("bg"));
+    return covers && lit && ![...names].some((name) => name.startsWith("rounded"));
+  }).map(({ at }) => code.slice(0, at).split("\n").length);
+}
+
+test("hover overlays that cover a tile round their corners with it", () => {
+  const found = rust(ui).flatMap((path) => squareHoverOverlays(read(path)).map((line) => `${path}:${line}`));
+  assert.deepEqual(found, [], "GPUI's overflow_hidden clips to a rectangle, so a hover scrim or fill over a rounded tile needs its own .rounded(...) to keep the tile's corners");
+});
+
+test("the hover overlay corner rule rejects the square scrim it targets", () => {
+  const scrim = "div()\n    .absolute()\n    .left_0()\n    .top_0()\n    .size(px(ART))\n    .bg(rgba(ART_HOVER_SCRIM))\n    .opacity(0.0)\n    .group_hover(group, |s| s.opacity(1.0))";
+  assert.deepEqual(squareHoverOverlays(scrim), [1]);
+  assert.deepEqual(squareHoverOverlays(scrim.replace(".bg(", ".rounded(px(radius::tile()))\n    .bg(")), []);
+  assert.deepEqual(squareHoverOverlays("let x = 1;\ndiv().absolute().inset_0().hover(|s| s.bg(p.toolbar_hover))"), [2]);
+  assert.deepEqual(squareHoverOverlays("div().absolute().inset_0().rounded_full().hover(|s| s.bg(p.toolbar_hover))"), []);
+  assert.deepEqual(squareHoverOverlays("div().absolute().top_0().bottom_0().w(px(2.0)).hover(|s| s.bg(p.divider))"), []);
+  assert.deepEqual(squareHoverOverlays("div().absolute().inset_0().bg(p.panel)"), []);
+  assert.deepEqual(squareHoverOverlays("#[cfg(test)]\nmod tests {\n    fn t() { div().absolute().inset_0().hover(|s| s.bg(p.row)); }\n}"), []);
+});
+
+function functionBody(code, name) {
+  const start = new RegExp(`\\bfn ${name}\\b`).exec(code);
+  if (!start) return null;
+  const open = code.indexOf("{", start.index);
+  for (let at = open, depth = 0; at < code.length; at++) {
+    if (code[at] === "{") depth++;
+    else if (code[at] === "}" && --depth === 0) return code.slice(open, at + 1);
+  }
+  return null;
+}
+
+const floatingCards = { [`${ui}/sidebar/mod.rs`]: "floating_sidebar", [`${ui}/sidebar/tab_strip.rs`]: "strip_peek" };
+
+function driftingFloatingCard(source, name) {
+  const body = functionBody(blankLiterals(withoutComments(source)), name);
+  if (!body) return [`${name} is missing`];
+  return [
+    ...(/\bfloating_card\s*\(/.test(body) ? [] : ["skips peek_backdrop::floating_card"]),
+    ...(/\.rounded\s*\(\s*px\s*\(\s*[\d.]+/.test(body) ? ["hard-codes its corner radius"] : []),
+    ...(/\b(?:left|top|right)\s*\(\s*px\s*\(\s*[\d.]+/.test(body) ? ["hard-codes its edge inset"] : []),
+    ...(/\bPEEK_(?:LEFT|TOP)\b/.test(body) ? ["places itself with a private inset constant"] : []),
+  ].map((problem) => `${name} ${problem}`);
+}
+
+test("floating sidebar and strip cards take their inset, corner and surface from PageFrame", () => {
+  const problems = Object.entries(floatingCards).flatMap(([path, name]) => driftingFloatingCard(read(path), name));
+  assert.deepEqual(problems, []);
+});
+
+test("the floating card rule rejects the drift it targets", () => {
+  const shared = "fn strip_peek(c: &Chrome) -> AnyElement { floating_card(div(), c.look, card, body) }";
+  assert.deepEqual(driftingFloatingCard(shared, "strip_peek"), []);
+  assert.deepEqual(driftingFloatingCard("fn strip_peek() { page_hole_shell(div(), 12.).left(px(PEEK_LEFT)).rounded(px(12.)) }", "strip_peek"), [
+    "strip_peek skips peek_backdrop::floating_card",
+    "strip_peek hard-codes its corner radius",
+    "strip_peek places itself with a private inset constant",
+  ]);
+  assert.deepEqual(driftingFloatingCard("fn strip_peek() { floating_card(div().top(px(4.0)), look, card, body) }", "strip_peek"), [
+    "strip_peek hard-codes its edge inset",
+  ]);
+  assert.deepEqual(driftingFloatingCard("fn other() {}", "strip_peek"), ["strip_peek is missing"]);
 });
 
 const releaseSmoke = ".claude/skills/release/scripts";
@@ -430,6 +987,118 @@ test("workflow and smoke commands reference existing repository files", () => {
   assert.deepEqual([...new Set(missing)], []);
 });
 
+const editableTextFields = [
+  /\bclass!\(\s*NSTextField\s*\)\s*,\s*(new|alloc|textFieldWithString)\b/g,
+  /\bNSTextField::(new|alloc|textFieldWithString)\s*\(/g,
+  /\[\s*NSTextField\s+(new|alloc|textFieldWithString)\b/g,
+  /\bNSTextField\s*\(\s*(\)|frame\s*:|string\s*:)/g,
+];
+const singleLineSetting = /\b(?:setUsesSingleLineMode\s*[:(]|usesSingleLineMode\s*=[^=])/;
+const scrollingSetting = /\b(?:setScrollable\s*[:(]|(?:isS|s)crollable\s*=[^=])/;
+const readOnlySetting = /\b(?:setEditable\s*[:(]\s*(?:false|NO|Bool::NO)\b|(?:isE|e)ditable\s*=\s*(?:false|NO)\b)/;
+const blankLiterals = (code) => code.replace(/\bb?r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'/g,
+  (token) => token.replace(/[^\n]/g, " "));
+
+function enclosingBlock(blank, at) {
+  let start = -1;
+  for (let i = at - 1, depth = 0; i >= 0; i--) {
+    if (blank[i] === "}") depth++;
+    else if (blank[i] === "{" && depth-- === 0) { start = i; break; }
+  }
+  if (start < 0) return [0, blank.length];
+  for (let i = start, depth = 0; i < blank.length; i++) {
+    if (blank[i] === "{") depth++;
+    else if (blank[i] === "}" && --depth === 0) return [start, i + 1];
+  }
+  return [start, blank.length];
+}
+
+function macForkLines(source) {
+  const code = withoutComments(source);
+  const blank = maskLiterals(code);
+  const excluded = [];
+  const gated = /#\s*\[\s*cfg\s*\(\s*(?:test|target_os\s*=\s*"linux"|not\s*\(\s*target_os\s*=\s*"macos"\s*\))\s*\)\s*\]\s*(?:#\[[^\]]*\]\s*)*(?:(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:fn|mod)\s+[^;{}]*|unsafe\s*)?\{/g;
+  for (const match of code.matchAll(gated)) {
+    if (blank[match.index] !== "#") continue;
+    excluded.push(enclosingBlock(blank, match.index + match[0].length));
+  }
+  return [...blank.matchAll(/(?:(?:\.|::)\s*pre_exec|\blibc\s*::\s*fork)\s*\(/g)]
+    .filter(({ index }) => !excluded.some(([from, to]) => from < index && index < to))
+    .map(({ index }) => code.slice(0, index).split("\n").length);
+}
+
+test("the macOS fork guard only exempts the gated block", () => {
+  const hook = "unsafe { command.pre_exec(setup); }";
+  assert.deepEqual(macForkLines(`#[cfg(target_os = "linux")]\n${hook}\n${hook}`), [3]);
+  assert.deepEqual(macForkLines(`#[cfg(not(target_os = "macos"))]\nfn pty() { ${hook} }`), []);
+  assert.deepEqual(macForkLines(`#[cfg(test)] mod tests { ${hook} }\nfn live() { libc::fork(); }`), [2]);
+  assert.deepEqual(macForkLines(`#[cfg(any(target_os = "linux", target_os = "macos"))]\n${hook}`), [2]);
+  assert.deepEqual(macForkLines('let s = "cmd.pre_exec(f)";\ncmd\n .pre_exec (f);'), [3]);
+});
+
+test("macOS app spawns stay off fork and pre_exec in the Chromium process", () => {
+  const offenders = files(app, (path) => path.endsWith(".rs") && !path.endsWith("/tests.rs"))
+    .flatMap((path) => macForkLines(read(path)).map((line) => `${path}:${line}`));
+  assert.deepEqual(offenders, [], "pre_exec forces fork in a multithreaded macOS process. Use posix_spawn-compatible commands");
+});
+
+function dynamicTextFields(code, blank) {
+  const bound = new Set(matches(code, /\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*(?:[\w:]+::)?(?:class|get)\(\s*c"NSTextField"\s*\)/g));
+  return [...bound].flatMap((name) =>
+    [...blank.matchAll(new RegExp(`\\bmsg_send!\\[\\s*&?\\*?${name}\\s*,\\s*(new|alloc|textFieldWithString)\\b`, "g"))]);
+}
+
+function wrappingTextFields(source) {
+  const code = withoutComments(source);
+  const blank = blankLiterals(code);
+  const constructions = [...editableTextFields.flatMap((pattern) => [...blank.matchAll(pattern)]), ...dynamicTextFields(code, blank)];
+  return constructions.flatMap((match) => {
+    const [from, to] = enclosingBlock(blank, match.index);
+    const body = blank.slice(from, to);
+    if (readOnlySetting.test(body)) return [];
+    const missing = [
+      ...(singleLineSetting.test(body) ? [] : ["usesSingleLineMode"]),
+      ...(/^(?:textFieldWithString|string\s*:)/.test(match[1]) || scrollingSetting.test(body) ? [] : ["scrollable"]),
+    ];
+    return missing.length ? [{ line: code.slice(0, match.index).split("\n").length, missing }] : [];
+  }).sort((a, b) => a.line - b.line);
+}
+
+test("editable AppKit text fields stay on one horizontally scrolling line", () => {
+  const sources = execFileSync("git", ["ls-files", "-z", "--", "*.rs", "*.m", "*.mm", "*.swift"], { cwd: root, encoding: "utf8" })
+    .split("\0").filter((path) => path && existsSync(join(root, path)));
+  const offenders = sources.flatMap((path) => wrappingTextFields(read(path)).map(({ line, missing }) => `${path}:${line} needs ${missing.join(" + ")}`));
+  assert.deepEqual(offenders, [], "build editable NSTextFields with textFieldWithString: and usesSingleLineMode = YES so long text scrolls instead of wrapping");
+});
+
+test("the text field rule rejects the wrapping prompt fields it targets", () => {
+  const before8394 = "if (spec) {\n  NSTextField *text = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];\n  alert.accessoryView = text;\n}";
+  const after8394 = "if (spec) {\n  NSTextField *text = [NSTextField textFieldWithString:value];\n  text.usesSingleLineMode = YES;\n}";
+  const before8471 = "let field = request.map(|value| {\n    let field: Retained<AnyObject> = msg_send![objc2::class!(NSTextField), new];\n    let _: () = msg_send![&*field, setStringValue: &*ns(value)];\n    field\n});";
+  const after8471 = "let field = request.map(|value| {\n    let field: Retained<AnyObject> =\n        msg_send![objc2::class!(NSTextField), textFieldWithString: &*ns(value)];\n    let _: () = msg_send![&*field, setUsesSingleLineMode: true];\n    field\n});";
+  assert.deepEqual(wrappingTextFields(before8394), [{ line: 2, missing: ["usesSingleLineMode", "scrollable"] }]);
+  assert.deepEqual(wrappingTextFields(after8394), []);
+  assert.deepEqual(wrappingTextFields(before8471), [{ line: 2, missing: ["usesSingleLineMode", "scrollable"] }]);
+  assert.deepEqual(wrappingTextFields(after8471), []);
+  assert.deepEqual(wrappingTextFields("fn f() { let f = NSTextField::new(mtm); f.setUsesSingleLineMode(true); }"), [{ line: 1, missing: ["scrollable"] }]);
+  assert.deepEqual(wrappingTextFields("fn f() { let f = NSTextField::new(mtm); f.setUsesSingleLineMode(true); f.cell().unwrap().setScrollable(true); }"), []);
+  assert.deepEqual(wrappingTextFields("func make() {\n  let field = NSTextField(frame: .zero)\n}"), [{ line: 2, missing: ["usesSingleLineMode", "scrollable"] }]);
+  assert.deepEqual(wrappingTextFields("func make() {\n  let field = NSTextField(string: url)\n  field.usesSingleLineMode = true\n}"), []);
+  assert.deepEqual(wrappingTextFields("fn f() -> Option<()> {\n    let fields = class(c\"NSTextField\")?;\n    let field: Retained<AnyObject> = msg_send![fields, new];\n    None\n}"), [{ line: 3, missing: ["usesSingleLineMode", "scrollable"] }]);
+  assert.deepEqual(wrappingTextFields("fn f() -> Option<()> {\n    let fields = AnyClass::get(c\"NSTextField\")?;\n    let field: Retained<AnyObject> = msg_send![fields, textFieldWithString: &*s];\n    let _: () = msg_send![&*field, setUsesSingleLineMode: true];\n    None\n}"), []);
+  assert.deepEqual(wrappingTextFields("fn label() -> Option<()> {\n    let fields = class(c\"NSTextField\")?;\n    let field: Option<Retained<AnyObject>> = msg_send![fields, labelWithString: &*s];\n    None\n}"), []);
+});
+
+test("the text field rule ignores labels, read-only fields, comments and strings", () => {
+  assert.deepEqual(wrappingTextFields("fn f() { let l: Retained<AnyObject> = msg_send![class!(NSTextField), labelWithString: &*s]; }"), []);
+  assert.deepEqual(wrappingTextFields("{ NSTextField *l = [NSTextField labelWithString:@\"\"]; }"), []);
+  assert.deepEqual(wrappingTextFields("{ NSTextField *t = [[NSTextField alloc] initWithFrame:r]; t.editable = NO; }"), []);
+  assert.deepEqual(wrappingTextFields("{ /* [NSTextField new] */ let s = \"[NSTextField new]\"; }"), []);
+  assert.deepEqual(wrappingTextFields("{ NSTextField *t = [NSTextField new]; /* t.usesSingleLineMode = YES; t.cell.scrollable = YES; */ }"), [{ line: 1, missing: ["usesSingleLineMode", "scrollable"] }]);
+  assert.deepEqual(wrappingTextFields("{ NSTextField *t = [NSTextField textFieldWithString:v]; if (t.usesSingleLineMode == YES) {} }"), [{ line: 1, missing: ["usesSingleLineMode"] }]);
+  assert.deepEqual(wrappingTextFields("{ { NSTextField *t = [NSTextField textFieldWithString:v]; } { other.usesSingleLineMode = YES; } }"), [{ line: 1, missing: ["usesSingleLineMode"] }]);
+});
+
 test("the lint rules reject the nightly regressions they target", () => {
   assert.deepEqual(threadTimers("std::thread::spawn(move || loop { std::thread::sleep(t); });"), [{ owner: "<module>", line: 1 }]);
   assert.deepEqual(threadTimers("thread::Builder::new().name(name).spawn(move || dispatch_once());"), []);
@@ -482,4 +1151,640 @@ test("background mode belongs to the shell open command", () => {
   assert.deepEqual(unsafeLaunches('open -g "$bundle"; ARDIA_BACKGROUND=1'), [1]);
   assert.deepEqual(unsafeLaunches('open -g "$bundle" --args --env ARDIA_BACKGROUND=1'), [1]);
   assert.deepEqual(unsafeLaunches('open -g -n \\\n  --env "ARDIA_BACKGROUND=1" "$bundle"'), []);
+});
+
+function requiresTest(predicate, negated = false) {
+  if (predicate === "test") return !negated;
+  const call = /^(all|any|not)\s*(\(.*\))$/.exec(predicate);
+  if (!call) return false;
+  const args = topLevelArgs(call[2]).filter(Boolean);
+  if (call[1] === "not") return requiresTest(args[0], !negated);
+  const required = (arg) => requiresTest(arg, negated);
+  return (call[1] === "all") !== negated ? args.some(required) : args.length > 0 && args.every(required);
+}
+
+function outOfLineTestRoots(path, text, code) {
+  const dir = /\/(?:lib|main|mod)\.rs$/.test(path) ? posix.dirname(path) : path.slice(0, -3);
+  const roots = [];
+  const parents = [];
+  for (const match of code.matchAll(/\b(?:pub(?:\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*([;{])/g)) {
+    while (parents.at(-1)?.end < match.index) parents.pop();
+    const parent = parents.at(-1);
+    const attributes = attributesBefore(text.slice(0, match.index));
+    const gated = parent?.gated || attributes.some((attribute) => {
+      const cfg = /^#\[\s*cfg\s*\((.*)\)\s*\]$/.exec(attribute);
+      return cfg && requiresTest(maskLiterals(cfg[1]).replace(/,\s*$/, "").trim());
+    });
+    const file = attributes.join(" ").match(/#\[\s*path\s*=\s*"([^"]+)"\s*\]/)?.[1];
+    const base = parent?.dir ?? (file ? posix.dirname(path) : dir);
+    const target = posix.join(base, file ?? match[1]);
+    if (match[2] === "{") {
+      parents.push({ dir: target, gated, end: closingBrace(code, match.index + match[0].length - 1) });
+    } else if (gated) {
+      roots.push(target.replace(/(?:\/mod)?\.rs$/, ""));
+    }
+  }
+  return roots;
+}
+
+function structBodyStart(code, from) {
+  let angle = 0;
+  for (let at = from; at < code.length; at++) {
+    const ch = code[at];
+    if (ch === "<") angle++;
+    else if (ch === ">") angle = Math.max(0, angle - 1);
+    else if (angle === 0 && ch === "{") return at;
+    else if (angle === 0 && ch === ";") return -1;
+  }
+  return -1;
+}
+
+function checkRustStructure(paths, ceilings, source = read) {
+  const changes = [];
+  const testRoots = [];
+  const lineLimit = 600;
+  const oversized = new Map();
+  const productionLines = { ...ceilings.productionLines };
+  const structBools = { ...ceilings.structBools };
+  function check(remaining, key, count, limit) {
+    if (count <= limit) return;
+    const allowed = remaining[key] ?? limit;
+    if (count > allowed) changes.push(`${key} ${count} exceeds ${allowed}`);
+  }
+  for (const path of paths) {
+    const text = source(path);
+    const uncommented = withoutComments(text);
+    const code = maskLiterals(uncommented);
+    if (!/\/(?:tests|race_lab|fixtures)\/|[/_]tests?\.rs$/.test(path) && !/^\s*#!\[cfg\(test\)\]/.test(text)) {
+      const lines = production(text).split("\n").filter((line) => line.trim()).length;
+      if (lines > lineLimit) oversized.set(path, lines);
+      testRoots.push(...outOfLineTestRoots(path, uncommented, code));
+    }
+    for (const match of code.matchAll(/\bstruct\s+((?:r#)?\w+)/g)) {
+      const open = structBodyStart(code, match.index + match[0].length);
+      if (open < 0) continue;
+      const fields = topLevelArgs(code.slice(open, closingBrace(code, open) + 1));
+      const bools = fields.filter((field) => /\b\w+\s*:\s*bool$/.test(field)).length;
+      check(structBools, `${path}::${match[1]}`, bools, 3);
+    }
+  }
+  for (const [path, lines] of oversized) {
+    if (!testRoots.some((root) => path === `${root}.rs` || path.startsWith(`${root}/`))) {
+      check(productionLines, path, lines, lineLimit);
+    }
+  }
+  assert.deepEqual(changes, [], "split growing files or structs so they stay within scripts/gpui-structure-baseline.json");
+}
+
+test("Rust files stay within 600 production lines and structs within three bool fields", () => {
+  const paths = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "crates/*.rs"], { cwd: root, encoding: "utf8" })
+    .split("\0").filter(Boolean).sort();
+  checkRustStructure(paths, JSON.parse(read("scripts/gpui-structure-baseline.json")));
+});
+
+test("the Rust ratchet catches new and growing files and structs at their exact boundaries", () => {
+  const path = "crates/demo/src/lib.rs";
+  const clean = { productionLines: {}, structBools: {} };
+  const check = (text, ceilings = clean) => checkRustStructure([path], ceilings, () => text);
+  const lines = "const _: () = ();\n".repeat(600);
+  const flags = "struct Flags<'a> { label: &'a str, pub a: bool, pub(crate) b: bool, c: bool,";
+  const large = lines + flags + " d: bool }\n";
+  const ceilings = { productionLines: { [path]: 601 }, structBools: { [`${path}::Flags`]: 4 } };
+  check(lines + "\n#[cfg(test)]\nmod tests { fn test() {} }");
+  check(flags + " nested: Option<bool>, callback: fn(arg: bool) }");
+  check(`const S: &str = r#"${flags} d: bool }"#;`);
+  assert.throws(() => check(lines + "fn one_more() {}"), /601 exceeds 600/);
+  assert.throws(() => check(flags + " d: bool }"), /4 exceeds 3/);
+  assert.throws(() => check("struct Flags<const N: usize = { 1 }> { a: bool, b: bool, c: bool, d: bool }"), /4 exceeds 3/);
+  check(large, ceilings);
+  assert.throws(() => check(large + "fn one_more() {}", ceilings), /602 exceeds 601/);
+  assert.throws(() => check(large.replace("d: bool", "d: bool, e: bool"), ceilings), /5 exceeds 4/);
+  check(large, { ...ceilings, productionLines: { [path]: 602 } });
+  check(lines, ceilings);
+});
+
+test("the Rust ratchet only exempts out-of-line modules that require test", () => {
+  const path = "crates/demo/src/lib.rs";
+  const large = "const _: () = ();\n".repeat(601);
+  const check = (text, suite) => checkRustStructure([suite, path], {}, (file) => file === path ? text : large);
+  const suite = "crates/demo/src/suite.rs";
+  check("#[cfg(test)]\nmod suite;", "crates/demo/src/suite/case.rs");
+  check("#[path = \"custom.rs\"]\n#[cfg(test)]\nmod suite;", "crates/demo/src/custom.rs");
+  check("#[cfg(all(unix, test))] mod suite;", suite);
+  check("#[cfg(all(any(unix, windows), test, debug_assertions))]\npub(crate) mod suite;", suite);
+  const nested = "mod outer {\n    mod inner {\n        #[cfg(test)]\n        mod suite;\n    }\n}";
+  check(nested, "crates/demo/src/outer/inner/suite/mod.rs");
+  check(nested.replace("mod suite;", '#[path = "cases.rs"] mod suite;'), "crates/demo/src/outer/inner/cases.rs");
+  check('#[path = "cases.rs"]\n#[cfg(test)] mod suite;', "crates/demo/src/cases.rs");
+  check("#[cfg(test)] mod outer { mod suite; }", "crates/demo/src/outer/suite.rs");
+  check("mod outer {}\n#[cfg(test)] mod suite;", suite);
+  assert.throws(() => check(nested, suite), /601 exceeds 600/);
+  assert.throws(() => check("#[cfg(any(unix, test))] mod suite;", suite), /601 exceeds 600/);
+  assert.throws(() => check("#[cfg(not(test))] mod suite;", suite), /601 exceeds 600/);
+});
+
+function unwiredClippyKeys(config, manifest) {
+  const lints = block(manifest, /^\[workspace\.lints\.clippy\]\s*\n([^[]+)/m, "workspace Clippy lints");
+  const enabled = new Set(matches(lints, /^\s*(\w+)\s*=\s*(?:\{\s*level\s*=\s*)?"(?:warn|deny|forbid)"/gm));
+  const lintFor = new Map([
+    ["too-many-arguments-threshold", "too_many_arguments"],
+    ["type-complexity-threshold", "type_complexity"],
+  ]);
+  return config.split("\n").map((line) => line.trim().split("=")[0].trim()).filter((key) => key && !enabled.has(lintFor.get(key)));
+}
+
+test("every clippy.toml key configures an enabled workspace lint", () => {
+  assert.deepEqual(unwiredClippyKeys(read("clippy.toml"), read("Cargo.toml")), []);
+});
+
+test("unknown thresholds and disabled or missing Clippy lints fail the wiring check", () => {
+  const manifest = '[workspace.lints.clippy]\ntype_complexity = "allow"\n[other]\ntoo_many_arguments = "warn"';
+  const keys = ["type-complexity-threshold", "too-many-arguments-threshold", "max-struct-bools"];
+  assert.deepEqual(unwiredClippyKeys(keys.map((key) => `${key} = 1`).join("\n"), manifest), keys);
+});
+
+const tracked = (...paths) => execFileSync("git", ["ls-files", "-z", "--", ...paths], { cwd: root, encoding: "utf8", maxBuffer: 1 << 30 }).split("\0").filter(Boolean);
+const wholesaleDeadCode = (text) => /#!\[\s*(?:allow|expect|cfg_attr\s*\([^\]]*?\b(?:allow|expect))\s*\([^)\]]*\bdead_code\b/.test(withoutComments(text));
+const publicItem = /^[ \t]*pub(?:\((?:crate|super)\))?\s+(?:(?:const|async|unsafe)\s+)*(?:fn|struct|enum|const|static|type|trait)\s+([A-Za-z_]\w*)/gm;
+
+function unnamedPublicItems(sources, corpus) {
+  const uses = new Map();
+  for (const text of corpus) for (const [word] of text.matchAll(/[A-Za-z_]\w*/g)) uses.set(word, (uses.get(word) ?? 0) + 1);
+  const defined = sources.flatMap(([path, text]) => [...production(text).matchAll(publicItem)].map((match) => [path, match[1]]));
+  const definitions = new Map();
+  for (const [, name] of defined) definitions.set(name, (definitions.get(name) ?? 0) + 1);
+  return defined.filter(([, name]) => (uses.get(name) ?? 0) <= definitions.get(name)).map(([path, name]) => `${path} ${name}`);
+}
+
+test("crate roots never allow dead code wholesale", () => {
+  const roots = tracked("crates/*/src/lib.rs", "crates/*/src/main.rs");
+  assert.ok(roots.includes("crates/ardia-app/src/lib.rs"), "cannot read the crate roots");
+  assert.deepEqual(roots.filter((path) => wholesaleDeadCode(read(path))), [], "gate the platform-only items with #[cfg] instead");
+});
+
+test("every pub item in crates is named somewhere besides its own definition", () => {
+  const sources = tracked("crates/*/src/*.rs", "crates/*/src/**/*.rs").map((path) => [path, read(path)]);
+  const corpus = tracked("crates", "engine", "packages", "apps", "scripts", "third_party/gpui")
+    .filter((path) => /\.(?:rs|mm|m|h|hh|c|cc|cpp|swift|kt|java|toml|json|ya?ml|js|cjs|mjs|ts|tsx|py|sh)$/.test(path) && existsSync(join(root, path)))
+    .map(read);
+  assert.deepEqual(unnamedPublicItems(sources, corpus), [], "delete each unused item, or use it");
+});
+
+test("the dead code rules reject the leftovers they target", () => {
+  assert.ok(wholesaleDeadCode('#![cfg_attr(\n    not(target_os = "macos"),\n    allow(dead_code, unused_imports)\n)]\npub mod a;'));
+  assert.ok(wholesaleDeadCode("#![allow(unused, dead_code)]"));
+  assert.ok(wholesaleDeadCode("#![expect(dead_code)]"));
+  assert.ok(!wholesaleDeadCode("#![cfg_attr(not(test), forbid(unsafe_code))]\n#[allow(dead_code)]\nfn f() {}"));
+  const source = "pub fn used() {}\npub(crate) struct Unused;\n#[cfg(test)]\nmod tests {\n    pub fn helper() {}\n}\n";
+  assert.deepEqual(unnamedPublicItems([["a.rs", source]], [source, "used();"]), ["a.rs Unused"]);
+});
+
+const minMacos = () => block(read("version.env"), /^ARDIA_MIN_MACOS=["']?([\d.]+)/m, "ARDIA_MIN_MACOS in version.env");
+const newerMacos = (version, floor) => {
+  const [wanted, base] = [version, floor].map((text) => text.split(".").map(Number));
+  const at = [...Array(Math.max(wanted.length, base.length)).keys()].find((index) => (wanted[index] ?? 0) !== (base[index] ?? 0));
+  return at !== undefined && (wanted[at] ?? 0) > (base[at] ?? 0);
+};
+const runtimeAvailabilityChecks = (text, floor) => {
+  const code = withoutComments(text);
+  return [...code.matchAll(/(?:@available|__builtin_available)\s*\([^)]*?\bmacosx?\s+([\d.]+)/gi)]
+    .filter((match) => newerMacos(match[1], floor))
+    .map((match) => `${code.slice(0, match.index).split("\n").length} macOS ${match[1]}`);
+};
+const linksClangRuntime = (buildScript) => /cargo:rustc-link-lib=static(?::[-+][\w-]+(?:,[-+][\w-]+)*)?=clang_rt\.osx\b/.test(withoutComments(buildScript));
+
+function unlinkedAvailabilityChecks(crates, floor) {
+  return crates
+    .filter(({ buildScript }) => /\bcc::Build\b/.test(withoutComments(buildScript)) && !linksClangRuntime(buildScript))
+    .flatMap(({ sources }) => sources.flatMap(([path, text]) => runtimeAvailabilityChecks(text, floor).map((check) => `${path}:${check}`)));
+}
+
+test("crates that build Objective-C or C with cc link the clang runtime behind @available checks above ARDIA_MIN_MACOS", () => {
+  const present = (path) => existsSync(join(root, path));
+  const crates = tracked("crates", "third_party/gpui").filter((path) => /(?:^|\/)build\.rs$/.test(path) && present(path)).map((buildPath) => {
+    const dir = posix.dirname(buildPath);
+    const sources = tracked(dir).filter((path) => /\.(?:m|mm|c|cc|cpp|h|hh)$/.test(path) && !path.slice(dir.length).includes("/tests/") && present(path));
+    return { buildScript: read(buildPath), sources: sources.map((path) => [path, read(path)]) };
+  });
+  assert.ok(crates.some(({ sources }) => sources.some(([path]) => path === "crates/ardia-engine/src/macos/bridge.mm")), "cannot read the cc-built crates");
+  assert.deepEqual(unlinkedAvailabilityChecks(crates, minMacos()), [],
+    "link clang_rt.osx from the compiler's -print-runtime-dir in that crate's build.rs: release thin LTO drops the weak ___isPlatformVersionAtLeast in std, so only --release links fail");
+});
+
+test("the clang runtime rule rejects the unlinked @available checks it targets", () => {
+  const source = ["a.mm", "if (@available(macOS 13.0, *)) {}\nif (@available(macOS 15, iOS 18, *)) {}\nif (__builtin_available(macos 14.1, *)) {}\nif (@available(macOS 14.0.0, *)) {}"];
+  const crate = (buildScript) => [{ buildScript, sources: [source] }];
+  assert.deepEqual(unlinkedAvailabilityChecks(crate('cc::Build::new().compile("x");'), "14.0"), ["a.mm:2 macOS 15", "a.mm:3 macOS 14.1"]);
+  assert.deepEqual(unlinkedAvailabilityChecks(crate('cc::Build::new().compile("x");\nprintln!("cargo:rustc-link-lib=static:-bundle=clang_rt.osx");'), "14.0"), []);
+  assert.deepEqual(unlinkedAvailabilityChecks(crate("fn main() {}"), "14.0"), []);
+  const multiline = [{ buildScript: 'cc::Build::new().compile("x");', sources: [["b.mm", "int x;\nif (@available(\n  macOS 15.0, *)) {}\nif (__builtin_available(\n    iOS 18,\n    macOS 13.0, *)) {}"]] }];
+  assert.deepEqual(unlinkedAvailabilityChecks(multiline, "14.0"), ["b.mm:2 macOS 15.0"]);
+});
+
+function fnBodies(code) {
+  return [...code.matchAll(/\bfn\s+(\w+)\b/g)].flatMap((match) => {
+    let start = match.index + match[0].length;
+    for (let depth = 0; start < code.length; start++) {
+      if ("([".includes(code[start])) depth++;
+      else if (")]".includes(code[start])) depth--;
+      else if (depth === 0 && code[start] === ";") return [];
+      else if (depth === 0 && code[start] === "{") break;
+    }
+    let at = start;
+    for (let depth = 0; at < code.length; at++) {
+      if (code[at] === "{") depth++;
+      else if (code[at] === "}" && --depth === 0) break;
+    }
+    return [{ name: match[1], at: match.index, signature: code.slice(match.index, start), start, end: at + 1, body: code.slice(start, at + 1) }];
+  });
+}
+
+const innermostFn = (fns, at) => fns.filter((fn) => fn.start <= at && at < fn.end).sort((a, b) => a.body.length - b.body.length)[0];
+const enclosingFn = (fns, at) => innermostFn(fns, at)?.name ?? "<module>";
+
+function splitTopLevel(text) {
+  const parts = [];
+  let depth = 0;
+  let from = 0;
+  for (let at = 0; at < text.length; at++) {
+    if ("([{<".includes(text[at])) depth++;
+    else if (")]}>".includes(text[at]) && text[at - 1] !== "-") depth--;
+    else if (text[at] === "," && depth === 0) {
+      parts.push(text.slice(from, at));
+      from = at + 1;
+    }
+  }
+  return [...parts, text.slice(from)].map((part) => part.trim()).filter(Boolean);
+}
+
+function paramNames(fn) {
+  const open = fn.signature.indexOf("(");
+  if (open < 0) return [];
+  let close = open;
+  for (let depth = 0; close < fn.signature.length; close++) {
+    if (fn.signature[close] === "(") depth++;
+    else if (fn.signature[close] === ")" && --depth === 0) break;
+  }
+  return splitTopLevel(fn.signature.slice(open + 1, close))
+    .map((param) => /^&?\s*(?:'\w+\s+)?(?:mut\s+)?self\b/.test(param) ? "self" : /^(?:mut\s+)?(\w+)\s*:/.exec(param)?.[1])
+    .filter((name) => name && name !== "self");
+}
+
+function enclosingCall(body, at) {
+  let depth = 0;
+  let commas = 0;
+  for (let back = at - 1; back >= 0; back--) {
+    const c = body[back];
+    if (")]}".includes(c)) depth++;
+    else if ("([{".includes(c)) {
+      if (depth > 0) depth--;
+      else if (c !== "(") return undefined;
+      else {
+        const name = /(\w+)\s*(?:::<[^>]*>)?\s*$/.exec(body.slice(0, back))?.[1];
+        return name ? { name, index: commas } : undefined;
+      }
+    } else if (c === "," && depth === 0) commas++;
+  }
+  return undefined;
+}
+
+function acceptedBindings(body, at, end) {
+  const segment = body.slice(Math.max(body.lastIndexOf(";", at), body.lastIndexOf("{", at), body.lastIndexOf("}", at)) + 1, at);
+  const bound = /\blet\s+(?:\w+\s*\(\s*)?\(\s*(?:mut\s+)?(\w+)\s*,/.exec(segment) ?? /\bfor\s+\(?\s*(?:mut\s+)?(\w+)\b/.exec(segment);
+  if (bound) return [{ name: bound[1], from: end }];
+  if (!/\bmatch\b/.test(segment)) return [];
+  const open = body.indexOf("{", end);
+  if (open < 0) return [];
+  const arms = body.slice(open, closingBrace(body, open) + 1);
+  return [...arms.matchAll(/\bOk\s*\(\s*\(\s*(?:mut\s+)?(\w+)\s*,[^)]*\)\s*\)/g)]
+    .map((arm) => ({ name: arm[1], from: open + arm.index + arm[0].length }));
+}
+
+function nonblockingAccepts(source) {
+  const code = maskLiterals(production(source));
+  if (!/\.set_nonblocking\(\s*true\s*\)/.test(code)) return [];
+  const fns = fnBodies(code);
+  const testOnly = (fn) => /#\[(?:cfg\(test\)|(?:\w+::)?test)\]\s*(?:#\[[^\]]*\]\s*)*$/.test(code.slice(0, fn.at));
+  const restoredFirst = (body, name, from, depth) => {
+    const use = new RegExp(String.raw`(?<![\w.])${name}\b`, "g");
+    use.lastIndex = from;
+    const hit = use.exec(body);
+    if (!hit) return true;
+    if (new RegExp(String.raw`^${name}\s*\.\s*set_nonblocking\(\s*false\s*\)`).test(body.slice(hit.index))) return true;
+    const call = enclosingCall(body, hit.index);
+    const callee = call && depth < 4 && fns.find((fn) => fn.name === call.name);
+    const param = callee && paramNames(callee)[call.index];
+    return Boolean(param) && restoredFirst(callee.body, param, 0, depth + 1);
+  };
+  return [...code.matchAll(/\.(?:accept|incoming)\(\s*\)/g)].flatMap((match) => {
+    const owner = innermostFn(fns, match.index);
+    if (owner && testOnly(owner)) return [];
+    const at = match.index - (owner?.start ?? 0);
+    const body = owner?.body ?? code;
+    const bindings = acceptedBindings(body, at, at + match[0].length);
+    const safe = bindings.length > 0 && bindings.every(({ name, from }) => restoredFirst(body, name, from, 0));
+    return safe ? [] : [code.slice(0, match.index).split("\n").length];
+  });
+}
+
+test("streams accepted from a non-blocking listener go back to blocking before their first read or write", () => {
+  const crates = readdirSync(join(root, "crates"), { withFileTypes: true }).filter((entry) => entry.isDirectory() && existsSync(join(root, "crates", entry.name, "src")));
+  const found = crates.flatMap((entry) => rust(`crates/${entry.name}/src`)).flatMap((path) => nonblockingAccepts(read(path)).map((line) => `${path}:${line}`));
+  assert.deepEqual(found, [], "macOS and Windows hand an accepted stream the listener's O_NONBLOCK; call set_nonblocking(false) on it before it is read, written or refused");
+});
+
+test("the accept rule rejects a polled listener whose accepted stream stays non-blocking", () => {
+  assert.deepEqual(nonblockingAccepts("fn serve(listener: &TcpListener) {\n    listener.set_nonblocking(true).unwrap();\n    let (stream, _) = listener.accept().unwrap();\n    reply(&stream);\n}"), [3]);
+  assert.deepEqual(nonblockingAccepts("fn serve(listener: &TcpListener) {\n    listener.set_nonblocking(true).unwrap();\n    let (stream, _) = listener.accept().unwrap();\n    stream.set_nonblocking(false).unwrap();\n    reply(&stream);\n}"), []);
+  assert.deepEqual(nonblockingAccepts("fn ready(s: &TcpStream) { s.set_nonblocking(false).unwrap(); }\nfn answer(s: TcpStream) { ready(&s); }\nfn serve(l: &TcpListener) {\n    l.set_nonblocking(true).unwrap();\n    if let Ok((s, _)) = l.accept() { answer(s); }\n}"), []);
+  assert.deepEqual(nonblockingAccepts("fn serve(l: &TcpListener) {\n    let (s, _) = l.accept().unwrap();\n    reply(&s);\n}"), []);
+  assert.deepEqual(nonblockingAccepts("fn serve(l: &TcpListener) {\n    l.set_nonblocking(true).unwrap();\n    let note = \"s.set_nonblocking(false)\";\n    let (s, _) = l.accept().unwrap();\n    reply(&s, note);\n}"), [4]);
+  assert.deepEqual(nonblockingAccepts("fn serve(l: &TcpListener) {\n    l.set_nonblocking(true).unwrap();\n    let (s, _) = l.accept().unwrap();\n    l.set_nonblocking(false).unwrap();\n    reply(&s);\n}"), [3]);
+  assert.deepEqual(nonblockingAccepts("fn poll(l: &TcpListener, buf: [u8; 4]) -> Option<TcpStream> {\n    l.set_nonblocking(true).ok()?;\n    let (s, _) = l.accept().ok()?;\n    s.set_nonblocking(false).ok()?;\n    Some(s)\n}"), []);
+  assert.deepEqual(nonblockingAccepts("fn serve(l: &TcpListener) {\n    l.set_nonblocking(true).unwrap();\n    let (s, _) = l.accept().unwrap();\n    reply(&s);\n    s.set_nonblocking(false).unwrap();\n}"), [3]);
+  assert.deepEqual(nonblockingAccepts("fn serve(l: &TcpListener, other: &TcpStream) {\n    l.set_nonblocking(true).unwrap();\n    let (s, _) = l.accept().unwrap();\n    other.set_nonblocking(false).unwrap();\n    reply(&s);\n}"), [3]);
+  assert.deepEqual(nonblockingAccepts("fn ready(x: u8, s: &TcpStream) { s.set_nonblocking(false).unwrap(); }\nfn answer(id: u8, mut s: TcpStream) { s.write_all(b\"x\").unwrap(); ready(id, &s); }\nfn serve(l: &TcpListener) {\n    l.set_nonblocking(true).unwrap();\n    match l.accept() {\n        Ok((s, _)) => answer(1, s),\n        Err(_) => {}\n    }\n}"), [5]);
+  assert.deepEqual(nonblockingAccepts("fn ready(x: u8, s: &TcpStream) { s.set_nonblocking(false).unwrap(); }\nfn answer(id: u8, mut s: TcpStream) { ready(id, &s); s.write_all(b\"x\").unwrap(); }\nfn serve(l: &TcpListener) {\n    l.set_nonblocking(true).unwrap();\n    match l.accept() {\n        Ok((s, _)) if busy() => answer(1, s),\n        Ok((s, _)) => { std::thread::spawn(move || answer(2, s)); }\n        Err(_) => {}\n    }\n}"), []);
+  assert.deepEqual(nonblockingAccepts("fn serve(l: &UnixListener) {\n    l.set_nonblocking(true).unwrap();\n    for s in l.incoming().flatten() { reply(&s); }\n}"), [3]);
+  assert.deepEqual(nonblockingAccepts("fn serve(l: &TcpListener) {\n    l.set_nonblocking(true).unwrap();\n}\n#[cfg(test)]\nmod tests {\n    fn t(l: &TcpListener) { let _ = l.accept(); }\n}"), []);
+});
+
+const uncomposedSlots = {
+  SidebarRoot: "only embedded as a portal inside a replaced window.root (#8079)",
+  TabStripRoot: "only embedded as a portal inside a replaced window.root (#8079)",
+  ...Object.fromEntries([
+    "SidebarHeader", "SidebarPinned", "SidebarTabs", "SidebarGroupRow",
+    "TabStripTab", "TabStripLeading", "TabStripTrailing",
+    "ToolbarRoot", "ToolbarLeading", "ToolbarOmnibox", "ToolbarTrailing", "ToolbarExtensions",
+    "OmniboxPopup", "OmniboxResultRow", "OmniboxInput",
+    "ContentRoot", "ContentTopBar", "ContentBottomBar", "ContentStatusBar", "ContentSplitDivider",
+    "NewTabRoot", "MenusTab", "MenusGroup", "MenusPage", "MenusToolbar",
+  ].map((slot) => [slot, "accepted but not yet composed or reserved (#8079)"])),
+};
+
+const slotSource = (source) => maskLiterals(production(source));
+
+function composedSlots(declared, code) {
+  const composed = new Set(matches(code, /\bcompose(?:_covered)?\(\s*(?:(?:crate::)?chrome_slots::)?SlotId::(\w+)/g));
+  const composesDock = fnBodies(code).some(({ body }) => matches(body, /\blet\s+(\w+)\s*=\s*(?:(?:crate::)?chrome_slots::)?SlotId::dock\(/g)
+    .some((name) => new RegExp(String.raw`\bcompose(?:_covered)?\(\s*${name}\b`).test(body)));
+  if (composesDock) for (const slot of declared.filter((name) => /^Dock[A-Z]/.test(name))) composed.add(slot);
+  return composed;
+}
+
+test("every declared chrome slot is composed where its chrome renders, or listed as not yet composed", () => {
+  const declared = matches(block(read(`${ui}/chrome_slots.rs`), /\bslots!\s*\{([\s\S]*?)\n\}/, "the slots! list"), /^\s*(\w+)\s*=/gm);
+  const composed = composedSlots(declared, rust(ui).map((path) => slotSource(read(path))).join("\n"));
+  requireParity(declared, composed, uncomposedSlots);
+  assert.deepEqual(Object.keys(uncomposedSlots).filter((slot) => !declared.includes(slot)), [], "remove uncomposedSlots entries for slots that no longer exist");
+});
+
+test("the chrome slot rule rejects a declared slot nothing composes", () => {
+  const declared = ["WindowRoot", "SidebarFooter", "DockLeft", "DockRight"];
+  const code = "fn a() { compose(SlotId::WindowRoot, w, None, d) }\nfn b() { let slot = SlotId::dock(edge); crate::chrome_slots::compose(slot, w, key, d) }";
+  assert.deepEqual([...composedSlots(declared, code)].sort(), ["DockLeft", "DockRight", "WindowRoot"]);
+  assert.throws(() => requireParity(declared, composedSlots(declared, code)), /missing GPUI equivalents/);
+  assert.deepEqual([...composedSlots(declared, "fn f() { crate::chrome_slots::compose(\n    SlotId::SidebarFooter,\n    w, None, d) }")], ["SidebarFooter"]);
+  assert.deepEqual([...composedSlots(declared, slotSource("fn f() { let note = \"compose(SlotId::SidebarFooter, w, None, d)\"; let raw = r#\"compose(SlotId::WindowRoot, w, None, d)\"#; }"))], []);
+  assert.deepEqual([...composedSlots(declared, slotSource("fn f() { let label = \"footer\"; compose(SlotId::SidebarFooter, label, None, d) }"))], ["SidebarFooter"]);
+  assert.deepEqual([...composedSlots(declared, "fn dock(edge: E) -> SlotId { SlotId::dock(edge) }\npub fn compose(slot: SlotId) -> El { compose_covered(slot, w, None, d, None) }")], []);
+});
+
+const extensionTabHosts = {
+  mac: "engine/ardiacore/src/ardia/core/ardiacore_window.mm",
+  macStrip: "engine/ardiacore/src/ardia/core/ac_window_host_tabs.mm",
+  windows: "scripts/windows/engine/src/ardia/win/host.cc",
+  linux: "engine/ardiacore-linux/src/ardia/linux/ac_linux_app_host.cc",
+};
+
+function hostBody(code, signature) {
+  const head = signature.exec(code);
+  if (!head) return "";
+  const open = code.indexOf("{", head.index + head[0].length - 1);
+  return code.slice(open, closingBrace(code, open) + 1);
+}
+
+function earlyReturns(body, value) {
+  return [...body.matchAll(/\bif \(/g)].flatMap((match) => {
+    let at = match.index + match[0].length;
+    for (let depth = 1; at < body.length && depth; at++) {
+      if (body[at] === "(") depth++;
+      else if (body[at] === ")") depth--;
+    }
+    const after = body.slice(at).match(/^ ?(?:\{ ?)?return ([^;]+);/);
+    return after && after[1].trim() === value ? [{ condition: body.slice(match.index + match[0].length, at - 1), at: match.index }] : [];
+  });
+}
+
+function topLevelJoins(condition) {
+  const joins = new Set();
+  for (let at = 0, depth = 0; at < condition.length; at++) {
+    if (condition[at] === "(") depth++;
+    else if (condition[at] === ")") depth--;
+    else if (depth === 0 && ["&&", "||"].includes(condition.slice(at, at + 2))) joins.add(condition.slice(at, at + 2));
+  }
+  return joins;
+}
+
+const guardsBefore = (body, value, parts, before, joinedBy = "&&") => {
+  const stop = body.indexOf(before);
+  return stop >= 0 && earlyReturns(body, value).some(({ condition, at }) => at < stop &&
+    parts.every((part) => condition.includes(part)) && [...topLevelJoins(condition)].every((join) => join === joinedBy));
+};
+
+function extensionTabHomeBreaks(sources) {
+  const code = Object.fromEntries(Object.entries(sources).map(([os, text]) => [os, withoutComments(text).replace(/\s+/g, " ")]));
+  const linuxCreate = hostBody(code.linux, /\bvoid CreateTab\(base::DictValue args, uint64_t parent, AppReply reply\) \{/);
+  const linuxAdopt = linuxCreate.slice(linuxCreate.indexOf("content::WebContents* offered = FindOffered(adopt);"), linuxCreate.indexOf("offers_.erase(*adopt_id);"));
+  const linuxStays = hostBody(code.linux, /\bbool StaysWhereOpened\(content::WebContents\* contents, uint64_t parent\) \{/);
+  const linuxPlace = hostBody(code.linux, /\bbool PlaceTabInParent\(content::WebContents\* contents, uint64_t parent, const std::string& key\) \{/);
+  const windowsPlace = hostBody(code.windows, /\bbool Host::PlaceTab\(content::WebContents\* contents, HWND parent\) \{/);
+  const windowsCreate = hostBody(code.windows, /\bvoid Host::CreateTab\(base::DictValue args, HWND parent, Reply reply\) \{/);
+  const windowsAdopt = windowsCreate.slice(windowsCreate.indexOf("existing = FindOffered(adopt);"), windowsCreate.indexOf("std::string profile_name"));
+  const macAdopt = hostBody(code.mac, /- \(ArdiaCoreAdoption\)adoptTab:\(ArdiaCoreTab\*\)tab \{/);
+  const macCanAdopt = hostBody(code.mac, /- \(ArdiaCoreAdoption\)canAdoptTab:\(ArdiaCoreTab\*\)tab \{/);
+  const macStrip = hostBody(code.macStrip, /\bvoid WindowHost::OnTabStripModelChanged\([^)]*\) \{/);
+  const rules = {
+    "linux: an offered tab first stays where it opened": /\bif \( ?!StaysWhereOpened\(offered, parent\) && !PlaceTabInParent\(offered, parent, key\) ?\)/.test(linuxAdopt),
+    "linux: an adopted offer keeps the id Chromium gave it":
+      /^content::WebContents\* offered = FindOffered\(adopt\);.*\btabs_\[key\] = offered; .*result\.Set\("tab", AppTabObserver::TabIdOf\(offered\)\);/.test(linuxAdopt + linuxCreate.slice(linuxCreate.indexOf("offers_.erase(*adopt_id);"), linuxCreate.indexOf("reply.SendDict", linuxCreate.indexOf("offers_.erase(*adopt_id);")))),
+    "linux: StaysWhereOpened keeps a tab only in a hosted Browser of its window and profile":
+      guardsBefore(linuxStays, "false", ["found == hosted_.end()", "found->second.parent != parent", "found->second.profile != Profile::FromBrowserContext(contents->GetBrowserContext())"], "GetTabStripModel()", "||"),
+    "linux: PlaceTabInParent leaves a tab already in its window and profile's Browser":
+      guardsBefore(linuxPlace, "true", ["current->second.profile == profile", "current->second.parent == parent", "(current->second.owner_key == key || (bound && bound->key() == key))"], "NewPage(parent, profile)"),
+    "windows: PlaceTab leaves a tab already in its window and profile's Browser":
+      guardsBefore(windowsPlace, "true", ["current->second.parent == parent", "current->second.profile == profile"], "BrowserFor(parent, profile)"),
+    "windows: an adopted offer keeps the id Chromium gave it":
+      /^existing = FindOffered\(adopt\);.*\btabs_\[key\] = existing; .*\bif \(!PlaceTab\(existing, parent\)\).*result\.Set\("tab", TabState::IdOf\(existing\)\);/.test(windowsAdopt),
+    "windows: PlaceTab never moves a tab into the Browser it lives in":
+      guardsBefore(windowsPlace, "true", ["from == target"], "MoveTab(contents, from, target)"),
+    "macos: adoptTab never moves a tab out of the Browser it lives in":
+      guardsBefore(macAdopt, "ArdiaCoreAdoptionAdopted", ["from == to"], "DetachTabAtForInsertion("),
+    "macos: canAdoptTab accepts a tab already in its window's Browser for its profile":
+      guardsBefore(macCanAdopt, "ArdiaCoreAdoptionAdopted", ["_host->ExistingBrowserFor(profile) == from"], "AdmitTabsFor(profile)"),
+    "macos: a tab Chromium inserts is reported where it is, never re-homed":
+      macStrip.includes("didInsertTab:bridge->tab()") && !/\b(?:DetachTabAtForInsertion|InsertDetachedTabAt|DetachAndDeleteWebContentsAt|MoveTabTo|adoptTab|placeTab)\b/.test(macStrip),
+  };
+  return Object.entries(rules).filter(([, kept]) => !kept).map(([rule]) => rule);
+}
+
+const extensionTabReverts = [
+  ["linux", "linux: an offered tab first stays where it opened", /!StaysWhereOpened\(offered, parent\) &&\s*/],
+  ["linux", "linux: an adopted offer keeps the id Chromium gave it", /result\.Set\("tab", AppTabObserver::TabIdOf\(offered\)\);/, 'result.Set("tab", 0);'],
+  ["linux", "linux: StaysWhereOpened keeps a tab only in a hosted Browser of its window and profile", /found->second\.parent != parent \|\|\s*/],
+  ["linux", "linux: PlaceTabInParent leaves a tab already in its window and profile's Browser", /current->second\.parent == parent &&\s*\(current->second\.owner_key == key \|\| \(bound && bound->key\(\) == key\)\)/, "current->second.owner_key == key"],
+  ["windows", "windows: PlaceTab leaves a tab already in its window and profile's Browser", /current->second\.parent == parent &&\s*/],
+  ["windows", "windows: an adopted offer keeps the id Chromium gave it", /result\.Set\("tab", TabState::IdOf\(existing\)\);(\s*std::move\(reply\)\.Run\(std::move\(result\)\);\s*return;\s*\}\s*std::string profile_name)/, 'result.Set("tab", 0);$1'],
+  ["windows", "windows: PlaceTab never moves a tab into the Browser it lives in", /if \(from == target\) \{\s*return true;\s*\}\s*/],
+  ["mac", "macos: adoptTab never moves a tab out of the Browser it lives in", /if \(from == to\) \{\s*return ArdiaCoreAdoptionAdopted;\s*\}\s*/],
+  ["mac", "macos: canAdoptTab accepts a tab already in its window's Browser for its profile", /if \(_host->ExistingBrowserFor\(profile\) == from\) \{\s*return ArdiaCoreAdoptionAdopted;\s*\}\s*/],
+  ["macStrip", "macos: a tab Chromium inserts is reported where it is, never re-homed", /(\[delegate window:owner\s*didInsertTab:)/, "tab_strip_model->DetachTabAtForInsertion(inserted.index);\n        $1"],
+];
+
+test("a tab an extension opens stays in the hosted Browser of its window and profile on macOS, Windows and Linux", () => {
+  const sources = Object.fromEntries(Object.entries(extensionTabHosts).map(([os, path]) => [os, read(path)]));
+  assert.deepEqual(extensionTabHomeBreaks(sources), [], "an extension's tab that already lives in its window and profile's Browser must stay there, or the extension sees onDetached, windows.onCreated and onAttached and its tab id's windowId goes stale (#8357, #8326)");
+});
+
+test("the extension tab home rule rejects every guard it targets when that guard is reverted", () => {
+  const sources = Object.fromEntries(Object.entries(extensionTabHosts).map(([os, path]) => [os, read(path)]));
+  for (const [os, rule, guard, replacement = ""] of extensionTabReverts) {
+    assert.match(sources[os], guard, `the ${rule} guard moved; update its revert`);
+    assert.deepEqual(extensionTabHomeBreaks({ ...sources, [os]: sources[os].replace(guard, replacement) }), [rule]);
+  }
+  const either = sources.windows.replace(/current->second\.parent == parent &&/, "current->second.parent == parent ||");
+  assert.deepEqual(extensionTabHomeBreaks({ ...sources, windows: either }), ["windows: PlaceTab leaves a tab already in its window and profile's Browser"]);
+  const bothKeys = sources.linux.replace(/current->second\.owner_key == key \|\| \(bound && bound->key\(\) == key\)/, "current->second.owner_key == key && (bound && bound->key() == key)");
+  assert.notEqual(bothKeys, sources.linux, "the PlaceTabInParent key choice moved; update its flip");
+  assert.deepEqual(extensionTabHomeBreaks({ ...sources, linux: bothKeys }), ["linux: PlaceTabInParent leaves a tab already in its window and profile's Browser"]);
+  const anyMismatch = sources.linux.replace(/found->second\.parent != parent \|\|/, "found->second.parent != parent &&");
+  assert.deepEqual(extensionTabHomeBreaks({ ...sources, linux: anyMismatch }), ["linux: StaysWhereOpened keeps a tab only in a hosted Browser of its window and profile"]);
+  const commented = sources.windows.replace(/(if \(from == target\) \{\s*return true;\s*\})/, "/* $1 */");
+  assert.deepEqual(extensionTabHomeBreaks({ ...sources, windows: commented }), ["windows: PlaceTab never moves a tab into the Browser it lives in"]);
+});
+
+const waylandClient = "third_party/gpui/gpui_linux/src/linux/wayland/client.rs";
+
+function sharedSeatDeviceBreaks(source) {
+  const code = withoutComments(source.split(/#\[cfg\(test\)\]\s*mod tests \{/)[0]).replace(/\s+/g, " ");
+  const helper = code.match(/\bfn seat_selection_devices\([^)]*\) -> SeatSelectionDevices \{(.*?)\n?\} (?:fn|pub|impl|struct|enum|type|const|static)\b/)?.[1] ?? "";
+  const rest = code.replace(helper, "");
+  const write = code.match(/\bpub\(crate\) fn write_to_clipboard\(&self, item: gpui::ClipboardItem\) \{(.*?)pub\(crate\) fn read_from_primary/)?.[1] ?? "";
+  const rules = {
+    "GPUI asks for a seat's data or primary selection device only in seat_selection_devices":
+      !/\.get_data_device\(|primary_selection_manager[^;]*\.get_device\(|manager\.get_device\(/.test(rest) && /\.get_data_device\(/.test(helper),
+    "seat_selection_devices makes no device on a display GPUI shares with Chromium":
+      /^ ?if shares_host_display \{ return \(None, None\); \}/.test(helper),
+    "GPUI says it shares the display when it attaches to Chromium's":
+      /\bseat_selection_devices\( ?host\.is_some\(\),/.test(code),
+    "GPUI offers a drag to the platform only while it has a data device to start it on":
+      /\bpub fn can_start_external_drag\(&self\) -> bool \{ self\.0\.upgrade\(\)\.is_some_and\(\|client\| \{ let state = client\.borrow\(\); state\.globals\.data_device_manager\.is_some\(\) && state\.data_device\.is_some\(\) \}\) \}/.test(code),
+    "a copy on a shared display goes to the host that owns the data device":
+      write.indexOf("if write_clipboard_through_host(host, &item) { return; }") >= 0 &&
+      write.indexOf("if write_clipboard_through_host(host, &item) { return; }") < write.indexOf(".set_selection("),
+  };
+  return Object.entries(rules).filter(([, kept]) => !kept).map(([rule]) => rule);
+}
+
+const sharedSeatReverts = [
+  ["GPUI asks for a seat's data or primary selection device only in seat_selection_devices", /let \(data_device, primary_selection\) = seat_selection_devices\(/, "let stray = globals.data_device_manager.as_ref().map(|m| m.get_data_device(&seat, &qh, ()));\n        let (data_device, primary_selection) = seat_selection_devices("],
+  ["seat_selection_devices makes no device on a display GPUI shares with Chromium", /if shares_host_display \{\s*return \(None, None\);\s*\}\s*/],
+  ["GPUI says it shares the display when it attaches to Chromium's", /seat_selection_devices\(\s*host\.is_some\(\),/, "seat_selection_devices(\n            false,"],
+  ["GPUI offers a drag to the platform only while it has a data device to start it on", /&& state\.data_device\.is_some\(\)/, ""],
+  ["a copy on a shared display goes to the host that owns the data device", /if write_clipboard_through_host\(host, &item\) \{\s*return;\s*\}\s*/],
+];
+
+test("GPUI on Chromium's shared Wayland display leaves the seat one data device, Chromium's, and copies through it", () => {
+  assert.deepEqual(sharedSeatDeviceBreaks(read(waylandClient)), [], "mutter keeps only a client's last wl_data_device and Hyprland only its first, so a second device in the shared connection starves one side of every selection (#8794, #7658)");
+});
+
+test("the shared seat device rule rejects every guard it targets when that guard is reverted", () => {
+  const source = read(waylandClient);
+  for (const [rule, guard, replacement = ""] of sharedSeatReverts) {
+    assert.match(source, guard, `the ${rule} guard moved; update its revert`);
+    assert.deepEqual(sharedSeatDeviceBreaks(source.replace(guard, replacement)), [rule]);
+  }
+});
+
+const linuxPageInputRoutes = ["routes_native_view_input", "set_native_view_input"];
+
+function unroutedLinuxPageInput(source) {
+  const code = maskLiterals(production(source));
+  const backend = /\bimpl\s+(?:gpui::)?PlatformWindow\s+for\s+(\w+)/.exec(code)?.[1];
+  const fns = fnBodies(code);
+  if (!backend || !fns.some(({ name }) => name === "attach_native_view")) return [];
+  return linuxPageInputRoutes
+    .filter((route) => !fns.some(({ name, body }) => name === route && /\w/.test(body.slice(1, -1))))
+    .map((route) => `${backend} never implements ${route}`);
+}
+
+test("every Linux window that hosts a page routes clicks between the page and what GPUI draws over it", () => {
+  const hosts = rust("third_party/gpui/gpui_linux/src").filter((path) => /\bfn\s+attach_native_view\b/.test(production(read(path))));
+  assert.ok(hosts.length >= 2, `expected the X11 and Wayland windows to host pages, found ${hosts}`);
+  const unrouted = hosts.flatMap((path) => unroutedLinuxPageInput(read(path)).map((miss) => `${path}: ${miss}`));
+  assert.deepEqual(unrouted, [], "a Linux page is another client's window or surface, so only the input shape or region GPUI sets from its native-view input steps lets a menu's outside-click catcher over the page take the click (#7595)");
+});
+
+test("the Linux page input rule rejects a page host that leaves the input steps unrouted", () => {
+  const host = "impl PlatformWindow for X11Window {\n    unsafe fn attach_native_view(&self) -> Option<()> { None }\n";
+  assert.deepEqual(unroutedLinuxPageInput(`${host}}\n`), [
+    "X11Window never implements routes_native_view_input",
+    "X11Window never implements set_native_view_input",
+  ]);
+  assert.deepEqual(unroutedLinuxPageInput(`${host}    fn routes_native_view_input(&self) -> bool { self.0.routes() }\n    fn set_native_view_input(&self, _steps: &[NativeViewInputStep]) {}\n}\n`), [
+    "X11Window never implements set_native_view_input",
+  ]);
+  assert.deepEqual(unroutedLinuxPageInput(`${host}    fn routes_native_view_input(&self) -> bool { self.0.routes() }\n    fn set_native_view_input(&self, steps: &[NativeViewInputStep]) { self.0.set_input(steps); }\n}\n`), []);
+  assert.deepEqual(unroutedLinuxPageInput("impl PlatformWindow for HeadlessWindow {\n    fn bounds(&self) {}\n}\n"), []);
+});
+
+const classAppId = /\bapp_id:\s*Some\(\s*(?:[\w:]*\bWindowClass::\w+|spec\.class)\.app_id\(\)\s*\)/;
+
+function windowOptionBodies(code) {
+  return [...code.matchAll(/(?<!->\s*(?:gpui::)?)\bWindowOptions\s*\{/g)].map((match) => {
+    let at = match.index + match[0].length - 1;
+    for (let depth = 0; at < code.length; at++) {
+      if (code[at] === "{") depth++;
+      else if (code[at] === "}" && --depth === 0) break;
+    }
+    return code.slice(match.index, at + 1);
+  });
+}
+
+function unclassedWindows(source) {
+  const code = production(source);
+  const misses = windowOptionBodies(maskLiterals(code))
+    .filter((body) => /\btitlebar:\s*Some\(/.test(body) && !classAppId.test(body))
+    .map((body) => body.split("\n")[0]);
+  const literals = [...code.matchAll(/\bapp_id:\s*Some\(\s*"[^"]*"/g)].map((match) => match[0]);
+  return [...misses, ...literals];
+}
+
+test("every titled GPUI window advertises the app id its Linux package installs a desktop entry for", () => {
+  const sources = [...rust(ui), ...rust(app)];
+  const unclassed = sources.flatMap((path) => unclassedWindows(read(path)).map((miss) => `${path}: ${miss}`));
+  assert.deepEqual(unclassed, [], "a hardcoded or missing app id leaves Wayland's xdg_toplevel app id and X11's WM_CLASS matching no installed desktop entry, so docks lose Ardia's name, icon and grouping (#9000)");
+  const bundleIds = rust(ui).filter((path) => production(read(path)).includes('"dev.ardia.browser"'));
+  assert.deepEqual(bundleIds, [], "dev.ardia.browser is the macOS dev bundle id, never a window's app id");
+});
+
+test("the window classes match the packaged desktop entries and the Chromium host's classes", () => {
+  const classes = matches(read(`${ui}/window/mod.rs`), /WindowClass::\w+ => "([^"]+)"/g).sort();
+  const formats = read("scripts/linux/linux_formats.py");
+  const packaged = [
+    ...matches(block(formats, /^MAIN_DESKTOP_ENTRY = ([\s\S]*?)\nWINDOW_CLASSES/m, "MAIN_DESKTOP_ENTRY"), /StartupWMClass=([\w-]+)\\n/g),
+    ...matches(block(formats, /^WINDOW_CLASSES = \{(.*)\}$/m, "WINDOW_CLASSES"), /'([\w-]+)':/g),
+  ].sort();
+  const host = matches(read("engine/ardiacore-linux/src/ardia/linux/ac_linux_window_lifecycle.h"), /k\w+WindowClass\[\] = "([^"]+)"/g);
+  assert.deepEqual(classes, packaged, "each GPUI window class needs a desktop entry with that StartupWMClass");
+  assert.deepEqual([...host, "ardia"].sort(), classes, "GPUI and the Chromium host give the same windows the same class");
+});
+
+test("the window app id rule rejects a hardcoded, missing or bundle app id", () => {
+  const titled = (field) => `fn options() -> WindowOptions {\n    WindowOptions {\n        titlebar: Some(TitlebarOptions::default()),\n${field}        ..WindowOptions::default()\n    }\n}\n`;
+  assert.deepEqual(unclassedWindows(titled('        app_id: Some("dev.ardia.browser".into()),\n')), ["WindowOptions {", 'app_id: Some("dev.ardia.browser"']);
+  assert.deepEqual(unclassedWindows(titled("")), ["WindowOptions {"]);
+  assert.deepEqual(unclassedWindows(titled("        app_id: Some(crate::window::WindowClass::Main.app_id()),\n")), []);
+  assert.deepEqual(unclassedWindows(titled("        app_id: Some(spec.class.app_id()),\n")), []);
+  assert.deepEqual(unclassedWindows("fn pill() -> WindowOptions {\n    WindowOptions {\n        titlebar: None,\n        ..WindowOptions::default()\n    }\n}\n"), []);
 });

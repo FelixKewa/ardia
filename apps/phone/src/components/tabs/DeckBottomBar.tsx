@@ -1,3 +1,5 @@
+import { GestureDetector } from "react-native-gesture-handler";
+import type { SpaceSwipeGesture } from "./SpacePager";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type MutableRefObject, type ReactNode, type RefObject } from "react";
 import { IncognitoEyes } from "../ui/IncognitoEyes";
 import { actionWords, destinationWords, incognitoWords } from "../../lib/sharedWords";
@@ -12,7 +14,7 @@ import { useSyncEnabled } from "../../state/sync/hooks";
 import { menuOpenedHaptic } from "../../state/browse/tabMenus";
 import { countUsage } from "../../state/telemetry/telemetry";
 import { noteDeckBarTop, watchDeckBar } from "../../state/toasts/store";
-import { capsule, chromeLayout, controlSize, deckChromeLayout, deckChromeMotion, FieldAccessory, font, iconRoles, iPhoneOr, PlateInk, ToggleIconButton, tabsCurve, tabsLayout, tabsMotion, useBackdropDark, useReduceMotion, type MenuItem, SystemGlyph } from "../ui";
+import { capsule, controlSize, deckChromeLayout, deckChromeMotion, FieldAccessory, iconRoles, iPhoneOr, PlateInk, ToggleIconButton, tabsCurve, tabsLayout, tabsMotion, useBackdropDark, useReduceMotion, type MenuItem, SystemGlyph } from "../ui";
 import { MenuTrigger } from "../ui/MenuTrigger";
 import { PressedGlyph } from "../ui/PressInPlace";
 import { FabricCatchUp } from "../ui/FabricCatchUp";
@@ -29,6 +31,8 @@ import type { MenuOpener } from "../ui/MenuTrigger";
 import { claimDeckSearchFocus } from "../../state/browse/deckTurn";
 
 type Props = {
+  spaceSwipe: SpaceSwipeGesture;
+  spaceSwipeActive: boolean;
   searchOpener?: MutableRefObject<(() => void) | null>;
   moreOpener?: MenuOpener;
   spacesOpener?: MenuOpener;
@@ -182,7 +186,7 @@ export function SearchTabsField({ search, testID = "deckSearchTabs", style, inco
         <PlateInk>
         {(plate) => (
         <FadingGlyphs testID={`${testID}Content`} fade={glyphFade} style={styles.searchRow}>
-            <View pointerEvents="none">
+            <View pointerEvents="none" style={styles.searchGlyph}>
               <SystemGlyph testID="deckSearchGlyph" systemName="magnifyingglass" pointSize={14} weight="medium" fitted name="magnifyingglass" size={deckChromeLayout.searchGlyph} color={plate.roles.secondaryLabel} />
             </View>
             <TurnTextInput
@@ -202,7 +206,8 @@ export function SearchTabsField({ search, testID = "deckSearchTabs", style, inco
               autoCorrect={false}
               returnKeyType="search"
               keyboardAppearance={plate.dark ? "dark" : "light"}
-              style={[font.callout, styles.field, { color: plate.roles.label }]}
+              maxFontSizeMultiplier={deckChromeLayout.searchMaxTextScale}
+              style={[styles.field, { color: plate.roles.label }]}
             />
             {text ? (
               <FieldAccessory testID="deckSearchClear" icon={iconRoles.clearText} label={actionWords.clearText} color={plate.roles.secondaryLabel} onPress={() => change("")} />
@@ -215,7 +220,7 @@ export function SearchTabsField({ search, testID = "deckSearchTabs", style, inco
   );
 }
 
-export function DeckBottomBar({ searchOpener, moreOpener, spacesOpener, shown, barCenterY, deckHeight, width, layout, incognito, privateCount = 0, onCloseIncognito, onCloseAll, onQuery, menusShown = true, onMenu, hits = false, glassShown, glassShownMs, glyphFade }: Props) {
+export function DeckBottomBar({ spaceSwipe, spaceSwipeActive, searchOpener, moreOpener, spacesOpener, shown, barCenterY, deckHeight, width, layout, incognito, privateCount = 0, onCloseIncognito, onCloseAll, onQuery, menusShown = true, onMenu, hits = false, glassShown, glassShownMs, glyphFade }: Props) {
   const fade = { glassShown, glassShownMs, glyphFade };
   const dark = useBackdropDark("deck", incognito);
   const search = useSearchTabs(shown, incognito, onQuery);
@@ -263,7 +268,7 @@ export function DeckBottomBar({ searchOpener, moreOpener, spacesOpener, shown, b
   const { strip } = layout;
   const stripped = strip !== null;
   useLayoutEffect(() => (shown && !stripped ? reportBarPill("deckPlus") : undefined), [shown, stripped]);
-  const span = deckBarSpan(width, layout, safeArea, chromeLayout.barSideInset);
+  const span = deckBarSpan(width, layout, safeArea, deckChromeLayout.barSide);
   const rowHits = hits && !strip;
   const rowTop = centerY - controlSize.bar / 2;
   const groupNative = useBarGlassGroup();
@@ -347,30 +352,32 @@ export function DeckBottomBar({ searchOpener, moreOpener, spacesOpener, shown, b
     <Animated.View pointerEvents="box-none" style={[styles.place, rest, riseStyle]}>
       {shown ? <FabricCatchUp motion={riseNow} testID="deckBarFabricCatchUp" /> : null}
       {shown && LIVE_KEYBOARD ? <LiveKeyboardTop into={keyboardTop} /> : null}
-      <View ref={row} testID="deckBottomBar" onLayout={measure} pointerEvents="box-none" style={[styles.bar, { paddingLeft: span.left, paddingRight: span.right }]}>
-        <BarGlassGroup incognito={incognito} dark={dark} followsPage={false} onLayout={groupOrigin.onGroupLayout} style={styles.group}>
-        {strip ? null : leading}
-        {spacesSlot?.anchor === "start" ? switcher : null}
-        {covers ? (
-          <Animated.View
-            testID="deckSearchCover"
-            collapsable={false}
-            onLayout={(event) => {
-              const { x, y } = event.nativeEvent.layout;
-              setCoverOffset((prev) => (prev.x === x && prev.y === y ? prev : { x, y }));
-            }}
-            pointerEvents="box-none"
-            style={[styles.searchHit, styles.above, fieldCovers]}
-          >
-            {searchField}
-          </Animated.View>
-        ) : (
-          searchField
-        )}
-        {spacesSlot?.anchor === "end" ? switcher : null}
-        {strip ? null : plus}
-        </BarGlassGroup>
-      </View>
+      <GestureDetector gesture={spaceSwipe}>
+        <View ref={row} testID="deckBottomBar" onLayout={measure} collapsable={false} pointerEvents={spaceSwipeActive ? "auto" : "box-none"} style={[styles.bar, { paddingLeft: span.left, paddingRight: span.right }]}>
+          <BarGlassGroup incognito={incognito} dark={dark} followsPage={false} onLayout={groupOrigin.onGroupLayout} style={styles.group}>
+            {strip ? null : leading}
+            {spacesSlot?.anchor === "start" ? switcher : null}
+            {covers ? (
+              <Animated.View
+                testID="deckSearchCover"
+                collapsable={false}
+                onLayout={(event) => {
+                  const { x, y } = event.nativeEvent.layout;
+                  setCoverOffset((prev) => (prev.x === x && prev.y === y ? prev : { x, y }));
+                }}
+                pointerEvents="box-none"
+                style={[styles.searchHit, styles.above, fieldCovers]}
+              >
+                {searchField}
+              </Animated.View>
+            ) : (
+              searchField
+            )}
+            {spacesSlot?.anchor === "end" ? switcher : null}
+            {strip ? null : plus}
+          </BarGlassGroup>
+        </View>
+      </GestureDetector>
       {strip ? <View testID="deckStripPlus" pointerEvents="box-none" style={[styles.strip, { left: strip.centerX - controlSize.bar / 2, top: plusTop }]}>{plus}</View> : null}
       {strip && slots ? <View testID="deckStripIncognito" pointerEvents="box-none" style={[styles.strip, { left: strip.centerX - controlSize.bar / 2, top: slots.incognito }]}>{incognitoSwitch}</View> : null}
       {strip && slots ? (
@@ -393,7 +400,8 @@ const styles = StyleSheet.create({
   circleHit: { width: controlSize.bar, height: controlSize.bar },
   above: { zIndex: 1 },
   switcherSlot: { flexShrink: 1, height: controlSize.bar, alignItems: "flex-start" },
-  search: { flex: 1, paddingLeft: deckChromeLayout.searchLead + 3 },
+  search: { flex: 1, paddingLeft: deckChromeLayout.searchLead },
   searchRow: { flex: 1, flexDirection: "row", alignItems: "center", gap: deckChromeLayout.searchSpacing },
-  field: { flex: 1, paddingVertical: 0 },
+  searchGlyph: { width: deckChromeLayout.searchGlyph, height: deckChromeLayout.searchGlyph, alignItems: "center", justifyContent: "center" },
+  field: { flex: 1, paddingVertical: 0, fontSize: deckChromeLayout.searchText },
 });

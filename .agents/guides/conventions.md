@@ -18,6 +18,9 @@ mismatched engine.
 
 ## Folders and import direction (`apps/browser/src`)
 
+The React Native desktop app these folder and UI rules were written for is gone; the phone app (`apps/phone/src`)
+keeps them on review, and the check no longer enforces them.
+
 ```
 App.tsx, main.tsx       entry points
 components/ui/          design system: pieces, tokens, motion, wrapped native views
@@ -232,6 +235,13 @@ writeDocument(DOC, versionedJson(data, VERSION));
   The older build's saves make no daily backups, so a newer build recovering from them never gets the rollback's
   session ahead of its own. Telemetry counts these launches as `session_set_aside_newer`. The Linux host's
   `session.write` doesn't do this yet.
+- So the GPUI app stamps `session.json` with `WRITTEN_SESSION_VERSION` (11, the newest version the React Native app
+  reads), not with `SESSION_VERSION`, the newest shape it migrates to. A higher stamp makes going back to the React
+  Native app set the GPUI session aside and restore a backup without the tabs opened since (#8689). New session fields
+  stay additive, and a migration step above the written version must leave a document this build wrote unchanged
+  (`the_written_version_is_one_this_build_migrates_from_without_change`), since that step runs on every launch. Only
+  a session older than the written version gets a `session-premigration-<n>.json` backup.
+  `crates/ardia-state/tests/react_native_rollback.rs` covers the round trip on every PR.
 - Until that copy lands, every write to the document waits. Quitting retries a copy that is waiting to retry and
   waits for each held document. Received synced tabs wait too, so a receipt never outruns the disk.
 - The session then comes back from a backup. A session that reads but throws while it is prepared or hydrated
@@ -298,8 +308,7 @@ writeDocument(DOC, versionedJson(data, VERSION));
   `.macos`, `.ios`, `.windows`, `.linux`, `.win`, `.mac`, `.desktop`, `.web`, `.native`. The site demo
   (`packages/demo`) resolves `.web.*` first.
 - At most 400 lines per TS/TSX file (`apps/browser/src`, `packages/*/src`), 600 per native file (`crates/**/*.rs`,
-  `packages/phone` for iPhone's Swift and Android's Kotlin and Java alike, `engine/ardiacore/src`, `engine/chromium/src`). Tests, fixtures and generated files (`packages/core/src/bangList.ts`,
-  `packages/demo/src/shims/web/symbols/data.ts`, `apps/browser/src/lib/emojiData.ts` from `apps/browser/scripts/emoji-data.mjs`)
+  `packages/phone` for iPhone's Swift and Android's Kotlin and Java alike, `engine/ardiacore/src`, `engine/chromium/src`). Tests, fixtures and generated files (`packages/demo/src/shims/web/symbols/data.ts`, `apps/browser/src/lib/emojiData.ts` from `apps/browser/scripts/emoji-data.mjs`)
   are exempt, and so is `packages/ardiacore/ios/page_script.js`: it is
   injected as one closure into every frame, and its helpers share builtins captured before page code runs, so
   splitting it would need a bundling step. So is
@@ -402,15 +411,6 @@ strings isn't scanned: there, those strings are test fixtures.
 
 | Rule | What it counts |
 | --- | --- |
-| `layout` | an app file outside the folders above |
-| `imports` | an import against the direction table, or into a file outside the folders (a component importing `platform/` included, except `components/dev/devHarness.ts`) |
-| `native-calls` | a native package, `expo-modules-core` or `NativeModules` used outside `platform/` and `components/ui/` |
-| `tokens` | a colour literal (`"transparent"` included: use `ink.clear`), `Easing.` curve or numeric duration outside `tokens.ts`/`motion.ts` |
-| `scale` | in `components/` and `App.tsx`, outside `tokens.ts`/`motion.ts`: a `fontSize`, `letterSpacing`, radius (`radius`, `borderRadius`, `cornerRadius`, `shadowRadius`, …), `padding*`, `margin*`, `gap`/`rowGap`/`columnGap`, or spring `damping`/`stiffness`/`friction`/`tension`/`bounciness` whose value starts with a non-zero number (`9`, `-3.5`, `10 * g.s`) or has a numeric ternary branch; use the `font`, `radius`, `space` and `springs` scales (`concentric()`, `capsule()` for derived radii). Sizes, offsets, `lineHeight`, computed values and `lib/`/`state/` geometry don't count |
-| `get-state` | `getState(` in `components/` |
-| `set-state` | `.setState(` in `components/` |
-| `store-reads` | `useBrowser(` in `components/` (read through `state/<domain>/hooks.ts`) |
-| `store-shape` | a zustand store not created as `create<T>()(() => init)` (a `set`/`get` creator, or the uncurried form) |
 | `native-loops` | `Animated.loop(` around `Animated.sequence(`, `parallel(` or `stagger(`: React Native can't run those as a native loop, so JS restarts every leg and macOS starts a new display link each time. Use `nativeLoop(value, legs)` from `components/ui/motion.ts` |
 | `size` | a file over its line cap |
 | `env` | an environment read outside the launch config and the three exempt engine lines |

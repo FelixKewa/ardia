@@ -19,10 +19,7 @@ pub mod logpoints;
 pub mod media;
 pub mod menus;
 pub mod offscreen;
-pub mod old;
 pub mod page_window_drag;
-#[cfg(test)]
-mod parity;
 pub mod peek;
 pub mod perf;
 pub mod personal;

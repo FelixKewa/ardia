@@ -154,7 +154,7 @@ fn the_sidebar_speaks_its_rows_tiles_and_folders(cx: &mut TestAppContext) {
     browser.act(
         cx,
         Action::CreateGroup {
-            tabs: vec![first, second],
+            tabs: vec![first.clone(), second.clone()],
             name: "Kyrra".into(),
         },
     );
@@ -174,6 +174,20 @@ fn the_sidebar_speaks_its_rows_tiles_and_folders(cx: &mut TestAppContext) {
     let third = find(&tree, Role::Button, "Third Page");
     assert_eq!(third.selected, Some(true), "the active row says so");
     assert!(third.presses, "rows answer AXPress");
+
+    browser.act(
+        cx,
+        Action::SplitTabs {
+            tabs: vec![first, second],
+            orientation: ardia_state::model::Orientation::Horizontal,
+        },
+    );
+    browser.settle_rows(cx);
+    let tree = spoken(cx, browser.handle.into());
+    assert_spoken(
+        &tree,
+        &[(Role::Button, "First Page"), (Role::Button, "Second Page")],
+    );
 }
 
 #[gpui::test]
@@ -209,6 +223,21 @@ fn the_command_bar_speaks_its_results(cx: &mut TestAppContext) {
             .any(|node| node.role == Role::ListBoxOption && node.selected == Some(true)),
         "the highlighted result is selected"
     );
+}
+
+#[gpui::test]
+fn settings_slash_hint_focuses_search_on_accessibility_press(cx: &mut TestAppContext) {
+    let handle = settings(cx, |_| {});
+    let tree = spoken(cx, handle.into());
+    assert_spoken(&tree, &[(Role::TextInput, "Search")]);
+    let hint = find(&tree, Role::Button, "Focus Settings search");
+    assert!(hint.presses);
+    press(cx, handle.into(), hint.node);
+    handle
+        .update(cx, |view, window, cx| {
+            assert!(view.search.read(cx).is_focused(window));
+        })
+        .expect("settings open");
 }
 
 #[gpui::test]
@@ -371,6 +400,7 @@ fn onboarding_at(
     cx.run_until_parked();
     handle
         .update(cx, |view, _, cx| {
+            view.flow.mode = crate::onboarding::flow::SetupMode::Custom;
             view.flow.go_to(step, sub);
             cx.notify();
         })
@@ -384,7 +414,18 @@ fn onboarding_speaks_like_the_old_app(cx: &mut TestAppContext) {
     use crate::onboarding::Step;
     let intro = onboarding_at(cx, Step::Intro, 0);
     assert_spoken(&intro, &[(Role::Group, crate::onboarding::intro::WORDMARK)]);
+    let source = onboarding_at(cx, Step::Source, 0);
+    assert!(find(&source, Role::Button, "Back").disabled);
+    assert_spoken(
+        &source,
+        &[
+            (Role::RadioGroup, "Setup mode"),
+            (Role::RadioButton, "Quick setup"),
+            (Role::RadioButton, "Custom setup"),
+        ],
+    );
     let layout = onboarding_at(cx, Step::Layout, 0);
+    assert!(!find(&layout, Role::Button, "Back").disabled);
     assert_spoken(
         &layout,
         &[(Role::Button, "Continue"), (Role::Button, "Back")],

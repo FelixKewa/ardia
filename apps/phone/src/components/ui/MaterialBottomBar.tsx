@@ -1,5 +1,6 @@
 import { useRef, type ComponentProps, type ReactNode } from "react";
 import { StyleSheet, Text, TextInput, View, type ViewInstance } from "react-native";
+import { GestureDetector, type Gesture } from "react-native-gesture-handler";
 import { GesturePressable as Pressable } from "./GesturePressable";
 import Animated from "react-native-reanimated";
 import { withAlpha } from "../../lib/color";
@@ -13,7 +14,7 @@ import { NotSecureLock } from "../browsing/NotSecureLock";
 import { DownloadIndicator } from "../browsing/DownloadIndicator";
 import { openPageMenuFrom } from "../browsing/pageMenuOpener";
 import { TabsMenuTrigger } from "../browsing/tabsMenu";
-import { AddressMenuTrigger, BrowsingPlusMenuTrigger } from "../browsing/addressMenu";
+import { AddressMenuTrigger } from "../browsing/addressMenu";
 import { plusMenuItems } from "../tabs/ChromeButtons";
 import type { SearchTabs } from "../tabs/DeckBottomBar";
 import { MATERIAL_DECK } from "../tabs/MaterialDeckLayout";
@@ -29,14 +30,17 @@ import { actionWords, incognitoWords } from "../../lib/sharedWords";
 export type MaterialPageBarProps = {
   tab: BrowserTab;
   order: BrowserTab[];
-  showsPlus: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
   addressDocked?: boolean;
+  addressGesture?: ReturnType<typeof Gesture.Pan>;
   wash?: LoadWashValues | null;
   onTabs: () => void;
   onTabsMenu: () => void;
   onStep: (delta: -1 | 1) => void;
   onAddress: () => void;
-  onPlus: () => void;
+  onBack: () => void;
+  onForward: () => void;
   onMore: () => void;
   onSiteSettings: () => void;
 };
@@ -57,7 +61,9 @@ export type MaterialStartBarProps = {
   onSearch: () => void;
 };
 
-export type MaterialBottomBarProps = { scheme: MaterialScheme; container?: ComponentProps<typeof Animated.View> } & (
+type BarGesture = ReturnType<typeof Gesture.Pan> | ReturnType<typeof Gesture.Race>;
+
+export type MaterialBottomBarProps = { scheme: MaterialScheme; container?: ComponentProps<typeof Animated.View>; gesture?: BarGesture } & (
   | ({ isTabOverview: false; isStart?: false } & MaterialPageBarProps)
   | ({ isTabOverview: true; isStart?: false } & OverviewProps)
   | ({ isStart: true; isTabOverview?: false } & MaterialStartBarProps)
@@ -70,23 +76,24 @@ const MAX_COUNT = 99;
 export const tabCountLabel = (count: number) => (count > MAX_COUNT ? `${MAX_COUNT}+` : String(count));
 
 export function MaterialBottomBar(props: MaterialBottomBarProps) {
-  const { scheme, container } = props;
+  const { scheme, container, gesture } = props;
   return (
-    <MaterialBottomBarSurface scheme={scheme} container={container}>
+    <MaterialBottomBarSurface scheme={scheme} container={container} gesture={gesture}>
       {props.isStart ? <StartControls {...props} /> : props.isTabOverview ? <OverviewControls {...props} /> : <PageControls {...props} />}
     </MaterialBottomBarSurface>
   );
 }
 
-export function MaterialBottomBarSurface({ scheme, container, children }: { scheme: MaterialScheme; container?: ComponentProps<typeof Animated.View>; children: ReactNode }) {
-  return (
+export function MaterialBottomBarSurface({ scheme, container, gesture, children }: { scheme: MaterialScheme; container?: ComponentProps<typeof Animated.View>; gesture?: BarGesture; children: ReactNode }) {
+  const surface = (
     <Animated.View {...container} style={[styles.row, { backgroundColor: scheme.surfaceContainer }, container?.style]}>
       {children}
     </Animated.View>
   );
+  return gesture ? <GestureDetector gesture={gesture}>{surface}</GestureDetector> : surface;
 }
 
-function PageControls({ scheme, tab, order, showsPlus, addressDocked, wash, onTabs, onTabsMenu, onStep, onAddress, onPlus, onMore, onSiteSettings }: MaterialPageBarProps & { scheme: MaterialScheme }) {
+function PageControls({ scheme, tab, order, canGoBack = false, canGoForward = false, addressDocked, addressGesture, wash, onTabs, onTabsMenu, onStep, onAddress, onBack, onForward, onMore, onSiteSettings }: MaterialPageBarProps & { scheme: MaterialScheme }) {
   const field = useMaterialRipple();
   const insecure = usePageInsecure(tab.id, tab.url);
   const address = barAddress(tab, insecure);
@@ -94,6 +101,43 @@ function PageControls({ scheme, tab, order, showsPlus, addressDocked, wash, onTa
   const addressField = useRef<ViewInstance>(null);
   const menuButton = useRef<ViewInstance>(null);
   const openMenuFromField = () => openPageMenuFrom(() => addressField.current, onMore);
+  const addressContainer = (
+      <View style={styles.fieldContainer}>
+        <AddressMenuTrigger tab={tab} onMore={openMenuFromField} style={styles.fieldContainer}>
+          {({ onLongPress, screenReaderActions: addressActions }) => (
+            <Pressable
+              testID="materialAddressField"
+              longPressLabel={onLongPress ? "Link Options" : "Page Menu"}
+              accessibilityRole="button"
+              accessibilityLabel="Address"
+              accessibilityValue={{ text: spokenAddress(address) }}
+              accessibilityHint="Opens search with this page’s address. Touch and hold for link options."
+              ref={addressField}
+              {...screenReaderActions([{ name: "activate", run: onAddress }, ...addressActions])}
+              android_ripple={field}
+              onPress={onAddress}
+              onLongPress={onLongPress ? () => onLongPress() : openMenuFromField}
+              style={[styles.fieldContainer, styles.fieldPressable, { backgroundColor: scheme.surfaceContainerHigh }, addressDocked ? styles.docked : null]}
+            >
+              {wash ? <LoadWash testID="materialBarLoadWash" values={wash} tint={materialWashTint(scheme, tab.isPrivate)} cornerRadius={materialShape.full} /> : null}
+              <MaterialAddressContent address={address} scheme={scheme} testID="materialBarHost" />
+              <DownloadIndicator testID="materialBarDownloads" ink={scheme.onSurfaceVariant} scheme={scheme} gesture />
+              <MaterialIconButton
+                testID="materialBarSiteSettings"
+                icon="ellipsis"
+                iconSize={FIELD_ICON}
+                buttonRef={menuButton}
+                label="Page Menu"
+                scheme={scheme}
+                size="compact"
+                turned
+                onPress={() => openPageMenuFrom(() => menuButton.current, onSiteSettings)}
+              />
+            </Pressable>
+          )}
+        </AddressMenuTrigger>
+      </View>
+  );
   return (
     <>
       <TabsMenuTrigger order={order} onTabsMenu={onTabsMenu} style={styles.iconSlot}>
@@ -120,57 +164,29 @@ function PageControls({ scheme, tab, order, showsPlus, addressDocked, wash, onTa
           </MaterialIconButton>
         )}
       </TabsMenuTrigger>
-      <View style={styles.fieldContainer}>
-        <AddressMenuTrigger tab={tab} onMore={openMenuFromField} style={styles.fieldContainer}>
-          {({ onLongPress, screenReaderActions: addressActions }) => (
-            <Pressable
-              testID="materialAddressField"
-              longPressLabel={onLongPress ? "Link Options" : "Page Menu"}
-              accessibilityRole="button"
-              accessibilityLabel="Address"
-              accessibilityValue={{ text: spokenAddress(address) }}
-              accessibilityHint="Opens search with this page’s address. Touch and hold for link options."
-              ref={addressField}
-              {...screenReaderActions([{ name: "activate", run: onAddress }, ...addressActions])}
-              android_ripple={field}
-              onPress={onAddress}
-              onLongPress={onLongPress ? () => onLongPress() : openMenuFromField}
-              style={[styles.fieldContainer, styles.fieldPressable, { backgroundColor: scheme.surfaceContainerHigh }, addressDocked ? styles.docked : null]}
-            >
-              {wash ? <LoadWash testID="materialBarLoadWash" values={wash} tint={materialWashTint(scheme, tab.isPrivate)} cornerRadius={materialShape.full} look="wash" /> : null}
-              <MaterialAddressContent address={address} scheme={scheme} testID="materialBarHost" />
-              <DownloadIndicator testID="materialBarDownloads" ink={scheme.onSurfaceVariant} scheme={scheme} gesture />
-              <MaterialIconButton
-                testID="materialBarSiteSettings"
-                icon="ellipsis"
-                iconSize={FIELD_ICON}
-                buttonRef={menuButton}
-                label="Page Menu"
-                scheme={scheme}
-                size="compact"
-                turned
-                onPress={() => openPageMenuFrom(() => menuButton.current, onSiteSettings)}
-              />
-            </Pressable>
-          )}
-        </AddressMenuTrigger>
+      {addressGesture ? <GestureDetector gesture={addressGesture}>{addressContainer}</GestureDetector> : addressContainer}
+      <View testID="materialBarNav" style={styles.navGroup}>
+        <MaterialIconButton
+          testID="materialBarBack"
+          icon="chevronLeft"
+          label="Back"
+          scheme={scheme}
+          size={canGoForward ? "narrow" : undefined}
+          enabled={canGoBack}
+          onPress={onBack}
+        />
+        {canGoForward ? (
+          <MaterialIconButton
+            testID="materialBarForward"
+            icon="chevronRight"
+            label="Forward"
+            scheme={scheme}
+            size="narrow"
+            enabled={canGoForward}
+            onPress={onForward}
+          />
+        ) : null}
       </View>
-      {showsPlus ? (
-        <BrowsingPlusMenuTrigger incognito={tab.isPrivate} style={styles.iconSlot}>
-          {({ onLongPress }) => (
-            <MaterialIconButton
-              testID="materialBarPlus"
-              icon="plus"
-              label={tab.isPrivate ? actionWords.newIncognitoTab : actionWords.newTab}
-              hint={onLongPress ? "Touch and hold for more options." : undefined}
-              longPressLabel={onLongPress ? "More Options" : undefined}
-              scheme={scheme}
-              onPress={onPlus}
-              onLongPress={onLongPress ? () => onLongPress() : undefined}
-            />
-          )}
-        </BrowsingPlusMenuTrigger>
-      ) : null}
     </>
   );
 }
@@ -315,6 +331,7 @@ const styles = StyleSheet.create({
   host: { flex: 1 },
   docked: { opacity: 0 },
   iconSlot: { width: materialSize.touchTarget, height: materialSize.touchTarget },
+  navGroup: { flexDirection: "row", alignItems: "center", height: materialSize.touchTarget },
   countBox: { minWidth: TAB_COUNT_BOX, height: TAB_COUNT_BOX, borderWidth: 2, borderRadius: materialShape.extraSmall, alignItems: "center", justifyContent: "center", paddingHorizontal: 2 },
   count: { textAlign: "center" },
 });

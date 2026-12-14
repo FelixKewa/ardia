@@ -446,6 +446,12 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
         decl.add_method(sel!(dealloc), dealloc_window as extern "C" fn(_, Sel));
         native_views::add_window_methods(&mut decl);
         key_appearance::add_window_methods(&mut decl, superclass);
+        let layout = if superclass == class!(NSPanel) {
+            layout_writes::panel_layout
+        } else {
+            layout_writes::window_layout
+        };
+        decl.add_method(sel!(layoutIfNeeded), layout as extern "C-unwind" fn(_, Sel));
 
         decl.add_method(
             sel!(canBecomeMainWindow),
@@ -462,6 +468,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
         decl.add_method(
             sel!(windowDidChangeOcclusionState:),
             window_did_change_occlusion_state as extern "C" fn(_, Sel, *mut AnyObject),
+        );
+        decl.add_method(
+            sel!(windowDidEndSheet:),
+            window_did_end_sheet as extern "C" fn(_, Sel, *mut AnyObject),
         );
         decl.add_method(
             sel!(windowWillEnterFullScreen:),
@@ -691,6 +701,7 @@ pub(crate) struct MacWindowState {
     pub(crate) renderer: renderer::Renderer,
     instance_buffer_pool: renderer::Context,
     drawable_parking: drawable_parking::DrawableParking,
+    drawable_acquisition: frame_drawable::Acquisition,
     idle_park_scheduled: bool,
     last_frame_at: std::time::Instant,
     first_frame: first_frame::FirstFrame,
@@ -722,6 +733,8 @@ pub(crate) struct MacWindowState {
     traffic_light_position: Option<Point<Pixels>>,
     native_titlebar_visible: bool,
     traffic_light_frames: Option<TrafficLightFrames>,
+    traffic_lights_await_sheet_end: bool,
+    pending_titlebar_visibility: bool,
     pre_fullscreen_traffic_light_frames: Option<TrafficLightFrames>,
     transparent_titlebar: bool,
     previous_modifiers_changed_event: Option<PlatformInput>,
@@ -746,7 +759,8 @@ pub(crate) struct MacWindowState {
     toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
     activated_least_once: bool,
     closed: Arc<AtomicBool>,
-    in_display_layer: bool,
+    pending_resize: bool,
+    pending_move: bool,
     pending_appearance_change: bool,
     delivered_appearance: Option<String>,
     pending_traffic_light_layout: bool,
@@ -831,8 +845,16 @@ impl MacWindowState {
         }
     }
 
+    fn holds_traffic_lights_for_sheet(&mut self) -> bool {
+        self.traffic_lights_await_sheet_end = sheet_holds_theme_widgets(self.native_window());
+        self.traffic_lights_await_sheet_end
+    }
+
     pub(super) fn move_traffic_light(&mut self) {
-        if !self.native_titlebar_visible {
+        if self.holds_traffic_lights_for_sheet() {
+            return;
+        }
+        if self.pending_titlebar_visibility || !self.native_titlebar_visible {
             self.update_native_titlebar_visibility();
         }
 
@@ -921,10 +943,16 @@ impl MacWindowState {
                     buttons.zoom.updateTrackingAreas();
                 }
             }
+        } else {
+            self.restore_traffic_light();
         }
     }
 
-    fn update_native_titlebar_visibility(&self) {
+    fn update_native_titlebar_visibility(&mut self) {
+        self.pending_titlebar_visibility = self.holds_traffic_lights_for_sheet();
+        if self.pending_titlebar_visibility {
+            return;
+        }
         let Some(close_button) = self
             .native_window()
             .standardWindowButton(NSWindowButton::CloseButton)
@@ -934,6 +962,7 @@ impl MacWindowState {
         if let Some(titlebar_container) = Self::titlebar_container(&close_button) {
             let hidden = !self.native_titlebar_visible;
             if titlebar_container.isHidden() != hidden {
+                layout_writes::record_in_window(Writer::TrafficLights, self.native_window());
                 titlebar_container.setHidden(hidden);
             }
         }
@@ -990,7 +1019,10 @@ impl MacWindowState {
     }
 
     fn traffic_light_buttons(&self) -> Option<TrafficLightButtons> {
-        let window = self.native_window();
+        Self::buttons_of(self.native_window())
+    }
+
+    fn buttons_of(window: &NSWindow) -> Option<TrafficLightButtons> {
         Some(TrafficLightButtons {
             close: window.standardWindowButton(NSWindowButton::CloseButton)?,
             minimize: window.standardWindowButton(NSWindowButton::MiniaturizeButton)?,
@@ -1008,41 +1040,70 @@ impl MacWindowState {
     }
 
     fn restore_traffic_light(&mut self) {
+        if self.holds_traffic_lights_for_sheet() {
+            return;
+        }
         if let Some(frames) = self.traffic_light_frames.take() {
-            if !finite_rect(frames.titlebar)
-                || !finite_rect(frames.close)
-                || !finite_rect(frames.minimize)
-                || !finite_rect(frames.zoom)
-            {
-                return;
-            }
-            let Some(buttons) = self.traffic_light_buttons() else {
-                return;
-            };
-            let Some(titlebar_container) = Self::titlebar_container(&buttons.close) else {
-                return;
-            };
+            Self::restore_traffic_light_frames(self.native_window(), frames);
+        }
+    }
 
-            if buttons.close.frame() != frames.close {
-                layout_writes::record_in_window(Writer::TrafficLights, self.native_window());
-                buttons.close.setFrame(frames.close);
-                buttons.close.updateTrackingAreas();
-            }
-            if buttons.minimize.frame() != frames.minimize {
-                layout_writes::record_in_window(Writer::TrafficLights, self.native_window());
-                buttons.minimize.setFrame(frames.minimize);
-                buttons.minimize.updateTrackingAreas();
-            }
-            if buttons.zoom.frame() != frames.zoom {
-                layout_writes::record_in_window(Writer::TrafficLights, self.native_window());
-                buttons.zoom.setFrame(frames.zoom);
-                buttons.zoom.updateTrackingAreas();
-            }
-            if titlebar_container.frame() != frames.titlebar {
-                layout_writes::record_in_window(Writer::TrafficLights, self.native_window());
-                titlebar_container.setFrame(frames.titlebar);
-                titlebar_container.updateTrackingAreas();
-            }
+    fn schedule_host_button_restore(&mut self) {
+        let Some(frames) = self.traffic_light_frames.take() else {
+            return;
+        };
+        let window = self.native_window().retain();
+        let host = Retained::as_ptr(&window) as usize;
+        let token = hold_host_restore(host, frames);
+        let background = self.background_executor.clone();
+        self.foreground_executor
+            .spawn(async move {
+                layout_writes::after_callbacks().await;
+                while holds_host_restore(host, token) && sheet_holds_theme_widgets(&window) {
+                    background.timer(SHEET_END_POLL).await;
+                    layout_writes::after_callbacks().await;
+                }
+                if let Some(frames) = take_host_restore(host, Some(token)) {
+                    Self::restore_traffic_light_frames(&window, frames);
+                }
+            })
+            .detach();
+    }
+
+    fn restore_traffic_light_frames(window: &NSWindow, frames: TrafficLightFrames) {
+        if !finite_rect(frames.titlebar)
+            || !finite_rect(frames.close)
+            || !finite_rect(frames.minimize)
+            || !finite_rect(frames.zoom)
+        {
+            return;
+        }
+        let Some(buttons) = Self::buttons_of(window) else {
+            return;
+        };
+        let Some(titlebar_container) = Self::titlebar_container(&buttons.close) else {
+            return;
+        };
+
+        if buttons.close.frame() != frames.close {
+            layout_writes::record_in_window(Writer::TrafficLights, window);
+            buttons.close.setFrame(frames.close);
+            buttons.close.updateTrackingAreas();
+        }
+        if buttons.minimize.frame() != frames.minimize {
+            layout_writes::record_in_window(Writer::TrafficLights, window);
+            buttons.minimize.setFrame(frames.minimize);
+            buttons.minimize.updateTrackingAreas();
+        }
+        if buttons.zoom.frame() != frames.zoom {
+            layout_writes::record_in_window(Writer::TrafficLights, window);
+            buttons.zoom.setFrame(frames.zoom);
+            buttons.zoom.updateTrackingAreas();
+        }
+        if titlebar_container.frame() != frames.titlebar {
+            layout_writes::record_in_window(Writer::TrafficLights, window);
+            titlebar_container.setFrame(frames.titlebar);
+            titlebar_container.updateTrackingAreas();
         }
     }
 
@@ -1321,10 +1382,8 @@ impl MacWindow {
         let (focus, show, fast_popup) = crate::fast::anchored_popup::prepare(&kind, focus, show);
         let fast_renderer_context = renderer_context.clone();
         autoreleasepool(|_| unsafe {
-            if let Some(host) = host_window
-                && hosted::window_state(host.window_ptr().cast()).is_some()
-            {
-                anyhow::bail!("this NSWindow already hosts a GPUI window");
+            if let Some(host) = host_window {
+                hosted::prepare(host.window_ptr().cast())?;
             }
             let renderer = renderer::new_renderer(
                 renderer_context.clone(),
@@ -1463,6 +1522,7 @@ impl MacWindow {
                 renderer,
                 instance_buffer_pool: renderer_context,
                 drawable_parking,
+                drawable_acquisition: frame_drawable::Acquisition::default(),
                 idle_park_scheduled: false,
                 last_frame_at: std::time::Instant::now(),
                 first_frame: first_frame::FirstFrame::from_env(),
@@ -1494,6 +1554,8 @@ impl MacWindow {
                     .and_then(|titlebar| titlebar.traffic_light_position),
                 native_titlebar_visible: true,
                 traffic_light_frames: None,
+                traffic_lights_await_sheet_end: false,
+                pending_titlebar_visibility: false,
                 pre_fullscreen_traffic_light_frames: None,
                 transparent_titlebar: host_window.is_none()
                     && titlebar
@@ -1516,7 +1578,8 @@ impl MacWindow {
                 toggle_tab_bar_callback: None,
                 activated_least_once: false,
                 closed: Arc::new(AtomicBool::new(false)),
-                in_display_layer: false,
+                pending_resize: false,
+                pending_move: false,
                 pending_appearance_change: false,
                 delivered_appearance: None,
                 pending_traffic_light_layout: false,
@@ -1553,7 +1616,12 @@ impl MacWindow {
 
             if host_window.is_some() {
                 let host = hosted::Host::attach(&window.0, native_window, native_view);
-                window.0.lock().host = Some(host);
+                let mut lock = window.0.lock();
+                lock.host = Some(host);
+                if let Some(frames) = take_host_restore(native_window as usize, None) {
+                    lock.traffic_light_frames = Some(frames);
+                }
+                drop(lock);
                 let () = msg_send![
                     native_view,
                     registerForDraggedTypes: &*external_drop::dragged_types()
@@ -1733,6 +1801,10 @@ impl MacWindow {
     }
 
     fn draw_scene(&self, scene: &gpui::Scene) -> bool {
+        if layout_writes::in_layout_or_display_callback() {
+            self.draw_with_next_commit();
+            return false;
+        }
         if self.0.lock().keeps_drawables_parked() {
             let mut this = self.0.lock();
             this.unpresented_frames = 0;
@@ -1829,10 +1901,7 @@ impl MacWindow {
             }
             return drew;
         }
-        let drew = frame_drawable::in_transaction(|| {
-            self.present_and_place(this, drawable, scene, native_view_layout)
-        });
-        frame_drawable::flush_transaction();
+        let drew = self.present_and_place(this, drawable, scene, native_view_layout);
         let mut this = self.0.lock();
         this.renderer.set_presents_with_transaction(false);
         if had_display_link {
@@ -2034,7 +2103,13 @@ impl Drop for MacWindow {
         let blurred_view = this.blurred_view.take();
         if let Some(mut detached) = detached {
             if !host_closed {
-                this.restore_traffic_light();
+                if layout_writes::in_layout_or_display_callback()
+                    || this.holds_traffic_lights_for_sheet()
+                {
+                    this.schedule_host_button_restore();
+                } else {
+                    this.restore_traffic_light();
+                }
             }
             let foreground_executor = this.foreground_executor.clone();
             drop(this);
@@ -2046,6 +2121,7 @@ impl Drop for MacWindow {
             }
             foreground_executor
                 .spawn(async move {
+                    layout_writes::after_callbacks().await;
                     detached.finish(native_views.into_iter().chain(blurred_view), host_closed);
                     if let Some(glass) = glass {
                         glass.remove();
@@ -2076,6 +2152,7 @@ impl Drop for MacWindow {
         ));
         foreground_executor
             .spawn(async move {
+                layout_writes::after_callbacks().await;
                 unsafe {
                     if let Some(parent) = sheet_parent {
                         let _: () = msg_send![parent, endSheet: window];
@@ -2122,6 +2199,7 @@ impl PlatformWindow for MacWindow {
         let closed = this.closed.clone();
         this.foreground_executor
             .spawn(async move {
+                layout_writes::after_callbacks().await;
                 if_window_not_closed(closed, || unsafe {
                     let _: () = msg_send![window, setContentSize: NSSize {
                         width: size.width.as_f32() as f64,
@@ -2311,7 +2389,13 @@ impl PlatformWindow for MacWindow {
     fn set_native_titlebar_visibility(&self, visible: bool) {
         let mut state = self.0.lock();
         state.native_titlebar_visible = visible;
-        state.update_native_titlebar_visibility();
+        if layout_writes::in_layout_or_display_callback() {
+            state.pending_titlebar_visibility = true;
+            drop(state);
+            schedule_traffic_light_layout(&self.0);
+        } else {
+            state.update_native_titlebar_visibility();
+        }
     }
 
     fn set_traffic_light_position(&self, position: Point<Pixels>) {
@@ -2320,7 +2404,7 @@ impl PlatformWindow for MacWindow {
         if state.in_frame_callback {
             return;
         }
-        if layout_writes::in_layout_callback() {
+        if layout_writes::in_layout_or_display_callback() {
             drop(state);
             schedule_traffic_light_layout(&self.0);
             return;
@@ -2503,7 +2587,7 @@ impl PlatformWindow for MacWindow {
             let title = ns_string(title);
             let _: () = msg_send![app, changeWindowsItem:window, title:title, filename:false];
             let _: () = msg_send![window, setTitle: title];
-            self.0.lock().move_traffic_light();
+            place_traffic_lights(&self.0);
         }
     }
 
@@ -2595,7 +2679,7 @@ impl PlatformWindow for MacWindow {
 
         // Changing the document edited state resets the traffic light position,
         // so we have to move it again.
-        self.0.lock().move_traffic_light();
+        place_traffic_lights(&self.0);
     }
 
     fn set_document_path(&self, path: Option<&std::path::Path>) {
@@ -2607,7 +2691,7 @@ impl PlatformWindow for MacWindow {
 
         // Changing the document path state resets the traffic light position,
         // so we have to move it again.
-        self.0.lock().move_traffic_light();
+        place_traffic_lights(&self.0);
     }
 
     fn show_character_palette(&self) {
@@ -2981,22 +3065,6 @@ impl PlatformWindow for MacWindow {
         }
         lock.note_frame_activity();
         if !lock.commit_request.request() {
-            return;
-        }
-        if lock.in_display_layer {
-            let executor = lock.foreground_executor.clone();
-            let closed = lock.closed.clone();
-            let weak_state = Rc::downgrade(&self.0);
-            drop(lock);
-            executor
-                .spawn(async move {
-                    if_window_not_closed(closed, || {
-                        if let Some(state) = weak_state.upgrade() {
-                            schedule_commit_display(&state);
-                        }
-                    });
-                })
-                .detach();
             return;
         }
         drop(lock);
@@ -3613,7 +3681,30 @@ fn restore_visual_effects(
     );
 }
 
-fn update_backdrop(window_state: &Mutex<MacWindowState>) {
+fn after_window_callbacks(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    action: impl FnOnce(&Rc<Mutex<MacWindowState>>) + 'static,
+) {
+    let weak = Rc::downgrade(window_state);
+    let lock = window_state.lock();
+    let closed = lock.closed.clone();
+    lock.foreground_executor
+        .spawn(async move {
+            layout_writes::after_callbacks().await;
+            if let Some(state) = weak.upgrade()
+                && !closed.load(Ordering::Acquire)
+            {
+                action(&state);
+            }
+        })
+        .detach();
+}
+
+fn update_backdrop(window_state: &Rc<Mutex<MacWindowState>>) {
+    if layout_writes::in_layout_or_display_callback() {
+        after_window_callbacks(window_state, update_backdrop);
+        return;
+    }
     let (host, backdrop, spec, gradients, scale_factor, is_key, keeps_key, fullscreen) = {
         let mut lock = window_state.lock();
         let liquid = lock.background_appearance == WindowBackgroundAppearance::LiquidGlass;
@@ -3657,7 +3748,7 @@ fn update_backdrop(window_state: &Mutex<MacWindowState>) {
     }
 }
 
-fn sync_fullscreen_backdrop(window_state: &Mutex<MacWindowState>) {
+fn sync_fullscreen_backdrop(window_state: &Rc<Mutex<MacWindowState>>) {
     let needs_update = {
         let lock = window_state.lock();
         lock.backdrop
@@ -4406,6 +4497,7 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
         .spawn({
             let window_state = window_state.clone();
             async move {
+                layout_writes::after_callbacks().await;
                 let mut state = window_state.lock();
                 let visibility = visibility(&state);
                 if state.last_visibility == Some(visibility) {
@@ -4422,31 +4514,41 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
         .detach();
 }
 
+fn traffic_light_request_without_frame<P: deferred_presents::Pending>(
+    requests: &traffic_lights::TrafficLightRequests,
+    presents: &deferred_presents::DeferredPresents<P, native_views::Layout>,
+) -> Option<traffic_lights::TrafficLightRequest> {
+    let request = requests.pending()?;
+    let frame_owned = presents.holds_layout(|layout| layout.traffic_light == Some(request));
+    (!frame_owned).then_some(request)
+}
+
+fn place_traffic_lights(window_state: &Rc<Mutex<MacWindowState>>) {
+    if layout_writes::in_layout_or_display_callback() {
+        schedule_traffic_light_layout(window_state);
+    } else {
+        window_state.lock().move_traffic_light();
+    }
+}
+
 fn schedule_traffic_light_layout(window_state: &Rc<Mutex<MacWindowState>>) {
-    let (executor, closed) = {
-        let mut lock = window_state.lock();
-        if lock.closed.load(Ordering::Acquire) || lock.pending_traffic_light_layout {
-            return;
+    let mut lock = window_state.lock();
+    if lock.closed.load(Ordering::Acquire) || lock.pending_traffic_light_layout {
+        return;
+    }
+    lock.pending_traffic_light_layout = true;
+    drop(lock);
+    after_window_callbacks(window_state, |state| {
+        let mut lock = state.lock();
+        lock.pending_traffic_light_layout = false;
+        match traffic_light_request_without_frame(
+            &lock.traffic_light_requests,
+            &lock.deferred_presents,
+        ) {
+            Some(request) => lock.apply_traffic_light_request(request),
+            None => lock.move_traffic_light(),
         }
-        lock.pending_traffic_light_layout = true;
-        (lock.foreground_executor.clone(), lock.closed.clone())
-    };
-    let weak_state = Rc::downgrade(window_state);
-    executor
-        .spawn(async move {
-            if_window_not_closed(closed, || {
-                if let Some(state) = weak_state.upgrade() {
-                    let mut lock = state.lock();
-                    lock.pending_traffic_light_layout = false;
-                    if let Some(request) = lock.traffic_light_requests.pending() {
-                        lock.apply_traffic_light_request(request);
-                    } else {
-                        lock.move_traffic_light();
-                    }
-                }
-            });
-        })
-        .detach();
+    });
 }
 
 extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -4476,13 +4578,25 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
 /// the screen together instead of showing a stretched or empty layer.
 fn present_unparked_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+    let drawable = frame_drawable::immediate(window_state, |state| {
+        if layout_writes::in_layout_or_display_callback() {
+            return false;
+        }
+        state.stop_display_link();
+        true
+    });
     let mut lock = window_state.lock();
+    lock.commit_request.take();
+    let Some(drawable) = drawable.filter(|drawable| lock.update_can_draw(drawable)) else {
+        lock.commit_request.require_next_frame();
+        return;
+    };
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
-    lock.commit_request.take();
-    lock.stop_display_link();
     lock.renderer.set_presents_with_transaction(true);
+    lock.renderer.set_display_link_attached(true);
+    lock.renderer.set_frame_drawable(Some(drawable));
     drop(lock);
     callback(RequestFrameOptions {
         require_presentation: true,
@@ -4492,7 +4606,69 @@ fn present_unparked_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     });
     let mut lock = window_state.lock();
     lock.request_frame_callback = Some(callback);
+    lock.renderer.set_display_link_attached(false);
     lock.renderer.set_presents_with_transaction(false);
+}
+
+const SHEET_DIMMING_VIEW_CLASS: &CStr = c"NSSheetEffectDimmingView";
+const SHEET_END_POLL: Duration = Duration::from_millis(50);
+
+thread_local! {
+    static HOST_RESTORES: RefCell<Vec<(usize, u64, TrafficLightFrames)>> = const { RefCell::new(Vec::new()) };
+    static NEXT_HOST_RESTORE: Cell<u64> = const { Cell::new(0) };
+}
+
+fn hold_host_restore(host: usize, frames: TrafficLightFrames) -> u64 {
+    let token = NEXT_HOST_RESTORE.with(|next| {
+        next.set(next.get() + 1);
+        next.get()
+    });
+    HOST_RESTORES.with_borrow_mut(|restores| {
+        restores.retain(|(held, _, _)| *held != host);
+        restores.push((host, token, frames));
+    });
+    token
+}
+
+fn holds_host_restore(host: usize, token: u64) -> bool {
+    HOST_RESTORES.with_borrow(|restores| {
+        restores
+            .iter()
+            .any(|(held, held_token, _)| *held == host && *held_token == token)
+    })
+}
+
+fn take_host_restore(host: usize, token: Option<u64>) -> Option<TrafficLightFrames> {
+    HOST_RESTORES.with_borrow_mut(|restores| {
+        let index = restores.iter().position(|(held, held_token, _)| {
+            *held == host && token.is_none_or(|token| token == *held_token)
+        })?;
+        Some(restores.remove(index).2)
+    })
+}
+
+fn sheet_holds_theme_widgets(window: &NSWindow) -> bool {
+    let sheet: *mut AnyObject = unsafe { msg_send![window, attachedSheet] };
+    if !sheet.is_null() {
+        return true;
+    }
+    let Some(theme_frame) = window
+        .contentView()
+        .and_then(|content_view| unsafe { content_view.superview() })
+    else {
+        return false;
+    };
+    theme_frame.subviews().iter().any(|view| {
+        let object: &AnyObject = view.as_ref();
+        object.class().name() == SHEET_DIMMING_VIEW_CLASS
+    })
+}
+
+extern "C" fn window_did_end_sheet(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    let Some(window_state) = (unsafe { window_state_if_set(this) }) else {
+        return;
+    };
+    schedule_traffic_light_layout(&window_state);
 }
 
 extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -4500,7 +4676,12 @@ extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     layout_guard.record(Writer::Callback, lock.native_window());
-    lock.move_traffic_light();
+    if layout_guard.is_nested() {
+        drop(lock);
+        schedule_traffic_light_layout(&window_state);
+    } else {
+        lock.move_traffic_light();
+    }
 }
 
 extern "C" fn window_will_enter_fullscreen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -4586,7 +4767,23 @@ fn ns_error_description(error: *mut AnyObject) -> String {
 
 extern "C" fn window_did_move(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.as_ref().lock();
+    let mut lock = window_state.lock();
+    if lock.pending_move || lock.moved_callback.is_none() {
+        return;
+    }
+    if layout_writes::in_layout_or_display_callback() {
+        lock.pending_move = true;
+        drop(lock);
+        after_window_callbacks(&window_state, deliver_move);
+    } else {
+        drop(lock);
+        deliver_move(&window_state);
+    }
+}
+
+fn deliver_move(window_state: &Rc<Mutex<MacWindowState>>) {
+    let mut lock = window_state.lock();
+    lock.pending_move = false;
     if let Some(mut callback) = lock.moved_callback.take() {
         drop(lock);
         callback();
@@ -4594,8 +4791,28 @@ extern "C" fn window_did_move(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     }
 }
 
-// Update the window scale factor and drawable size, and call the resize callback if any.
-fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
+fn notify_resize(window_state: &Rc<Mutex<MacWindowState>>, nested: bool) {
+    let mut lock = window_state.lock();
+    if lock.pending_resize || lock.resize_callback.is_none() {
+        return;
+    }
+    if nested {
+        lock.pending_resize = true;
+        drop(lock);
+        after_window_callbacks(window_state, |state| {
+            state.lock().pending_resize = false;
+            notify_resize(state, false);
+        });
+    } else if let Some(mut callback) = lock.resize_callback.take() {
+        let content_size = lock.content_size();
+        let scale_factor = lock.scale_factor();
+        drop(lock);
+        callback(content_size, scale_factor);
+        window_state.lock().resize_callback = Some(callback);
+    }
+}
+
+fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>, nested: bool) {
     let mut lock = window_state.as_ref().lock();
     let scale_factor = lock.scale_factor();
     let size = lock.content_size();
@@ -4613,13 +4830,8 @@ fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
     lock.set_drawable_size(drawable_size);
     crate::fast::composition::scale_factor_changed(&mut lock, scale_factor, drawable_size);
 
-    if let Some(mut callback) = lock.resize_callback.take() {
-        let content_size = lock.content_size();
-        let scale_factor = lock.scale_factor();
-        drop(lock);
-        callback(content_size, scale_factor);
-        window_state.as_ref().lock().resize_callback = Some(callback);
-    };
+    drop(lock);
+    notify_resize(window_state, nested);
 }
 
 extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -4637,7 +4849,10 @@ extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObje
         lock.start_display_link(&window_state);
     }
     drop(lock);
-    update_window_scale_factor(&window_state);
+    update_window_scale_factor(
+        &window_state,
+        layout_writes::in_layout_or_display_callback(),
+    );
     report_display_change(&window_state);
 }
 
@@ -4649,6 +4864,7 @@ fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
         .spawn({
             let window_state = window_state.clone();
             async move {
+                layout_writes::after_callbacks().await;
                 let callback = window_state.lock().display_changed_callback.take();
                 if let Some(mut callback) = callback {
                     callback();
@@ -4660,7 +4876,6 @@ fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
 }
 
 extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *mut AnyObject) {
-    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     let is_active = lock.native_window().isKeyWindow();
@@ -4709,23 +4924,8 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
         }
 
         if lock.activated_least_once {
-            if let Some(mut callback) = lock.request_frame_callback.take() {
-                crate::fast::composition::set_presents_with_transaction(&mut lock, true);
-                lock.stop_display_link();
-                drop(lock);
-                callback(RequestFrameOptions {
-                    signal_at,
-                    signal_source: FrameRequestSource::NativeCallback,
-                    ..Default::default()
-                });
-
-                let mut lock = window_state.lock();
-                if !lock.closed.load(Ordering::Acquire) {
-                    lock.request_frame_callback = Some(callback);
-                    crate::fast::composition::set_presents_with_transaction(&mut lock, false);
-                    lock.start_display_link(&window_state);
-                }
-            }
+            drop(lock);
+            present_commit_frame(&window_state);
         } else {
             lock.activated_least_once = true;
         }
@@ -4733,6 +4933,7 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
 
     executor
         .spawn(async move {
+            layout_writes::after_callbacks().await;
             let mut lock = window_state.as_ref().lock();
             if lock.closed.load(Ordering::Acquire) {
                 return;
@@ -4800,7 +5001,7 @@ extern "C" fn view_did_change_backing_properties(this: &AnyObject, _: Sel) {
     let layout_guard = layout_writes::enter_layout_callback();
     let window_state = unsafe { get_window_state(this) };
     layout_guard.record(Writer::Callback, window_state.lock().native_window());
-    update_window_scale_factor(&window_state);
+    update_window_scale_factor(&window_state, layout_guard.is_nested());
 }
 
 extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
@@ -4836,39 +5037,56 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
     lock.set_drawable_size(drawable_size);
     crate::fast::composition::drawable_size_changed(&mut lock, drawable_size);
 
-    if let Some(mut callback) = lock.resize_callback.take() {
-        let content_size = lock.content_size();
-        let scale_factor = lock.scale_factor();
-        drop(lock);
-        callback(content_size, scale_factor);
-        window_state.lock().resize_callback = Some(callback);
-    };
-}
-
-struct DisplayLayerGuard<'a>(&'a Rc<Mutex<MacWindowState>>);
-
-impl Drop for DisplayLayerGuard<'_> {
-    fn drop(&mut self) {
-        self.0.lock().in_display_layer = false;
-    }
+    drop(lock);
+    notify_resize(&window_state, layout_guard.is_nested());
 }
 
 extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let display_guard = layout_writes::enter_display_callback();
-    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.lock();
+    let lock = window_state.lock();
     if lock.closed.load(Ordering::Acquire) {
         return;
     }
     display_guard.record(Writer::Callback, lock.native_window());
+    queue_display_frame(&window_state, lock);
+}
+
+fn queue_display_frame(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    mut lock: parking_lot::MutexGuard<'_, MacWindowState>,
+) {
+    if lock.request_frame_callback.is_some() && lock.commit_request.display() {
+        drop(lock);
+        schedule_commit_display(window_state);
+    }
+}
+
+fn present_commit_frame(window_state: &Rc<Mutex<MacWindowState>>) {
+    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+    let mut lock = window_state.lock();
+    if lock.closed.load(Ordering::Acquire) {
+        return;
+    }
+    if layout_writes::in_layout_or_display_callback() {
+        queue_display_frame(window_state, lock);
+        return;
+    }
+    if let FrameSource::Metal(frames) = &lock.frame_source
+        && frames.is_in_gesture_mode()
+    {
+        let frames = frames.clone();
+        drop(lock);
+        frames.mark_gesture_wanted();
+        gesture_present::present_if_due(window_state, &frames);
+        return;
+    }
     if let Some(mut callback) = lock.request_frame_callback.take() {
-        let requested = lock.commit_request.take();
-        lock.in_display_layer = true;
+        let pending = lock.drawable_acquisition.is_pending();
+        let requested = lock.commit_request.take_for_layer(pending);
         crate::fast::composition::set_presents_with_transaction(&mut lock, true);
         lock.stop_display_link();
         drop(lock);
-        let _guard = DisplayLayerGuard(&window_state);
         callback(RequestFrameOptions {
             signal_at,
             signal_source: FrameRequestSource::NativeCallback,
@@ -4882,9 +5100,9 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
         }
         lock.request_frame_callback = Some(callback);
         crate::fast::composition::set_presents_with_transaction(&mut lock, false);
-        lock.start_display_link(&window_state);
+        lock.start_display_link(window_state);
         drop(lock);
-        native_views::check_pointer_after_frame(&window_state);
+        native_views::check_pointer_after_frame(window_state);
     }
 }
 
@@ -4995,32 +5213,26 @@ extern "C" fn commit_display_before_waiting(
     let action = {
         let mut lock = state.lock();
         let closed = lock.closed.load(Ordering::Acquire);
-        match lock
-            .commit_request
+        lock.commit_request
             .before_waiting(closed, std::time::Instant::now())
-        {
-            commit_request::BeforeWaiting::Idle => return,
-            commit_request::BeforeWaiting::Commit => Ok(lock.native_view.as_ptr()),
-            commit_request::BeforeWaiting::YieldFor(remaining) => {
-                let foreground = lock.foreground_executor.clone();
-                let background = lock.background_executor.clone();
-                let closed = lock.closed.clone();
-                let weak_state = Rc::downgrade(&state);
-                Err((foreground, background, closed, weak_state, remaining))
-            }
-        }
     };
+    use commit_request::BeforeWaiting;
     match action {
-        Ok(view) => request_commit_display(view),
-        Err((foreground, background, closed, weak_state, remaining)) => {
-            foreground
+        BeforeWaiting::Idle => {}
+        BeforeWaiting::Commit => present_commit_frame(&state),
+        BeforeWaiting::AfterCallback | BeforeWaiting::YieldFor(_) => {
+            let lock = state.lock();
+            let background = lock.background_executor.clone();
+            let weak = Rc::downgrade(&state);
+            lock.foreground_executor
                 .spawn(async move {
-                    background.timer(remaining).await;
-                    if_window_not_closed(closed, || {
-                        if let Some(state) = weak_state.upgrade() {
-                            schedule_commit_display(&state);
-                        }
-                    });
+                    if let BeforeWaiting::YieldFor(remaining) = action {
+                        background.timer(remaining).await;
+                    }
+                    layout_writes::after_callbacks().await;
+                    if let Some(state) = weak.upgrade() {
+                        schedule_commit_display(&state);
+                    }
                 })
                 .detach();
         }
@@ -5059,41 +5271,30 @@ fn schedule_commit_display(window_state: &Rc<Mutex<MacWindowState>>) {
         }
     };
     if !scheduled {
-        let view = {
-            let mut lock = window_state.lock();
-            let closed = lock.closed.load(Ordering::Acquire);
-            if !lock.commit_request.observer_failed(closed) {
-                return;
+        after_window_callbacks(window_state, |state| {
+            let mut lock = state.lock();
+            if lock.commit_request.observer_failed() {
+                drop(lock);
+                present_commit_frame(state);
             }
-            lock.native_view.as_ptr()
-        };
-        request_commit_display(view);
+        });
     }
-}
-
-fn request_commit_display(view: *mut AnyObject) {
-    unsafe {
-        let layer: *mut AnyObject = msg_send![view, layer];
-        if !layer.is_null() {
-            let _: () = msg_send![layer, setNeedsDisplay];
-        } else {
-            let view = &*view.cast::<NSView>();
-            view.setNeedsDisplay(true);
-        }
-    }
-    frame_drawable::flush_transaction();
 }
 
 extern "C" fn step(view: *mut c_void) {
     let view = view as *mut AnyObject;
     let window_state = unsafe { get_window_state(&*view) };
+    if layout_writes::in_layout_or_display_callback() {
+        return;
+    }
     let mut lock = window_state.lock();
     if lock.closed.load(Ordering::Acquire) {
         return;
     }
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
-        let requested = lock.commit_request.take();
+        let pending = lock.drawable_acquisition.is_pending();
+        let requested = lock.commit_request.take_for_layer(pending);
         let signal = match &lock.frame_source {
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.take_signal(),
             _ => None,
@@ -5201,7 +5402,7 @@ fn metal_frame(
         return;
     };
     let metal_frames = metal_frames.clone();
-    if !lock.update_can_draw(&update.drawable()) {
+    if layout_writes::in_layout_or_display_callback() || !lock.update_can_draw(&update.drawable()) {
         drop(lock);
         metal_frames.wake();
         return;
@@ -5505,6 +5706,7 @@ extern "C" fn view_did_change_effective_appearance(this: &AnyObject, _: Sel) {
         let weak_state = Rc::downgrade(&state);
         executor
             .spawn(async move {
+                layout_writes::after_callbacks().await;
                 if_window_not_closed(closed, || {
                     let Some(state) = weak_state.upgrade() else {
                         return;
@@ -5975,9 +6177,8 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
             msg_send![super(this, class!(NSWindow)), toggleTabBar:ptr::null_mut::<AnyObject>()];
 
         let window_state = get_window_state(this);
+        place_traffic_lights(&window_state);
         let mut lock = window_state.as_ref().lock();
-        lock.move_traffic_light();
-
         if let Some(mut callback) = lock.toggle_tab_bar_callback.take() {
             drop(lock);
             callback();

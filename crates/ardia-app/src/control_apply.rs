@@ -7,6 +7,7 @@ use ardia_state::model::TabPin;
 use ardia_state::{BrowserState, GroupId, ProfileId, TabId, WindowId};
 use serde_json::{Map, Value, json};
 
+use crate::control_apply_closes as closes;
 use crate::control_methods::{eligible_kind, eligible_tab, last_focused_eligible};
 use crate::control_ops::{NO_GROUP_ICON, NO_ROW_ICON, Op, result_ref};
 use crate::control_workspace::{
@@ -321,13 +322,15 @@ impl<'a> Runner<'a> {
     }
 
     fn act(&self, action: Action) -> Option<Outcome> {
-        match crate::close_warnings::without_warnings(|| self.c.dispatch_action(action)) {
-            Ok(outcome) => Some(outcome),
-            Err(problem) => {
-                log::debug!("an apply op changed nothing: {problem}");
-                None
-            }
+        if self.folders.is_none()
+            && crate::sync_engine::ui_bridge::can_build(self.c)
+            && crate::shared_folders::removed_group(&action, &self.s()).is_some()
+        {
+            return None;
         }
+        crate::close_warnings::without_warnings(|| self.c.dispatch_action(action))
+            .inspect_err(|problem| log::debug!("an apply op changed nothing: {problem}"))
+            .ok()
     }
 
     fn kept_open(&self, state: &BrowserState, group: &GroupId) -> bool {
@@ -2060,18 +2063,17 @@ impl<'a> Runner<'a> {
     fn remove_group(&self, op: &Op) -> Done<OpResult> {
         let g = self.group_ref(op.get("group").unwrap_or(&Value::Null), &Self::any_scope)?;
         self.refuse_kept_open(&g, "remove")?;
-        let state = self.s();
         let target = if op.name == "group.ungroup" {
             Arc::clone(&g)
         } else {
-            closed_group_for(&state, &g)
+            closed_group_for(&self.s(), &g)
         };
         let mut named = self.labelled(&target.id);
         self.refuse_kept_open(&target, "remove")?;
         if op.name != "group.ungroup" {
             self.guard_emptied(&target.tab_ids.iter().cloned().collect(), &[])?;
         }
-        let tabs: Vec<String> = target.tab_ids.iter().map(|t| t.to_string()).collect();
+        let pending = closes::GroupClose::before(self.c, op.name, &target);
         self.act(match op.name {
             "group.ungroup" => Action::Ungroup {
                 group: g.id.clone(),
@@ -2084,9 +2086,9 @@ impl<'a> Runner<'a> {
             },
         });
         if self.s().group(target.id.as_str()).is_some() {
-            return Err(fail(format!("group {} is still there.", target.id)));
+            named.outcomes = Some(pending.waits().map_err(fail)?);
         }
-        named.tabs = Some(tabs);
+        named.tabs = Some(target.tab_ids.iter().map(ToString::to_string).collect());
         Ok(named)
     }
 
@@ -2133,7 +2135,7 @@ impl<'a> Runner<'a> {
                         tabs: vec![id.clone()],
                         last_closes_window: false,
                     });
-                    "asleep"
+                    closes::unloaded(self.c, id)
                 }
                 Some(t) if !t.page.has_page() => "already",
                 Some(_) => {
@@ -2188,14 +2190,12 @@ impl<'a> Runner<'a> {
             tabs: ids.clone(),
             last_closes_window: false,
         });
-        let state = self.s();
-        if let Some(left) = ids
-            .iter()
-            .find(|id| state.tab(id.as_str()).is_some() && !state.in_pinned_container(id.as_str()))
-        {
-            return Err(fail(format!("tab {left} is still open.")));
-        }
-        Ok(OpResult::tabs(&ids))
+        let outcomes = closes::tab_close_outcomes(self.c, &self.s(), &ids)
+            .map_err(|left| fail(format!("tab {left} is still open.")))?;
+        Ok(OpResult {
+            outcomes,
+            ..OpResult::tabs(&ids)
+        })
     }
 
     fn rename(&self, op: &Op) -> Done<OpResult> {

@@ -216,6 +216,53 @@ class LinuxAppHostTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stdout, 'ok\n')
 
+    def test_a_tab_an_extension_opens_stays_in_the_window_it_was_opened_in(self):
+        host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        adopt = host[host.index('content::WebContents* offered = FindOffered(adopt);'):]
+        adopt = adopt[:adopt.index('offers_.erase(*adopt_id);')]
+        stays = adopt.index('!StaysWhereOpened(offered, parent) &&')
+        self.assertLess(stays, adopt.index('!PlaceTabInParent(offered, parent, key)'))
+        rule = host[host.index('bool StaysWhereOpened(content::WebContents* contents, uint64_t parent) {'):]
+        rule = rule[:rule.index('\n  }\n')]
+        for condition in (
+            'found == hosted_.end()',
+            'found->second.parent != parent',
+            'found->second.profile !=',
+            '!model->GetOpenerOfTabAt(index)',
+            '!contents->GetFirstWebContentsInLiveOriginalOpenerChain()',
+        ):
+            self.assertIn(condition, rule)
+
+    def test_moving_a_tab_to_another_window_leaves_the_tabs_that_share_its_browser(self):
+        host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        place = host[host.index('bool PlaceTabInParent(content::WebContents* contents,'):]
+        place = place[:place.index('\n  }\n')]
+        whole = place.index('if (owns_browser && from->GetTabStripModel()->count() == 1) {')
+        moved = place.index('if (!MoveTab(contents, from, target)) {')
+        self.assertLess(whole, moved)
+        self.assertIn('left->second.owner_key.clear();', place[moved:])
+
+    def test_showing_a_tab_that_shares_a_browser_leaves_the_tab_shown_before_it_hidden(self):
+        host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        show = host[host.index('base::DictValue ShowTab(const base::DictValue& args, uint64_t parent) {'):]
+        show = show[:show.index('base::DictValue CloseTab(')]
+        left = show.index('if (!hosted.shown.empty() && hosted.shown != key) {')
+        self.assertIn('previous && previous != contents && BrowserOf(previous) == browser', show[left:left + 300])
+        self.assertIn('NoteShownTabLeft(browser, previous);', show[left:left + 300])
+        self.assertLess(show.index('model->ActivateTabAt(index);'), left)
+        self.assertLess(left, show.index('hosted.shown = key;'))
+        self.assertLess(show.index('hosted.shown = key;'), show.index('NoteTabShownByHost(contents, true);'))
+
+    def test_a_bound_tab_already_in_the_window_it_is_placed_in_does_not_move(self):
+        host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        place = host[host.index('bool PlaceTabInParent(content::WebContents* contents,'):]
+        place = place[:place.index('\n  }\n')]
+        stays = place.index('current->second.parent == parent &&\n'
+                            '        (current->second.owner_key == key || (bound && bound->key() == key))) {\n'
+                            '      return true;')
+        self.assertLess(stays, place.index('Browser* target = NewPage(parent, profile);'))
+        self.assertIn('current->second.profile == profile &&', place[stays - 120:stays])
+
     def test_every_call_into_the_app_library_skips_cfi(self):
         helper = (LINUX / 'ac_linux_app_call.h').read_text()
         self.assertIn('clang::no_sanitize("cfi-icall")', helper)
@@ -368,11 +415,39 @@ Log("stop_fn_(now)", 'x', 1'000);
         self.assertLess(show.index('ShowInactive()'), show.index('NoteTabShownByHost(contents, true);'))
         self.assertLess(show.index('NoteTabShownByHost(contents, true);'), show.index('contents->UpdateWebContentsVisibility(content::Visibility::VISIBLE);'))
 
+    def test_the_shell_reads_paste_text_from_chromiums_copy_paste_clipboard(self):
+        host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        ops = host[host.index('void DispatchEngineOp('):host.index('void CloseBrowsersOfProfile(')]
+        self.assertIn('if (op == "readClipboardText") {\n      ReadClipboardText(std::move(reply));', ops)
+        read = host[host.index('static void ReadClipboardText('):host.index('void DispatchEngineOp(')]
+        posted = read[:read.index('static void ReadClipboardTextOutsideTheCaller(')]
+        self.assertIn('GetCurrentDefault()->PostTask(', posted)
+        self.assertIn('base::BindOnce(&LinuxAppHost::ReadClipboardTextOutsideTheCaller,', posted)
+        self.assertNotIn('ReadText(', posted)
+        self.assertIn('clipboard->ReadText(\n        ui::ClipboardBuffer::kCopyPaste,', read)
+        self.assertIn('result.Set("text", base::UTF16ToUTF8(text));', read)
+        self.assertIn('std::move(reply)));', read)
+
+    def test_the_shell_writes_the_apps_copies_to_chromiums_copy_paste_clipboard(self):
+        host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        ops = host[host.index('void DispatchEngineOp('):host.index('void CloseBrowsersOfProfile(')]
+        self.assertIn('if (op == "writeClipboardText") {\n      WriteClipboardText(args, std::move(reply));', ops)
+        write = host[host.index('static void WriteClipboardText('):host.index('void DispatchEngineOp(')]
+        posted = write[:write.index('static void WriteClipboardTextOutsideTheCaller(')]
+        self.assertIn('args.FindString("text")', posted)
+        self.assertIn('GetCurrentDefault()->PostTask(', posted)
+        self.assertNotIn('ScopedClipboardWriter', posted)
+        self.assertIn('ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);\n      writer.WriteText(std::move(text));', write)
+        self.assertLess(write.index('writer.WriteText('), write.index('reply.SendDict(OkDict());'))
+
     def test_a_hidden_page_stops_rendering_but_its_window_stays_mapped_for_gpui(self):
         host = (LINUX / 'ac_linux_app_host.cc').read_text()
+        left = host[host.index('void NoteShownTabLeft('):host.index('void HidePage(')]
+        self.assertIn('NoteTabShownByHost(shown, false);\n    shown->UpdateWebContentsVisibility(content::Visibility::HIDDEN);', left)
         hide = host[host.index('void HidePage('):host.index('void CreateTab(')]
-        self.assertIn('NoteTabShownByHost(shown, false);\n      shown->UpdateWebContentsVisibility(content::Visibility::HIDDEN);', hide)
+        self.assertIn('if (content::WebContents* shown = FindTab(hosted.shown)) {\n      NoteShownTabLeft(browser, shown);', hide)
         self.assertNotIn('->Hide()', hide)
+        self.assertNotIn('->Hide()', left)
         rehide = host[host.index('void AppTabObserver::OnVisibilityChanged('):host.index('void AppTabObserver::OnRecentlyAudibleChanged(')]
         self.assertIn('ShownByHost(web_contents()) != false) {\n    return;', rehide)
         self.assertIn('PostTask(', rehide)

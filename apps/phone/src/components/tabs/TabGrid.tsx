@@ -9,6 +9,7 @@ import type { DeckGeometry } from "../../lib/deckGeometry";
 import { shownTone } from "../../lib/pageTone";
 import { useHeldDeckPicture, useHeldPageTone } from "../../state/browse/deckHold";
 import { menuOpenedHaptic } from "../../state/browse/tabMenus";
+import { actionWords } from "../../lib/sharedWords";
 import { display } from "../../state/search/omnibox";
 import type { BrowserTab } from "../../state/tabs/tabModels";
 import { isUnseenReceived } from "../../lib/tabFace";
@@ -34,12 +35,15 @@ type Props = {
   geometry: DeckGeometry;
   reduceMotion: boolean;
   shown?: boolean;
+  incognito?: boolean;
+  opensIncognito?: boolean;
   covering?: Reads<string>;
   places?: MutableRefObject<GridPlaces | null>;
   onFocusFrame?: (id: string, frame: GridFrame) => void;
   onOpen: (id: string) => void;
   onClose: (id: string, swiped?: boolean) => boolean | void;
   onMove?: (id: string, before: string | null) => void;
+  onNewTab?: () => void;
 };
 
 type Leaving = { tab: BrowserTab; index: number; swiped: boolean };
@@ -48,7 +52,7 @@ type Drag = { id: string; to: number };
 
 const NO_LEAVING: Leaving[] = [];
 
-export function TabGrid({ tabs, selectedId, geometry: g, reduceMotion, shown = true, covering, places, onFocusFrame, onOpen, onClose, onMove }: Props) {
+export function TabGrid({ tabs, selectedId, geometry: g, reduceMotion, shown = true, incognito = false, opensIncognito = incognito, covering, places, onFocusFrame, onOpen, onClose, onMove, onNewTab }: Props) {
   const insets = tabGridInsets(g.safeTop, deckHeaderBottom(), g.height, g.barCenterY, controlSize.bar, g.safeSide);
   const columns = tabGridColumns(g.width - insets.side * 2, tabGridLayout.edge);
   const aspect = g.width / Math.max(g.height, 1);
@@ -68,24 +72,27 @@ export function TabGrid({ tabs, selectedId, geometry: g, reduceMotion, shown = t
   const [focusId, setFocusId] = useState(wanted);
   if (!shown && focusId !== wanted) setFocusId(wanted);
   const [viewport, setViewport] = useState(() => Math.max(g.height - viewportTop, 1));
-  const content = tabGridContentHeight(shownTabs.length, metrics);
+  const showsNewTab = Boolean(onNewTab) && shownTabs.length > 0;
+  const totalCells = shownTabs.length + (showsNewTab ? 1 : 0);
+  const content = tabGridContentHeight(totalCells, metrics);
   const [startOffset] = useState(() => {
     const focus = tabs.findIndex((tab) => tab.id === focusId);
-    return tabGridStartOffset(focus, tabs.length, columns.count, metrics.headerHeight + metrics.headerGap + metrics.faceHeight, g.height - viewportTop, insets.bottom);
+    const initialCells = tabs.length + (onNewTab && tabs.length > 0 ? 1 : 0);
+    return tabGridStartOffset(focus, initialCells, columns.count, metrics.headerHeight + metrics.headerGap + metrics.faceHeight, g.height - viewportTop, insets.bottom);
   });
   const scroll = useAnimatedRef<Animated.ScrollView>();
   const offset = useSharedValue(startOffset);
-  const [rows, setRows] = useState<TabGridRows>(() => tabGridRowsShown(startOffset, viewport, tabs.length, metrics));
+  const [rows, setRows] = useState<TabGridRows>(() => tabGridRowsShown(startOffset, viewport, tabs.length + (onNewTab && tabs.length > 0 ? 1 : 0), metrics));
   const rowsKey = useRef(`${rows.first}:${rows.last}`);
   const showRows = useCallback(
     (at: number) => {
-      const next = tabGridRowsShown(at, viewport, shownTabs.length, metrics);
+      const next = tabGridRowsShown(at, viewport, totalCells, metrics);
       const key = `${next.first}:${next.last}`;
       if (key === rowsKey.current) return;
       rowsKey.current = key;
       setRows(next);
     },
-    [viewport, shownTabs.length, metrics],
+    [viewport, totalCells, metrics],
   );
   useLayoutEffect(() => showRows(offset.value), [showRows]);
   const stride = metrics.headerHeight + metrics.headerGap + metrics.faceHeight + metrics.rowSpacing;
@@ -298,7 +305,7 @@ export function TabGrid({ tabs, selectedId, geometry: g, reduceMotion, shown = t
   const dragging = drag !== null;
 
   const mounted: { tab: BrowserTab; index: number; leaving: Leaving | null }[] = [];
-  const shownRows = shownTabs.length > 0 && (rows.last < 0 || rows.first * metrics.columns >= shownTabs.length) ? tabGridRowsShown(offset.value, viewport, shownTabs.length, metrics) : rows;
+  const shownRows = totalCells > 0 && (rows.last < 0 || rows.first * metrics.columns >= totalCells) ? tabGridRowsShown(offset.value, viewport, totalCells, metrics) : rows;
   const firstIndex = shownRows.first * metrics.columns;
   const lastIndex = (shownRows.last + 1) * metrics.columns - 1;
   shownTabs.forEach((tab, index) => {
@@ -306,29 +313,47 @@ export function TabGrid({ tabs, selectedId, geometry: g, reduceMotion, shown = t
   });
   for (const card of leaving) if (!shownTabs.some((tab) => tab.id === card.tab.id)) mounted.push({ tab: card.tab, index: card.index, leaving: card });
 
-  const cells = mounted.map(({ tab, index, leaving: going }) => (
-    <TabGridTile
-      key={tab.id}
-      tab={tab}
-      selected={tab.id === selectedId}
-      index={index}
-      metrics={metrics}
-      corner={corner}
-      aspect={aspect}
-      reduceMotion={reduceMotion}
-      lifted={tab.id === drag?.id}
-      dragging={dragging}
-      canMoveEarlier={!!onMove && index > 0}
-      canMoveLater={!!onMove && index < shownTabs.length - 1}
-      leaving={going}
-      covering={covering}
-      drag={dragHandlers}
-      onOpen={onOpen}
-      onLeave={leave}
-      onGone={gone}
-      onMoveStep={onMove ? moveStep : undefined}
-    />
-  ));
+  const cells = [
+    ...mounted.map(({ tab, index, leaving: going }) => (
+      <TabGridTile
+        key={tab.id}
+        tab={tab}
+        selected={tab.id === selectedId}
+        index={index}
+        metrics={metrics}
+        corner={corner}
+        aspect={aspect}
+        reduceMotion={reduceMotion}
+        lifted={tab.id === drag?.id}
+        dragging={dragging}
+        canMoveEarlier={!!onMove && index > 0}
+        canMoveLater={!!onMove && index < shownTabs.length - 1}
+        leaving={going}
+        covering={covering}
+        drag={dragHandlers}
+        onOpen={onOpen}
+        onLeave={leave}
+        onGone={gone}
+        onMoveStep={onMove ? moveStep : undefined}
+      />
+    )),
+    ...(showsNewTab && onNewTab && shownTabs.length >= firstIndex && shownTabs.length <= lastIndex
+      ? [
+          <TabGridNewTabTile
+            key="tab-grid-new-tab"
+            index={shownTabs.length}
+            metrics={metrics}
+            corner={corner}
+            aspect={aspect}
+            reduceMotion={reduceMotion}
+            dragging={dragging}
+            incognito={incognito}
+            opensIncognito={opensIncognito}
+            onPress={onNewTab}
+          />,
+        ]
+      : []),
+  ];
   return (
     <FadeView testID="tabGrid" top={{ length: tabGridLayout.topFade }} style={[styles.viewport, { top: viewportTop }]}>
       <Animated.ScrollView
@@ -560,6 +585,83 @@ const TabGridTile = memo(function TabGridTile({ tab, selected, index, metrics, c
   );
 });
 
+const TabGridNewTabTile = memo(function TabGridNewTabTile({
+  index,
+  metrics,
+  corner,
+  aspect,
+  reduceMotion,
+  dragging,
+  incognito,
+  opensIncognito,
+  onPress,
+}: {
+  index: number;
+  metrics: TabGridMetrics;
+  corner: number;
+  aspect: number;
+  reduceMotion: boolean;
+  dragging: boolean;
+  incognito: boolean;
+  opensIncognito: boolean;
+  onPress: () => void;
+}) {
+  const theme = useTheme();
+  const deckDark = useBackdropDark("deck", incognito);
+  const cardPress = usePressStyle("icon");
+  const spot = tabGridSpot(index, metrics);
+  const x = useSharedValue(spot.x);
+  const y = useSharedValue(spot.y);
+  const placed = useRef(spot);
+  useLayoutEffect(() => {
+    if (placed.current.x === spot.x && placed.current.y === spot.y) return;
+    placed.current = spot;
+    if (reduceMotion) {
+      x.value = withTiming(spot.x, { duration: tabsMotion.fade });
+      y.value = withTiming(spot.y, { duration: tabsMotion.fade });
+    } else {
+      x.value = withSpring(spot.x, tabGridMotion.reflow);
+      y.value = withSpring(spot.y, tabGridMotion.reflow);
+    }
+  }, [spot.x, spot.y, reduceMotion]);
+  const width = metrics.columnWidth;
+  const tileStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: x.value }, { translateY: y.value }],
+  }));
+  const press = () => {
+    if (dragging) return;
+    haptics.tap();
+    onPress();
+  };
+  return (
+    <Animated.View testID="tabGridNewTabCell" style={[styles.cell, { width }, tileStyle]}>
+      <View style={styles.header} />
+      <Pressable
+        testID="tabGridNewTab"
+        accessibilityRole="button"
+        accessibilityLabel={opensIncognito ? actionWords.newIncognitoTab : actionWords.newTab}
+        disabled={dragging}
+        onPress={press}
+        style={cardPress}
+      >
+        <ChromeGlass
+          testID="tabGridNewTabFace"
+          shape="rounded"
+          cornerRadius={corner}
+          incognito={incognito}
+          dark={deckDark}
+          style={[styles.card, styles.newTabCard, { width, height: width / aspect, borderRadius: corner }]}
+        >
+          <View pointerEvents="none">
+            <PlateSymbol name="plus" size={NEW_TAB_GLYPH} role="label" />
+          </View>
+          <View testID="tabGridNewTabEdge" pointerEvents="none" style={[styles.edge, { borderRadius: corner, borderWidth: stroke.chrome, borderColor: theme.cardEdge }]} />
+        </ChromeGlass>
+      </Pressable>
+    </Animated.View>
+  );
+});
+
 export function GridGrowingTile({ tab, geometry: g }: { tab: BrowserTab | null; geometry: DeckGeometry }) {
   const theme = useTheme();
   const id = tab?.id ?? "";
@@ -597,6 +699,7 @@ function GrowingFace({ tab }: { tab: BrowserTab }) {
 }
 
 const CLOSE_CORNER = capsule(tabGridLayout.closePlate);
+const NEW_TAB_GLYPH = 28;
 const TILE_FLY = spring(TAB_GRID_SWIPE.flyResponse, 1);
 const TILE_RETURN = tabGridMotion.reflow;
 const DRAG_EDGE = 72;
@@ -612,6 +715,7 @@ const styles = StyleSheet.create({
   closeSlot: { position: "absolute", width: tabGridCloseSlot.side, height: tabGridCloseSlot.side, alignItems: "center", justifyContent: "center" },
   closePlate: { width: tabGridLayout.closePlate, height: tabGridLayout.closePlate, alignItems: "center", justifyContent: "center", borderRadius: CLOSE_CORNER },
   card: { ...smoothCorners, overflow: "hidden" },
+  newTabCard: { alignItems: "center", justifyContent: "center" },
   edge: { position: "absolute", left: 0, right: 0, top: 0, bottom: 0, ...smoothCorners },
   growing: { position: "absolute", left: 0, top: 0, overflow: "hidden", ...smoothCorners },
 });

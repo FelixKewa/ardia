@@ -93,8 +93,6 @@ pub const TERMINATE_GRACE: Duration = Duration::from_millis(1500);
 pub const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
 pub const PTY_STDIN: &str =
     "closeStdin isn't supported on PTY processes; write \\u0004 or kill the process";
-pub const SUBPROCESSES_OFF: &str =
-    "Subprocesses are off for this plugin. Turn them on in Settings › Plugins.";
 
 pub fn decode(carry: &mut Vec<u8>, chunk: &[u8]) -> String {
     carry.extend_from_slice(chunk);
@@ -391,9 +389,6 @@ fn pump(ctx: &PluginCtx, id: u64, stream: &'static str, mut reader: Box<dyn Read
 pub fn spawn(ctx: &Arc<PluginCtx>, table: &Arc<Table>, args: &[Value]) -> Result<Value, String> {
     if !ctx.alive() {
         return Err(STOPPED.into());
-    }
-    if !ctx.effective.subprocesses {
-        return Err(SUBPROCESSES_OFF.into());
     }
     let Some(slot) = table.claim_slot() else {
         return Err(format!(

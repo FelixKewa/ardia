@@ -43,8 +43,9 @@ pub fn sync(state: &BrowserState, cx: &mut App) -> bool {
     );
     crate::primitives::haptics::set_reorder_haptics(state.settings.tab_reorder_haptics);
     let buttoned = crate::window::caption_buttons::set_style(state.settings.window_buttons);
+    let arranged = crate::window::caption_buttons::set_desktop_layout(cx.button_layout());
     let localized = crate::i18n::sync(state.settings.language);
-    let changed = scaled || cornered || metered || buttoned || localized;
+    let changed = scaled || cornered || metered || buttoned || arranged || localized;
     if changed {
         cx.refresh_windows();
     }
@@ -95,5 +96,27 @@ mod tests {
         set(f32::NAN);
         assert_eq!(current(), 1.0);
         set(1.0);
+    }
+
+    #[gpui::test]
+    fn sync_replaces_a_stale_desktop_button_layout_with_the_one_the_platform_reports(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::window::caption_buttons::set_desktop_layout;
+        use gpui::{WindowButton, WindowButtonLayout};
+        let state = BrowserState::default();
+        cx.update(|cx| {
+            sync(&state, cx);
+            let reported = cx.button_layout();
+            let close_only = Some(WindowButtonLayout {
+                left: [None; 3],
+                right: [Some(WindowButton::Close), None, None],
+            });
+            assert_ne!(reported, close_only);
+            set_desktop_layout(close_only);
+            assert!(sync(&state, cx));
+            assert!(!set_desktop_layout(reported));
+            assert!(!sync(&state, cx));
+        });
     }
 }

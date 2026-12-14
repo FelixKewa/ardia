@@ -300,22 +300,19 @@ fn swap_ids(ids: &[TabId], a: &TabId, b: &TabId) -> Option<Vec<TabId>> {
     )
 }
 
-fn swap_window(w: &BrowserWindow, a: &TabId, b: &TabId) -> BrowserWindow {
-    let mut next = w.clone();
-    if let Some(ids) = swap_ids(&w.tab_ids, a, b) {
-        next.tab_ids = ids;
-    }
-    for id in next.active_tab_ids.values_mut() {
+fn swap_window(w: &mut BrowserWindow, a: &TabId, b: &TabId) {
+    for id in w
+        .tab_ids
+        .iter_mut()
+        .chain(w.active_tab_ids.values_mut())
+        .chain(w.chrome.selection.iter_mut())
+    {
         if id == a {
             *id = b.clone();
         } else if id == b {
             *id = a.clone();
         }
     }
-    if let Some(ids) = swap_ids(&w.chrome.selection, a, b) {
-        next.chrome.selection = ids;
-    }
-    next
 }
 
 fn take_shown_fields(into: &mut Tab, from: &Tab) {
@@ -345,8 +342,14 @@ pub struct Swapped {
 }
 
 pub fn swap_pin_page(s: &BrowserState, id: &TabId) -> Option<Swapped> {
-    let copy = s.tabs.get(id)?.clone();
-    let holder = holder_of(s, id)?.clone();
+    let mut state = s.clone();
+    let holder = swap_pin_page_in(&mut state, id)?;
+    Some(Swapped { state, holder })
+}
+
+fn swap_pin_page_in(next: &mut BrowserState, id: &TabId) -> Option<TabId> {
+    let copy = next.tabs.get(id)?.clone();
+    let holder = holder_of(next, id)?.clone();
     let from = holder.window_id.clone();
     let to = copy.window_id.clone();
     let a = holder.id.clone();
@@ -358,14 +361,13 @@ pub fn swap_pin_page(s: &BrowserState, id: &TabId) -> Option<Swapped> {
     let copy_side = |window: &WindowId, profile: &ProfileId| {
         *window == to && (!one_window || *profile == copy.profile_id)
     };
-    let mut next = s.clone();
     {
         let windows = Arc::make_mut(&mut next.windows);
-        if let Some(w) = s.windows.get(&from) {
-            windows.insert(from.clone(), Arc::new(swap_window(w, &a, &b)));
+        if let Some(w) = windows.get_mut(&from) {
+            swap_window(Arc::make_mut(w), &a, &b);
         }
-        if !one_window && let Some(w) = s.windows.get(&to) {
-            windows.insert(to.clone(), Arc::new(swap_window(w, &a, &b)));
+        if !one_window && let Some(w) = windows.get_mut(&to) {
+            swap_window(Arc::make_mut(w), &a, &b);
         }
     }
     {
@@ -380,7 +382,7 @@ pub fn swap_pin_page(s: &BrowserState, id: &TabId) -> Option<Swapped> {
         frozen.move_to_profile(holder.profile_id.clone());
         frozen.page = frozen_on(&copy, &a);
         tabs.insert(b.clone(), Arc::new(frozen));
-        for t in s.tabs.values() {
+        for t in tabs.values_mut() {
             if t.id == a || t.id == b {
                 continue;
             }
@@ -401,11 +403,11 @@ pub fn swap_pin_page(s: &BrowserState, id: &TabId) -> Option<Swapped> {
             let mut edited = (**t).clone();
             edited.opener_id = opener.or(edited.opener_id);
             edited.close_return_to = close_return_to.or(edited.close_return_to);
-            tabs.insert(t.id.clone(), Arc::new(edited));
+            *t = Arc::new(edited);
         }
     }
-    let mut groups = None;
-    for g in s.groups.values() {
+    let mut regrouped = Vec::new();
+    for g in next.groups.values() {
         let holder_group = holder_side(&g.window_id, &g.profile_id);
         if !holder_group && !copy_side(&g.window_id, &g.profile_id) {
             continue;
@@ -425,17 +427,15 @@ pub fn swap_pin_page(s: &BrowserState, id: &TabId) -> Option<Swapped> {
             edited.tab_ids = ids;
         }
         edited.pinned_opener_id = opener;
-        groups
-            .get_or_insert_with(|| (*s.groups).clone())
-            .insert(g.id.clone(), Arc::new(edited));
+        regrouped.push(Arc::new(edited));
     }
-    if let Some(groups) = groups {
-        next.groups = Arc::new(groups);
+    if !regrouped.is_empty() {
+        let groups = Arc::make_mut(&mut next.groups);
+        for g in regrouped {
+            groups.insert(g.id.clone(), g);
+        }
     }
-    Some(Swapped {
-        state: next,
-        holder: a,
-    })
+    Some(a)
 }
 
 fn shown_in(s: &BrowserState, t: &Tab) -> bool {
@@ -676,10 +676,8 @@ pub fn return_shared_pages(s: &BrowserState, window: &WindowId) -> BrowserState 
             .into_iter()
             .filter(|c| c.window_id != *window && next.windows.contains_key(&c.window_id))
             .min_by_key(|c| rank(c));
-        if let Some(target) = target
-            && let Some(swapped) = swap_pin_page(&next, &target.id)
-        {
-            next = swapped.state;
+        if let Some(target) = target {
+            swap_pin_page_in(&mut next, &target.id);
         }
     }
     next

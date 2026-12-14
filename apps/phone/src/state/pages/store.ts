@@ -18,6 +18,7 @@ import {
 import { callNow } from "../../lib/callNow";
 import { keepUnchanged } from "../../lib/keepUnchanged";
 import { finishNativeLoadReveal, forgetNativeLoadReveal } from "../../lib/loadWash";
+import { SNAPSHOT_QUALITY } from "../../lib/snapshotSize";
 
 export type { FindResult, PageEngineEvent, PageNavigationState, PageProcessOutcome, PageRequest, PageScrollPosition, PageSnapshot, PageState, PageTone, PageViewHandle, RefusedSnapshot };
 export { isRefusedSnapshot };
@@ -187,8 +188,8 @@ export const endPrivateSession = () => void settled(() => pages.endPrivateSessio
 
 export type SnapshotTiming = "now" | "quiet";
 
-export const snapshotPage = (id: string, windowCopy = true, timing: SnapshotTiming = "now"): Promise<PageSnapshot | RefusedSnapshot | null> =>
-  settled(() => pages.snapshot(id, { maxWidth: 600, quality: 72, ...(windowCopy ? {} : { windowCopy }), ...(timing === "quiet" ? { quiet: true } : {}) }), null);
+export const snapshotPage = (id: string, windowCopy = true, timing: SnapshotTiming = "now", maxWidth = 600): Promise<PageSnapshot | RefusedSnapshot | null> =>
+  settled(() => pages.snapshot(id, { maxWidth, quality: SNAPSHOT_QUALITY, ...(windowCopy ? {} : { windowCopy }), ...(timing === "quiet" ? { quiet: true } : {}) }), null);
 
 export function snapshotIsCurrent(id: string, uri: string): boolean | null {
   try {

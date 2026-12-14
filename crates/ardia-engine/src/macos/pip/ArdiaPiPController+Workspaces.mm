@@ -1,3 +1,4 @@
+#import "../bridge.h"
 #import "ArdiaPictureInPictureInternal.h"
 #import "ACPiPHost.h"
 
@@ -89,6 +90,21 @@ void FloatOverActiveSpace(NSWindow *window) {
   PreventActivation(window);
 }
 
+}
+
+extern "C" void ardia_bridge_prepare_little_link_window(void *window) {
+  if (!window || !NSThread.isMainThread) return;
+  NSWindow *preview = (__bridge NSWindow *)window;
+  for (NSWindow *other in NSApp.windows) {
+    if (other == preview || !(other.styleMask & NSWindowStyleMaskFullScreen) || other.isOnActiveSpace || other.miniaturized) continue;
+    AnswerNonactivatingPanelForMarkedWindows();
+    objc_setAssociatedObject(preview, kJoinsFullScreenSpacesKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    const NSWindowCollectionBehavior exclusive = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenPrimary |
+                                                 NSWindowCollectionBehaviorFullScreenNone;
+    preview.collectionBehavior = (preview.collectionBehavior & ~exclusive) | NSWindowCollectionBehaviorMoveToActiveSpace |
+                                 NSWindowCollectionBehaviorFullScreenAuxiliary;
+    return;
+  }
 }
 
 @implementation ArdiaPiPController (Workspaces)

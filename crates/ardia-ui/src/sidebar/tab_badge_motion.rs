@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -290,8 +289,8 @@ impl EngineMarkFrame {
     }
 }
 
-thread_local! {
-    static BADGES: RefCell<HashMap<String, WindowBadges>> = RefCell::new(HashMap::new());
+crate::window::forget::window_state! {
+    static BADGES: HashMap<String, WindowBadges>;
 }
 
 fn with_window<R>(window: &str, f: impl FnOnce(&mut WindowBadges) -> R) -> R {
@@ -304,12 +303,6 @@ fn with_window<R>(window: &str, f: impl FnOnce(&mut WindowBadges) -> R) -> R {
             f(entry)
         }
     })
-}
-
-pub(crate) fn forget_window(window: &str) {
-    BADGES.with(|m| {
-        m.borrow_mut().remove(window);
-    });
 }
 
 pub fn forget_tabs(window: &str, closed: &[TabId]) {
@@ -341,14 +334,6 @@ pub fn retain_tabs(window: &str, alive: impl Fn(&TabId) -> bool) {
             map.remove(window);
         }
     });
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![(
-        "tab_badge_motion::BADGES",
-        BADGES.with(|m| m.borrow().get(window).map_or(0, |w| w.tabs.len())),
-    )]
 }
 
 pub fn in_motion(window: &str) -> bool {
@@ -635,7 +620,7 @@ mod tests {
         motion_clock::step_by_hand();
         let win = "badge-test-speaker-held";
         let tab = TabId::from("tab-1");
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
 
         let _ = speaker(win, &tab, true, false);
         let leaving = speaker(win, &tab, false, false);
@@ -657,7 +642,7 @@ mod tests {
             back.presence
         );
 
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
         motion_clock::run_freely();
     }
 
@@ -666,7 +651,7 @@ mod tests {
         motion_clock::step_by_hand();
         let win = "badge-test-speaker";
         let tab = TabId::from("tab-1");
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
 
         let initial = speaker(win, &tab, false, false);
         assert!(!initial.visible());
@@ -710,7 +695,7 @@ mod tests {
         assert!(!gone.moving);
         assert!(!in_motion(win));
 
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
         motion_clock::run_freely();
     }
 
@@ -719,7 +704,7 @@ mod tests {
         motion_clock::step_by_hand();
         let win = "badge-test-pip";
         let tab = TabId::from("tab-2");
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
 
         assert!(!pip(win, &tab, false).visible());
         let _ = pip(win, &tab, true);
@@ -730,7 +715,7 @@ mod tests {
         assert!(reversed.moving);
         assert!((reversed.presence - before_reverse.presence).abs() < 0.01);
 
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
         motion_clock::run_freely();
     }
 
@@ -739,7 +724,7 @@ mod tests {
         motion_clock::step_by_hand();
         let win = "badge-test-capture";
         let tab = TabId::from("tab-3");
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
 
         assert!(!capture(win, &tab, None).visible());
         let started = capture(win, &tab, Some(CaptureBadge::Recording));
@@ -756,7 +741,7 @@ mod tests {
         motion_clock::advance(Duration::from_millis(BADGE_MS));
         assert!(!capture(win, &tab, None).visible());
 
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
         motion_clock::run_freely();
     }
 
@@ -765,7 +750,7 @@ mod tests {
         motion_clock::step_by_hand();
         let win = "badge-test-mute-rev";
         let tab = TabId::from("tab-4");
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
 
         let _ = speaker(win, &tab, true, false);
         let _ = speaker(win, &tab, true, true);
@@ -775,7 +760,7 @@ mod tests {
         assert!(reversed.moving);
         assert!((reversed.swap - (1.0 - mid.swap)).abs() < 0.01);
 
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
         motion_clock::run_freely();
     }
 
@@ -784,7 +769,7 @@ mod tests {
         motion_clock::step_by_hand();
         let win = "badge-test-all-four";
         let tab = TabId::from("tab-5");
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
 
         assert!(!loading(win, &tab, false).visible());
         assert!(loading(win, &tab, true).moving);
@@ -824,7 +809,7 @@ mod tests {
         motion_clock::advance(Duration::from_millis(BADGE_MS));
         assert!(!engine_mark(win, &tab, None).visible());
 
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
         motion_clock::run_freely();
     }
 
@@ -834,7 +819,7 @@ mod tests {
         let win = "badge-test-cleanup";
         let a = TabId::from("tab-a");
         let b = TabId::from("tab-b");
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
 
         let fav = Favicon::Letter('Z');
         let count = Unread::Count("5".into());
@@ -866,10 +851,16 @@ mod tests {
         });
 
         forget_tabs(win, std::slice::from_ref(&a));
-        assert_eq!(kept_for(win), vec![("tab_badge_motion::BADGES", 1)]);
+        assert_eq!(
+            crate::window::forget::kept_named(win, "tab_badge_motion::BADGES"),
+            1
+        );
 
         retain_tabs(win, |id| id != &b);
-        assert_eq!(kept_for(win), vec![("tab_badge_motion::BADGES", 0)]);
+        assert_eq!(
+            crate::window::forget::kept_named(win, "tab_badge_motion::BADGES"),
+            0
+        );
 
         motion_clock::run_freely();
     }

@@ -6,7 +6,7 @@ use gpui::{
     Bounds, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
 };
 
-use super::support::Browser;
+use super::support::{Browser, float_the_sidebar};
 use super::theme_layout::wear;
 use crate::content::auto_hide::{GLIDE, STRIP_HEIGHT, with_motion};
 use crate::scale::points;
@@ -47,19 +47,6 @@ fn set(browser: &Browser, cx: &mut TestAppContext, patch: SettingsPatch) {
             from_sync: false,
         },
     );
-}
-
-fn float_the_sidebar(browser: &Browser, cx: &mut TestAppContext) {
-    browser.keys(cx, "cmd-s");
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.dock.snap(0.0);
-            view.handle(crate::msg::Msg::EdgeHover(true), window, cx);
-            view.peek.snap(1.0);
-        })
-        .expect("open");
-    browser.redraw(cx);
 }
 
 fn settle(browser: &Browser, cx: &mut TestAppContext) {

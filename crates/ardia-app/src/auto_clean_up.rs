@@ -21,7 +21,7 @@ struct Shared {
     store: Weak<BrowserStore>,
     plan: Mutex<Plan>,
     wake: Condvar,
-    prev: Mutex<Arc<BrowserState>>,
+    inactive_for: Mutex<Option<Millis>>,
     clock: Box<dyn Fn() -> Millis + Send + Sync>,
 }
 
@@ -51,9 +51,10 @@ impl Shared {
         self.wake.notify_all();
     }
 
-    fn changed(&self, state: &Arc<BrowserState>) {
-        let prev = std::mem::replace(&mut *self.prev.lock(), Arc::clone(state));
-        if auto_clean_up::inactive_for(state) != auto_clean_up::inactive_for(&prev) {
+    fn changed(&self, state: &BrowserState) {
+        let next = auto_clean_up::inactive_for(state);
+        let previous = std::mem::replace(&mut *self.inactive_for.lock(), next);
+        if next != previous {
             self.schedule(None);
         }
     }
@@ -168,7 +169,7 @@ pub fn start_with(
         store: Arc::downgrade(store),
         plan: Mutex::new(Plan::default()),
         wake: Condvar::new(),
-        prev: Mutex::new(store.snapshot()),
+        inactive_for: Mutex::new(store.read(auto_clean_up::inactive_for)),
         clock,
     });
     let watched = Arc::downgrade(&shared);
@@ -400,6 +401,33 @@ mod tests {
         let all = counts.get(AUTO_TABS).and_then(|v| v.as_u64()).unwrap_or(0);
         assert!(hidden >= 1, "{counts:?}");
         assert!(all >= hidden, "{counts:?}");
+    }
+
+    #[test]
+    fn timer_releases_cleared_history() {
+        let world = world(&[]);
+        let store = &world.store;
+        let profile = store.snapshot().last_active_profile();
+        store
+            .dispatch(Action::RecordVisit {
+                profile: profile.clone(),
+                url: "https://example.test/".into(),
+                title: "Example".into(),
+                favicon: None,
+            })
+            .unwrap();
+        let history = Arc::downgrade(store.snapshot().history_of(&profile).unwrap());
+        let timer = start_with(store, clocked(&world)).unwrap();
+        turn_on(&world, 60.0);
+        store
+            .dispatch(Action::ClearHistory {
+                profile,
+                since: None,
+                until: Millis::MAX,
+            })
+            .unwrap();
+        assert_eq!(history.strong_count(), 0);
+        assert_eq!(timer.shared.plan.lock().generation, 2);
     }
 
     #[test]

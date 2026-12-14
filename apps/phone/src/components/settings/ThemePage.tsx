@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import { GestureHandlerRootView, LegacyScrollView } from "react-native-gesture-handler";
 import { lookAngle, MAX_THEME_STOPS, startingTheme, THEME_TEXTURES, withAddedStop, withAngle, withoutStop, withTexture, type ProfileTheme, type ThemeMode, type ThemeTexture } from "@ardia/core/src/theme.ts";
 import { customLook, shownTheme, type ProfileLook } from "../../lib/profileLook";
@@ -7,7 +7,7 @@ import { editedLook, keptReadable, TEXTURE_NAMES, THEME_MODES } from "../../lib/
 import { dropThemeDraft, editCustomTheme, editedChoice, startingCustomTheme, stopMatchingToEdit } from "../../state/settings/customTheme";
 import { popSettings } from "../../state/settings/nav";
 import { chosenOwnTheme } from "../../state/settings/themeDraft";
-import { capsule, CustomLookBackdrop, font, press, settingsLayout, slotAround, space, Symbol, themeEditorLayout as L, useProfileLook, useTheme } from "../ui";
+import { capsule, CustomLookBackdrop, font, press, settingsLayout, slotAround, space, Symbol, themeEditorLayout as L, useProfileLook, useTheme, Press } from "../ui";
 import { ButtonRow, Divider, Group, PickerRow, SettingsHostedContext, SettingsPage } from "./SettingsKit";
 import { themeStepperLayout } from "./settingsTokens";
 import { ColorPad, DirectionDial, LightnessBar, ThemeSlider, type BlockedScroll, type UpdateTheme } from "./ThemeControls";
@@ -219,21 +219,11 @@ function Row({ title, children }: { title: string; children: ReactNode }) {
 function Stepper({ icon, label, enabled, onPress }: { icon: "minus" | "plus"; label: string; enabled: boolean; onPress: () => void }) {
   const ui = useTheme();
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      accessibilityState={{ disabled: !enabled }}
-      disabled={!enabled}
-      onPress={onPress}
-      testID="themeStepper"
-      style={styles.stepperSlot}
-    >
-      {({ pressed }) => (
-        <View style={[styles.stepper, { backgroundColor: pressed ? ui.rowHighlight : ui.separator }]}>
-          <Symbol name={icon} size={themeStepperLayout.glyph} color={enabled ? ui.formAccent : ui.tertiaryLabel} />
-        </View>
-      )}
-    </Pressable>
+    <Press kind="icon" label={label} disabled={!enabled} onPress={onPress} testID="themeStepper" style={styles.stepperSlot}>
+      <View style={[styles.stepper, { backgroundColor: ui.separator }]}>
+        <Symbol name={icon} size={themeStepperLayout.glyph} color={enabled ? ui.formAccent : ui.tertiaryLabel} />
+      </View>
+    </Press>
   );
 }
 

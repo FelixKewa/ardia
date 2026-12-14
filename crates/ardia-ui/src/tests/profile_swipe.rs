@@ -1,24 +1,7 @@
 use ardia_state::{Action, ProfileId, TabId};
-use gpui::{Bounds, Modifiers, Pixels, Quad, TestAppContext, VisualTestContext, point, px};
+use gpui::{Bounds, Modifiers, Pixels, Quad, TestAppContext, VisualTestContext};
 
-use super::support::Browser;
-
-fn row_selector(tab: &TabId) -> &'static str {
-    Box::leak(format!("tab-row:{}", tab.as_str()).into_boxed_str())
-}
-
-fn swipe_event(
-    at: gpui::Point<gpui::Pixels>,
-    dx: f32,
-    phase: gpui::ScrollPhase,
-) -> gpui::ScrollEvent {
-    gpui::ScrollEvent {
-        position: at,
-        delta: gpui::ScrollDelta::Pixels(point(px(dx), px(0.))),
-        gesture_phase: phase,
-        ..gpui::ScrollEvent::default()
-    }
-}
+use super::support::{Browser, profile_of, row_selector, swipe_event};
 
 struct TwoProfiles {
     browser: Browser,
@@ -94,7 +77,7 @@ fn hold_mid_swipe(browser: &Browser, cx: &mut TestAppContext) {
     let window = browser.window.as_str().to_owned();
     let position = crate::sidebar::pager::with_pager(&window, |pager| {
         assert!(pager.tracking(), "the swipe is held mid-gesture");
-        pager.position(std::time::Instant::now())
+        pager.position(crate::sidebar::motion_clock::now())
     });
     assert!(position > 0.2 && position < 0.8, "{position}");
 }
@@ -144,6 +127,131 @@ fn each_page_keeps_its_own_selected_row_lit_through_a_swipe(cx: &mut TestAppCont
         "the incoming page shows its own selected row"
     );
     assert!(fill_of(&quads, rows[3], scale).is_none());
+}
+
+struct SteppedClock;
+
+impl Drop for SteppedClock {
+    fn drop(&mut self) {
+        crate::sidebar::motion_clock::run_freely();
+    }
+}
+
+fn top_apps_over_a_collapsed_pinned_row(cx: &mut TestAppContext) -> (Browser, TabId) {
+    let browser = Browser::open(cx);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("addressBar", "sidebar"),
+            from_sync: false,
+        },
+    );
+    for host in ["mail", "x", "music"] {
+        let tile = browser.new_tab(cx, &format!("https://{host}.test/"));
+        browser.act(
+            cx,
+            Action::SetPin {
+                tab: tile,
+                pin: Some(ardia_state::model::TabPin::TILE),
+            },
+        );
+    }
+    let selected = browser.new_tab(cx, "https://video.test/");
+    browser.act(
+        cx,
+        Action::SetPin {
+            tab: selected.clone(),
+            pin: Some(ardia_state::model::TabPin::Row),
+        },
+    );
+    let home = browser
+        .state()
+        .window(browser.window.as_str())
+        .expect("window")
+        .profile_id
+        .clone();
+    browser.act(
+        cx,
+        Action::UpdateProfile {
+            profile: home.clone(),
+            patch: ardia_state::ProfilePatch {
+                pinned_collapsed: Some(true),
+                ..ardia_state::ProfilePatch::default()
+            },
+        },
+    );
+    browser.act(
+        cx,
+        Action::CreateProfile {
+            name: "Work".into(),
+            color: Some(ardia_theme::ProfileColor::Green),
+            icon: None,
+        },
+    );
+    browser.act(
+        cx,
+        Action::SwitchProfile {
+            window: browser.window.clone(),
+            profile: home,
+        },
+    );
+    browser.act(
+        cx,
+        Action::ActivateTab {
+            tab: selected.clone(),
+        },
+    );
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    (browser, selected)
+}
+
+#[gpui::test]
+fn the_selected_row_pill_stays_away_while_a_page_redraws_mid_swipe(cx: &mut TestAppContext) {
+    crate::sidebar::motion_clock::step_by_hand();
+    let _clock = SteppedClock;
+    let (browser, selected) = top_apps_over_a_collapsed_pinned_row(cx);
+    let row = browser
+        .bounds(cx, row_selector(&selected))
+        .expect("the selected row");
+    let list = browser.bounds(cx, "sidebar-list").expect("the list");
+    assert!(
+        row.top() >= list.top() && row.bottom() <= list.bottom(),
+        "the selected row {row:?} shows inside its list {list:?}"
+    );
+    hold_mid_swipe(&browser, cx);
+    let frame = std::time::Duration::from_millis(16);
+    let mut shown = 0;
+    for at in 0..40 {
+        browser.act(
+            cx,
+            Action::UpdatePage {
+                tab: selected.clone(),
+                update: ardia_state::PageUpdate {
+                    title: Some(format!("({at}) Video")),
+                    ..ardia_state::PageUpdate::default()
+                },
+            },
+        );
+        crate::sidebar::motion_clock::advance(frame);
+        cx.executor().advance_clock(frame);
+        browser
+            .handle
+            .update(cx, |_, window, cx| {
+                window.refresh();
+                window.simulate_next_frame(cx)
+            })
+            .expect("open");
+        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        visual.run_until_parked();
+        if visual.debug_bounds("selected-row-pill").is_some() {
+            shown += 1;
+        }
+    }
+    assert_eq!(
+        shown, 0,
+        "the pill showed on {shown} of 40 frames mid-swipe"
+    );
 }
 
 #[gpui::test]
@@ -327,15 +435,6 @@ fn swipe_over_strip(browser: &Browser, cx: &mut TestAppContext, dx: f32) {
     visual.simulate_event(swipe_event(at, 0.0, gpui::ScrollPhase::Ended));
     visual.run_until_parked();
     browser.redraw(cx);
-}
-
-fn profile_of(browser: &Browser) -> ProfileId {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .expect("window")
-        .profile_id
-        .clone()
 }
 
 #[gpui::test]

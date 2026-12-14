@@ -349,19 +349,20 @@ pub fn dispatch_live_in(
     let sink = cx
         .try_global::<PluginCommandSink>()
         .and_then(|sink| sink.0.clone());
-    let mut consumed = false;
+    let claimed = matches!(
+        outcomes.last(),
+        Some(KeyOutcome::Run { .. } | KeyOutcome::Pending)
+    );
     let mut pending = false;
     for outcome in outcomes {
         match outcome {
             KeyOutcome::Run { owner, command } => {
-                consumed = true;
                 ardia_telemetry::counts::count("plugin_shortcuts_fired");
                 if let Some(sink) = sink.as_ref() {
                     sink(&owner, &command, cx);
                 }
             }
             KeyOutcome::Pending => {
-                consumed = true;
                 pending = true;
             }
             KeyOutcome::Unmatched | KeyOutcome::Reserved(_) => {}
@@ -377,7 +378,7 @@ pub fn dispatch_live_in(
         })
         .detach();
     }
-    consumed
+    claimed
 }
 
 pub fn chord_starts_with_modifier(keys: &[Stroke]) -> bool {

@@ -210,6 +210,36 @@ fn rows_page_sections_and_stacks() {
     assert_eq!((stack.position, stack.size), (1, 2));
     let rows = folder_rows(&folder, &stacked, &BTreeMap::new(), PAGE_SIZE);
     assert!(matches!(&rows[0], FolderRow::Stack { items, .. } if items.len() == 2));
+
+    let mut base = pr("base-r", "r/r", "b1", "main", 1);
+    base.section = Some(PullRequestSection::Review);
+    let mut upper = pr("top-t", "r/r", "b2", "b1", 2);
+    upper.section = Some(PullRequestSection::Team);
+    let cross = with_stacks(vec![base, upper]);
+    let cross_rows = folder_rows(&folder, &cross, &BTreeMap::new(), PAGE_SIZE);
+    assert_eq!(cross_rows.len(), 2);
+    assert!(matches!(
+        &cross_rows[0],
+        FolderRow::Header { key, .. } if key == "h:review"
+    ));
+    assert!(matches!(
+        &cross_rows[1],
+        FolderRow::Stack { items, .. }
+            if items.len() == 2 && items[0].id == "base-r" && items[1].id == "top-t"
+    ));
+    let mut ungrouped = folder;
+    ungrouped.group_stacks = false;
+    let split_rows = folder_rows(&ungrouped, &cross, &BTreeMap::new(), PAGE_SIZE);
+    let keys: Vec<&str> = split_rows
+        .iter()
+        .map(|row| match row {
+            FolderRow::Item { key, .. }
+            | FolderRow::Stack { key, .. }
+            | FolderRow::Header { key, .. }
+            | FolderRow::More { key, .. } => key.as_str(),
+        })
+        .collect();
+    assert_eq!(keys, vec!["h:review", "base-r", "h:team", "top-t"]);
 }
 
 #[test]

@@ -89,21 +89,14 @@ fn notification_center() -> Option<Retained<AnyObject>> {
 
 fn observe(name: &str, object: Option<&AnyObject>) -> Option<Retained<AnyObject>> {
     let center = notification_center()?;
-    let queue: Option<Retained<AnyObject>> =
-        unsafe { msg_send![class!(NSOperationQueue), mainQueue] };
-    let queue = queue?;
     let block = RcBlock::new(|_: NonNull<AnyObject>| cancel());
-    let name = NSString::from_str(name);
-    let object: *const AnyObject = object.map_or(std::ptr::null(), |o| o as *const AnyObject);
-    unsafe {
-        msg_send![
-            &*center,
-            addObserverForName: &*name,
-            object: object,
-            queue: &*queue,
-            usingBlock: &*block
-        ]
-    }
+    crate::note_center::observe_on(
+        &center,
+        name,
+        object,
+        crate::note_center::Queue::Main,
+        &block,
+    )
 }
 
 fn observe_resign_active() {

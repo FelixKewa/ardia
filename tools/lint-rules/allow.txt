@@ -9,6 +9,7 @@ process-wide-view-state crates/ardia-ui/src/launch_frames.rs::USABLE_AT the app 
 process-wide-view-state crates/ardia-ui/src/ntp/extras.rs::ASK_SHOWN_TABS New Tabs the sharing ask was shown in, app-wide; no test reads it
 process-wide-view-state crates/ardia-ui/src/primitives/text_editing.rs::FOCUSED_FIELD the app has one focused field, read by the Edit menu; no ardia-ui test reads it
 process-wide-view-state crates/ardia-ui/src/primitives/favicon.rs::GLYPHS a cache keyed by its inputs
+process-wide-view-state crates/ardia-ui/src/primitives/favicon.rs::TONES a cache keyed by its inputs (each image's content hash), seeded by icon decode workers
 process-wide-view-state crates/ardia-ui/src/primitives/symbol_glyphs.rs::MASKS a cache keyed by its inputs
 process-wide-view-state crates/ardia-ui/src/primitives/symbol_glyphs.rs::IMAGES a cache keyed by its inputs
 process-wide-view-state crates/ardia-ui/src/primitives/symbol_glyphs.rs::NAMES a cache keyed by its inputs
@@ -17,7 +18,6 @@ process-wide-view-state crates/ardia-ui/src/primitives/symbol_glyphs.rs::PNG_IMA
 process-wide-view-state crates/ardia-ui/src/primitives/symbol_glyphs.rs::GAINED a cache keyed by its inputs
 process-wide-view-state crates/ardia-ui/src/primitives/site_icons.rs::IMAGES a cache keyed by its inputs
 process-wide-view-state crates/ardia-ui/src/primitives/glass_glow.rs::CACHE a cache keyed by its inputs
-process-wide-view-state crates/ardia-ui/src/popovers/toast.rs::NEXT_TOAST an id generator
 process-wide-view-state crates/ardia-ui/src/settings/automations/rules.rs::COUNTER an id generator
 process-wide-view-state crates/ardia-ui/src/settings/subpages.rs::ENGINE_COUNTER an id generator
 process-wide-view-state crates/ardia-ui/src/settings/subpages.rs::SITE_SEARCH_COUNTER an id generator

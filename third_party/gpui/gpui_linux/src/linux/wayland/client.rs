@@ -1081,6 +1081,13 @@ impl WaylandClientStatePtr {
             .activation_context()
     }
 
+    pub fn can_start_external_drag(&self) -> bool {
+        self.0.upgrade().is_some_and(|client| {
+            let state = client.borrow();
+            state.globals.data_device_manager.is_some() && state.data_device.is_some()
+        })
+    }
+
     pub fn start_external_drag(
         &self,
         surface: &wl_surface::WlSurface,
@@ -1648,6 +1655,42 @@ fn wl_output_version(version: u32) -> anyhow::Result<u32> {
     Ok(version.clamp(WL_OUTPUT_MIN_VERSION, WL_OUTPUT_MAX_VERSION))
 }
 
+type SeatSelectionDevices = (
+    Option<wl_data_device::WlDataDevice>,
+    Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+);
+
+fn seat_selection_devices(
+    shares_host_display: bool,
+    data_device_manager: Option<&wl_data_device_manager::WlDataDeviceManager>,
+    primary_selection_manager: Option<
+        &zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+    >,
+    seat: &wl_seat::WlSeat,
+    qh: &QueueHandle<WaylandClientStatePtr>,
+) -> SeatSelectionDevices {
+    if shares_host_display {
+        return (None, None);
+    }
+    (
+        data_device_manager.map(|manager| manager.get_data_device(seat, qh, ())),
+        primary_selection_manager.map(|manager| manager.get_device(seat, qh, ())),
+    )
+}
+
+fn write_clipboard_through_host(
+    host: Option<Rc<dyn crate::linux::HostLoop>>,
+    item: &gpui::ClipboardItem,
+) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    if let Some(text) = item.text() {
+        host.write_clipboard_text(text);
+    }
+    true
+}
+
 impl WaylandConnection {
     /// Connects to the Wayland compositor `environment` names, or through `inherited_socket` when
     /// given, and registers its event sources on `handle`.
@@ -1755,15 +1798,13 @@ impl WaylandConnection {
             );
         }
 
-        let data_device = globals
-            .data_device_manager
-            .as_ref()
-            .map(|data_device_manager| data_device_manager.get_data_device(&seat, &qh, ()));
-
-        let primary_selection = globals
-            .primary_selection_manager
-            .as_ref()
-            .map(|primary_selection_manager| primary_selection_manager.get_device(&seat, &qh, ()));
+        let (data_device, primary_selection) = seat_selection_devices(
+            host.is_some(),
+            globals.data_device_manager.as_ref(),
+            globals.primary_selection_manager.as_ref(),
+            &seat,
+            &qh,
+        );
 
         let cursor = Cursor::new(&conn, &globals, 24);
 
@@ -2250,6 +2291,10 @@ impl WaylandConnection {
     }
 
     pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
+        let host = self.0.borrow().host.as_ref().map(|host| host.host.clone());
+        if write_clipboard_through_host(host, &item) {
+            return;
+        }
         let mut state = self.0.borrow_mut();
         let (Some(data_device_manager), Some(data_device)) = (
             state.globals.data_device_manager.clone(),
@@ -4127,6 +4172,132 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    struct SeatProbe;
+
+    delegate_noop!(SeatProbe: ignore wl_registry::WlRegistry);
+    delegate_noop!(SeatProbe: ignore wl_seat::WlSeat);
+    delegate_noop!(SeatProbe: ignore wl_data_device_manager::WlDataDeviceManager);
+    delegate_noop!(SeatProbe: ignore zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1);
+
+    fn requests_sent(server: &mut std::os::unix::net::UnixStream) -> Vec<(u32, u32)> {
+        use std::io::Read as _;
+        server.set_nonblocking(true).unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match server.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("reading the client's requests: {error}"),
+            }
+        }
+        let word = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+        let mut requests = Vec::new();
+        let mut at = 0;
+        while at + 8 <= bytes.len() {
+            let header = word(at + 4);
+            requests.push((word(at), header & 0xffff));
+            at += (header >> 16) as usize;
+        }
+        requests
+    }
+
+    #[test]
+    fn a_shared_host_display_leaves_the_seat_to_chromiums_data_device() {
+        const GET_DATA_DEVICE: u32 = 1;
+        const GET_PRIMARY_DEVICE: u32 = 1;
+        let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let probe_queue = connection.new_event_queue::<SeatProbe>();
+        let probe = probe_queue.handle();
+        let registry = connection.display().get_registry(&probe, ());
+        let seat: wl_seat::WlSeat = registry.bind(1, 9, &probe, ());
+        let data_devices: wl_data_device_manager::WlDataDeviceManager =
+            registry.bind(2, 3, &probe, ());
+        let primary_devices: zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1 =
+            registry.bind(3, 1, &probe, ());
+        connection.flush().unwrap();
+        requests_sent(&mut server);
+        let gpui_queue = connection.new_event_queue::<WaylandClientStatePtr>();
+        let qh = gpui_queue.handle();
+
+        let shared = seat_selection_devices(
+            true,
+            Some(&data_devices),
+            Some(&primary_devices),
+            &seat,
+            &qh,
+        );
+        connection.flush().unwrap();
+        assert_eq!(
+            requests_sent(&mut server),
+            Vec::new(),
+            "GPUI on Chromium's display makes no second wl_data_device or primary selection device: mutter keeps only a client's last one and Hyprland only its first (#8794)"
+        );
+        assert!(shared.0.is_none() && shared.1.is_none());
+
+        let own = seat_selection_devices(
+            false,
+            Some(&data_devices),
+            Some(&primary_devices),
+            &seat,
+            &qh,
+        );
+        connection.flush().unwrap();
+        assert!(own.0.is_some() && own.1.is_some());
+        assert_eq!(
+            requests_sent(&mut server),
+            vec![
+                (data_devices.id().protocol_id(), GET_DATA_DEVICE),
+                (primary_devices.id().protocol_id(), GET_PRIMARY_DEVICE),
+            ]
+        );
+    }
+
+    #[derive(Default)]
+    struct ClipboardHost {
+        written: RefCell<Vec<String>>,
+    }
+
+    impl crate::linux::HostLoop for ClipboardHost {
+        fn watch_fd(
+            &self,
+            _fd: std::os::fd::RawFd,
+            _interest: crate::linux::FdInterest,
+            _callback: Box<dyn FnMut()>,
+        ) -> anyhow::Result<crate::linux::HostWatch> {
+            Ok(crate::linux::HostWatch(0))
+        }
+
+        fn unwatch(&self, _watch: crate::linux::HostWatch) {}
+
+        fn post_task(&self, _delay: Duration, _task: Box<dyn FnOnce()>) {}
+
+        fn request_quit(&self) {}
+
+        fn write_clipboard_text(&self, text: String) {
+            self.written.borrow_mut().push(text);
+        }
+    }
+
+    #[test]
+    fn a_shared_host_display_copies_through_the_host_that_owns_the_data_device() {
+        let host = Rc::new(ClipboardHost::default());
+        assert!(!write_clipboard_through_host(
+            None,
+            &gpui::ClipboardItem::new_string("kept by GPUI".to_owned())
+        ));
+        assert!(write_clipboard_through_host(
+            Some(host.clone()),
+            &gpui::ClipboardItem::new_string("https://ardia.dev/".to_owned())
+        ));
+        assert_eq!(
+            *host.written.borrow(),
+            vec!["https://ardia.dev/".to_owned()]
+        );
+    }
 
     #[test]
     fn any_raw_press_outside_gpui_breaks_the_click_sequence_even_with_an_unmapped_button() {

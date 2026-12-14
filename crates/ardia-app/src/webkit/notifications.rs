@@ -87,15 +87,7 @@ impl PostSlot {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct WorkerNote {
-    pub profile: String,
-    pub origin: String,
-    pub title: String,
-    pub body: String,
-    pub tag: String,
-    pub silent: bool,
-}
+pub use ardia_webkit::notification_workers::WorkerNote;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WebNote {
@@ -906,6 +898,7 @@ impl AppCoordinator {
     }
 
     pub(crate) fn install_webkit_notifications(&self) {
+        super::host::install();
         *COORDINATOR
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.weak());
@@ -2026,7 +2019,7 @@ mod tests {
             |b| !b.asked.contains_key(&old) && b.asked.contains_key(&kept)
         ));
         assert_ne!(ask(&tab), old);
-        let page = include_str!("../../assets/webkit/notify_page.js");
+        let page = super::services::NOTIFY_PAGE_SCRIPT;
         assert!(page.contains(r#"const id = "p" + token + "-" + ++next;"#));
         forget_asks(&tab);
         forget_asks(&other);

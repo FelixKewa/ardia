@@ -79,7 +79,7 @@ impl PageSlots {
         let tab = tab.clone();
         canvas(
             move |bounds, window, _| {
-                let bounds = bounds.intersect(&window.content_mask().bounds);
+                let bounds = window.visible_native_view_bounds(bounds);
                 if let Some(frame) = device_frame(bounds, window.scale_factor()) {
                     measured.borrow_mut().frames.push((tab, frame));
                 }
@@ -553,14 +553,6 @@ struct PageHoleCover {
 impl gpui::Element for PageHoleCover {
     type RequestLayoutState = ();
     type PrepaintState = ();
-
-    fn id(&self) -> Option<gpui::ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
 
     fn request_layout(
         &mut self,
@@ -1119,6 +1111,10 @@ mod tests {
                 layout: TabLayout::Top,
             },
         );
+        browser
+            .handle
+            .update(cx, |view, _, _| view.dock.snap(view.dock.target()))
+            .expect("the window is open");
         let top = frames(cx);
         assert_ne!(top, resized);
         let second = browser.new_tab(cx, "https://second.example/");

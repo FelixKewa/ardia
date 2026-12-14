@@ -9,9 +9,8 @@ use ardia_shell::{
 use ardia_state::TabId;
 use ardia_state::docks::DockEdge;
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels,
-    Point, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, point,
+    AnyElement, App, Bounds, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, Point, SharedString, Subscription, Window, div, point,
     prelude::*, px, size,
 };
 use serde_json::json;
@@ -20,7 +19,12 @@ use crate::chrome_slots::{SlotId, native_slot};
 use crate::plugins::markdown::{Block, Span, parse_markdown};
 use crate::primitives::text_input::{InputEvent, InputStyle, TextInput};
 use crate::primitives::virtual_list::{self, VirtualItem};
+use crate::sidebar::motion_clock;
 use crate::window::viewports::tab_viewport;
+
+mod card_faces;
+mod group_faces;
+mod tab_faces;
 
 pub const MAX_MARKDOWN_BYTES: usize = 256 * 1024;
 pub const MAX_LIST_ITEMS: usize = 100_000;
@@ -604,7 +608,7 @@ fn block(block: &Block, text: Hsla, muted: Hsla, code: Hsla, depth: usize) -> An
             .child(spans_text(spans))
             .into_any_element(),
         Block::Paragraph(spans) => div()
-            .text_size(px(13.0))
+            .text_size(px(crate::primitives::tokens::type_size::body()))
             .text_color(text)
             .child(spans_text(spans))
             .into_any_element(),
@@ -612,7 +616,7 @@ fn block(block: &Block, text: Hsla, muted: Hsla, code: Hsla, depth: usize) -> An
             .p(px(8.0))
             .rounded(px(6.0))
             .bg(code)
-            .text_size(px(12.0))
+            .text_size(px(crate::primitives::tokens::type_size::small()))
             .font_family("Menlo")
             .text_color(text)
             .child(SharedString::from(body.clone()))
@@ -631,7 +635,7 @@ fn block(block: &Block, text: Hsla, muted: Hsla, code: Hsla, depth: usize) -> An
                     .flex()
                     .gap(px(6.0))
                     .pl(px(12.0 * item.depth as f32))
-                    .text_size(px(13.0))
+                    .text_size(px(crate::primitives::tokens::type_size::body()))
                     .text_color(text)
                     .child(div().text_color(muted).child(SharedString::from(marker)))
                     .child(spans_text(&item.spans))
@@ -1186,29 +1190,7 @@ impl NativeWidget for FaviconWidget {
         let side = finite(cx.prop_f64("size"), 8.0, 128.0, 16.0);
         let palette = crate::alert::default_palette(window.appearance());
         let resolved = crate::primitives::favicon::favicon_of(url, favicon, icon, title);
-        let rendered = match (&resolved, cx.image_loader) {
-            (crate::primitives::favicon::Favicon::Remote { url: icon_url, .. }, Some(loader)) => {
-                match loader(ardia_shell::ImageKind::Uri(gpui::SharedUri::from(
-                    icon_url.clone(),
-                ))) {
-                    Some(source) => {
-                        let fallback = resolved.clone();
-                        gpui::img(source)
-                            .size(px(side))
-                            .rounded(px((side * 0.2).clamp(2.0, 4.0)))
-                            .object_fit(gpui::ObjectFit::Contain)
-                            .with_fallback(move || {
-                                crate::primitives::favicon::render_favicon(
-                                    &fallback, side, &palette,
-                                )
-                            })
-                            .into_any_element()
-                    }
-                    None => crate::primitives::favicon::render_favicon(&resolved, side, &palette),
-                }
-            }
-            _ => crate::primitives::favicon::render_favicon(&resolved, side, &palette),
-        };
+        let rendered = favicon_element(&resolved, side, &palette, cx.image_loader);
         styled(
             div()
                 .debug_selector(|| "shell-favicon".to_owned())
@@ -1219,6 +1201,35 @@ impl NativeWidget for FaviconWidget {
             cx.style,
         )
         .into_any_element()
+    }
+}
+
+fn favicon_element(
+    resolved: &crate::primitives::favicon::Favicon,
+    side: f32,
+    palette: &crate::look::Palette,
+    loader: Option<&ardia_shell::ImageLoader>,
+) -> AnyElement {
+    let remote = match (resolved, loader) {
+        (crate::primitives::favicon::Favicon::Remote { url, .. }, Some(loader)) => loader(
+            ardia_shell::ImageKind::Uri(gpui::SharedUri::from(url.clone())),
+        ),
+        _ => None,
+    };
+    match remote {
+        Some(source) => {
+            let fallback = resolved.clone();
+            let palette = *palette;
+            gpui::img(source)
+                .size(px(side))
+                .rounded(px((side * 0.2).clamp(2.0, 4.0)))
+                .object_fit(gpui::ObjectFit::Contain)
+                .with_fallback(move || {
+                    crate::primitives::favicon::render_favicon(&fallback, side, &palette)
+                })
+                .into_any_element()
+        }
+        None => crate::primitives::favicon::render_favicon(resolved, side, palette),
     }
 }
 
@@ -1252,6 +1263,7 @@ impl NativeWidget for ModalWidget {
             .prop_str("cancelLabel")
             .map(|label| clip(label, 64).to_owned());
         let destructive = cx.prop_bool("destructive").unwrap_or(false);
+        let body_size = px(crate::primitives::tokens::type_size::body());
         let text = color(&cx, "foreground", gpui::white());
         let muted = color(&cx, "muted", text.opacity(0.65));
         let card_bg = color(&cx, "elevated", gpui::black());
@@ -1280,7 +1292,7 @@ impl NativeWidget for ModalWidget {
                     .rounded(px(7.0))
                     .border_1()
                     .border_color(border)
-                    .text_size(px(13.0))
+                    .text_size(body_size)
                     .text_color(text)
                     .cursor_pointer()
                     .on_click(move |_, _, _| {
@@ -1296,7 +1308,7 @@ impl NativeWidget for ModalWidget {
                 .py(px(6.0))
                 .rounded(px(7.0))
                 .bg(confirm_bg)
-                .text_size(px(13.0))
+                .text_size(body_size)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(confirm_fg)
                 .cursor_pointer()
@@ -1321,14 +1333,14 @@ impl NativeWidget for ModalWidget {
             .when(!title.is_empty(), |this| {
                 this.child(
                     div()
-                        .text_size(px(15.0))
+                        .text_size(px(crate::primitives::tokens::type_size::title()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(text)
                         .child(title),
                 )
             })
             .when(!message.is_empty(), |this| {
-                this.child(div().text_size(px(13.0)).text_color(muted).child(message))
+                this.child(div().text_size(body_size).text_color(muted).child(message))
             })
             .children(cx.children)
             .child(actions);
@@ -1415,6 +1427,9 @@ impl AnimChannel {
         }
         match easing {
             EasingKind::Spring => {
+                if dt <= 0.0 {
+                    return true;
+                }
                 let mut remaining = dt.clamp(0.001, 0.05);
                 let stiffness = stiffness.clamp(1.0, 2000.0);
                 let damping = damping.clamp(0.0, 500.0);
@@ -1491,7 +1506,7 @@ impl AnimatedState {
             height: None,
             opacity: None,
             radius: None,
-            last_frame: Instant::now(),
+            last_frame: motion_clock::now(),
             was_moving: false,
         }
     }
@@ -1567,7 +1582,7 @@ impl NativeWidget for AnimatedWidget {
             .and_then(|raw| parse_canvas_color(raw, cx.palette));
         let state = window.use_keyed_state(cx.id.clone(), app, |_, _| AnimatedState::new());
         let (x, y, w, h, opacity, radius, moving, settled) = state.update(app, |anim, _| {
-            let now = Instant::now();
+            let now = motion_clock::now();
             let dt = now.saturating_duration_since(anim.last_frame).as_secs_f32();
             anim.last_frame = now;
             let (x, mx) = AnimatedState::update_channel(&mut anim.x, target_x, dt, spec);
@@ -1694,6 +1709,12 @@ fn register_widgets(
     registry.register("Favicon", Arc::new(FaviconWidget))?;
     registry.register("Modal", Arc::new(ModalWidget))?;
     registry.register("Animated", Arc::new(AnimatedWidget))?;
+    registry.register("PinnedTile", Arc::new(tab_faces::PinnedTileWidget))?;
+    registry.register("TabRow", Arc::new(tab_faces::TabRowWidget))?;
+    registry.register("StripTab", Arc::new(tab_faces::StripTabWidget))?;
+    registry.register("PinnedFolder", Arc::new(group_faces::PinnedFolderWidget))?;
+    registry.register("TabGroup", Arc::new(group_faces::TabGroupWidget))?;
+    registry.register("TabHoverCard", Arc::new(card_faces::TabHoverCardWidget))?;
     for slot in SlotId::ALL {
         registry.register_slot(slot.as_str(), Arc::new(SlotContent(*slot)))?;
     }
@@ -1711,6 +1732,21 @@ pub fn ardia_widgets() -> NativeWidgetRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spring_holds_still_while_the_clock_does_not_move() {
+        let mut channel = AnimChannel::new(0.0);
+        channel.set_target(100.0);
+        for _ in 0..5 {
+            assert!(channel.step(0.0, EasingKind::Spring, 0.3, 300.0, 30.0));
+        }
+        assert_eq!(
+            channel.current, 0.0,
+            "renders at a frozen clock leave the spring where it was"
+        );
+        assert!(channel.step(1.0 / 60.0, EasingKind::Spring, 0.3, 300.0, 30.0));
+        assert!(channel.current > 0.0, "a real frame still moves it");
+    }
 
     #[test]
     fn every_standard_widget_is_registered_once_and_typed() {

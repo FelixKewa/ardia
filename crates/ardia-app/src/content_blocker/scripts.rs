@@ -185,8 +185,6 @@ pub const REMOVE_LIST: &str = r#"lists().then((l) => {
   return applySelection({toRemove: [id]});
 })"#;
 
-pub const IS_ALLOWED: &str = "trusted().then((t) => t.whitelist.some((d) => covers(d, %@)))";
-
 pub const SET_ALLOWED: &str = r#"trusted().then((t) => {
   const [allowed, host] = [%@, %@];
   const kept = t.whitelist.filter((d) => allowed ? d !== host : !covers(d, host));

@@ -10,9 +10,9 @@ unscoped-test-counts crates/ardia-app/src/load_focus.rs moves to test_client::st
 unscoped-test-counts crates/ardia-app/src/program_control.rs moves to test_client::start_isolated with its counting threads carrying the scope (#5019)
 unscoped-test-counts crates/ardia-app/src/shell.rs moves to test_client::start_isolated with its counting threads carrying the scope (#5019)
 unscoped-test-counts crates/ardia-app/src/site.rs moves to test_client::start_isolated with its counting threads carrying the scope (#5019)
-unscoped-test-counts crates/ardia-app/src/sync_engine/adapters/pinned/tests.rs moves to test_client::start_isolated with its counting threads carrying the scope (#5019)
-unscoped-test-counts crates/ardia-app/src/sync_engine/mod.rs moves to test_client::start_isolated with its counting threads carrying the scope (#5019)
-unscoped-test-counts crates/ardia-app/src/sync_engine/store/migrate.rs moves to test_client::start_isolated with its counting threads carrying the scope (#5019)
+unscoped-test-counts crates/ardia-app/src/sync_engine/pinned_tests.rs moves to test_client::start_isolated with its counting threads carrying the scope (#5019)
+unscoped-test-counts crates/ardia-sync/src/lib.rs moves to test_client::start_isolated with its counting threads carrying the scope (#5019)
+unscoped-test-counts crates/ardia-sync/src/store/migrate.rs moves to test_client::start_isolated with its counting threads carrying the scope (#5019)
 unscoped-test-counts crates/ardia-app/src/window_occlusion.rs moves to test_client::start_isolated with its counting threads carrying the scope (#5019)
 unscoped-test-counts crates/ardia-app/src/screen_capture.rs moves to test_client::start_isolated with its counting threads carrying the scope (#5019)
 unscoped-test-counts crates/ardia-app/src/live/tests.rs moves to test_client::start_isolated with its counting threads carrying the scope (#5019)
@@ -29,11 +29,11 @@ process-wide-mutable-static crates/ardia-app/src/content_blocker/menu_pick.rs th
 process-wide-mutable-static crates/ardia-app/src/context_menu_share.rs one share-file sweep at a time across the process
 process-wide-mutable-static crates/ardia-app/src/control_signals.rs the control socket's idle watcher; per-coordinator, candidate for Bridge
 process-wide-mutable-static crates/ardia-app/src/control_targets.rs target generations handed to socket clients; control state, candidate for control_scope::PerScope
-process-wide-mutable-static crates/ardia-app/src/counted.rs shared timer wheel for counted delayed work across the process; process-wide by nature
+process-wide-mutable-static crates/ardia-telemetry/src/counted.rs shared timer wheel for counted delayed work across the process; process-wide by nature
 process-wide-mutable-static crates/ardia-app/src/download_hooks.rs download hooks loaded from config; per-coordinator, candidate for Bridge
 process-wide-mutable-static crates/ardia-app/src/engine_cli_counts.rs CLI engine-command tallies and a weak handle to the coordinator that reports them; candidate for Bridge
 process-wide-mutable-static crates/ardia-app/src/extensions.rs extension staging and load-report bookkeeping for this run; per-coordinator, candidate for Bridge
-process-wide-mutable-static crates/ardia-app/src/file_coordination.rs file-coordination writes waiting in this process
+process-wide-mutable-static crates/ardia-fs/src/file_coordination.rs file-coordination writes waiting in this process
 process-wide-mutable-static crates/ardia-app/src/import.rs last save time per import folder; per-coordinator, candidate for Bridge
 process-wide-mutable-static crates/ardia-app/src/intro_music.rs the onboarding track playing on the process's one audio output
 process-wide-mutable-static crates/ardia-app/src/launch_journey.rs the launch timeline of this process run, reported once
@@ -53,9 +53,9 @@ process-wide-mutable-static crates/ardia-app/src/scripting/mac.rs the Apple Even
 process-wide-mutable-static crates/ardia-app/src/scroll_zoom.rs the ⌘-scroll zoom in flight and tabs the user zoomed; input state, candidate for control_scope::PerScope
 process-wide-mutable-static crates/ardia-app/src/shutdown_watchdog.rs the quit deadline of this process
 process-wide-mutable-static crates/ardia-app/src/symbols.rs rendered SF Symbol images, a read-only render cache for the process
-process-wide-mutable-static crates/ardia-app/src/sync_engine/owner_check.rs when the keychain granted sync ownership this run, process-wide by nature
+process-wide-mutable-static crates/ardia-sync/src/owner_check.rs when the keychain granted sync ownership this run, process-wide by nature
 process-wide-mutable-static crates/ardia-app/src/sync_engine/recovery_kit.rs whether the recovery kit was written this run; per-coordinator, candidate for Bridge
-process-wide-mutable-static crates/ardia-app/src/sync_engine/store/mod.rs open sync stores by folder, so no folder is opened twice in the process
+process-wide-mutable-static crates/ardia-sync/src/store/mod.rs open sync stores by folder, so no folder is opened twice in the process
 process-wide-mutable-static crates/ardia-app/src/system_permissions.rs whether location permission was asked this run, one system prompt per process
 process-wide-mutable-static crates/ardia-app/src/tab_lifecycle.rs why a menu Sleep Tab was kept, for telemetry; candidate for Bridge
 process-wide-mutable-static crates/ardia-app/src/telemetry.rs the telemetry watch follower and its notice subscription for the running coordinator; candidate for Bridge
@@ -65,26 +65,31 @@ process-wide-mutable-static crates/ardia-app/src/text_services.rs the macOS text
 process-wide-mutable-static crates/ardia-app/src/update_prewarm.rs the staged-update prewarm child process for this running app bundle, one updater per process
 process-wide-mutable-static crates/ardia-app/src/updater_linux.rs the program an installed Linux update relaunches, read by the shutdown path on its own thread, one updater per process
 process-wide-mutable-static crates/ardia-app/src/webkit/autofill.rs WebKit autofill book; per-coordinator, candidate for Bridge
-process-wide-mutable-static crates/ardia-app/src/webkit/certs.rs certificate transport writes for the process's WebKit network session
-process-wide-mutable-static crates/ardia-app/src/webkit/context_menu.rs WebKit context-menu search engine label and test dump path; per-coordinator, candidate for Bridge
-process-wide-mutable-static crates/ardia-app/src/webkit/downloads.rs WebKit download services set up once per process
-process-wide-mutable-static crates/ardia-app/src/webkit/file_panel.rs WebKit file-panel answerer hook installed once per process; candidate for Bridge
+process-wide-mutable-static crates/ardia-webkit/src/certs.rs certificate transport writes for the process's WebKit network session
+process-wide-mutable-static crates/ardia-webkit/src/context_menu.rs WebKit context-menu search engine label and test dump path; per-coordinator, candidate for Bridge
+process-wide-mutable-static crates/ardia-webkit/src/downloads.rs WebKit download services set up once per process
+process-wide-mutable-static crates/ardia-webkit/src/file_panel.rs WebKit file-panel answerer hook installed once per process; candidate for Bridge
 process-wide-mutable-static crates/ardia-app/src/webkit/logins.rs WebKit login book; per-coordinator, candidate for Bridge
 process-wide-mutable-static crates/ardia-app/src/webkit/media.rs WebKit media book; per-coordinator, candidate for Bridge
-process-wide-mutable-static crates/ardia-app/src/webkit/notification_hub.rs the notification responder and responses waiting for it, one notification-center delegate per process
+process-wide-mutable-static crates/ardia-webkit/src/notification_hub.rs the notification responder and responses waiting for it, one notification-center delegate per process
 process-wide-mutable-static crates/ardia-app/src/webkit/notifications.rs WebKit notification book and a weak handle to its coordinator; candidate for Bridge
-process-wide-mutable-static crates/ardia-app/src/webkit/page_events.rs page events by tab; per-tab state, candidate for Bridge
-process-wide-mutable-static crates/ardia-app/src/webkit/retiring.rs WebKit pages being retired by tab; per-tab state, candidate for Bridge
-process-wide-mutable-static crates/ardia-app/src/webkit/site_answers.rs WebKit site-answer book; per-coordinator, candidate for Bridge
+process-wide-mutable-static crates/ardia-webkit/src/page_events.rs page events by tab; per-tab state, candidate for Bridge
+process-wide-mutable-static crates/ardia-webkit/src/retiring.rs WebKit pages being retired by tab; per-tab state, candidate for Bridge
+process-wide-mutable-static crates/ardia-webkit/src/site_answers.rs WebKit site-answer book; per-coordinator, candidate for Bridge
+process-wide-mutable-static crates/ardia-webkit/src/site_data.rs shared WebKit ledger and write fences for each store
 process-wide-mutable-static crates/ardia-app/src/webkit/site_data.rs WebKit site-data book; per-coordinator, candidate for Bridge
-process-wide-mutable-static crates/ardia-app/src/webkit/site_gate.rs the site-gate hook installed into WebKit; per-coordinator, candidate for Bridge
-process-wide-mutable-static crates/ardia-app/src/webkit/site_settings.rs WebKit site-settings book; per-coordinator, candidate for Bridge
+process-wide-mutable-static crates/ardia-webkit/src/site_gate.rs the site-gate hook installed into WebKit; per-coordinator, candidate for Bridge
+process-wide-mutable-static crates/ardia-webkit/src/site_settings.rs WebKit site-settings book; per-coordinator, candidate for Bridge
 process-wide-mutable-static crates/ardia-app/src/webkit/site_sync.rs WebKit site-sync state; per-coordinator, candidate for Bridge
 process-wide-mutable-static crates/ardia-app/src/webkit/swap.rs WebKit engine swaps in flight; per-tab state, candidate for Bridge
-process-wide-mutable-static crates/ardia-app/src/webkit/telemetry.rs WebKit telemetry tallies by consent period
+process-wide-mutable-static crates/ardia-webkit/src/telemetry.rs WebKit telemetry tallies by consent period
 process-wide-mutable-static crates/ardia-app/src/webui_pages.rs the ardia:// page sampler; per-coordinator, candidate for Bridge
 process-wide-mutable-static crates/ardia-app/src/window_roles.rs ObjC accessibilitySubrole IMP swizzle table for NSWindow classes in the process; process-wide by nature
 smol-timer crates/ardia-app/src/os_secrets/secret_service.rs bounds Secret Service calls on their blocking D-Bus executor, outside GPUI
 process-wide-mutable-static crates/ardia-app/src/system_setup.rs caches the operating system default browser state for all onboarding windows
 process-wide-mutable-static crates/ardia-app/src/notifications_freedesktop.rs shares the current app responder across D-Bus notification callbacks
 smol-timer crates/ardia-app/src/notifications_freedesktop.rs bounds D-Bus request time on the notification worker, outside GPUI
+silent-platform-answer crates/ardia-app/src/library_actions.rs text prompts (prompt_in) have no Windows or Linux dialog yet (#8231)
+silent-platform-answer crates/ardia-app/src/settings_services.rs Add Extension from a Link is a text prompt with no Windows or Linux dialog yet (#8231)
+no-pointer-address-map-key crates/ardia-webkit/src/page.rs the plain-Escape set moves off raw web view addresses to an id the view owns (#8631)
+no-pointer-address-map-key crates/ardia-webkit/src/notification_workers.rs worker delegates move off raw data store addresses to an id the store owns (#8631)

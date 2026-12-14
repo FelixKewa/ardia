@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use crate::primitives::gradient_fill::gradient_fill;
 use crate::scale::px;
+use crate::sidebar::motion_clock;
 use gpui::{
     App, ElementId, Hsla, IntoElement, ParentElement, RenderOnce, Styled, Window, div,
     prelude::FluentBuilder,
@@ -692,7 +693,7 @@ pub struct FieldLoadFill {
 
 impl RenderOnce for FieldLoadFill {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let now = Instant::now();
+        let now = motion_clock::now();
         let still = cx.reduce_motion();
         let state = window.use_keyed_state(self.id, cx, |_, _| LoadFill::new(now));
         let (frame, shown, animating) = state.update(cx, |fill, _| {

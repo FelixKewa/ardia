@@ -221,13 +221,18 @@ bool ArdiaProgressBar::OnMousePressed(const ui::MouseEvent& event) {
 }
 
 bool ArdiaProgressBar::OnMouseDragged(const ui::MouseEvent& event) {
+  if (!dragging_) {
+    return false;
+  }
   drag_fraction_ = FractionAt(event.x());
   SchedulePaint();
   return true;
 }
 
 void ArdiaProgressBar::OnMouseReleased(const ui::MouseEvent& event) {
-  dragging_ = false;
+  if (!std::exchange(dragging_, false)) {
+    return;
+  }
   if (drag_fraction_) {
     seek_.Run(*drag_fraction_);
   }

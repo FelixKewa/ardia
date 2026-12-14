@@ -1,13 +1,13 @@
 use ardia_state::actions::{Action, PageUpdate};
 use ardia_state::settings::SettingsPatch;
+use ardia_theme::layout::panel;
+use ardia_theme::tokens::space;
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
 
 use super::sharing::on as sharing_on;
-use super::support::Browser;
+use super::support::{Browser, float_the_sidebar};
 use crate::content::nav_buttons::{HANDOFF, LONG_PRESS, STATE_IN, STATE_OUT};
 use crate::window::page_overlays::{HISTORY_MENU_WIDTH, NavigationStep, fit_left, under_button};
-use ardia_theme::layout::panel;
-use ardia_theme::tokens::space;
 
 fn with_history(cx: &mut TestAppContext, layout: &[(&str, &str)]) -> Browser {
     let browser = Browser::open(cx);
@@ -480,19 +480,6 @@ fn with_history_both_ways(cx: &mut TestAppContext, layout: &[(&str, &str)]) -> B
     );
     browser.redraw(cx);
     browser
-}
-
-fn float_the_sidebar(browser: &Browser, cx: &mut TestAppContext) {
-    browser.keys(cx, "cmd-s");
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.dock.snap(0.0);
-            view.handle(crate::msg::Msg::EdgeHover(true), window, cx);
-            view.peek.snap(1.0);
-        })
-        .expect("open");
-    browser.redraw(cx);
 }
 
 const MENU_SETTLES: std::time::Duration = std::time::Duration::from_secs(2);

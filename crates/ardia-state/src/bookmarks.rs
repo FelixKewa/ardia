@@ -260,10 +260,6 @@ impl BookmarkTree {
         }
     }
 
-    pub fn clear_pending_engine(&mut self, mut predicate: impl FnMut(&BookmarkId) -> bool) {
-        self.pending_engine.retain(|id| !predicate(id));
-    }
-
     pub fn without_pending_engine(&self, mut predicate: impl FnMut(&BookmarkId) -> bool) -> Self {
         let pending_engine = self
             .pending_engine

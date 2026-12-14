@@ -77,6 +77,8 @@ string_enum!(Command {
     ToggleMute = "toggleMute",
     TogglePageEngine = "togglePageEngine",
     ToggleReader = "toggleReader",
+    ToggleAdaptiveDarkMode = "toggleAdaptiveDarkMode",
+    ToggleAdaptiveDarkModeForSite = "toggleAdaptiveDarkModeForSite",
     Downloads = "downloads",
     MergeAllWindows = "mergeAllWindows",
     SwitchProfile = "switchProfile",
@@ -637,6 +639,17 @@ pub const COMMANDS: &[CommandSpec] = &[
         .symbol("doc.plaintext")
         .keys(&["⌥⌘R"])
         .page(),
+    spec(Command::ToggleAdaptiveDarkMode, "Adaptive Dark Mode")
+        .bar("Toggle Adaptive Dark Mode")
+        .symbol("circle.lefthalf.filled")
+        .toggles("adaptiveDarkMode"),
+    spec(
+        Command::ToggleAdaptiveDarkModeForSite,
+        "Adaptive Dark Mode for This Site",
+    )
+    .bar("Toggle Adaptive Dark Mode for This Site")
+    .symbol("circle.lefthalf.filled")
+    .page(),
     spec(Command::Downloads, "Downloads")
         .symbol("arrow.down.circle")
         .keys(&["⇧⌘J", "⌥⌘L"])
@@ -823,38 +836,28 @@ impl Command {
     }
 
     pub fn acts_on_peek(self) -> bool {
+        use Command::*;
         matches!(
             self,
-            Command::Reload
-                | Command::ForceReload
-                | Command::Stop
-                | Command::Back
-                | Command::Forward
-                | Command::ZoomIn
-                | Command::ZoomOut
-                | Command::ZoomReset
-                | Command::DevTools
-                | Command::ToggleDevTools
-                | Command::JavaScriptConsole
-                | Command::InspectElements
-                | Command::ViewSource
-                | Command::HideElement
-                | Command::ToggleMute
-                | Command::CopyUrl
-                | Command::CopyUrlAsMarkdown
-                | Command::Cast
-                | Command::Share
-                | Command::Print
-                | Command::SavePage
-                | Command::InstallPageAsApp
-                | Command::OpenInApp
-                | Command::PrintWithSystemDialog
-                | Command::ToggleReader
-                | Command::FindInPage
-                | Command::FindAndReplace
-                | Command::UseSelectionForFind
-                | Command::FindNext
-                | Command::FindPrevious
+            FocusCommandBar | Reload | ForceReload | Stop | Back | Forward
+        ) || matches!(
+            self,
+            ZoomIn | ZoomOut | ZoomReset | DevTools | ToggleDevTools
+        ) || matches!(
+            self,
+            JavaScriptConsole | InspectElements | ViewSource | HideElement
+        ) || matches!(
+            self,
+            ToggleMute | CopyUrl | CopyUrlAsMarkdown | Cast | Share | Print
+        ) || matches!(
+            self,
+            SavePage | InstallPageAsApp | OpenInApp | PrintWithSystemDialog
+        ) || matches!(
+            self,
+            ToggleReader | ToggleAdaptiveDarkModeForSite | FindInPage
+        ) || matches!(
+            self,
+            FindAndReplace | UseSelectionForFind | FindNext | FindPrevious
         )
     }
 

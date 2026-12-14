@@ -14,7 +14,8 @@
 # On a Mac outside CI the run goes through scripts/agent/run: a free cargo slot here (the check lane, or the build lane
 # when bundle is a step), else the Agent check workflow on CI, whose passing run the push guard accepts. With
 # GPUI_CHECKS_OUT set it stays local. GPUI_CHECKS_CI=1 sends it straight to CI (a test that fails only because of this
-# Mac, such as FSEvents under load). GPUI_CHECKS_HERE=1 runs it in this shell without a slot.
+# Mac, such as FSEvents under load). GPUI_CHECKS_HERE=1 runs it in this shell without a slot; scripts/agent/run --local
+# sets it, so `scripts/agent/run --local -- scripts/gpui-checks.sh` checks in the slot --local took.
 #
 # check compiles every crate in the workspace, third_party/gpui included, with all its targets.
 # Linux and Windows run check, clippy and test; fmt and bundle run on macOS. On Windows the test groups
@@ -36,7 +37,7 @@ export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
 . "$repo/scripts/lib/runtime-shaders.sh"
 refuse_old_copy "$0"
 cd "$repo"
-all_crates=(ardia-app ardia-app-host ardia-state ardia-engine ardia-ui ardia-theme ardia-telemetry ardia-profile ardia-shell)
+all_crates=(ardia-app ardia-app-host ardia-state ardia-sync-merge ardia-omnibox ardia-content-rules ardia-engine ardia-ui ardia-theme ardia-telemetry ardia-profile ardia-shell ardia-import-readers ardia-fs ardia-sync ardia-webkit)
 rust_inputs=(crates third_party/gpui Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml clippy.toml)
 
 package_flags() {

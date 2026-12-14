@@ -325,19 +325,6 @@ pub fn folder_id(path: &Path) -> Option<String> {
         .then(|| format!("{}:{}", meta.dev(), meta.ino()))
 }
 
-#[cfg(unix)]
-pub fn folder_identity(path: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    meta.is_dir()
-        .then(|| format!("{}:{}", meta.dev(), meta.ino()))
-}
-
-#[cfg(windows)]
-pub fn folder_identity(path: &Path) -> Option<String> {
-    super::beneath::Folder::open_read_only(path).ok()?.id().ok()
-}
-
 #[cfg(windows)]
 pub fn folder_id(path: &Path) -> Option<String> {
     super::beneath::Folder::open_chosen(path).ok()?.id().ok()

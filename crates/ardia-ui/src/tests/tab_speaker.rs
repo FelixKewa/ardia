@@ -1,16 +1,12 @@
-use ardia_state::model::{TabLayout, TabPin};
+use ardia_state::model::TabPin;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::{Action, NewTab, PageUpdate, TabId};
 use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, SteppedClock, tab_selector as selector, top_strip};
 use crate::UiHost;
 
-fn selector(prefix: &str, tab: &TabId) -> &'static str {
-    Box::leak(format!("{prefix}:{}", tab.as_str()).into_boxed_str())
-}
-
-fn audible(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) {
+pub(super) fn audible(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) {
     browser.act(
         cx,
         Action::UpdatePage {
@@ -32,16 +28,13 @@ fn muted(browser: &Browser, tab: &TabId) -> bool {
         .expect("the tab is open")
 }
 
-fn top_strip(cx: &mut TestAppContext) -> Browser {
-    let browser = Browser::open(cx);
-    browser.act(
-        cx,
-        Action::SetTabLayout {
-            window: Some(browser.window.clone()),
-            layout: TabLayout::Top,
-        },
-    );
-    browser
+fn press(browser: &Browser, cx: &mut TestAppContext, name: &'static str) {
+    if name.starts_with("strip-") {
+        browser.settle_strip(cx);
+    } else if name.starts_with("row-") {
+        browser.settle_rows(cx);
+    }
+    browser.click(cx, name);
 }
 
 fn press_twice_and_check(
@@ -53,7 +46,7 @@ fn press_twice_and_check(
 ) {
     let count = browser.tab_count();
     assert!(!muted(browser, tab));
-    browser.click(cx, name);
+    press(browser, cx, name);
     assert!(muted(browser, tab), "{name} mutes the tab");
     assert_eq!(
         &browser.active(),
@@ -62,7 +55,7 @@ fn press_twice_and_check(
     );
     assert_eq!(browser.tab_count(), count, "{name} closes nothing");
     browser.redraw(cx);
-    browser.click(cx, name);
+    press(browser, cx, name);
     assert!(!muted(browser, tab), "{name} unmutes the tab");
     assert_eq!(
         &browser.active(),
@@ -74,6 +67,7 @@ fn press_twice_and_check(
 
 #[gpui::test]
 fn a_rows_speaker_mutes_and_unmutes_a_background_tab_without_selecting_it(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     let playing = browser.active();
     let shown = browser.new_tab(cx, "https://example.net/");
@@ -89,6 +83,7 @@ fn a_rows_speaker_mutes_and_unmutes_a_background_tab_without_selecting_it(cx: &m
 
 #[gpui::test]
 fn a_rows_speaker_inside_a_held_selection_does_not_pick_the_tab(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     let playing = browser.active();
     let other = browser.new_tab(cx, "https://example.org/");
@@ -115,6 +110,7 @@ fn a_rows_speaker_inside_a_held_selection_does_not_pick_the_tab(cx: &mut TestApp
 fn a_strip_chips_speaker_mutes_and_unmutes_a_background_tab_without_selecting_it(
     cx: &mut TestAppContext,
 ) {
+    let _clock = SteppedClock::start();
     let browser = top_strip(cx);
     let playing = browser.active();
     let shown = browser.new_tab(cx, "https://example.net/");
@@ -130,6 +126,7 @@ fn a_strip_chips_speaker_mutes_and_unmutes_a_background_tab_without_selecting_it
 
 #[gpui::test]
 fn a_narrow_strip_chips_speaker_badge_mutes_without_selecting(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = top_strip(cx);
     browser.act(
         cx,
@@ -194,6 +191,7 @@ fn a_narrow_strip_chips_speaker_badge_mutes_without_selecting(cx: &mut TestAppCo
         "the badge {badge:?} covers the chip's centre {:?}",
         chip.center()
     );
+    browser.settle_strip(cx);
     browser.click(cx, selector("strip-tab", &playing));
     assert_eq!(browser.active(), playing, "the chip's centre selects it");
     assert!(
@@ -302,6 +300,75 @@ fn a_narrow_split_view_panes_speaker_stays_under_the_pointer_and_mutes(cx: &mut 
     assert_eq!(browser.active(), shown, "the click selects no pane");
 }
 
+#[gpui::test]
+fn grouped_split_controls_keep_the_speaker_in_place_and_close_inside(cx: &mut TestAppContext) {
+    use crate::sidebar::tab_badge_motion::{BADGE_MS, MUTE_SWAP_MS};
+    let _clock = super::support::SteppedClock::start();
+    let browser = Browser::open(cx);
+    let playing = browser.active();
+    let shown = browser.new_tab(cx, "https://example.net/");
+    let tabs = vec![playing.clone(), shown.clone()];
+    browser.act(
+        cx,
+        Action::SplitTabs {
+            tabs: tabs.clone(),
+            orientation: ardia_state::model::Orientation::Horizontal,
+        },
+    );
+    browser.act(cx, Action::ActivateTab { tab: shown.clone() });
+    browser.act(
+        cx,
+        Action::CreateGroup {
+            tabs,
+            name: "Music".into(),
+        },
+    );
+    audible(&browser, cx, &playing);
+    let speaker = selector("pane-mute", &playing);
+    let speaker_offset = |cx: &mut TestAppContext, width: f64| {
+        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        visual.simulate_mouse_move(point(px(1.), px(400.)), None, Modifiers::none());
+        visual.run_until_parked();
+        browser.act(
+            cx,
+            Action::UpdateSettings {
+                patch: SettingsPatch::new().set("sidebarWidth", width),
+                from_sync: false,
+            },
+        );
+        browser.settle_rows(cx);
+        step(&browser, cx, BADGE_MS.max(MUTE_SWAP_MS));
+        let pane = browser
+            .bounds(cx, selector("split-pane", &playing))
+            .unwrap();
+        let rest = browser.bounds(cx, speaker).expect("a stationary speaker");
+        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        visual.simulate_mouse_move(rest.center(), None, Modifiers::none());
+        visual.run_until_parked();
+        browser.redraw(cx);
+        assert_eq!(browser.bounds(cx, speaker), Some(rest));
+        let close = browser
+            .bounds(cx, selector("split-pane-close", &playing))
+            .unwrap();
+        assert!(
+            rest.right() <= close.left() && close.right() <= pane.right(),
+            "speaker {rest:?} and Close {close:?} must fit in {pane:?}"
+        );
+        press_twice_and_check(&browser, cx, speaker, &playing, &shown);
+        rest.left() - pane.left()
+    };
+    let wide = speaker_offset(cx, 400.);
+    assert!(speaker_offset(cx, 180.) < wide, "the favicon gives way");
+    let group = browser
+        .state()
+        .group_of(playing.as_str())
+        .unwrap()
+        .id
+        .clone();
+    browser.act(cx, Action::Ungroup { group });
+    assert_eq!(speaker_offset(cx, 180.), wide, "the favicon returns");
+}
+
 fn pinned_tile(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) {
     browser.act(
         cx,
@@ -352,18 +419,18 @@ fn pinned_speaker_lifecycle(
     );
     press_twice_and_check(browser, cx, name, &playing, &shown);
     browser.redraw(cx);
-    browser.click(cx, name);
+    press(browser, cx, name);
     assert!(muted(browser, &playing));
     quiet(browser, cx, &playing);
     assert!(
         shows(browser, cx, name),
         "a muted pinned tab keeps its speaker after the sound stops"
     );
-    browser.click(cx, name);
+    press(browser, cx, name);
     assert!(!muted(browser, &playing), "the muted speaker unmutes");
     assert_eq!(browser.active(), shown, "unmuting selects nothing");
     browser.redraw(cx);
-    browser.click(cx, face);
+    press(browser, cx, face);
     assert_eq!(browser.active(), playing, "the pinned face still selects");
     assert!(!muted(browser, &playing), "the pinned face does not mute");
 }
@@ -373,6 +440,8 @@ fn share(browser: &Browser, tab: &TabId, capturer: &TabId) {
         tab,
         capturer,
         crate::media::share::TabShare {
+            id: 1,
+            switchable: true,
             captured: tab.clone(),
             origin: "https://meet.example".into(),
             dismissed: Default::default(),
@@ -380,7 +449,7 @@ fn share(browser: &Browser, tab: &TabId, capturer: &TabId) {
     );
 }
 
-fn step(browser: &Browser, cx: &mut TestAppContext, ms: u64) {
+pub(super) fn step(browser: &Browser, cx: &mut TestAppContext, ms: u64) {
     crate::sidebar::motion_clock::advance(std::time::Duration::from_millis(ms));
     browser.redraw(cx);
 }
@@ -390,7 +459,6 @@ fn capture_takes_the_pinned_speakers_corner(
     cx: &mut TestAppContext,
     name: &'static str,
 ) {
-    use crate::sidebar::motion_clock;
     use crate::sidebar::tab_badge_motion::{BADGE_MS, speaker};
     let playing = browser.active();
     pinned_tile(browser, cx, &playing);
@@ -401,7 +469,7 @@ fn capture_takes_the_pinned_speakers_corner(
         "a playing pinned tab shows its speaker"
     );
     let badge = selector("capture-badge", &playing);
-    motion_clock::step_by_hand();
+    let _clock = SteppedClock::start();
     let window = browser.window.as_str().to_owned();
 
     share(browser, &playing, &capturer);
@@ -452,7 +520,7 @@ fn capture_takes_the_pinned_speakers_corner(
     );
     assert!(back.muted, "the returned speaker shows the mute");
     step(browser, cx, BADGE_MS);
-    browser.click(cx, name);
+    press(browser, cx, name);
     assert!(!muted(browser, &playing), "the returned speaker unmutes");
     assert_eq!(browser.active(), capturer, "unmuting selects nothing");
 
@@ -469,7 +537,6 @@ fn capture_takes_the_pinned_speakers_corner(
         !shows(browser, cx, name),
         "a tab that went quiet during capture comes back without a speaker"
     );
-    motion_clock::run_freely();
 }
 
 #[gpui::test]
@@ -524,6 +591,7 @@ fn a_top_app_tiles_speaker_shows_and_mutes_with_badges_off(cx: &mut TestAppConte
 
 #[gpui::test]
 fn a_pinned_strip_tabs_speaker_shows_and_mutes_without_selecting(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = top_strip(cx);
     let playing = browser.active();
     pinned_speaker_lifecycle(
@@ -536,6 +604,7 @@ fn a_pinned_strip_tabs_speaker_shows_and_mutes_without_selecting(cx: &mut TestAp
 
 #[gpui::test]
 fn a_hovered_strip_chip_keeps_its_speaker_and_close_button_apart(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = top_strip(cx);
     let playing = browser.active();
     let shown = browser.new_tab(cx, "https://example.net/");
@@ -557,6 +626,7 @@ fn a_hovered_strip_chip_keeps_its_speaker_and_close_button_apart(cx: &mut TestAp
         speaker.right() <= close.left(),
         "the speaker {speaker:?} runs under the close button {close:?}"
     );
+    browser.settle_strip(cx);
     browser.click(cx, selector("strip-mute", &playing));
     assert!(muted(&browser, &playing));
     assert!(browser.state().tab(playing.as_str()).is_some());
@@ -564,6 +634,7 @@ fn a_hovered_strip_chip_keeps_its_speaker_and_close_button_apart(cx: &mut TestAp
     visual.simulate_mouse_move(chip.center(), None, Modifiers::none());
     visual.run_until_parked();
     browser.redraw(cx);
+    browser.settle_strip(cx);
     browser.click(cx, selector("strip-close", &playing));
     assert!(
         browser.state().tab(playing.as_str()).is_none(),

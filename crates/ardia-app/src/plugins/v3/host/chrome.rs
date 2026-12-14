@@ -63,9 +63,6 @@ pub fn slot_mount(ctx: &Arc<PluginCtx>, options: &Map<String, Value>) -> Result<
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .clamp(-1000, 1000) as i32;
-    if slot == SlotId::WindowRoot && !ctx.manifest.capabilities.window_root {
-        return Err("window.root needs capabilities.windowRoot in plugin.json".into());
-    }
     Ok(SlotMount {
         view: view_of(ctx, options)?,
         slot,

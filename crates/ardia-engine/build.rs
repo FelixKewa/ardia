@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const SERVICE_MACROS: [&str; 3] = ["AC_ENGINE_CALL(", "AC_PROFILE_CALL(", "AC_ARGS_CALL("];
 const SERVICE_SOURCES: [&str; 2] = [
@@ -118,7 +119,8 @@ fn build_bridge(manifest: &Path, repo: &Path) {
     println!("cargo:rerun-if-changed={}", capture_dir.display());
     let capture_sources = [capture_dir.join("ACCapture.mm")];
     println!("cargo:rerun-if-changed={}", header.display());
-    cc::Build::new()
+    let mut bridge = cc::Build::new();
+    bridge
         .cpp(true)
         .file(bridge_dir.join("bridge.mm"))
         .files(&pip_sources)
@@ -140,8 +142,9 @@ fn build_bridge(manifest: &Path, repo: &Path) {
         .flag("-Wno-unused-parameter")
         .flag("-Wno-objc-protocol-method-implementation")
         .flag("-Wno-incomplete-implementation")
-        .flag("-Werror")
-        .compile("ardia_engine_bridge");
+        .flag("-Werror");
+    bridge.compile("ardia_engine_bridge");
+    link_clang_runtime(&bridge);
     for framework in [
         "AppKit",
         "Foundation",
@@ -153,4 +156,26 @@ fn build_bridge(manifest: &Path, repo: &Path) {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
     println!("cargo:rustc-link-lib=objc");
+}
+
+fn link_clang_runtime(bridge: &cc::Build) {
+    let compiler = bridge.get_compiler();
+    let printed = Command::new(compiler.path())
+        .arg("-print-runtime-dir")
+        .output()
+        .unwrap_or_else(|error| {
+            panic!("{} -print-runtime-dir: {error}", compiler.path().display())
+        });
+    let runtime_dir = PathBuf::from(String::from_utf8_lossy(&printed.stdout).trim());
+    let runtime = runtime_dir.join("libclang_rt.osx.a");
+    if !printed.status.success() || !runtime.is_file() {
+        panic!(
+            "{} has no clang runtime at {}, so @available checks above the deployment target can't link",
+            compiler.path().display(),
+            runtime.display()
+        );
+    }
+    println!("cargo:rerun-if-changed={}", runtime.display());
+    println!("cargo:rustc-link-search=native={}", runtime_dir.display());
+    println!("cargo:rustc-link-lib=static:-bundle=clang_rt.osx");
 }

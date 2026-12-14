@@ -52,14 +52,6 @@ pub(crate) fn service_replies() -> &'static PendingRequests {
     &SERVICE_REPLIES
 }
 
-pub fn pending_service_replies() -> usize {
-    SERVICE_REPLIES.len()
-}
-
-pub fn pending_host_replies() -> usize {
-    HOST_REPLIES.len()
-}
-
 pub(crate) fn text_of(text: *const c_char) -> Option<String> {
     if text.is_null() {
         None
@@ -103,10 +95,6 @@ fn service_answer(label: &str, completion: &Completion, secret: bool) -> EngineR
             "{label} failed before the engine answered"
         ))),
     }
-}
-
-pub fn abandoned_host_opens() -> usize {
-    HOST_REPLIES.abandoned()
 }
 
 pub(crate) fn abandon_host_calls(owner: u64) -> usize {

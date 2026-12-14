@@ -4,9 +4,8 @@ use std::rc::Rc;
 
 use ardia_state::TabId;
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
-    IntoElement, LayoutId, NativeView, ParentElement, Pixels, SharedString, Styled, Window, div,
-    prelude::*,
+    AnyElement, App, Bounds, Element, GlobalElementId, Hsla, InspectorElementId, IntoElement,
+    LayoutId, NativeView, ParentElement, Pixels, SharedString, Styled, Window, div, prelude::*,
 };
 
 use crate::content::web_slot::PageSlots;
@@ -426,14 +425,6 @@ impl TabViewport {
 impl Element for TabViewport {
     type RequestLayoutState = ();
     type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
 
     fn request_layout(
         &mut self,

@@ -8,13 +8,17 @@ mod tests;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, Weak};
 
+#[cfg(any(test, target_os = "macos"))]
+use ardia_state::Action;
 use ardia_state::commands::Command;
 use ardia_state::windows::WindowKind;
-use ardia_state::{Action, BrowserState, TabId, WindowId};
+use ardia_state::{BrowserState, TabId, WindowId};
 use serde_json::{Value, json};
 
 use crate::control_scope::PerScope;
-use crate::coordinator::{AppCoordinator, ShellEffect};
+use crate::coordinator::AppCoordinator;
+#[cfg(any(test, target_os = "macos"))]
+use crate::coordinator::ShellEffect;
 pub use strokes::{GestureAction, Point, Strokes};
 
 pub const LOST_RELEASE_SECONDS: f64 = 0.5;
@@ -425,6 +429,7 @@ impl AppCoordinator {
         }
     }
 
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn run_mouse_gesture(&self, site: &Site, action: GestureAction) -> bool {
         let state = self.store().snapshot();
         let route = route(&state, &site.window, &site.tab, action.command);

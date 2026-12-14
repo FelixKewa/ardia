@@ -429,14 +429,7 @@ pub fn field(
 pub fn form_field(view: &SettingsWindowView, label: &'static str, body: AnyElement) -> AnyElement {
     let p = view.look.p;
     div()
-        .child(
-            div()
-                .mt(px(12.))
-                .mb(px(4.))
-                .text_size(px(crate::primitives::tokens::type_size::caption()))
-                .text_color(p.text_secondary)
-                .child(label),
-        )
+        .child(crate::primitives::sheets::sheet_label(&p).child(label))
         .child(body)
         .into_any_element()
 }

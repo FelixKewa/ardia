@@ -70,7 +70,7 @@ type PagesNative = {
   findNext(pageId: string): Promise<void>;
   findPrevious(pageId: string): Promise<void>;
   endFind(pageId: string): Promise<void>;
-  setPageZoom(pageId: string, zoom: number): Promise<number>;
+  setPageZoom(pageId: string, zoom: number, url: string | null, generation: number | null): Promise<number | null>;
   zoomIn(pageId: string): Promise<number>;
   zoomOut(pageId: string): Promise<number>;
   setDesktopSite(pageId: string, enabled: boolean): Promise<void>;
@@ -116,6 +116,8 @@ type PagesNative = {
   siteOpensLinksInApps?(host: string): Promise<boolean | null>;
   appLinksDefault?(): Promise<boolean>;
   setAppLinksDefault?(opens: boolean): Promise<void>;
+  canOpenInApp?(url: string): Promise<boolean>;
+  openInApp?(url: string): Promise<boolean>;
   clearWebsiteData(kinds: WebsiteDataKind[]): Promise<void>;
   clearWebsiteDataSince?(kinds: WebsiteDataKind[], since: number): Promise<void>;
   setInspectable(inspectable: boolean): Promise<void>;
@@ -183,7 +185,7 @@ export const pages = {
   findNext: (pageId: string) => native().findNext(pageId),
   findPrevious: (pageId: string) => native().findPrevious(pageId),
   endFind: (pageId: string) => native().endFind(pageId),
-  setPageZoom: (pageId: string, zoom: number) => native().setPageZoom(pageId, zoom),
+  setPageZoom: (pageId: string, zoom: number, url: string | null = null, generation: number | null = null) => native().setPageZoom(pageId, zoom, url, generation),
   zoomIn: (pageId: string) => native().zoomIn(pageId),
   zoomOut: (pageId: string) => native().zoomOut(pageId),
   setDesktopSite: (pageId: string, enabled: boolean) => native().setDesktopSite(pageId, enabled),
@@ -255,6 +257,8 @@ export const pages = {
   setAppLinksDefault: async (opens: boolean): Promise<void> => {
     await native().setAppLinksDefault?.(opens);
   },
+  canOpenInApp: (url: string): Promise<boolean> => native().canOpenInApp?.(url) ?? Promise.resolve(false),
+  openInApp: (url: string): Promise<boolean> => native().openInApp?.(url) ?? Promise.resolve(false),
   clearWebsiteData: (kinds: WebsiteDataKind[], since?: number | null): Promise<void> => {
     const bounded = native().clearWebsiteDataSince;
     return since != null && bounded ? bounded(kinds, since) : native().clearWebsiteData(kinds);

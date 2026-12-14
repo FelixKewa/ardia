@@ -5,10 +5,7 @@ pub mod clipboard;
 pub mod engine;
 pub mod extensions;
 pub mod fs;
-pub mod fs_guard;
-pub mod fs_ops;
-#[cfg(windows)]
-pub mod fs_ops_windows;
+pub mod layout;
 pub mod net;
 pub mod process;
 pub mod programs;
@@ -367,84 +364,41 @@ pub fn modules(
     ctx: &Arc<PluginCtx>,
     pillars: Option<&Arc<super::pillars::Pillars>>,
 ) -> Vec<HostModule> {
-    let caps = &ctx.manifest.capabilities;
     let mut out = vec![storage::module(ctx), theme::module(ctx, pillars)];
     if let Some(pillars) = pillars {
         out.extend(pillars.modules());
     }
-    if caps.process.is_some() {
-        out.push(process::module(ctx));
-    }
-    if caps.fs.is_some() || ctx.effective.ardia_data {
-        out.push(fs::module(ctx));
-    }
-    if caps.net.is_some() {
-        out.push(net::module(ctx));
-    }
-    if caps.secrets {
-        out.push(secrets::module(ctx));
-    }
-    if caps.clipboard {
-        out.push(clipboard::module(ctx));
-    }
-    if caps.worker {
-        out.push(worker::module(ctx));
-    }
-    if caps.tabs || caps.browser {
-        out.push(browser::tabs_module_with_watch(ctx, true));
-    }
-    if caps.browser {
-        out.push(browser::browser_module(ctx));
-    }
-    if caps.state || caps.browser {
-        out.push(state::module_with_watch(ctx, true));
-    }
-    if caps.engine {
-        out.push(engine::module(ctx));
-    }
-    if caps.cdp {
-        out.push(cdp::module(ctx));
-    }
-    if caps.shortcuts {
-        out.push(shortcuts::module(ctx));
-    }
-    if caps.chrome {
-        out.push(chrome::module(ctx));
-    }
+    out.extend([
+        process::module(ctx),
+        fs::module(ctx),
+        net::module(ctx),
+        secrets::module(ctx),
+        clipboard::module(ctx),
+        worker::module(ctx),
+        browser::tabs_module_with_watch(ctx, true),
+        browser::browser_module(ctx),
+        state::module_with_watch(ctx, true),
+        engine::module(ctx),
+        cdp::module(ctx),
+        shortcuts::module(ctx),
+        chrome::module(ctx),
+    ]);
     out
 }
 
 pub fn worker_modules(ctx: &Arc<PluginCtx>) -> Vec<HostModule> {
-    let caps = &ctx.manifest.capabilities;
-    let mut out = vec![storage::module(ctx)];
-    if caps.process.is_some() {
-        out.push(process::module(ctx));
-    }
-    if caps.fs.is_some() || ctx.effective.ardia_data {
-        out.push(fs::module(ctx));
-    }
-    if caps.net.is_some() {
-        out.push(net::module(ctx));
-    }
-    if caps.secrets {
-        out.push(secrets::module(ctx));
-    }
-    if caps.clipboard {
-        out.push(clipboard::module(ctx));
-    }
-    if caps.tabs || caps.browser {
-        out.push(browser::tabs_module_with_watch(ctx, true));
-    }
-    if caps.browser {
-        out.push(browser::browser_module(ctx));
-    }
-    if caps.state || caps.browser {
-        out.push(state::module_with_watch(ctx, true));
-    }
-    if caps.engine {
-        out.push(engine::module(ctx));
-    }
-    out
+    vec![
+        storage::module(ctx),
+        process::module(ctx),
+        fs::module(ctx),
+        net::module(ctx),
+        secrets::module(ctx),
+        clipboard::module(ctx),
+        browser::tabs_module_with_watch(ctx, true),
+        browser::browser_module(ctx),
+        state::module_with_watch(ctx, true),
+        engine::module(ctx),
+    ]
 }
 
 #[cfg(test)]

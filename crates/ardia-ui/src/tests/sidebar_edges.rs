@@ -10,25 +10,12 @@ use gpui::{
     VisualTestContext, point, px,
 };
 
-use super::support::{Browser, release, tab_row};
+use super::support::{Browser, SteppedClock, release, tab_row};
 use crate::UiHost;
 use crate::sidebar::drag::{self, DropSpot, Edge};
 use crate::sidebar::{group_list, motion_clock, pager};
 
 const FRAME: Duration = Duration::from_millis(16);
-
-fn step_clock() -> SteppedClock {
-    motion_clock::step_by_hand();
-    SteppedClock
-}
-
-struct SteppedClock;
-
-impl Drop for SteppedClock {
-    fn drop(&mut self) {
-        motion_clock::run_freely();
-    }
-}
 
 fn tick(cx: &mut TestAppContext, by: Duration) {
     assert!(motion_clock::stepped());
@@ -295,8 +282,8 @@ impl Side {
         v
     }
 
-    fn drag_state(&self) -> drag::DragState {
-        drag::with_drag(self.window.as_str(), |s| s.clone())
+    fn drag_state(&self) -> drag::ActiveDrag {
+        drag::with_drag(self.window.as_str(), |s| Some(s.clone())).expect("active drag")
     }
 
     fn drag_and_drop_in_work(
@@ -312,7 +299,7 @@ impl Side {
         let at = target(self, cx);
         let mut v = self.visual(cx);
         drag_over(&mut v, at, 3);
-        let spot = self.drag_state().spot;
+        let spot = self.drag_state().aim.spot;
         release(&mut v, at);
         spot
     }
@@ -339,7 +326,7 @@ impl Side {
 
 #[gpui::test]
 fn group_chevron_turns_all_the_way_on_plain_frames(cx: &mut TestAppContext) {
-    let _clock = step_clock();
+    let _clock = SteppedClock::start();
     let chevron = |g: &GroupId| group_list::CHEVRON_DRAWN.with(|d| d.borrow().get(g).copied());
     for clicked in [true, false] {
         let b = Side::open(cx);
@@ -366,9 +353,7 @@ fn group_chevron_turns_all_the_way_on_plain_frames(cx: &mut TestAppContext) {
         let mut v = b.visual(cx);
         v.simulate_mouse_move(at, None, Modifiers::none());
         v.run_until_parked();
-        let wait =
-            crate::window::browser_window::PAGE_FOCUS_RESTORE_WINDOW + Duration::from_millis(50);
-        std::thread::sleep(wait);
+        super::support::outlast_page_focus_wait(cx);
         b.next_frames(cx, 200);
         assert_eq!(chevron(&g), Some(1.0));
 
@@ -405,13 +390,13 @@ fn split_rows_over_top_apps_full_split_limit_and_scrolled_selected_pill(cx: &mut
     let mut v = b.start_drag(cx, from, point(px(0.), px(-12.)));
     drag_over(&mut v, at, 3);
     let d = b.drag_state();
-    assert_eq!((d.spot, d.gap), (None, None));
+    assert_eq!((d.aim.spot, d.aim.gap), (None, None));
     release(&mut v, at);
     let s = b.state();
     assert!(s.tab(t1.as_str()).unwrap().pin.is_none() && s.tab(t2.as_str()).unwrap().pin.is_none());
     assert!(b.order() == before && s.split_of(t1.as_str()).is_some());
 
-    let _clock = step_clock();
+    let _clock = SteppedClock::start();
     let b = Side::open(cx);
     b.hold_makes(cx, "split");
     let [t1, t2, c, d] = b.tabs(cx, ["a", "b", "c", "d"]);
@@ -433,7 +418,7 @@ fn split_rows_over_top_apps_full_split_limit_and_scrolled_selected_pill(cx: &mut
     v.executor().advance_clock(hold);
     drag_over(&mut v, target + point(px(1.), px(0.)), 1);
     let ds = b.drag_state();
-    assert!(matches!(ds.spot, Some(DropSpot::Split(..))) && ds.preview.is_none());
+    assert!(matches!(ds.aim.spot, Some(DropSpot::Split(..))) && ds.aim.preview.is_none());
     release(&mut v, target + point(px(1.), px(0.)));
     assert!(b.state().split_of(d.as_str()).is_none() && toasts(&b) == before + 1);
 
@@ -510,7 +495,7 @@ fn a_group_header_scrolled_far_out_of_the_list_lets_its_hover_go(cx: &mut TestAp
 fn sidebar_edge_arming_paging_and_top_apps_drop_across_profiles(cx: &mut TestAppContext) {
     let edge_pt = |r: Bounds<Pixels>| point(r.right() - px(3.), r.center().y);
     {
-        let _clock = step_clock();
+        let _clock = SteppedClock::start();
         let b = Side::open(cx);
         b.set(cx, SettingsPatch::new().set("addressBar", "sidebar"));
         let home_tile = b.pin_new(cx, "home-tile", TabPin::TILE);
@@ -522,12 +507,12 @@ fn sidebar_edge_arming_paging_and_top_apps_drop_across_profiles(cx: &mut TestApp
         });
         let resting = edge_pt(b.bounds_of(cx, "tile", home_tile.as_str()));
         let _v = b.drag_row_to(cx, &d, resting);
-        assert_eq!(b.drag_state().edge.edge(), None);
+        assert_eq!(b.drag_state().profiles.edge.edge(), None);
         b.page_to(&work);
         b.wait_paging(cx);
         let ds = b.drag_state();
         assert!(matches!(
-            (ds.spot, ds.over_tiles),
+            (ds.aim.spot, ds.aim.over_tiles),
             (Some(DropSpot::Tile(_)), true)
         ));
         release(&mut b.visual(cx), resting);
@@ -541,7 +526,7 @@ fn sidebar_edge_arming_paging_and_top_apps_drop_across_profiles(cx: &mut TestApp
         });
         let at_edge = edge_pt(b.row(cx, &e));
         let _v = b.drag_row_to(cx, &d, at_edge);
-        assert_eq!(b.drag_state().edge.edge(), Some(Edge::Right));
+        assert_eq!(b.drag_state().profiles.edge.edge(), Some(Edge::Right));
         b.next_frames(cx, drag::EDGE_HOLD_MS + 200);
         assert_eq!(b.profile(), work);
         release(&mut b.visual(cx), at_edge);
@@ -575,11 +560,14 @@ fn sidebar_edge_arming_paging_and_top_apps_drop_across_profiles(cx: &mut TestApp
         assert!(resting.y > home_grid.bottom() + px(40.));
         let _v = b.drag_row_to(cx, &d, resting);
         let ds = b.drag_state();
-        assert_eq!((ds.edge.edge(), ds.over_tiles), (Some(Edge::Right), false));
+        assert_eq!(
+            (ds.profiles.edge.edge(), ds.aim.over_tiles),
+            (Some(Edge::Right), false)
+        );
         b.page_to(&work);
         b.wait_paging(cx);
         let ds = b.drag_state();
-        assert_eq!((ds.edge.edge(), ds.over_tiles), (None, true));
+        assert_eq!((ds.profiles.edge.edge(), ds.aim.over_tiles), (None, true));
         b.next_frames(cx, drag::EDGE_HOLD_MS + 200);
         assert_eq!(b.profile(), work);
         release(&mut b.visual(cx), resting);
@@ -595,14 +583,14 @@ fn sidebar_edge_arming_paging_and_top_apps_drop_across_profiles(cx: &mut TestApp
     let mut v = b.start_drag(cx, from, point(px(0.), px(12.)));
     for (x, want) in [(-400., None), (-10., Some(Edge::Left)), (-400., None)] {
         drag_over(&mut v, point(px(x), from.y), 3);
-        assert_eq!(b.drag_state().edge.edge(), want, "x={x}");
+        assert_eq!(b.drag_state().profiles.edge.edge(), want, "x={x}");
     }
     release(&mut v, from);
 }
 
 #[gpui::test]
 fn cross_profile_group_and_folded_group_drops(cx: &mut TestAppContext) {
-    let _clock = step_clock();
+    let _clock = SteppedClock::start();
     for pinned in [false, true] {
         let b = Side::open(cx);
         let [t1, t2, _] = b.tabs(cx, ["a", "b", "home-list"]);
@@ -723,8 +711,8 @@ fn a_cancelled_drag_over_the_bookmarks_bar_leaves_no_spot_for_the_next_page_drop
 
 #[gpui::test]
 fn the_outgoing_page_of_a_swipe_keeps_its_own_live_folders(cx: &mut TestAppContext) {
-    use crate::sidebar::live_folders::{LiveFeed, publish, rows};
-    let _clock = step_clock();
+    use crate::sidebar::live_folders::rows;
+    let _clock = SteppedClock::start();
     let b = Side::open(cx);
     b.set(cx, SettingsPatch::new().set("showClearButton", false));
     b.tab(cx, "home");
@@ -745,9 +733,7 @@ fn the_outgoing_page_of_a_swipe_keeps_its_own_live_folders(cx: &mut TestAppConte
         status,
         ..Default::default()
     };
-    publish(LiveFeed {
-        folders: vec![(live, data)],
-    });
+    b.host.set_live_folder(live, data);
     b.redraw(cx);
     b.wait_paging(cx);
     let has = |cx: &mut TestAppContext| {
@@ -761,6 +747,5 @@ fn the_outgoing_page_of_a_swipe_keeps_its_own_live_folders(cx: &mut TestAppConte
     b.redraw(cx);
     let paging = pager::paging(b.window.as_str());
     let during = has(cx);
-    publish(LiveFeed::default());
     assert_eq!((before, paging, during), ((true, true), true, (true, true)));
 }

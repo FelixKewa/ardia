@@ -7,6 +7,7 @@ use gpui::{
 };
 
 use super::support::MacGlass;
+use super::support::leak;
 use super::support::{Browser, CLICK_REACH};
 
 const PANE_GOES_QUIET: Duration = Duration::from_millis(1100);
@@ -55,10 +56,6 @@ fn folder_of(browser: &Browser, tab: &TabId) -> Option<String> {
             .and_then(TabPin::folder)
             .map(|f| f.id.clone())
     })
-}
-
-fn leak(text: String) -> &'static str {
-    Box::leak(text.into_boxed_str())
 }
 
 fn tile_at(browser: &Browser, cx: &mut TestAppContext, selector: &'static str) -> Point<Pixels> {

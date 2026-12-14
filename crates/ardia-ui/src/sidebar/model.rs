@@ -68,10 +68,6 @@ pub struct Sections {
 }
 
 impl Sections {
-    pub fn unpinned_count(&self) -> usize {
-        self.unpinned.iter().map(Entry::tab_count).sum()
-    }
-
     pub fn ordered_tabs(&self) -> Vec<TabId> {
         let mut out: Vec<TabId> = self.tiles.iter().map(|t| t.id.clone()).collect();
         for entry in self.pinned.iter().chain(&self.unpinned) {

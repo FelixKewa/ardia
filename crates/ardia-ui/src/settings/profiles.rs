@@ -32,6 +32,7 @@ use crate::profiles::{PROFILE_SYMBOLS, profile_badge, tokens as profile_tokens};
 use crate::scale::px;
 use crate::settings::SettingsWindowView;
 use crate::settings::panes::{ROW_MIN_HEIGHT, ROW_PAD_X, ROW_PAD_Y, selected_profile};
+use crate::sidebar::motion_clock;
 
 pub const PILL_HEIGHT: f32 = 28.0;
 pub const PILL_BADGE: f32 = 18.0;
@@ -47,7 +48,7 @@ pub const HEAD_GAP: f32 = 10.0;
 pub const HEAD_NAME_LINE: f32 = 18.0;
 pub const HEAD_LINE_GAP: f32 = 1.0;
 pub const STACK_DOT: f32 = 14.0;
-pub const THUMB_SPRING: Spring = Spring::new(0.2, 0.9);
+pub const THUMB_SPRING: Spring = Spring::SPLIT_SIZE;
 pub const BADGE_ANCHOR: &str = "profile-head-badge";
 pub const CHANGE_ANCHOR: &str = "profile-icon-change";
 const TRAY_KEY: &str = "settings-profile-tray";
@@ -496,7 +497,7 @@ pub fn head(view: &SettingsWindowView) -> Option<AnyElement> {
                             .text_size(px(crate::primitives::tokens::type_size::small()))
                             .line_height(px(crate::primitives::tokens::line_height::small()))
                             .text_color(p.text_secondary)
-                            .child(crate::settings::panes::profile_stats(&view.state, &profile)),
+                            .child(crate::settings::panes::profile_stats(view, &profile)),
                     ),
             )
             .into_any_element(),
@@ -929,7 +930,7 @@ fn end_press(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let now = Instant::now();
+    let now = motion_clock::now();
     let (press, order) = state.update(cx, |motion, _| {
         (motion.press.take(), motion.order_seen.clone())
     });
@@ -952,7 +953,7 @@ fn end_press(
 
 impl RenderOnce for ProfileTray {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let now = Instant::now();
+        let now = motion_clock::now();
         let reduce = cx.reduce_motion();
         let p = self.p;
         let ids: Vec<ProfileId> = self.profiles.iter().map(|found| found.id.clone()).collect();
@@ -1020,7 +1021,7 @@ impl RenderOnce for ProfileTray {
                     if phase != DispatchPhase::Bubble {
                         return;
                     }
-                    let now = Instant::now();
+                    let now = motion_clock::now();
                     let x = crate::scale::points(event.position.x);
                     let (moved, was_dragging, is_dragging) = moving.update(cx, |motion, _| {
                         let was = motion.press.as_ref().is_some_and(|press| press.dragging);
@@ -1213,8 +1214,9 @@ impl RenderOnce for ProfileTray {
                             let raw = event.delta.pixel_delta(window.line_height());
                             let mut locked = raw;
                             if event.delta.precise() {
+                                let now = cx.background_executor().now();
                                 gesture.update(cx, |motion, _| {
-                                    motion.gesture.filter(&mut locked, event.touch_phase)
+                                    motion.gesture.filter(&mut locked, event.touch_phase, now)
                                 });
                             }
                             if scroll.max_offset().x > Pixels::ZERO && claims_sideways(raw, locked)
@@ -1419,6 +1421,7 @@ mod tests {
 
     fn claims(gesture: &[(f32, f32)]) -> Vec<bool> {
         let mut lock = OngoingScroll::default();
+        let at = motion_clock::now();
         gesture
             .iter()
             .enumerate()
@@ -1430,7 +1433,7 @@ mod tests {
                 } else {
                     gpui::TouchPhase::Moved
                 };
-                lock.filter(&mut locked, phase);
+                lock.filter(&mut locked, phase, at);
                 claims_sideways(raw, locked)
             })
             .collect()

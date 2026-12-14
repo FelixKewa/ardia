@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ardia_state::actions::{Action, NewTab};
 use ardia_ui::sync_api::{PhraseProblem, SyncAction, SyncAnswer};
 
 use super::{SyncEngine, owner_check, recovery_kit};
@@ -13,12 +12,6 @@ pub const CHOOSE_MESSAGE: &str = "Choose a folder that syncs between your Macs, 
 pub const CLOUD_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preferences.AppleIDPrefPane";
 pub const CONCEALED_TYPE: &str = "org.nspasteboard.ConcealedType";
-
-#[cfg(test)]
-thread_local! {
-    pub(super) static BEFORE_REMOTE_TAB_OPENS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
 
 fn image(png: Option<Vec<u8>>) -> SyncAnswer {
     SyncAnswer::Image(
@@ -47,7 +40,33 @@ fn kit_device() -> String {
     }
 }
 
-pub fn run(engine: &Arc<SyncEngine>, action: SyncAction) -> SyncAnswer {
+pub struct ActionContext {
+    pub engine: Arc<SyncEngine>,
+    pub app: std::sync::Weak<crate::coordinator::AppCoordinator>,
+}
+
+impl std::ops::Deref for ActionContext {
+    type Target = SyncEngine;
+    fn deref(&self) -> &SyncEngine {
+        &self.engine
+    }
+}
+
+impl ActionContext {
+    pub fn on_main<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&crate::coordinator::AppCoordinator) -> T + Send + 'static,
+    ) -> Option<T> {
+        let app = self.app.clone();
+        self.host()
+            .on_main(super::host::MAIN_TIMEOUT, move |_| {
+                app.upgrade().map(|app| job(&app))
+            })
+            .flatten()
+    }
+}
+
+pub fn run(engine: &ActionContext, action: SyncAction) -> SyncAnswer {
     match action {
         SyncAction::TurnOn { folder } => match engine.turn_on(&folder) {
             Ok(()) => SyncAnswer::Done,
@@ -199,65 +218,9 @@ pub fn run(engine: &Arc<SyncEngine>, action: SyncAction) -> SyncAnswer {
             profile,
             device,
             url,
-        } => {
-            let still_listed = || {
-                engine
-                    .published()
-                    .view
-                    .remote_tabs
-                    .get(&profile)
-                    .and_then(|list| list.iter().find(|d| d.device_id == device))
-                    .is_some_and(|d| d.tabs.iter().any(|t| t.url == url))
-            };
-            if !still_listed() {
-                ardia_telemetry::counts::count("synced_tab_stale_clicks");
-                return SyncAnswer::Flag(false);
-            }
-            if !super::adapters::tabs::sendable_url(&url) {
-                return SyncAnswer::Flag(false);
-            }
-            let state = engine.host().state();
-            let opens_here = |id: &ardia_state::WindowId| {
-                state.window(id.as_str()).is_some_and(|w| {
-                    w.profile_id == profile && !w.profile_id.is_incognito() && w.kind.has_tabs()
-                })
-            };
-            let chosen = if state.window(window.as_str()).is_some() {
-                Some(&window).filter(|id| opens_here(id))
-            } else {
-                state
-                    .main_window_for(Some(&profile))
-                    .filter(|id| opens_here(id))
-            }
-            .cloned();
-            let Some(window) = chosen else {
-                ardia_telemetry::counts::count("synced_tab_no_profile_window");
-                return SyncAnswer::Flag(false);
-            };
-            #[cfg(test)]
-            if let Some(between) = BEFORE_REMOTE_TAB_OPENS.take() {
-                between();
-            }
-            if !still_listed() {
-                ardia_telemetry::counts::count("synced_tab_stale_clicks");
-                return SyncAnswer::Flag(false);
-            }
-            match engine.host().dispatch(Action::NewTab {
-                window,
-                tab: NewTab {
-                    url: Some(url),
-                    require_profile: Some(profile),
-                    ..NewTab::default()
-                },
-            }) {
-                Ok(_) => SyncAnswer::Flag(true),
-                Err(ardia_state::ActionError::Invalid(NewTab::PROFILE_MOVED)) => {
-                    ardia_telemetry::counts::count("synced_tab_no_profile_window");
-                    SyncAnswer::Flag(false)
-                }
-                Err(_) => SyncAnswer::Flag(false),
-            }
-        }
+        } => SyncAnswer::Flag(ardia_sync::remote_tab::open(
+            engine, window, profile, device, url,
+        )),
     }
 }
 
@@ -524,22 +487,20 @@ pub mod platform {
 pub mod platform {
     use std::path::Path;
 
-    use crate::sync_engine::SyncEngine;
+    use super::ActionContext;
 
-    pub fn choose_folder(engine: &SyncEngine, current: Option<String>) -> Option<String> {
+    pub fn choose_folder(engine: &ActionContext, current: Option<String>) -> Option<String> {
         pick_folder(engine, current, super::CHOOSE_PROMPT, None)
     }
 
     pub fn pick_folder(
-        engine: &SyncEngine,
+        engine: &ActionContext,
         _current: Option<String>,
         prompt: &'static str,
         _message: Option<&'static str>,
     ) -> Option<String> {
         let host = engine.host();
-        let (id, reply) = host.on_main(crate::sync_engine::host::MAIN_TIMEOUT, move |app| {
-            app.choose_sync_folder(prompt)
-        })??;
+        let (id, reply) = engine.on_main(move |app| app.choose_sync_folder(prompt))??;
         let started = std::time::Instant::now();
         loop {
             match reply.recv_timeout(std::time::Duration::from_millis(100)) {
@@ -549,25 +510,27 @@ pub mod platform {
             }
             if host.quitting() || host.app_shutting_down() || started.elapsed() >= super::PANEL_WAIT
             {
-                host.post(move |app| app.answer_sync_picker(id, None));
+                if let Some(app) = engine.app.upgrade() {
+                    app.post(move |app| app.answer_sync_picker(id, None));
+                }
                 return None;
             }
         }
     }
 
-    pub fn save_panel(_engine: &SyncEngine, _name: &'static str, _text: bool) -> Option<String> {
+    pub fn save_panel(_engine: &ActionContext, _name: &'static str, _text: bool) -> Option<String> {
         None
     }
 
-    pub fn copy_concealed(_engine: &SyncEngine, _text: &str) -> bool {
+    pub fn copy_concealed(_engine: &ActionContext, _text: &str) -> bool {
         false
     }
 
-    pub fn copy_file(_engine: &SyncEngine, _path: &Path) -> bool {
+    pub fn copy_file(_engine: &ActionContext, _path: &Path) -> bool {
         false
     }
 
-    pub fn share_file(_engine: &SyncEngine, _path: &Path) -> bool {
+    pub fn share_file(_engine: &ActionContext, _path: &Path) -> bool {
         false
     }
 
@@ -615,35 +578,44 @@ pub mod platform {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use ardia_ui::sync_api::PhraseText;
 
-    fn make(dir: &std::path::Path) -> Arc<SyncEngine> {
+    fn make(dir: &std::path::Path) -> ActionContext {
         let store = Arc::new(ardia_state::BrowserStore::in_memory(
             ardia_state::BrowserState::default(),
             ardia_state::IdGen::new(1),
         ));
-        SyncEngine::with_parts(
-            dir,
-            true,
-            store,
-            None,
-            Box::new(crate::sync_engine::keys::FileKeyStore::new(dir)),
-            Arc::new(crate::sync_engine::vault::PlainFolders),
-            "Studio".into(),
-            Default::default(),
-        )
+        ActionContext {
+            app: std::sync::Weak::new(),
+            engine: SyncEngine::with_parts(
+                dir,
+                true,
+                store,
+                None,
+                Box::new(crate::sync_engine::keys::FileKeyStore::new(dir)),
+                Arc::new(crate::sync_engine::vault::PlainFolders),
+                "Studio".into(),
+                Default::default(),
+            ),
+        }
     }
 
     #[test]
-    #[cfg(unix)]
     fn actions_drive_the_engine_without_appkit() {
         let data = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
         let sync = folder.path().join("Ardia Sync");
         let engine = make(data.path());
+        let stale_tab = SyncAction::OpenRemoteTab {
+            window: ardia_state::WindowId::new("w"),
+            profile: ardia_state::ProfileId::new("default"),
+            device: "removed".into(),
+            url: "https://example.com/".into(),
+        };
+        assert!(matches!(run(&engine, stale_tab), SyncAnswer::Flag(false)));
         let info = match run(
             &engine,
             SyncAction::FolderInfo(Some(sync.to_string_lossy().into_owned())),

@@ -1,66 +1,15 @@
-use std::sync::Arc;
-
-use ardia_state::windows::WindowKind;
-use gpui::{Modifiers, SharedString, TestAppContext, VisualTestContext, WindowHandle};
+use gpui::{TestAppContext, WindowHandle};
 use serde_json::json;
 
+use super::support::{
+    click_selector as click, default_profile as profile, open_settings as settings,
+    send_settings_command as send, sheet, shown,
+};
+use crate::UiHost;
 use crate::mock::MockUiHost;
-use crate::msg::Msg;
 use crate::settings::SettingsWindowView;
 use crate::settings::data::{SettingsCall, SettingsQuery};
 use crate::settings::subpages::{Detail, Sheet};
-use crate::{UiHost, bind_global_keybindings, open_settings_window};
-
-fn settings(cx: &mut TestAppContext) -> (Arc<MockUiHost>, WindowHandle<SettingsWindowView>) {
-    cx.update(bind_global_keybindings);
-    let host = MockUiHost::fresh();
-    host.open_window(WindowKind::Main, Some("https://example.com"))
-        .expect("a main window");
-    let shared: Arc<dyn UiHost> = host.clone();
-    let handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    cx.run_until_parked();
-    (host, handle)
-}
-
-fn click(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, selector: &'static str) {
-    let mut visual = VisualTestContext::from_window(window, cx);
-    visual.run_until_parked();
-    let bounds = visual
-        .debug_bounds(selector)
-        .unwrap_or_else(|| panic!("{selector} is on screen"));
-    visual.simulate_click(bounds.center(), Modifiers::none());
-    visual.run_until_parked();
-}
-
-fn shown(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, selector: &'static str) -> bool {
-    let mut visual = VisualTestContext::from_window(window, cx);
-    visual.run_until_parked();
-    visual.debug_bounds(selector).is_some()
-}
-
-fn send(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>, command: &str) {
-    let command = SharedString::from(command.to_owned());
-    handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::Command(command), window, cx)
-        })
-        .expect("open");
-    cx.run_until_parked();
-}
-
-fn profile(host: &MockUiHost) -> ardia_state::ProfileId {
-    ardia_state::ProfileId::from(host.store().snapshot().settings.default_profile_id.clone())
-}
-
-fn sheet(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>) -> Option<Sheet> {
-    handle
-        .read_with(cx, |view, _| view.sub.sheet.clone())
-        .expect("open")
-}
 
 fn type_into_first_field(
     cx: &mut TestAppContext,

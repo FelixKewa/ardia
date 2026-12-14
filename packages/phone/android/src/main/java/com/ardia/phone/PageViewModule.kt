@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import com.ardia.browser.ExternalLauncher
 import com.ardia.browser.NightShadeMode
 import com.ardia.browser.PageRequest
 import com.ardia.browser.PageZoom
@@ -180,11 +181,11 @@ class PageViewModule : Module() {
 
         AsyncFunction("endFind") { pageId: String -> PhonePages.require(pageId).endFind() }.runOnQueue(Queues.MAIN)
 
-        AsyncFunction("setPageZoom") { pageId: String, zoom: Double ->
-            PhonePages.require(pageId).run {
-                setPageZoom(zoom)
-                state.value.pageZoom
-            }
+        AsyncFunction("setPageZoom") { pageId: String, zoom: Double, url: String?, generation: Long? ->
+            val page = PhonePages.require(pageId)
+            if (!page.state.value.matchesNavigation(url, generation)) return@AsyncFunction null
+            page.setPageZoom(zoom)
+            page.state.value.pageZoom
         }.runOnQueue(Queues.MAIN)
 
         AsyncFunction("zoomIn") { pageId: String ->
@@ -406,6 +407,15 @@ class PageViewModule : Module() {
         AsyncFunction("opensLinksInApps") { host: String ->
             PhonePages.engine(context)
             PhonePages.sitePreferences.opensLinksInApps(PhoneSitePreferences.siteKey(host), false)
+        }.runOnQueue(Queues.MAIN)
+
+        AsyncFunction("canOpenInApp") { url: String ->
+            ExternalLauncher.canOpenInApp(context, url)
+        }
+
+        AsyncFunction("openInApp") { url: String ->
+            val engine = PhonePages.engine(context)
+            ExternalLauncher.openInApp(context, engine.hostActivity(), url)
         }.runOnQueue(Queues.MAIN)
 
         AsyncFunction("clearWebsiteData") Coroutine { kinds: List<String> ->

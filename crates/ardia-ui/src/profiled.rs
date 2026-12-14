@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use ardia_profile::{FrameSlot, InputKind, InputLatency, PresentedFrame, WindowFrames};
 use gpui::{
-    AnyElement, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, InputLatencyKind,
+    AnyElement, App, Bounds, DispatchPhase, Element, GlobalElementId, InputLatencyKind,
     InputLatencySample, InspectorElementId, IntoElement, LayoutId, MouseDownEvent, Pixels,
     ScrollEvent, Window, WindowFrameTiming,
 };
@@ -114,14 +114,6 @@ fn listen_for(slot: FrameSlot, window: &mut Window) {
 impl Element for ProfiledRoot {
     type RequestLayoutState = ();
     type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
 
     fn request_layout(
         &mut self,

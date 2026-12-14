@@ -592,6 +592,12 @@ pub fn dia_menu_bar(context: &MenuContext) -> MenuBar {
                     command("Show Address Bar in Sidebar", "toggleAddressBar").item(),
                     command("Compact Toolbar", "toggleCompactToolbar").item(),
                     command("Show Full URL", "toggleFullUrl").item(),
+                    command("Adaptive Dark Mode", "toggleAdaptiveDarkMode").item(),
+                    command(
+                        "Adaptive Dark Mode for This Site",
+                        "toggleAdaptiveDarkModeForSite",
+                    )
+                    .item(),
                     sep(),
                     command("Auto-Hide Tabs", "toggleSidebar")
                         .key("s", CMD)

@@ -1,12 +1,13 @@
 use ardia_state::model::PageEngine;
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, NewTab, ProfileId, TabId};
-use gpui::{App, PromptLevel, Window};
+use gpui::{App, Window};
 
 use crate::host_data::ExtensionItem;
 use crate::msg::{Emit, Msg};
 use crate::popovers::context_menu::{MenuEntry, MenuItem, sections};
 use crate::popovers::extensions::WEB_STORE_URL;
+use crate::primitives::icons::Icon;
 use crate::settings::SettingsDestination;
 use crate::window::chrome::Chrome;
 
@@ -44,10 +45,10 @@ fn listed_entries(c: &Chrome, items: &[&ExtensionItem]) -> Vec<MenuEntry> {
     items
         .iter()
         .map(|item| {
-            let mut row = MenuItem::new(format!("extension:{}", item.id), item.name.clone());
-            if item.pinned && !item.webkit {
-                row = row.symbol("pin.fill");
-            }
+            let mut row = MenuItem::new(format!("extension:{}", item.id), item.name.clone())
+                .icon(Icon::PuzzleExtension);
+            row.image = item.icon.clone();
+            row.trailing_icon = (item.pinned && !item.webkit).then_some(Icon::PinFill);
             match &tab {
                 Some(tab) => row
                     .msg(Msg::Extension {
@@ -222,23 +223,25 @@ pub fn ask_remove_extension(
     if !item.may_modify {
         return;
     }
-    let title = format!("Remove “{}”?", item.name);
-    let answer = window.prompt(
-        PromptLevel::Warning,
-        &title,
-        Some(removal_message(&item)),
-        &["Remove", "Cancel"],
-        cx,
-    );
+    let answer = crate::host::prompt_confirmation(window, cx, &removal_question(&item));
     let emit = emit.clone();
-    let id = item.id.clone();
+    let id = item.id;
     window
         .spawn(cx, async move |cx| {
-            if answer.await.is_ok_and(|choice| choice == 0) {
+            if answer.await.unwrap_or(false) {
                 let _ = cx.update(|window, cx| emit.send(Msg::RemoveExtension(id), window, cx));
             }
         })
         .detach();
+}
+
+pub fn removal_question(item: &ExtensionItem) -> crate::host::Confirmation {
+    crate::host::Confirmation {
+        title: format!("Remove “{}”?", item.name),
+        message: removal_message(item).to_owned(),
+        confirm: "Remove".to_owned(),
+        destructive: true,
+    }
 }
 
 pub fn removal_message(item: &ExtensionItem) -> &'static str {
@@ -254,6 +257,26 @@ pub fn removal_message(item: &ExtensionItem) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_an_extension_from_its_menu_is_destructive_so_enter_cancels() {
+        let item = ExtensionItem {
+            name: "Dark Reader".to_owned(),
+            from_web_store: true,
+            ..ExtensionItem::default()
+        };
+        let question = removal_question(&item);
+        assert_eq!(question.title, "Remove “Dark Reader”?");
+        assert!(question.destructive);
+        let shown = crate::host::confirmation_prompt(
+            question.destructive,
+            &question.message,
+            &question.confirm,
+            "Cancel",
+        );
+        assert_eq!(shown.level, gpui::PromptLevel::Critical);
+        assert_eq!(gpui::default_prompt_answer(shown.level, &shown.buttons), 1);
+    }
 
     #[test]
     fn removal_copy_matches_the_old_confirmation() {

@@ -523,3 +523,29 @@ fn an_iframe_that_matches_only_after_a_same_document_navigation_joins_the_bridge
         "the late iframe receives broadcasts and unmatched frames do not"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_stream_accepted_from_the_polling_listener_is_blocking() {
+    use super::bridge::accept_blocking;
+    use std::os::fd::AsRawFd;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let deadline = Instant::now() + WAIT;
+    let (stream, peer) = loop {
+        if let Some(accepted) = accept_blocking(&listener) {
+            break accepted;
+        }
+        assert!(Instant::now() < deadline, "the listener never accepted");
+        std::thread::yield_now();
+    };
+    assert!(peer.ip().is_loopback());
+    let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        flags & libc::O_NONBLOCK,
+        0,
+        "macOS hands accepted streams the listener's O_NONBLOCK, so writes before the handshake would fail with WouldBlock"
+    );
+}

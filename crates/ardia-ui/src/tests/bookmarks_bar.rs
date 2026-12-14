@@ -1,22 +1,13 @@
-use ardia_state::groups::GroupColor;
-use ardia_state::settings::SettingsPatch;
-use ardia_state::{Action, BookmarkId, GroupPatch, ProfileId};
 use std::sync::Arc;
 
+use ardia_state::groups::GroupColor;
+use ardia_state::settings::SettingsPatch;
+use ardia_state::{Action, BookmarkId, GroupPatch};
 use gpui::{TestAppContext, VisualTestContext};
 
-use super::support::Browser;
+use super::support::{Browser, active_profile as profile, bar_titles};
 use crate::UiHost;
 use crate::pages::bookmarks::edits;
-
-fn profile(browser: &Browser) -> ProfileId {
-    browser
-        .state()
-        .tab(browser.active().as_str())
-        .unwrap()
-        .profile_id
-        .clone()
-}
 
 fn show_bar(browser: &Browser, cx: &mut TestAppContext) {
     browser.act(
@@ -54,15 +45,6 @@ fn seed(browser: &Browser) -> BookmarkId {
     )
     .unwrap();
     folder
-}
-
-fn bar_titles(browser: &Browser) -> Vec<String> {
-    let state = browser.state();
-    let tree = state.bookmarks_of(&profile(browser)).unwrap();
-    tree.children(tree.bar().as_str())
-        .iter()
-        .map(|id| tree.get(id.as_str()).unwrap().title().to_owned())
-        .collect()
 }
 
 #[gpui::test]

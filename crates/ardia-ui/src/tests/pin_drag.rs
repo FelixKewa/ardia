@@ -4,18 +4,7 @@ use ardia_state::model::TabPin;
 use ardia_state::{Action, TabId};
 use gpui::{Bounds, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
-
-fn selector(prefix: &str, tab: &TabId) -> &'static str {
-    Box::leak(format!("{prefix}:{}", tab.as_str()).into_boxed_str())
-}
-
-fn pin_of(browser: &Browser, tab: &TabId) -> Option<TabPin> {
-    browser
-        .state()
-        .tab(tab.as_str())
-        .and_then(|t| t.pin.clone())
-}
+use super::support::{Browser, hover, pin_of, tab_selector as selector};
 
 fn tiles(browser: &Browser) -> Vec<TabId> {
     let state = browser.state();
@@ -80,13 +69,6 @@ fn press_and_lift(visual: &mut VisualTestContext, from: Point<Pixels>) {
     visual.run_until_parked();
 }
 
-fn hover(visual: &mut VisualTestContext, at: Point<Pixels>) {
-    for _ in 0..3 {
-        visual.simulate_mouse_move(at, MouseButton::Left, gpui::Modifiers::none());
-        visual.run_until_parked();
-    }
-}
-
 fn release(visual: &mut VisualTestContext, at: Point<Pixels>) {
     visual.simulate_mouse_up(at, MouseButton::Left, gpui::Modifiers::none());
     visual.run_until_parked();
@@ -113,7 +95,7 @@ fn a_row_dropped_before_the_first_tile_pins_it_first(cx: &mut TestAppContext) {
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
     press_and_lift(&mut visual, row.center());
     hover(&mut visual, at);
-    let spot = crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s.spot.clone());
+    let spot = crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s.aim.spot.clone());
     assert_eq!(spot, Some(crate::sidebar::drag::DropSpot::Tile(0)));
     release(&mut visual, at);
     assert_eq!(pin_of(&browser, &tab), Some(TabPin::TILE));
@@ -390,7 +372,7 @@ fn a_split_row_dropped_on_the_tiles_is_not_pinned_as_tiles(cx: &mut TestAppConte
     press_and_lift(&mut visual, row.center());
     hover(&mut visual, at);
     let aimed = crate::sidebar::drag::with_drag(browser.window.as_str(), |s| {
-        (s.spot.clone(), s.over_tiles)
+        (s.aim.spot.clone(), s.aim.over_tiles)
     });
     assert!(
         !matches!(
@@ -540,8 +522,8 @@ fn a_split_row_released_on_a_tile_spot_still_pins_nothing(cx: &mut TestAppContex
     press_and_lift(&mut visual, row.center());
     hover(&mut visual, at);
     crate::sidebar::drag::with_drag(browser.window.as_str(), |s| {
-        s.spot = Some(crate::sidebar::drag::DropSpot::Tile(1));
-        s.over_tiles = true;
+        s.aim.spot = Some(crate::sidebar::drag::DropSpot::Tile(1));
+        s.aim.over_tiles = true;
     });
     release(&mut visual, at);
     assert!(!pin_of(&browser, &a).is_some_and(|p| p.is_tile()));
@@ -733,7 +715,7 @@ fn a_row_dropped_on_the_bookmarks_bar_bookmarks_it_and_pins_nothing(cx: &mut Tes
     assert_eq!(pin_of(&browser, &tab), None);
     assert_eq!(pinned_rows(&browser), pinned);
     assert!(
-        !crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s.dragging.is_some()),
+        crate::sidebar::drag::live_drag(browser.window.as_str()).is_none(),
         "the sidebar drag ends"
     );
     browser.settle_rows(cx);

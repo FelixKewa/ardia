@@ -2,7 +2,7 @@ use ardia_state::settings::SettingsPatch;
 use ardia_state::{Action, NewTab, PageUpdate, TabId};
 use gpui::TestAppContext;
 
-use super::support::Browser;
+use super::support::{Browser, bar_open};
 use crate::host::UiHost as _;
 
 fn new_tab_opens(browser: &Browser, cx: &mut TestAppContext, value: &str) {
@@ -50,10 +50,6 @@ fn user_opens_blank_tab(browser: &Browser, cx: &mut TestAppContext) -> TabId {
     cx.run_until_parked();
     browser.redraw(cx);
     tab
-}
-
-fn bar_open(browser: &Browser, cx: &mut TestAppContext) -> bool {
-    browser.view(cx, |view| view.panel().is_open())
 }
 
 fn arrives(browser: &Browser, cx: &mut TestAppContext, tab: &TabId, url: &str) {

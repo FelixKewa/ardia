@@ -202,6 +202,7 @@ unsafe extern "C" {
         height: f64,
     ) -> Status;
     pub fn ardia_bridge_workspace(json: *const c_char, out_json: *mut *mut c_char) -> Status;
+    pub fn ardia_bridge_workspace_open(json: *const c_char, request: u64) -> Status;
     pub fn ardia_bridge_install_app_events(urls: bool, reopen: bool) -> Status;
     pub fn ardia_bridge_ask_before_terminating() -> Status;
     pub fn ardia_bridge_set_terminate_check_seconds(seconds: f64) -> Status;
@@ -212,6 +213,7 @@ unsafe extern "C" {
         title: *const c_char,
     ) -> Status;
     pub fn ardia_bridge_style_browser_window(window: *mut c_void) -> Status;
+    pub fn ardia_bridge_prepare_little_link_window(window: *mut c_void);
     pub fn ardia_bridge_close_foreign_window(window: *mut c_void) -> bool;
     pub fn ardia_bridge_hosted_hooks_install(hooks: *const HostedHookTable) -> Status;
     pub fn ardia_bridge_hosted_hooks_remove(restored: *mut u64) -> Status;

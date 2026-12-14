@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use block2::{DynBlock, RcBlock};
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, Sel};
 use objc2::{AnyThread, MainThreadMarker, define_class, msg_send, sel};
@@ -12,7 +12,7 @@ use objc2_web_kit::WKWebsiteDataStore;
 
 use crate::personal::webcrypto::{self, Key, MasterKey};
 
-pub type KeyCompletion = DynBlock<dyn Fn(*mut NSData)>;
+pub use ardia_webkit::host::KeyCompletion;
 
 struct Waiting(RcBlock<dyn Fn(*mut NSData)>);
 
@@ -166,14 +166,15 @@ mod tests {
 
     #[test]
     fn every_website_data_store_takes_the_key_delegate() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut found = BTreeMap::new();
-        website_data_stores(&root, &root, &mut found);
+        for sources in ["ardia-app/src", "ardia-webkit/src"] {
+            website_data_stores(&crates.join(sources), &crates, &mut found);
+        }
         let expected = BTreeMap::from(
             [
-                ("meadow.rs", 1),
-                ("plugins/page_view.rs", 1),
-                ("webkit/page.rs", 3),
+                ("ardia-app/src/meadow.rs", 1),
+                ("ardia-webkit/src/page.rs", 3),
             ]
             .map(|(name, made)| (name.to_owned(), (made, true))),
         );

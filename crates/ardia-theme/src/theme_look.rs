@@ -482,10 +482,6 @@ pub fn new_tab_at_top() -> Option<bool> {
     with_look(|look| look?.new_tab.as_ref().map(|place| place == "top"))
 }
 
-pub fn drawn_symbol(name: &str) -> Option<String> {
-    with_look(|look| look?.icons.get(name).cloned())
-}
-
 pub fn themed_metrics() -> Option<LookMetrics> {
     with_look(|look| look.map(|l| l.metrics))
 }

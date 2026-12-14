@@ -2190,7 +2190,7 @@ mod platform {
                             return reply.call((CHOICE_DISMISS,));
                         }
                         StagedAnswer::Ask => {
-                            crate::update_prewarm::warm(&build);
+                            crate::update_prewarm::warm_for_prompt(&build);
                         }
                     }
                 } else if !user.as_bool() {
@@ -2245,7 +2245,7 @@ mod platform {
                     .or_else(|| super::staged().map(|staged| staged.build))
                     .filter(|build| !build.is_empty());
                 if let Some(build) = build.as_deref() {
-                    crate::update_prewarm::warm(build);
+                    crate::update_prewarm::warm_for_prompt(build);
                 }
                 let pending_install = self.ivars().pending_install.clone();
                 let reply = reply.copy();

@@ -3,25 +3,13 @@ use std::time::{Duration, Instant};
 use ardia_state::{Action, GroupId, NewTab, TabId};
 use gpui::{Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px};
 
-use super::support::{Browser, creep, release};
+use super::support::{Browser, creep, order, release, tab_selector as selector};
 use crate::UiHost;
 use crate::sidebar::drag::{DropSpot, with_drag};
 use crate::sidebar::drag_motion::group_row_key;
 use crate::sidebar::tab_row::rows_built;
 
 const DRAG_FRAMES: usize = 20;
-
-fn selector(prefix: &str, tab: &TabId) -> &'static str {
-    Box::leak(format!("{prefix}:{}", tab.as_str()).into_boxed_str())
-}
-
-fn order(browser: &Browser) -> Vec<TabId> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .map(|w| w.tab_ids.clone())
-        .unwrap_or_default()
-}
 
 fn with_tabs(cx: &mut TestAppContext, n: usize) -> (Browser, Vec<TabId>) {
     let browser = Browser::open(cx);
@@ -219,7 +207,7 @@ fn a_row_let_go_on_the_upper_half_of_the_second_groups_header_lands_between_the_
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
     visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     creep(&mut visual, from, header);
-    let aimed = with_drag(&window, |s| s.spot.clone());
+    let aimed = with_drag(&window, |s| s.aim.spot.clone());
     release(&mut visual, header);
     assert_eq!(
         aimed,

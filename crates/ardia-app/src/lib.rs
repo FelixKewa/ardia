@@ -1,9 +1,5 @@
-#![cfg_attr(
-    not(target_os = "macos"),
-    allow(dead_code, unused_imports, unused_variables, unused_mut)
-)]
-
 pub mod acted_full_screen;
+pub mod adaptive_dark;
 pub mod adopt;
 pub mod app_commands;
 pub mod app_icon_choice;
@@ -35,6 +31,7 @@ pub mod config_theme;
 pub mod content_blocker;
 pub mod context_menu_share;
 pub mod control_apply;
+pub mod control_apply_closes;
 pub mod control_approvals;
 pub mod control_decide;
 pub mod control_doorbell;
@@ -51,6 +48,7 @@ pub mod control_targets;
 pub mod control_workspace;
 pub mod coordinator;
 mod counted;
+pub mod dock_default;
 pub mod download_hooks;
 pub mod download_mover;
 pub mod download_watch;
@@ -60,10 +58,10 @@ pub mod extension_package;
 pub mod extensions;
 pub mod favicons;
 pub mod file_arms;
-pub mod file_coordination;
+pub use ardia_fs::file_coordination;
 pub mod find_replace;
 pub mod folder_watch;
-pub(crate) mod fs_modes;
+pub(crate) use ardia_fs::fs_modes;
 pub mod full_screen_menu_bar;
 pub mod global_hotkey;
 pub mod gpu_access;
@@ -102,6 +100,8 @@ pub mod linux_page_keys;
 pub mod linux_update_kind;
 #[cfg(target_os = "linux")]
 pub mod linux_updates;
+#[cfg(test)]
+mod little_ardia_prompts_tests;
 pub mod little_handoff;
 pub mod live;
 pub mod load_focus;
@@ -126,10 +126,12 @@ pub mod native_ui;
 pub mod net;
 pub mod new_tab_links;
 pub mod new_tab_pages;
+#[cfg(target_os = "macos")]
+pub mod note_center;
 pub mod notifications;
 pub mod ntp_extras;
 pub mod onboarding_doc;
-pub mod opened_file;
+pub use ardia_import_readers::opened_file;
 pub mod os_secrets;
 pub mod page_actions;
 pub mod page_icons;
@@ -145,6 +147,9 @@ pub mod page_swipe;
 mod page_window_drag;
 pub mod page_zoom;
 pub mod password_app_pairing;
+#[cfg(test)]
+mod password_saving_tests;
+pub mod path_picker;
 pub mod peek_links;
 #[cfg(target_os = "macos")]
 pub mod personal;
@@ -155,7 +160,7 @@ pub mod plugins;
 pub mod pointer_hold;
 pub mod policy;
 #[cfg(unix)]
-pub(crate) mod posix;
+pub(crate) use ardia_fs::posix;
 pub mod power_up;
 pub mod premain;
 pub mod private_folder;
@@ -195,7 +200,7 @@ pub mod shutdown_watchdog;
 pub mod sidebar_edge;
 pub mod site;
 #[cfg(test)]
-pub(crate) mod sparse_files;
+pub(crate) use ardia_fs::sparse_files;
 pub mod spawn;
 pub mod strip_follow;
 pub mod symbols;

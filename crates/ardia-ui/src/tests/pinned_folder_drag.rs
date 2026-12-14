@@ -3,29 +3,14 @@ use ardia_state::{Action, GroupId, TabId};
 use ardia_theme::layout::sidebar;
 use gpui::{Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px};
 
-use super::support::{Browser, creep, release, tab_row};
+use super::support::{Browser, creep, order, pin_of, release, tab_row};
 use crate::sidebar::drag::{DropSpot, with_drag};
-
-fn order(browser: &Browser) -> Vec<TabId> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .map(|w| w.tab_ids.clone())
-        .unwrap_or_default()
-}
 
 fn at(order: &[TabId], tab: &TabId) -> usize {
     order
         .iter()
         .position(|t| t == tab)
         .unwrap_or_else(|| panic!("{tab:?} is listed in {order:?}"))
-}
-
-fn pin_of(browser: &Browser, tab: &TabId) -> Option<TabPin> {
-    browser
-        .state()
-        .tab(tab.as_str())
-        .and_then(|t| t.pin.clone())
 }
 
 fn make_group(
@@ -118,7 +103,7 @@ fn drag_to(
         visual.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
         visual.run_until_parked();
     }
-    let aimed = with_drag(browser.window.as_str(), |s| s.spot.clone());
+    let aimed = with_drag(browser.window.as_str(), |s| s.aim.spot.clone());
     release(&mut visual, to);
     browser.redraw(cx);
     browser.settle_rows(cx);
@@ -151,7 +136,7 @@ fn drag_to_drawn_header_bottom(
         visual.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
         visual.run_until_parked();
     }
-    let aimed = with_drag(browser.window.as_str(), |s| s.spot.clone());
+    let aimed = with_drag(browser.window.as_str(), |s| s.aim.spot.clone());
     release(&mut visual, to);
     browser.redraw(cx);
     browser.settle_rows(cx);
@@ -856,7 +841,7 @@ fn dragging_a_tile_folder_to_lower_edge_of_collapsed_folder_with_active_tab_keep
         visual.simulate_mouse_move(lower_edge, MouseButton::Left, Modifiers::none());
         visual.run_until_parked();
     }
-    let aimed = with_drag(browser.window.as_str(), |s| s.spot.clone());
+    let aimed = with_drag(browser.window.as_str(), |s| s.aim.spot.clone());
     release(&mut visual, lower_edge);
     browser.redraw(cx);
     browser.settle_rows(cx);

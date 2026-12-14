@@ -2,7 +2,7 @@ use ardia_engine::Services;
 use serde_json::{Value, json};
 
 use super::kit::{bad, engine_failed, engine_target, later};
-use super::old;
+use super::schema;
 use super::table::{Done, Run, SocketMethod};
 use crate::coordinator::AppCoordinator;
 
@@ -53,7 +53,15 @@ pub const METHODS: &[SocketMethod] = &[SocketMethod {
     name: "favicons.get",
     mutates: false,
     description: "A page's icon as Ardia keeps it: the image as base64, from the app's cache or the profile's icon database",
-    params: || old::params("favicons.get"),
+    params: || {
+        schema::obj(
+            json!({
+                "url": schema::text("A page address like https://example.com/"),
+                "profile": schema::profile()
+            }),
+            &["url"],
+        )
+    },
     result: "{url, profile, found, mime, data}",
     run: Run::Later(get),
     wait: None,

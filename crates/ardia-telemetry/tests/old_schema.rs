@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,25 +29,126 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn names_in_port_sources() -> BTreeSet<String> {
-    let literal = regex::Regex::new(r#""([$a-z][a-z0-9_$]*)""#).expect("regex");
+fn shipped_port_sources() -> Vec<(PathBuf, String)> {
     let test_module = regex::Regex::new(r"#\[cfg\(test\)\]\nmod \w+ \{").expect("regex");
     let mut files = Vec::new();
     for krate in std::fs::read_dir(crates_dir()).expect("crates").flatten() {
         rust_sources(&krate.path().join("src"), &mut files);
     }
-    let mut names = BTreeSet::new();
-    for file in files {
-        if file.ends_with("ardia-telemetry/src/schema.rs") {
-            continue;
-        }
-        let text = std::fs::read_to_string(&file).unwrap_or_default();
-        let shipped = test_module
-            .find(&text)
-            .map_or(text.as_str(), |at| &text[..at.start()]);
-        names.extend(literal.captures_iter(shipped).map(|c| c[1].to_owned()));
+    files
+        .into_iter()
+        .filter(|file| !file.ends_with("ardia-telemetry/src/schema.rs"))
+        .map(|file| {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            let shipped = test_module
+                .find(&text)
+                .map_or(text.clone(), |at| text[..at.start()].to_owned());
+            (file, shipped)
+        })
+        .collect()
+}
+
+fn names_in_port_sources() -> BTreeSet<String> {
+    let literal = regex::Regex::new(r#""([$a-z][a-z0-9_$]*)""#).expect("regex");
+    shipped_port_sources()
+        .iter()
+        .flat_map(|(_, shipped)| literal.captures_iter(shipped).map(|c| c[1].to_owned()))
+        .collect()
+}
+
+fn requires_test(cfg: &str) -> bool {
+    let cfg = cfg.trim();
+    if cfg == "test" {
+        return true;
     }
-    names
+    let Some(inner) = cfg
+        .strip_prefix("all(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for (at, c) in inner.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&inner[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&inner[start..]);
+    parts.into_iter().any(requires_test)
+}
+
+fn without_test_modules(text: &str) -> &str {
+    let module = regex::Regex::new(r"(?m)^#\[cfg\(([^\n]*)\)\]\n(?:pub(?:\([^)]*\))? )?mod \w+ \{")
+        .expect("regex");
+    module
+        .captures_iter(text)
+        .find(|found| requires_test(&found[1]))
+        .map_or(text, |found| &text[..found.get(0).expect("match").start()])
+}
+
+fn uncalled_emitters(shipped: &[&str]) -> Vec<String> {
+    let definition =
+        regex::Regex::new(r"(?m)(?:^[ \t]*#\[cfg\(([^\n]*)\)\]\n)?[^\n]*\bfn (note_\w+)")
+            .expect("regex");
+    let mut defined: BTreeMap<String, usize> = BTreeMap::new();
+    for text in shipped {
+        for found in definition.captures_iter(text) {
+            if !found.get(1).is_some_and(|cfg| requires_test(cfg.as_str())) {
+                *defined.entry(found[2].to_owned()).or_default() += 1;
+            }
+        }
+    }
+    defined
+        .into_iter()
+        .filter(|(name, definitions)| {
+            let mention = regex::Regex::new(&format!(r"\b{name}\b")).expect("regex");
+            let mentions: usize = shipped
+                .iter()
+                .map(|text| mention.find_iter(text).count())
+                .sum();
+            mentions <= *definitions
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
+
+#[test]
+fn every_note_emitter_in_crates_has_a_shipped_caller() {
+    let test_only = regex::Regex::new(r"/tests/|(^|/|_)tests?\.rs$").expect("regex");
+    let sources: Vec<String> = shipped_port_sources()
+        .into_iter()
+        .filter(|(file, _)| !test_only.is_match(&file.to_string_lossy()))
+        .map(|(_, text)| text)
+        .collect();
+    let shipped: Vec<&str> = sources
+        .iter()
+        .map(|text| without_test_modules(text))
+        .collect();
+    let uncalled = uncalled_emitters(&shipped);
+    assert!(
+        uncalled.is_empty(),
+        "these telemetry emitters are never called outside tests, so the fields they name are listed as sent but never sent; call each where its event happens, or delete it and move its fields to not_yet or not_applicable in crates/ardia-telemetry/port-fields.json: {uncalled:?}"
+    );
+}
+
+#[test]
+fn an_emitter_only_a_platform_test_calls_counts_as_uncalled() {
+    let source = "pub fn note_used() {}\npub fn note_tested() {}\n#[cfg(test)]\npub fn note_helper() {}\n#[cfg(any(test, target_os = \"macos\"))]\npub fn note_shipped_on_mac() {}\n#[cfg(all(target_os = \"macos\", not(test)))]\nmod mac {\n    fn live() {\n        super::note_used();\n    }\n}\n#[cfg(all(test, not(windows)))]\nmod tests {\n    fn t() {\n        super::note_tested();\n        super::note_shipped_on_mac();\n    }\n}\n";
+    assert_eq!(
+        uncalled_emitters(&[without_test_modules(source)]),
+        vec!["note_shipped_on_mac".to_owned(), "note_tested".to_owned()]
+    );
+    assert!(requires_test("all(target_os = \"macos\", test)"));
+    assert!(!requires_test("any(test, target_os = \"macos\")"));
+    assert!(!requires_test("all(target_os = \"macos\", not(test))"));
 }
 
 #[test]

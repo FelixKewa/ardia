@@ -345,10 +345,6 @@ pub fn share(items: &[ShareItem], anchor: &NativeView, rect: Rect) -> EngineResu
     show_share(items, anchor, rect, false, None)
 }
 
-pub fn share_in_window(items: &[ShareItem], anchor: &NativeView, rect: Rect) -> EngineResult<()> {
-    show_share(items, anchor, rect, true, None)
-}
-
 pub fn share_from_page(
     items: &[ShareItem],
     anchor: &NativeView,

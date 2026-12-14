@@ -588,6 +588,87 @@ exec "${realGit}" "$@"
   return { result, pushes, dispatched };
 }
 
+function nestedChecksRun(args, extra) {
+  const toolchain = mkdtempSync(join(scratch, "toolchain-"));
+  const cargoLog = join(toolchain, "cargo.log");
+  writeFileSync(join(toolchain, "cargo"), `#!/bin/bash\necho "slot=\${AC_LOCKED_CARGO_SLOT:-none} here=\${GPUI_CHECKS_HERE:-} $*" >> "${cargoLog}"\n`);
+  chmodSync(join(toolchain, "cargo"), 0o755);
+  const hook = join(origin, "hooks", "pre-receive");
+  const pushLog = join(toolchain, "pushes.log");
+  writeFileSync(hook, `#!/bin/sh\ncat >> "${pushLog}"\n`);
+  chmodSync(hook, 0o755);
+  const ghBefore = logSize(ghLog);
+  const sshBefore = logSize(sshLog);
+  const pickBefore = logSize(pickLog);
+  try {
+    const base = env({ FAKE_GH_SIGNED_IN: "1", FAKE_GH_CONCLUSION: "success", AC_RUN_HOSTS: "mini9", FAKE_PICK: "mini9", ...extra });
+    const result = spawnSync(runScript, args, { cwd: repo, env: { ...base, PATH: `${toolchain}:${base.PATH}` }, encoding: "utf8", timeout: 60_000 });
+    return {
+      result,
+      cargo: existsSync(cargoLog) ? readFileSync(cargoLog, "utf8") : "",
+      pushes: existsSync(pushLog) ? readFileSync(pushLog, "utf8") : "",
+      gh: logTail(ghLog, ghBefore),
+      ssh: logTail(sshLog, sshBefore),
+      picked: logTail(pickLog, pickBefore),
+    };
+  } finally {
+    rmSync(hook, { force: true });
+  }
+}
+
+const lowDisk = { AC_RUN_MIN_FREE_GB: "1000000000" };
+const onMac = process.platform === "darwin";
+
+test("--local keeps a gpui-checks.sh run in its slot here when the disk is short, never pushing agent-check or asking CI or another Mac", { skip: (!canLock && "needs lockf or flock") || (!onMac && "gpui-checks.sh hands itself to scripts/agent/run only on a Mac") }, () => {
+  for (const extra of [lowDisk, { ...lowDisk, FAKE_POWER: "Battery Power" }]) {
+    const { result, cargo, pushes, gh, ssh, picked } = nestedChecksRun(["--check", "--local", "--", "scripts/gpui-checks.sh", "--crates", "ardia-ui", "fmt"], extra);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(cargo, /^slot=cargo-check-1 here=1 fmt --check /m, "fmt ran once, inside the check slot run --local took");
+    assert.equal(cargo.trim().split("\n").length, 1);
+    assert.doesNotMatch(result.stderr, /sending it to CI|trying mini9|GB free beside the checkout|on battery/);
+    assert.equal(pushes, "", "nothing was pushed to origin");
+    assert.doesNotMatch(gh, /dispatches/);
+    assert.equal(ssh, "");
+    assert.equal(picked, "");
+  }
+});
+
+test("--local keeps a gpui-checks.sh run here even when GPUI_CHECKS_CI asks for CI", { skip: !canLock && "needs lockf or flock" }, () => {
+  const { result, cargo, pushes, gh } = nestedChecksRun(["--check", "--local", "--", "scripts/gpui-checks.sh", "--crates", "ardia-ui", "fmt"], { ...lowDisk, GPUI_CHECKS_CI: "1" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(cargo, /^slot=cargo-check-1 here=1 fmt --check /m);
+  assert.doesNotMatch(result.stderr, /sending it to CI/);
+  assert.equal(pushes, "");
+  assert.doesNotMatch(gh, /dispatches/);
+});
+
+test("waiting here because gh isn't signed in keeps the gpui-checks.sh run here instead of handing it to scripts/agent/run again", { skip: (!canLock && "needs lockf or flock") || (!onMac && "gpui-checks.sh hands itself to scripts/agent/run only on a Mac") }, () => {
+  const { result, cargo, pushes, ssh } = nestedChecksRun(["--check", "--", "scripts/gpui-checks.sh", "--crates", "ardia-ui", "fmt"], { ...lowDisk, FAKE_GH_SIGNED_IN: "", AC_RUN_HOSTS: "" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(cargo, /^slot=cargo-check-1 here=1 fmt --check /m);
+  assert.equal(result.stderr.match(/waiting for a slot here instead/g)?.length, 1, result.stderr);
+  assert.equal(pushes, "");
+  assert.equal(ssh, "");
+});
+
+test("without --local a gpui-checks.sh run on a short disk still goes to CI", { skip: !canLock && "needs lockf or flock" }, () => {
+  const { result, cargo, pushes, gh } = nestedChecksRun(["--check", "--", "scripts/gpui-checks.sh", "--crates", "ardia-ui", "fmt"], { ...lowDisk, AC_RUN_HOSTS: "" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /GB free beside the checkout; sending it to CI/);
+  assert.match(gh, /dispatches/);
+  assert.match(pushes, /refs\/heads\/agent-check\//);
+  assert.equal(cargo, "");
+});
+
+test("without --local GPUI_CHECKS_CI still sends a gpui-checks.sh run that found a free slot here to CI", { skip: !canLock && "needs lockf or flock" }, () => {
+  const { result, cargo, pushes, gh } = nestedChecksRun(["--check", "--", "scripts/gpui-checks.sh", "--crates", "ardia-ui", "fmt"], { GPUI_CHECKS_CI: "1", AC_RUN_HOSTS: "" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /--ci; sending it to CI/);
+  assert.match(gh, /dispatches/);
+  assert.match(pushes, /refs\/heads\/agent-check\//);
+  assert.equal(cargo, "");
+});
+
 test("agent-check push succeeds on the first try, retries once on a failure, and reports git's error after two failures", { skip: !canLock && "needs lockf or flock" }, () => {
   const firstTry = runWithPushWrapper(0, "fatal: unused");
   assert.equal(firstTry.result.status, 0, firstTry.result.stderr);
@@ -833,7 +914,7 @@ test("the Agent check workflow offers exactly the runners scripts/agent/run acce
   assert.deepEqual(options, ["macos", "ubuntu", "windows", "windows-arm"]);
 });
 
-test("the Agent check workflow maps windows to windows-latest and windows-arm to windows-11-arm", () => {
+test("the Agent check workflow runs each runner on the free GitHub runner gpui.yml saves that cache from", () => {
   const runsOn = workflowText.match(/^  run:\n(?:.*\n)*?    runs-on: (.+)$/m)[1];
   const pick = (runner) => {
     for (const [, name, label] of runsOn.matchAll(/inputs\.runner == '([a-z-]+)' && '([^']+)'/g)) if (name === runner) return label;
@@ -860,23 +941,26 @@ test("on Windows the Agent check workflow uses the MSVC toolchain, lld-link, and
   assert.match(hosts, /inputs\.runner == 'windows-arm' && 'aarch64-pc-windows-msvc'/);
   assert.match(hosts, /\|\| '' \}\}$/, "macOS and Ubuntu keep rustup's own host");
   assert.match(toolchain, /rustup set default-host "\$AGENT_RUST_HOST"/);
-  assert.ok(toolchain.indexOf("rustup set default-host") < toolchain.indexOf("rustup toolchain install"), "the host is pinned before the toolchain installs");
-  assert.match(toolchain, /static\.rust-lang\.org\/rustup\/dist\/\$AGENT_RUST_HOST\/rustup-init\.exe/, "a missing rustup is installed for the runner's own MSVC host, never sh.rustup.rs's windows-gnu guess");
-  assert.match(toolchain, /--default-host "\$AGENT_RUST_HOST"/);
+  assert.ok(toolchain.indexOf("rustup set default-host") < toolchain.indexOf("rustup.sh toolchain install"), "the host is pinned before the toolchain installs");
+  assert.match(toolchain, /^ +RUSTUP_INIT_HOST="\$AGENT_RUST_HOST" \.agent-check-tools\/scripts\/ci\/rustup\.sh$/m, "a missing rustup is installed for the runner's own MSVC host, never sh.rustup.rs's windows-gnu guess");
+  const helper = readFileSync(join(here, "..", "ci", "rustup.sh"), "utf8");
+  assert.match(helper, /static\.rust-lang\.org\/rustup\/dist\/\$host\/rustup-init\$suffix/);
+  assert.match(helper, /--default-host "\$host"/);
   assert.match(toolchain, /\[ "\$host" = "\$AGENT_RUST_HOST" \]/);
   assert.match(toolchain, /CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link/);
   assert.match(toolchain, /CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=lld-link/);
   const gpui = readFileSync(join(here, "..", "..", ".github", "workflows", "gpui.yml"), "utf8");
-  const windowsJob = gpui.match(/^  windows:\n(?:(?!^  [a-z-]+:\n).*\n)*/m)[0];
+  const windowsJob = gpui.match(/^  windows-build:\n(?:(?!^  [a-z-]+:\n).*\n)*/m)[0];
   for (const name of ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"]) {
     const value = windowsJob.match(new RegExp(`${name}: "([^"]*)"`))[1];
     assert.match(toolchain, new RegExp(`echo "${name}=${value}"`), `${name} matches gpui.yml's Windows job, so its cache is reused`);
   }
   const optLevel = windowsJob.match(/CARGO_PROFILE_TEST_OPT_LEVEL: "([^"]*)"/)[1];
+  const literalOptLevel = workflowText.match(/^      CARGO_PROFILE_TEST_OPT_LEVEL: "(\d)"$/m);
   const jobOptLevel = workflowText.match(/^      CARGO_PROFILE_TEST_OPT_LEVEL: \$\{\{ inputs\.runner == '(\w+)' && '(\d)' \|\| '(\d)' \}\}$/m);
-  assert.ok(jobOptLevel, "the job env picks the test opt-level per runner");
+  assert.ok(literalOptLevel || jobOptLevel, "the job env sets the test opt-level");
   for (const runner of ["windows", "windows-arm"]) {
-    const value = runner === jobOptLevel[1] ? jobOptLevel[2] : jobOptLevel[3];
+    const value = literalOptLevel ? literalOptLevel[1] : runner === jobOptLevel[1] ? jobOptLevel[2] : jobOptLevel[3];
     assert.equal(value, optLevel, `${runner} starts at gpui.yml's Windows test opt-level, so the Toolchain step's package overrides see it`);
   }
   assert.doesNotMatch(toolchain, /CARGO_PROFILE_TEST_OPT_LEVEL=/, "a later-step opt-level would skip the package overrides gpui.yml's Windows job builds with");
@@ -885,7 +969,7 @@ test("on Windows the Agent check workflow uses the MSVC toolchain, lld-link, and
 
 test("windows restores gpui.yml's Windows Cargo cache read-only, with the same paths and key prefix", () => {
   const gpui = readFileSync(join(here, "..", "..", ".github", "workflows", "gpui.yml"), "utf8");
-  const windowsJob = gpui.match(/^  windows:\n(?:(?!^  [a-z-]+:\n).*\n)*/m)[0];
+  const windowsJob = gpui.match(/^  windows-build:\n(?:(?!^  [a-z-]+:\n).*\n)*/m)[0];
   const prefix = windowsJob.match(/cache_prefix: (\S+)/)[1];
   assert.equal(windowsJob.includes("cache_path:"), false, "gpui.yml's Windows job saves rust-env's default paths");
   const rustEnv = readFileSync(join(here, "..", "..", ".github", "actions", "rust-env", "action.yml"), "utf8");

@@ -570,9 +570,8 @@ test("OverlayCancelButton uses dark-tinted clear SystemGlass at standard clarity
   const renderCancel = (prefs: { interfaceStyle: "glass" | "classic"; glassClarity: number }, native: boolean) => {
     const SystemGlass = Symbol("SystemGlass");
     const ChromeFrost = Symbol("ChromeFrost");
-    const Pressable = Symbol("Pressable");
+    const Press = Symbol("Press");
     const View = Symbol("View");
-    const pressStyleCalls: Record<string, unknown>[] = [];
     const createElement = (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]): RenderedNode => ({
       type,
       props: { ...(props ?? {}), ...(children.length === 0 ? {} : { children: children.length === 1 ? children[0] : children }) },
@@ -587,7 +586,7 @@ test("OverlayCancelButton uses dark-tinted clear SystemGlass at standard clarity
     };
     const mocks: Record<string, unknown> = {
       react,
-      "react-native": { Platform: { OS: native ? "ios" : "android" }, Pressable, StyleSheet: { absoluteFill: {}, create: <T,>(s: T) => s }, View },
+      "react-native": { Platform: { OS: native ? "ios" : "android" }, StyleSheet: { absoluteFill: {}, create: <T,>(s: T) => s }, View },
       "@ardia/phone-native": { DeckBackdrop: Symbol("DeckBackdrop"), Frost: Symbol("Frost"), FrostSource: Symbol("FrostSource"), Glass: Symbol("Glass"), GlassBackdrop: Symbol("GlassBackdrop"), glassIsNative: () => false, INCOGNITO_LOOK: "incognito", lookIsNative: () => false, ProfileBackdrop: Symbol("ProfileBackdrop") },
       "react-native-reanimated": { __esModule: true, default: { View: Symbol("Animated.View") }, Easing: { out: () => () => 0, in: () => () => 0, quad: () => 0 }, runOnJS: (fn: unknown) => fn, useAnimatedStyle: () => ({}), useReducedMotion: () => false, useSharedValue: (v: unknown) => ({ value: v }), withTiming: (v: unknown) => v },
       "react-native-safe-area-context": { useSafeAreaInsets: () => ({ top: 47, right: 0, bottom: 34, left: 0 }) },
@@ -604,12 +603,7 @@ test("OverlayCancelButton uses dark-tinted clear SystemGlass at standard clarity
       "../../state/settings/store": { usePreferences: (selector: (p: typeof prefs) => unknown) => selector(prefs) },
       "../browsing/barGlassRules": { barUsesSystemGlass, INCOGNITO_GLASS_TINT },
       "./PlateGlyphs": { PlateSymbol: Symbol("PlateSymbol") },
-      "./pressFeedback": {
-        usePressStyle: (_kind: string, opts: Record<string, unknown>) => {
-          pressStyleCalls.push(opts);
-          return opts?.style ?? {};
-        },
-      },
+      "./Press": { Press },
       "./theme": { useIncognitoLook: () => false, useProfileLook: () => ({ isNeutral: true, tint: "#000", theme: [] }), useTheme: () => ({ dark: false, canvas: "#fff", backdrop: ["#fff"], start: { colors: ["#fff"], diagonal: false } }) },
       "./tokens": { capsule: (n: number) => n / 2, chromeInk: { light: { surface: "#fff", edge: "#ccc" }, dark: { surface: "#222", edge: "#444" } }, chromeLayout: { edge: 1 }, nativeClassicChrome: false, overlayInk: { glass: "rgba(0,0,0,0.4)", solidGlass: "#1c1c1e" }, shadowCss: () => "", smoothCorners: {}, space: { s: 8, l: 16 }, startInk: { veil: "rgba(0,0,0,0.1)" }, tabsInk: { incognitoBackdrop: ["#111"] }, voiceLayout: { cancel: 44, icon: 16 } },
     };
@@ -618,7 +612,7 @@ test("OverlayCancelButton uses dark-tinted clear SystemGlass at standard clarity
     new Function("require", "module", "exports", "React", code)(localRequire, module, module.exports, react);
     const OverlayCancelButton = module.exports.OverlayCancelButton as (p: Record<string, unknown>) => RenderedNode;
     const tree = expandTree(OverlayCancelButton({ label: "Cancel", onPress: () => undefined }));
-    return { tree, SystemGlass, ChromeFrost, pressStyleCalls };
+    return { tree, SystemGlass, ChromeFrost, Press };
   };
 
   const standard = renderCancel({ interfaceStyle: "glass", glassClarity: 0.5 }, true);
@@ -627,7 +621,7 @@ test("OverlayCancelButton uses dark-tinted clear SystemGlass at standard clarity
   assert.equal(overlayGlass.props.incognito, true);
   assert.equal(overlayGlass.props.dark, true);
   assert.equal(overlayGlass.props.tint, INCOGNITO_GLASS_TINT);
-  assert.equal(standard.pressStyleCalls[0]?.scales, false, "OverlayCancelButton never squishes on press");
+  assert.ok(findNodes(standard.tree, (el) => el.type === standard.Press && el.props.kind === "icon")[0]);
 
   const customClarity = renderCancel({ interfaceStyle: "glass", glassClarity: 0.25 }, true);
   assert.equal(findNodes(customClarity.tree, (el) => el.type === customClarity.SystemGlass).length, 0, "custom clarity falls back off SystemGlass");
@@ -760,6 +754,7 @@ test("high-frequency deck, start, Reader, mini player and Duo chrome controls di
   assert.equal(findNodes(startCircleTree, (el) => el.type === PressInPlace)[0]!.props.scales, false, "StartCircleButton disables press scale squish");
 
   const deckBottomBar = loadModule("../tabs/DeckBottomBar.tsx", {
+    "react-native-gesture-handler": { GestureDetector: Stub("GestureDetector") },
     react,
     "../ui/IncognitoEyes": { IncognitoEyes: Stub("IncognitoEyes") },
     "../../lib/sharedWords": { actionWords: { newTab: "New Tab" }, destinationWords: { spaces: "Spaces" }, incognitoWords: { closeIncognitoTabs: "Close" } },
@@ -822,6 +817,7 @@ test("high-frequency deck, start, Reader, mini player and Duo chrome controls di
   const spacesSwitcherTree = expandTree((deckHeader.DeckSpacesSwitcher as (p: Record<string, unknown>) => RenderedNode)({ height: 40, place: {}, live: true, originY: 0, menusShown: true }));
   assert.equal(findNodes(spacesSwitcherTree, (el) => el.type === PressInPlace)[0]!.props.scales, false, "DeckSpacesSwitcher disables press scale squish");
 
+  const Press = Stub("Press");
   const duoToolbar = loadModule("../duo/DuoToolbar.tsx", {
     react,
     "react-native": { StyleSheet: { create: <T,>(s: T) => s }, Text, View },
@@ -834,7 +830,7 @@ test("high-frequency deck, start, Reader, mini player and Duo chrome controls di
     "../../state/tabs/tabModels": { isSyncableUrl: () => true },
     "../../lib/pageTone": { shownTone: () => ({ top: null }), toolbarIsDark: () => false },
     "../../state/settings/hooks": { usePreferences: () => true },
-    "../ui": { capsule: (n: number) => n / 2, controlRadius: (n: number) => n / 2, floatingBarLayout: { siteIcon: 16, maxTextScale: 1.35, addressSpacing: 6, hostText: 15 }, iconRoles: { more: "ellipsis", newTab: "plus", reload: "arrowClockwise", share: "squareAndArrowUp", sidebar: "sidebarLeft", stopLoading: "xmark" }, isDarkColor: () => false, PlateSymbol: Stub("PlateSymbol"), PressInPlace, smoothCorners: {}, Symbol: Stub("Symbol"), Tappable, useDesign: () => "redesigned", useSurfaceInk: () => ({ chrome: { secondary: "#666" } }), useTheme: () => ({ dark: false }) },
+    "../ui": { capsule: (n: number) => n / 2, controlRadius: (n: number) => n / 2, floatingBarLayout: { siteIcon: 16, maxTextScale: 1.35, addressSpacing: 6, hostText: 15 }, iconRoles: { more: "ellipsis", newTab: "plus", reload: "arrowClockwise", share: "squareAndArrowUp", sidebar: "sidebarLeft", stopLoading: "xmark" }, isDarkColor: () => false, PlateSymbol: Stub("PlateSymbol"), PressInPlace, smoothCorners: {}, Symbol: Stub("Symbol"), Press, useDesign: () => "redesigned", useSurfaceInk: () => ({ chrome: { secondary: "#666" } }), useTheme: () => ({ dark: false }) },
     "../ui/PressInPlace": { PressedGlyph },
     "../browsing/ChromeGlass": { ChromeGlass },
     "../browsing/AddressFace": { AddressFace: Stub("AddressFace") },
@@ -846,13 +842,13 @@ test("high-frequency deck, start, Reader, mini player and Duo chrome controls di
   const duoRoundButtons = findNodes(duoToolbarTree, (el) => el.type === PressInPlace);
   assert.equal(duoRoundButtons.length, 5, "DuoToolbar renders all five RoundButton controls");
   for (const btn of duoRoundButtons) assert.equal(btn.props.scales, false, `DuoToolbar RoundButton ${String(btn.props.label)} disables press scale squish`);
-  const duoTappables = findNodes(duoToolbarTree, (el) => el.type === Tappable);
-  const sidebarToggle = duoTappables.find((el) => el.props.label === "Show Sidebar");
-  const duoNewTab = duoTappables.find((el) => el.props.testID === "duoNewTab");
+  const duoPresses = findNodes(duoToolbarTree, (el) => el.type === Press);
+  const sidebarToggle = duoPresses.find((el) => el.props.label === "Show Sidebar");
+  const duoNewTab = duoPresses.find((el) => el.props.testID === "duoNewTab");
   assert.ok(sidebarToggle, "DuoToolbar renders AddressCapsule sidebar toggle");
-  assert.equal(sidebarToggle!.props.scales, false, "DuoToolbar AddressCapsule sidebar toggle disables press scale squish");
+  assert.equal(sidebarToggle.props.kind, "icon");
   assert.ok(duoNewTab, "DuoToolbar renders NewTabFace");
-  assert.equal(duoNewTab!.props.scales, false, "DuoToolbar NewTabFace disables press scale squish");
+  assert.equal(duoNewTab.props.kind, "text");
 
   const duoSidebar = loadModule("../duo/DuoSidebar.tsx", {
     react,
@@ -874,7 +870,7 @@ test("high-frequency deck, start, Reader, mini player and Duo chrome controls di
     "../../state/tabs/tabModels": { plusMenuCloses: () => false, recencyOrder: () => [] },
     "../../state/telemetry/telemetry": { countUsage: () => undefined },
     "../../lib/sharedWords": { actionWords: { more: "More", newTab: "New Tab" }, incognitoWords: { closeIncognitoTabs: "Close" } },
-    "../ui": { backdropShade: () => false, capsule: (n: number) => n / 2, ConfirmSheet: Stub("ConfirmSheet"), Favicon: Stub("Favicon"), font: { body: {}, subheadline: {}, caption1: {} }, iconRoles: { more: "ellipsis", newTab: "plus", sidebar: "sidebarLeft" }, IncognitoSpecs: Stub("IncognitoSpecs"), PlateInk, rolesFor: () => ({ label: "#111", secondaryLabel: "#666", formAccent: "#00f", foregroundPrimary: "#111" }), shadowCss: () => "", smoothCorners: {}, startInk: { dark: { badgeInk: "#fff", pageDot: "#666" }, light: { badgeInk: "#000", pageDot: "#ccc" } }, startLayout: { tileRadius: 14, tileIcon: 20, folderIconShare: 0.8 }, SurfaceInkProvider: Stub("SurfaceInkProvider"), surfaceInkFor: () => ({}), Symbol: Stub("Symbol"), Tappable, tabsInk: { incognitoBadge: "#000", incognitoBadgeInk: "#fff", incognitoSheet: "#111" }, tabsLayout: { menuWidth: 220 }, useTheme: () => ({ dark: false, canvas: "#fff" }), usePressStyle: () => ({}) },
+    "../ui": { backdropShade: () => false, capsule: (n: number) => n / 2, ConfirmSheet: Stub("ConfirmSheet"), Favicon: Stub("Favicon"), font: { body: {}, subheadline: {}, caption1: {} }, iconRoles: { more: "ellipsis", newTab: "plus", sidebar: "sidebarLeft" }, IncognitoSpecs: Stub("IncognitoSpecs"), PlateInk, rolesFor: () => ({ label: "#111", secondaryLabel: "#666", formAccent: "#00f", foregroundPrimary: "#111" }), shadowCss: () => "", smoothCorners: {}, startInk: { dark: { badgeInk: "#fff", pageDot: "#666" }, light: { badgeInk: "#000", pageDot: "#ccc" } }, startLayout: { tileRadius: 14, tileIcon: 20, folderIconShare: 0.8 }, SurfaceInkProvider: Stub("SurfaceInkProvider"), surfaceInkFor: () => ({}), Symbol: Stub("Symbol"), Press, tabsInk: { incognitoBadge: "#000", incognitoBadgeInk: "#fff", incognitoSheet: "#111" }, tabsLayout: { menuWidth: 220 }, useTheme: () => ({ dark: false, canvas: "#fff" }), usePressStyle: () => ({}) },
     "../browsing/ChromeGlass": { ChromeGlass },
     "../../lib/color": { legibleInk: (c: string) => c },
     "../../lib/readableInk": { plateIsDark: () => false },
@@ -888,9 +884,9 @@ test("high-frequency deck, start, Reader, mini player and Duo chrome controls di
     "../../state/appUpdate/store": { useUpdateDot: () => false },
   });
   const duoSidebarTree = expandTree((duoSidebar.DuoSidebar as (p: Record<string, unknown>) => RenderedNode)({ variant: "overlay", onClose: () => undefined }));
-  const sidebarTileTappable = findNodes(duoSidebarTree, (el) => el.type === Tappable && findNodes(el, (child) => child.props?.testID === "duoSidebarTile").length > 0)[0];
-  assert.ok(sidebarTileTappable, "DuoSidebar renders SidebarTile Tappable");
-  assert.equal(sidebarTileTappable!.props.scales, false, "DuoSidebar SidebarTile disables press scale squish");
+  const sidebarTilePress = findNodes(duoSidebarTree, (el) => el.type === Press && findNodes(el, (child) => child.props?.testID === "duoSidebarTile").length > 0)[0];
+  assert.ok(sidebarTilePress, "DuoSidebar renders SidebarTile Press");
+  assert.equal(sidebarTilePress.props.kind, "icon");
 
   const chainAnim = { springify: () => chainAnim, stiffness: () => chainAnim, damping: () => chainAnim, duration: () => chainAnim };
   const readerPressStyles: { kind: string; opts: Record<string, unknown> }[] = [];
@@ -958,7 +954,7 @@ test("high-frequency deck, start, Reader, mini player and Duo chrome controls di
     "react-native": { Image, Platform: { OS: "ios" }, StyleSheet: { create: <T,>(s: T) => s }, Text, useWindowDimensions: () => ({ width: 390, fontScale: 1 }), View },
     "react-native-reanimated": { __esModule: true, default: { View: AnimatedView }, useAnimatedStyle: () => ({}), useSharedValue: (v: unknown) => ({ value: v }) },
     "react-native-safe-area-context": { useSafeAreaInsets: () => ({ top: 59, right: 0, bottom: 34, left: 0 }) },
-    "../../lib/deckGeometry": { floatingBarCenter: () => 40 },
+    "../../lib/deckGeometry": { collapsedPillCenter: () => 40, floatingBarCenter: () => 40 },
     "../../state/search/omnibox": { display: () => ({ host: "music.example.com" }) },
     "../../state/media/copy": { MINI_PLAYER_WORDS: { open: (t: string) => `Open ${t}`, openHint: "Opens tab", pause: "Pause", play: "Play", close: "Close", previous: "Previous", next: "Next", back: (s: number) => `Back ${s}`, forward: (s: number) => `Forward ${s}`, pictureInPicture: "PiP", leavePictureInPicture: "Leave PiP" } },
     "../../state/media/nowPlaying": {

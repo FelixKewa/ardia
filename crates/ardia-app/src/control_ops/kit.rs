@@ -105,10 +105,6 @@ pub fn failed(message: impl Into<String>) -> ControlError {
     ControlError::new("failed", message)
 }
 
-pub fn str_param<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
-    params.get(key).and_then(Value::as_str)
-}
-
 pub fn profile_arg(
     state: &BrowserState,
     id: Option<&Value>,
@@ -131,26 +127,13 @@ pub fn profile_arg(
 
 pub const PAGE_BYTE_BUDGET: usize = 512 * 1024;
 
-pub fn within_budget(rows: Vec<Value>) -> Vec<Value> {
-    let mut items = Vec::new();
-    let mut bytes = 0;
-    for row in rows {
-        let fitted = crate::control_events::clipped_row(row);
-        let size = fitted.to_string().len() + 1;
-        if !items.is_empty() && bytes + size > PAGE_BYTE_BUDGET {
-            break;
-        }
-        bytes += size;
-        items.push(fitted);
-    }
-    items
-}
-
 pub fn page(rows: Vec<Value>, params: &Value) -> Value {
     let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
     let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
     let total = rows.len();
-    let shown = within_budget(rows.into_iter().skip(offset).take(limit).collect());
+    let shown = crate::control_ops::targets::within_budget(
+        rows.into_iter().skip(offset).take(limit).collect(),
+    );
     let next = offset + shown.len();
     serde_json::json!({
         "items": shown,

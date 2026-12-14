@@ -4,13 +4,9 @@ use ardia_state::settings::SettingsPatch;
 use ardia_state::{Action, TabId};
 use gpui::{Bounds, Pixels, TestAppContext};
 
-use super::support::Browser;
+use super::support::{Browser, FRAME, SteppedClock, tab_selector as selector};
 use crate::UiHost;
 use crate::sidebar::strip_modes::{EVEN_CHIP_MAX, EVEN_CHIP_MIN};
-
-fn selector(prefix: &str, tab: &TabId) -> &'static str {
-    Box::leak(format!("{prefix}:{}", tab.as_str()).into_boxed_str())
-}
 
 fn strip(cx: &mut TestAppContext, mode: &str, extra: usize) -> (Browser, Vec<TabId>) {
     let browser = Browser::open(cx);
@@ -65,24 +61,18 @@ fn chips(
 }
 
 fn settle(browser: &Browser, cx: &mut TestAppContext, tabs: &[TabId]) {
-    let frame = std::time::Duration::from_millis(16);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    browser.settle_strip(cx);
     let mut last = chips(browser, cx, tabs);
     let mut still = 0;
+    let mut frames = 0;
     while still < 3 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the strip never came to rest"
-        );
-        if crate::sidebar::motion_clock::stepped() {
-            crate::sidebar::motion_clock::advance(frame);
-        } else {
-            std::thread::sleep(frame);
-        }
+        assert!(frames < 300, "the strip never came to rest");
+        crate::sidebar::motion_clock::advance(FRAME);
         browser.redraw(cx);
         let now = chips(browser, cx, tabs);
         still = if now == last { still + 1 } else { 0 };
         last = now;
+        frames += 1;
     }
 }
 
@@ -158,6 +148,7 @@ fn classic_keeps_the_selected_tab_wider_under_pressure(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn genius_folds_sleeping_tabs_to_their_icon_on_the_next_open(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let (browser, mut tabs) = strip(cx, "genius", 40);
     let asleep: Vec<TabId> = tabs[1..4].to_vec();
     browser.act(
@@ -232,7 +223,9 @@ fn genius_puts_an_off_screen_playing_tab_on_the_edge(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_count_opens_search_tabs(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let (browser, _) = strip(cx, "simple", 40);
+    browser.settle_strip(cx);
     browser.click(cx, "strip-tab-count");
     assert!(crate::sidebar::search_tabs::is_open(
         browser.window.as_str()

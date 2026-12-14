@@ -5,6 +5,7 @@ use ardia_state::{Action, ProfileId};
 use gpui::{TestAppContext, WindowHandle};
 use serde_json::json;
 
+use super::support::send_and_park as send;
 use crate::host::{UiHost, UtilityWindowKind};
 use crate::host_data::ExtensionItem;
 use crate::live::feed;
@@ -24,14 +25,6 @@ use crate::site::SitePanel;
 use crate::tests::support::Browser;
 use crate::window::chrome::Chrome;
 use crate::{OpenWindowTarget, open_browser_window, open_settings_window};
-
-fn send(browser: &Browser, cx: &mut TestAppContext, msg: Msg) {
-    browser
-        .handle
-        .update(cx, |view, window, cx| view.handle(msg, window, cx))
-        .expect("open");
-    cx.run_until_parked();
-}
 
 fn open_settings_for(
     host: &Arc<MockUiHost>,

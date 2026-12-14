@@ -4,29 +4,10 @@ use ardia_state::model::TabPin;
 use ardia_state::{Action, GroupId, ProfileId, TabId};
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
-
-fn selector(prefix: &str, id: &str) -> &'static str {
-    Box::leak(format!("{prefix}:{id}").into_boxed_str())
-}
+use super::support::{Browser, id_selector as selector, order, pin_of};
 
 fn row(tab: &TabId) -> &'static str {
     selector("tab-row", tab.as_str())
-}
-
-fn order(browser: &Browser) -> Vec<TabId> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .map(|w| w.tab_ids.clone())
-        .unwrap_or_default()
-}
-
-fn pin_of(browser: &Browser, tab: &TabId) -> Option<TabPin> {
-    browser
-        .state()
-        .tab(tab.as_str())
-        .and_then(|t| t.pin.clone())
 }
 
 fn group_of(browser: &Browser, tab: &TabId) -> Option<GroupId> {
@@ -467,7 +448,7 @@ fn a_drag_that_pages_to_another_profile_aims_without_a_new_move(cx: &mut TestApp
     wait_out_paging(&browser, cx);
     let window = browser.window.as_str().to_owned();
     assert!(
-        crate::sidebar::drag::with_drag(&window, |s| s.spot.is_some()),
+        crate::sidebar::drag::with_drag(&window, |s| s.aim.spot.is_some()),
         "the drag aims at the new page under the resting pointer"
     );
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
@@ -565,9 +546,7 @@ fn a_pinned_section_of_only_live_folders_folds_and_a_new_pin_opens_it(cx: &mut T
         }),
         ..FolderData::default()
     };
-    crate::sidebar::live_folders::publish(crate::sidebar::live_folders::LiveFeed {
-        folders: vec![(live, data)],
-    });
+    browser.host.set_live_folder(live, data);
     browser.redraw(cx);
     assert!(
         browser.bounds(cx, "pinned-fold").is_some(),
@@ -588,7 +567,6 @@ fn a_pinned_section_of_only_live_folders_folds_and_a_new_pin_opens_it(cx: &mut T
         .state()
         .profile(profile.as_str())
         .and_then(|p| p.pinned_collapsed);
-    crate::sidebar::live_folders::publish(crate::sidebar::live_folders::LiveFeed::default());
     assert_eq!(
         collapsed,
         Some(false),
@@ -636,7 +614,7 @@ fn a_top_app_held_on_another_profiles_tab_moves_there_without_a_split(cx: &mut T
     rest_on(&mut visual, right);
     let window = browser.window.as_str().to_owned();
     assert!(
-        crate::sidebar::drag::with_drag(&window, |s| s.preview.is_none()),
+        crate::sidebar::drag::with_drag(&window, |s| s.aim.preview.is_none()),
         "another profile's tab offers no split for a Top App"
     );
     visual.simulate_mouse_up(right, MouseButton::Left, Modifiers::none());

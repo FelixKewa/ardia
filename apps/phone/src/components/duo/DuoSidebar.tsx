@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { FlatList, Platform, Pressable, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { FlatList, Platform, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { useShallow } from "zustand/react/shallow";
 import { haptic } from "../../state/app/haptics";
 import { hideArchiveCard } from "../../state/browse/archiveCard";
@@ -18,7 +18,7 @@ import { useTabs } from "../../state/tabs/store";
 import { plusMenuCloses, recencyOrder, type BrowserTab } from "../../state/tabs/tabModels";
 import { countUsage } from "../../state/telemetry/telemetry";
 import { actionWords, incognitoWords } from "../../lib/sharedWords";
-import { backdropShade, capsule, ConfirmSheet, Favicon, font, iconRoles, IncognitoSpecs, PlateInk, rolesFor, shadowCss, smoothCorners, startInk, startLayout, SurfaceInkProvider, surfaceInkFor, Symbol, Tappable, tabsInk, tabsLayout, useTheme, type Confirmation, usePressStyle } from "../ui";
+import { backdropShade, capsule, ConfirmSheet, Favicon, font, iconRoles, IncognitoSpecs, PlateInk, rolesFor, shadowCss, smoothCorners, startInk, startLayout, SurfaceInkProvider, surfaceInkFor, Symbol, Press, tabsInk, tabsLayout, useTheme, type Confirmation } from "../ui";
 import { ChromeGlass } from "../browsing/ChromeGlass";
 import { legibleInk } from "../../lib/color";
 import { plateIsDark } from "../../lib/readableInk";
@@ -94,9 +94,9 @@ export function DuoSidebar({ variant, onClose }: Props) {
               place={{ width: tabsLayout.menuWidth }}
             >
               {({ onPress }) => (
-                <Tappable kind="text" label={`Space, ${current.name}`} hint="Shows your Mac’s spaces." onPress={onPress ?? noop}>
+                <Press kind="text" label={`Space, ${current.name}`} hint="Shows your Mac’s spaces." onPress={onPress ?? noop}>
                   <SpaceTitle space={current} showsChevron />
-                </Tappable>
+                </Press>
               )}
             </MenuTrigger>
           ) : current ? (
@@ -113,9 +113,9 @@ export function DuoSidebar({ variant, onClose }: Props) {
         </View>
         <MoreMenu dark={dark} syncEnabled={status.isEnabled} />
         {variant === "overlay" ? (
-          <Tappable kind="icon" label="Hide Sidebar" onPress={onClose} style={styles.headerButton}>
+          <Press kind="icon" label="Hide Sidebar" onPress={onClose} style={styles.headerButton}>
             <Symbol name={iconRoles.sidebar} size={DUO.sidebarGlyph} color={rolesFor(dark).foregroundPrimary} />
-          </Tappable>
+          </Press>
         ) : null}
       </View>
       <View style={styles.fieldRow}>
@@ -135,10 +135,10 @@ function MoreMenu({ dark, syncEnabled }: { dark: boolean; syncEnabled: boolean }
   return (
     <MenuTrigger frost={null} items={items} trigger="tap" fixedOrder haptic={menuOpenedHaptic} dark={dark} place={{ width: tabsLayout.menuWidth }}>
       {({ onPress }) => (
-        <Tappable testID="duoSidebarMore" kind="icon" label={withUpdateWords(actionWords.more, updateDot)} onPress={onPress ?? noop} style={styles.headerButton}>
+        <Press testID="duoSidebarMore" kind="icon" label={withUpdateWords(actionWords.more, updateDot)} onPress={onPress ?? noop} style={styles.headerButton}>
           <Symbol name={iconRoles.more} size={DUO.sidebarMoreGlyph} color={rolesFor(dark).foregroundPrimary} />
           {updateDot ? <NoticeDot style={dotBesideGlyph(DUO.hitTarget)} /> : null}
-        </Tappable>
+        </Press>
       )}
     </MenuTrigger>
   );
@@ -251,7 +251,7 @@ function NewTabRow({ dark, onClose, onCloseAll }: { dark: boolean; onClose: () =
   return (
     <MenuTrigger frost={null} items={plusMenuItems(incognito, canReopen, onCloseAll)} trigger="longPress" haptic={menuOpenedHaptic} dark={dark} place={{ width: tabsLayout.menuWidth }}>
       {({ onLongPress }) => (
-        <Tappable
+        <Press
           testID="duoSidebarNewTab"
           kind="row"
           label={actionWords.newTab}
@@ -267,7 +267,7 @@ function NewTabRow({ dark, onClose, onCloseAll }: { dark: boolean; onClose: () =
             <Symbol name={iconRoles.newTab} size={DUO.sidebarPlusGlyph} color={roles.secondaryLabel} />
           </View>
           <Text style={[font.body, { color: roles.secondaryLabel }]}>{actionWords.newTab}</Text>
-        </Tappable>
+        </Press>
       )}
     </MenuTrigger>
   );
@@ -278,30 +278,29 @@ function TabRow({ tab, dark: listDark, selected, onOpen, onCloseTab }: { tab: Br
   const roles = surfaceInkFor(dark).roles;
   const title = tabTitle(tab);
   const host = barAddress(tab).host;
-  const rowHitStyle = usePressStyle("text", { style: styles.rowHit });
   return (
     <MenuTrigger frost={null} items={[{ label: CLOSE_TAB, icon: "xmark", destructive: true, onPress: onCloseTab }]} haptic={menuOpenedHaptic} dark={dark} place={{ width: tabsLayout.menuWidth }} style={styles.rowPitch}>
       {({ onLongPress }) => (
         <View testID={`duoSidebarRow:${tab.id}`} style={styles.row}>
           {selected ? <ChromeGlass testID="duoSidebarRowGlass" shape="rounded" cornerRadius={DUO.sidebarRowRadius} interactive={false} incognito={tab.isPrivate} dark={dark} style={StyleSheet.absoluteFill} /> : null}
-          <Pressable
+          <Press kind="text"
             accessibilityRole="button"
             accessibilityLabel={title}
             accessibilityValue={{ text: tab.isPrivate ? `Incognito, ${host}` : host }}
             accessibilityState={{ selected }}
             onPress={onOpen}
             onLongPress={onLongPress}
-            style={rowHitStyle}
+            style={styles.rowHit}
           >
             <View style={styles.rowIcon}>{tab.isPrivate ? <IncognitoSpecs size={DUO.sidebarPrivateGlyph} color={roles.secondaryLabel} /> : <Favicon iconUrl={tab.faviconUrl} pageUrl={tab.url || null} size={DUO.sidebarRowIcon} />}</View>
             <Text numberOfLines={1} style={[font.body, styles.rowTitle, { color: roles.foregroundPrimary }]}>
               {title}
             </Text>
-          </Pressable>
+          </Press>
           {selected ? (
-            <Tappable testID="duoSidebarRowClose" kind="icon" label={CLOSE_TAB} onPress={onCloseTab} style={styles.rowClose}>
+            <Press testID="duoSidebarRowClose" kind="icon" label={CLOSE_TAB} onPress={onCloseTab} style={styles.rowClose}>
               <Symbol name="xmark" size={DUO.sidebarCloseGlyph} color={roles.secondaryLabel} />
-            </Tappable>
+            </Press>
           ) : null}
         </View>
       )}
@@ -335,13 +334,13 @@ function SidebarTile({ tile, dark, onOpen }: { tile: PinnedTile; dark: boolean; 
   const label = remoteTitle(tile.title, tile.url);
   const incognito = useTabPrivate(useSelectedTab());
   const face = (onPress: () => void) => (
-    <Tappable kind="icon" scales={false} label={label} hint={folder ? "Shows the folder’s tabs." : undefined} onPress={onPress} style={styles.tileSlot}>
+    <Press kind="icon" label={label} hint={folder ? "Shows the folder’s tabs." : undefined} onPress={onPress} style={styles.tileSlot}>
       <ChromeGlass testID="duoSidebarTile" shape="rounded" cornerRadius={startLayout.tileRadius} incognito={incognito} dark={dark} style={styles.tile}>
         <View pointerEvents="none" style={folder ? styles.folderInk : null}>
           {folder ? <PlateInk>{(plate) => <Symbol name="folderFill" size={startLayout.tileIcon * startLayout.folderIconShare} color={legibleInk(plate.roles.formAccent, plate.dark)} />}</PlateInk> : <Favicon iconUrl={null} pageUrl={tile.url} size={startLayout.tileIcon} />}
         </View>
       </ChromeGlass>
-    </Tappable>
+    </Press>
   );
   if (!folder) return face(() => onOpen(tile));
   return (

@@ -5,7 +5,7 @@ use ardia_state::windows::NewTabTarget;
 use ardia_state::{Action, TabId};
 use gpui::TestAppContext;
 
-use super::support::Browser;
+use super::support::{Browser, apply_settings as settings};
 use crate::host::DevToolsPanel;
 use crate::mock::HostCall;
 use crate::msg::RenameTarget;
@@ -29,16 +29,6 @@ fn app_commands_sent(browser: &Browser) -> Vec<String> {
             _ => None,
         })
         .collect()
-}
-
-fn settings(browser: &Browser, cx: &mut TestAppContext, patch: SettingsPatch) {
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch,
-            from_sync: false,
-        },
-    );
 }
 
 const COMMAND_SHARDS: usize = 8;

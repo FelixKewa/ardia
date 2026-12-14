@@ -86,6 +86,7 @@ export type SyncedView = {
   syncedAt: number | null;
   selectedProfileId: string | null;
   shownProfileId?: string | null;
+  selectionSequence?: number;
   cacheRead?: boolean;
   pendingPins?: { profileSyncId: string; url: string }[];
   receivers: SyncedDevice[];
@@ -129,7 +130,7 @@ type SyncNative = {
   syncNow(): Promise<void>;
   isCycleRunning?(): Promise<boolean>;
   setDeviceName(name: string): Promise<void>;
-  selectProfile(profileSyncId: string | null): Promise<void>;
+  selectProfile(profileSyncId: string | null, sequence: number | null): Promise<void>;
   receivers(profileSyncId: string | null): Promise<SyncedDevice[]>;
   send(url: string, title: string, deviceId: string, profileSyncId: string | null, fromPrivateTab: boolean, key: string | null): Promise<boolean>;
   nextShareFailure?(): Promise<ShareFailureNotice | null>;
@@ -169,7 +170,7 @@ export const sync = {
   isCycleRunning: (): Promise<boolean> => native().isCycleRunning?.() ?? Promise.resolve(false),
   knowsCycle: (): boolean => typeof native().isCycleRunning === "function",
   setDeviceName: (name: string) => native().setDeviceName(name),
-  selectProfile: (profileSyncId: string | null) => native().selectProfile(profileSyncId),
+  selectProfile: (profileSyncId: string | null, sequence: number | null = null) => native().selectProfile(profileSyncId, sequence),
   receivers: (profileSyncId: string | null = null) => native().receivers(profileSyncId),
   send: (tab: { url: string; title: string; deviceId: string; profileSyncId?: string | null; fromPrivateTab?: boolean; key?: string | null }) =>
     native().send(tab.url, tab.title, tab.deviceId, tab.profileSyncId ?? null, tab.fromPrivateTab ?? false, tab.key ?? null),

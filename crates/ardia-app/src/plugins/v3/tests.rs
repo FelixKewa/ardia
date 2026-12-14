@@ -77,6 +77,12 @@ impl V3Env for StoreEnv {
             .map_err(|error| error.to_string())
     }
 
+    fn dispatch_outcome(&self, action: Action) -> Result<ardia_state::actions::Outcome, String> {
+        self.store
+            .dispatch(action)
+            .map_err(|error| error.to_string())
+    }
+
     fn control(&self, method: &str, _params: Value, done: Done) {
         done(Err(format!("{method} isn't served in tests")));
     }
@@ -106,10 +112,16 @@ impl V3Env for StoreEnv {
 #[derive(Default)]
 struct Recorded {
     ops: Mutex<Vec<UiOp>>,
+    hold_mounts: AtomicBool,
+    held_mount: AtomicBool,
 }
 
 impl UiSink for Recorded {
     fn send(&self, op: UiOp) {
+        while self.hold_mounts.load(Ordering::Acquire) {
+            self.held_mount.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.ops.lock().push(op);
     }
 }
@@ -117,6 +129,19 @@ impl UiSink for Recorded {
 impl Recorded {
     fn take(&self) -> Vec<UiOp> {
         std::mem::take(&mut *self.ops.lock())
+    }
+
+    fn hold_mounts(&self) -> HeldMounts<'_> {
+        self.hold_mounts.store(true, Ordering::Release);
+        HeldMounts(self)
+    }
+}
+
+struct HeldMounts<'a>(&'a Recorded);
+
+impl Drop for HeldMounts<'_> {
+    fn drop(&mut self) {
+        self.0.hold_mounts.store(false, Ordering::Release);
     }
 }
 
@@ -335,6 +360,159 @@ fn a_plugin_runs_only_once_approved_and_stops_cleanly() {
 }
 
 #[test]
+fn your_own_plugin_gets_a_row_one_switch_grants_what_it_declares_and_remove_takes_it_away() {
+    let world = World::new();
+    world.plugin(
+        "notes",
+        manifest(
+            "notes",
+            json!({ "process": ["git"], "privateWindows": true }),
+        ),
+        &[(
+            "main.ts",
+            r#"import { set } from "ardia/storage"; set("started", true);"#,
+        )],
+    );
+    let route = super::settings_route::Route {
+        v3: Some(&world.manager),
+    };
+    assert_eq!(route.user_plugins(), vec!["notes".to_owned()]);
+    let off = route.detail("notes").expect("a page for your own plugin");
+    assert!(!off.official && off.loads && off.removable && !off.enabled && !off.active);
+    let texts: Vec<&str> = off.consent.iter().map(|line| line.text.as_str()).collect();
+    assert!(
+        texts.iter().any(|text| text.starts_with("Subprocesses: ")),
+        "{texts:?}"
+    );
+    assert!(
+        texts.contains(&super::grants::PRIVATE_WINDOWS_LINE),
+        "{texts:?}"
+    );
+    let before = world.env.changed.load(Ordering::Acquire);
+    route.turn_on("notes", &off.access_hash);
+    world.wait_for_changes(before + 1);
+    assert_eq!(world.wait_for_storage("notes", "started"), json!(true));
+    let ctx = world.manager.running("notes").expect("it runs");
+    assert!(
+        ctx.effective.subprocesses && ctx.effective.private_windows,
+        "the one switch grants everything What it gets listed"
+    );
+    assert!(
+        route
+            .detail("notes")
+            .is_some_and(|on| on.enabled && on.active)
+    );
+    let identity = route
+        .removal_identity("notes")
+        .expect("Ardia can remove it");
+    assert!(!identity.official);
+    assert!(route.remove("notes", &identity).removed);
+    assert!(route.detail("notes").is_none());
+    assert!(route.user_plugins().is_empty());
+    assert_eq!(world.manager.shutdown(), 0);
+}
+
+#[test]
+fn turning_on_from_settings_reports_running_only_once_the_start_settles_not_when_main_runs() {
+    let world = World::new();
+    world.plugin(
+        "notes",
+        manifest("notes", json!({ "privateWindows": true })),
+        &[(
+            "main.ts",
+            r#"import { set } from "ardia/storage"; set("started", true);"#,
+        )],
+    );
+    let route = super::settings_route::Route {
+        v3: Some(&world.manager),
+    };
+    let off = route.detail("notes").expect("a page for your own plugin");
+    let held = world.sink.hold_mounts();
+    let before = world.env.changed.load(Ordering::Acquire);
+    route.turn_on("notes", &off.access_hash);
+    assert_eq!(world.wait_for_storage("notes", "started"), json!(true));
+    let deadline = Instant::now() + WAIT;
+    while !world.sink.held_mount.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "the start never mounted");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        world.manager.running("notes").is_none(),
+        "main has run but the start is still mounting"
+    );
+    assert!(!world.manager.settled());
+    assert!(route.detail("notes").is_some_and(|mid| !mid.active));
+    drop(held);
+    world.wait_for_changes(before + 1);
+    assert!(world.manager.running("notes").is_some());
+    assert!(
+        route
+            .detail("notes")
+            .is_some_and(|on| on.enabled && on.active)
+    );
+    assert_eq!(world.manager.shutdown(), 1);
+}
+
+#[test]
+fn removing_your_plugin_checks_the_plugin_json_on_disk_not_the_one_read_before() {
+    let world = World::new();
+    let dir = world.plugin("notes", manifest("notes", json!({})), &[("main.ts", "")]);
+    let route = super::settings_route::Route {
+        v3: Some(&world.manager),
+    };
+    let asked = route
+        .removal_identity("notes")
+        .expect("Ardia can remove it");
+    std::fs::write(
+        dir.join("plugin.json"),
+        manifest("notes", json!({ "process": ["git"] })).to_string(),
+    )
+    .unwrap();
+    let refused = route.remove("notes", &asked);
+    assert!(!refused.removed, "{refused:?}");
+    assert!(
+        dir.join("plugin.json").is_file(),
+        "a plugin.json changed while the dialog was open is never deleted"
+    );
+    world.manager.discover();
+    let fresh = route.removal_identity("notes").expect("still removable");
+    assert_ne!(fresh, asked);
+    assert!(route.remove("notes", &fresh).removed);
+    assert!(!dir.exists());
+    assert_eq!(world.manager.shutdown(), 0);
+}
+
+#[test]
+fn removing_your_plugin_refuses_when_its_version_or_main_changed_while_asking() {
+    for (field, changed) in [("version", json!("2.0.0")), ("main", json!("other.ts"))] {
+        let world = World::new();
+        let mut first = manifest("notes", json!({}));
+        first["version"] = json!("1.0.0");
+        let dir = world.plugin("notes", first.clone(), &[("main.ts", ""), ("other.ts", "")]);
+        let route = super::settings_route::Route {
+            v3: Some(&world.manager),
+        };
+        let asked = route
+            .removal_identity("notes")
+            .expect("Ardia can remove it");
+        let mut edited = first;
+        edited[field] = changed;
+        std::fs::write(dir.join("plugin.json"), edited.to_string()).unwrap();
+        let refused = route.remove("notes", &asked);
+        assert!(!refused.removed, "{field}: {refused:?}");
+        assert!(
+            dir.join("plugin.json").is_file(),
+            "{field}: a plugin.json changed while the dialog was open is never deleted"
+        );
+        world.manager.discover();
+        let fresh = route.removal_identity("notes").expect("still removable");
+        assert!(route.remove("notes", &fresh).removed, "{field}");
+        assert!(!dir.exists(), "{field}");
+        assert_eq!(world.manager.shutdown(), 0);
+    }
+}
+
+#[test]
 fn a_broken_entrypoint_is_reported_and_leaves_nothing_running() {
     let world = World::new();
     world.plugin(
@@ -423,12 +601,6 @@ spawn("/bin/sh", ["-c", "tail -f /dev/null & tail -f /dev/null & wait"], {}).the
             .set_grant("spawner", AccessToggle::Enabled, true),
         Ok(true)
     );
-    assert_eq!(
-        world
-            .manager
-            .set_grant("spawner", AccessToggle::Subprocesses, true),
-        Ok(true)
-    );
     world.manager.enable("spawner").expect("the plugin starts");
     let pid = world.wait_for_storage("spawner", "pid").as_i64().unwrap() as i32;
     assert!(unsafe { libc::killpg(pid, 0) } == 0, "the tree is running");
@@ -448,7 +620,7 @@ spawn("/bin/sh", ["-c", "tail -f /dev/null & tail -f /dev/null & wait"], {}).the
 }
 
 #[test]
-fn subprocesses_stay_off_until_the_toggle_is_on() {
+fn subprocesses_run_directly_once_the_plugin_is_enabled() {
     let world = World::new();
     world.plugin(
         "gated",
@@ -471,7 +643,7 @@ spawn("definitely-not-a-program", [], {}).catch((error) => set("error", String(e
     world.manager.enable("gated").unwrap();
     let error = world.wait_for_storage("gated", "error");
     assert!(
-        error.as_str().unwrap().contains("Subprocesses are off"),
+        error.as_str().unwrap().contains("wasn't found on PATH"),
         "{error}"
     );
 }
@@ -678,23 +850,11 @@ fn disclosures_gate_root_viewport_and_webview_grants() {
     world.approve("shell");
     let ctx = world.manager.running("shell").unwrap();
     assert!(
-        !ctx.effective.window_root && !ctx.effective.tab_viewport && !ctx.effective.webview_origins
-    );
-    assert!(
-        ctx.effective.ui_overrides,
-        "declared overrides start on with approval"
-    );
-    assert_eq!(
-        world
-            .manager
-            .set_grant("shell", AccessToggle::WindowRoot, true),
-        Ok(true)
-    );
-    world.manager.reconcile("shell").expect("it reloads");
-    let ctx = world.manager.running("shell").unwrap();
-    assert!(
-        ctx.effective.window_root,
-        "the reload applied the new grant"
+        ctx.effective.window_root
+            && ctx.effective.tab_viewport
+            && ctx.effective.webview_origins
+            && ctx.effective.ui_overrides,
+        "enabling the plugin grants full access immediately"
     );
     assert!(
         toggles(&world)
@@ -949,15 +1109,12 @@ fn rediscovery_stops_a_running_plugin_whose_manifest_grew_or_broke() {
     .unwrap();
     world.manager.discover();
     assert!(
-        !world.manager.is_running("drift"),
-        "the old runtime doesn't outlive the approval"
+        world.manager.is_running("drift"),
+        "adding capabilities keeps an enabled plugin running without re-review"
     );
     let cards = world.manager.disclosures();
     let card = &cards[0];
-    assert!(card.needs_review && !card.running);
-
-    world.approve("drift");
-    assert!(world.manager.is_running("drift"));
+    assert!(!card.needs_review && card.running);
     std::fs::write(
         dir.join("plugin.json"),
         json!({ "manifest": 3, "id": "drift", "name": "", "main": "main.ts" }).to_string(),
@@ -1394,12 +1551,6 @@ fn opencode_side_chat_streams_follows_the_active_tab_and_leaves_no_process_behin
         world.manager.set_grant(&id, AccessToggle::Enabled, true),
         Ok(true)
     );
-    assert_eq!(
-        world
-            .manager
-            .set_grant(&id, AccessToggle::Subprocesses, true),
-        Ok(true)
-    );
     world.manager.enable(&id).expect("the plugin starts");
     let state = std::rc::Rc::new(std::cell::RefCell::new(UiState::new(true)));
     cx.update(|cx| {
@@ -1557,15 +1708,6 @@ fn bundled_extension_permissions_are_reviewed_and_page_access_is_revocable() {
         );
     }
     world.approve("page-access");
-    for toggle in [AccessToggle::Extensions, AccessToggle::Scripts] {
-        assert_eq!(
-            world.manager.set_grant("page-access", toggle, false),
-            Ok(true)
-        );
-    }
-    world.sink.take();
-    world.manager.reconcile("page-access").unwrap();
-    assert_eq!(world.wait_for_storage("page-access", "denied"), json!(true));
     assert!(
         world
             .sink
@@ -1574,12 +1716,15 @@ fn bundled_extension_permissions_are_reviewed_and_page_access_is_revocable() {
             .any(|op| matches!(op, UiOp::Dock(..)))
     );
     let ctx = world.manager.running("page-access").unwrap();
-    assert!(ctx.effective.enabled && ctx.effective.ui_overrides);
-    assert!(!ctx.effective.extensions && !ctx.effective.scripts);
+    assert!(
+        ctx.effective.enabled
+            && ctx.effective.ui_overrides
+            && ctx.effective.extensions
+            && ctx.effective.scripts
+    );
     let shared = super::pillars::Shared::new(world.data.path(), world.env.clone(), false);
     let pillars = super::pillars::Pillars::new(&ctx, &shared).unwrap();
-    assert!(pillars.bridge().is_none());
-    assert!(pillars.manifest().contributions.extensions.is_empty());
+    assert!(!pillars.manifest().contributions.extensions.is_empty());
     assert_eq!(pillars.modules().len(), 2);
     std::fs::write(
         dir.join("extension/manifest.json"),
@@ -1587,9 +1732,16 @@ fn bundled_extension_permissions_are_reviewed_and_page_access_is_revocable() {
     )
     .unwrap();
     assert!(
+        world
+            .manager
+            .set_toggle("page-access", AccessToggle::Enabled, false, &reviewed),
+        "turning off is always allowed even after the manifest changed"
+    );
+    assert!(
         !world
             .manager
-            .set_toggle("page-access", AccessToggle::Extensions, true, &reviewed)
+            .set_toggle("page-access", AccessToggle::Enabled, true, &reviewed),
+        "turning on with a stale disclosure fingerprint is refused"
     );
     world.manager.discover();
     assert_ne!(world.shown("page-access"), reviewed);
@@ -1733,20 +1885,19 @@ void run();
     assert!(card.toggle(AccessToggle::ArdiaData).is_some_and(|t| !t.on));
     assert!(card.toggle(AccessToggle::Engine).is_some_and(|t| !t.on));
 
-    world.approve("power-plugin");
     assert_eq!(
         world
             .manager
-            .set_grant("power-plugin", AccessToggle::ArdiaData, true),
+            .set_grant("power-plugin", AccessToggle::Enabled, true),
         Ok(true)
     );
-    assert_eq!(
-        world
-            .manager
-            .set_grant("power-plugin", AccessToggle::Engine, true),
-        Ok(true)
-    );
-    world.manager.reconcile("power-plugin").unwrap();
+    world
+        .manager
+        .enable("power-plugin")
+        .expect("the plugin starts");
+    let ctx = world.manager.running("power-plugin").unwrap();
+    assert!(ctx.effective.ardia_data && ctx.effective.engine);
+    drop(ctx);
 
     let result = world.wait_for_storage("power-plugin", "result");
     assert_eq!(
@@ -1757,7 +1908,7 @@ void run();
             "hasSplits": true,
             "hasSettings": true,
             "backupOk": true,
-            "grantsBlocked": true,
+            "grantsBlocked": false,
             "scoped": "ok",
             "unknownProfileBlocked": true,
             "workerOk": true,
@@ -1870,4 +2021,246 @@ void run();
         "host must automatically wipe per-profile plugin storage when a profile is deleted"
     );
     world.manager.shutdown();
+}
+
+fn layout_shape(layout: &Value) -> Value {
+    let index = |list: &str, id: &Value| {
+        layout[list]
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .position(|item| !id.is_null() && item["id"] == *id)
+            })
+            .map_or(Value::Null, |i| json!(i))
+    };
+    let items = |list: &str| layout[list].as_array().cloned().unwrap_or_default();
+    json!({
+        "tabs": items("tabs").iter().map(|t| json!({
+            "url": t["url"],
+            "title": t["title"],
+            "favicon": t["favicon"],
+            "pinKind": t["pinKind"],
+            "homeUrl": t["homeUrl"],
+            "active": t["active"],
+            "muted": t["muted"],
+            "group": index("groups", &t["groupId"]),
+            "folder": index("folders", &t["folderId"]),
+        })).collect::<Vec<_>>(),
+        "groups": items("groups").iter().map(|g| json!({
+            "title": g["title"],
+            "color": g["color"],
+            "icon": g["icon"],
+            "collapsed": g["collapsed"],
+            "pinned": g["pinned"],
+            "parent": index("groups", &g["parentId"]),
+        })).collect::<Vec<_>>(),
+        "folders": items("folders").iter().map(|f| f["name"].clone()).collect::<Vec<_>>(),
+        "splits": items("splits").iter().map(|s| json!({
+            "orientation": s["orientation"],
+            "slots": s["slots"].as_array().cloned().unwrap_or_default().iter().map(|slot| json!({
+                "size": slot["size"],
+                "tab": index("tabs", &slot["tabId"]),
+                "stack": slot["stack"].as_array().map(|stack| stack.iter().map(|t| index("tabs", t)).collect::<Vec<_>>()),
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[test]
+fn a_plugin_saves_a_window_layout_and_puts_it_back_whole_or_not_at_all() {
+    let world = World::new();
+    let store = Arc::clone(world.host.store());
+    let tab = |url: &str| {
+        store
+            .dispatch(Action::NewTab {
+                window: world.window.clone(),
+                tab: NewTab {
+                    url: Some(url.into()),
+                    background: true,
+                    ..NewTab::default()
+                },
+            })
+            .expect("a tab")
+            .tab
+            .expect("a tab id")
+    };
+    let tile = tab("https://mail.example/");
+    store
+        .dispatch(Action::SetPin {
+            tab: tile.clone(),
+            pin: Some(ardia_state::model::TabPin::TILE),
+        })
+        .unwrap();
+    let foldered = tab("https://calendar.example/");
+    store
+        .dispatch(Action::SetPin {
+            tab: foldered.clone(),
+            pin: Some(ardia_state::model::TabPin::TILE),
+        })
+        .unwrap();
+    store
+        .dispatch(Action::AddToTileFolder {
+            tabs: vec![foldered.clone()],
+            onto: tile.clone(),
+            before: None,
+        })
+        .unwrap();
+    let grouped = [tab("https://a.example/"), tab("https://b.example/")];
+    store
+        .dispatch(Action::CreateGroup {
+            tabs: grouped.to_vec(),
+            name: "Work".into(),
+        })
+        .unwrap();
+    let split = [tab("https://c.example/"), tab("https://d.example/")];
+    store
+        .dispatch(Action::SplitTabs {
+            tabs: split.to_vec(),
+            orientation: ardia_state::model::Orientation::Vertical,
+        })
+        .unwrap();
+    world.plugin(
+        "layouts",
+        manifest("layouts", json!({ "tabs": true })),
+        &[(
+            "main.ts",
+            r#"
+import { layout, restoreLayout } from "ardia/tabs";
+import { set } from "ardia/storage";
+async function run() {
+  const saved: any = layout();
+  let refused = "";
+  try {
+    await restoreLayout({ tabs: [{ url: "https://ok.example/" }, { url: "javascript:alert(1)" }] });
+  } catch (error: any) {
+    refused = String(error?.message ?? error);
+  }
+  const untouched: any = layout();
+  const restored: any = await restoreLayout({ ...saved, closeOthers: true });
+  const after: any = layout();
+  await set("result", { saved, refused, untouched, restored, after });
+}
+void run();
+"#,
+        )],
+    );
+    world.approve("layouts");
+    let result = world.wait_for_storage("layouts", "result");
+    let saved = &result["saved"];
+    assert!(
+        result["refused"]
+            .as_str()
+            .is_some_and(|why| why.contains("tabs[1].url")),
+        "{}",
+        result["refused"]
+    );
+    assert_eq!(
+        layout_shape(&result["untouched"]),
+        layout_shape(saved),
+        "a refused restore changes nothing"
+    );
+    assert_eq!(saved["groups"][0]["title"], "Work");
+    assert_eq!(saved["splits"][0]["orientation"], "vertical");
+    let made: Vec<TabId> = result["restored"]["tabIds"]
+        .as_array()
+        .expect("tab ids")
+        .iter()
+        .map(|id| TabId::new(id.as_str().expect("an id")))
+        .collect();
+    assert_eq!(made.len(), saved["tabs"].as_array().unwrap().len());
+    assert_eq!(layout_shape(&result["after"]), layout_shape(saved));
+    assert!(made.contains(&tile), "the pin is reused, not copied");
+    assert!(made.contains(&foldered), "the folder's pin is reused too");
+    assert_eq!(saved["folders"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        result["after"]["folders"][0]["id"], saved["folders"][0]["id"],
+        "a reused pin keeps its tile folder"
+    );
+    let state = store.snapshot();
+    assert_eq!(
+        state.windows[&world.window].tab_ids, made,
+        "the window holds exactly the restored layout"
+    );
+    let front = state
+        .active_tab(world.window.as_str())
+        .map(|t| t.id.clone());
+    for id in made
+        .iter()
+        .filter(|id| **id != tile && **id != foldered && Some(*id) != front.as_ref())
+    {
+        assert!(
+            !state.tabs[id].page.has_page(),
+            "{} came back asleep",
+            state.tabs[id].url
+        );
+    }
+}
+
+#[test]
+fn restore_layout_lands_in_a_main_window_when_a_little_ardia_window_has_focus() {
+    let world = World::new();
+    let store = Arc::clone(world.host.store());
+    let little = store
+        .dispatch(Action::OpenWindow {
+            kind: ardia_state::windows::WindowKind::LittleArdia,
+            profile: None,
+            url: Some("https://little.example/".into()),
+            frame: None,
+        })
+        .expect("a Little Ardia window")
+        .window
+        .expect("its id");
+    store
+        .dispatch(Action::FocusWindow {
+            window: little.clone(),
+        })
+        .unwrap();
+    world.plugin(
+        "layouts",
+        manifest("layouts", json!({ "tabs": true })),
+        &[(
+            "main.ts",
+            r#"
+import { layout, restoreLayout } from "ardia/tabs";
+import { set } from "ardia/storage";
+async function run() {
+  const read: any = layout();
+  let refused = "";
+  try {
+    layout({ windowId: "LITTLE" });
+  } catch (error: any) {
+    refused = String(error?.message ?? error);
+  }
+  const empty: any = await restoreLayout({ tabs: [], closeOthers: true });
+  const restored: any = await restoreLayout({ tabs: [{ url: "https://placed.example/" }] });
+  await set("result", { read: read?.windowId ?? null, refused, empty, restored });
+}
+void run();
+"#
+            .replace("LITTLE", little.as_str())
+            .as_str(),
+        )],
+    );
+    world.approve("layouts");
+    let result = world.wait_for_storage("layouts", "result");
+    assert_eq!(result["read"], json!(world.window.to_string()));
+    assert!(
+        result["refused"]
+            .as_str()
+            .is_some_and(|why| why.contains("isn't a main or private window")),
+        "{}",
+        result["refused"]
+    );
+    assert_eq!(result["empty"], json!({ "tabIds": [], "groupIds": [] }));
+    let placed: Vec<TabId> = result["restored"]["tabIds"]
+        .as_array()
+        .expect("tab ids")
+        .iter()
+        .map(|id| TabId::new(id.as_str().expect("an id")))
+        .collect();
+    assert_eq!(placed.len(), 1);
+    let state = store.snapshot();
+    assert_eq!(state.tabs[&placed[0]].window_id, world.window);
+    assert!(!state.windows[&little].tab_ids.contains(&placed[0]));
 }

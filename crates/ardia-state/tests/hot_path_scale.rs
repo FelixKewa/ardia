@@ -291,6 +291,7 @@ fn history_trim_evicts_exact_oldest_entries_for_single_and_bulk_overflow() {
     assert!(history.entries().all(|e| e.last_visit >= min_before));
 }
 
+#[derive(Clone)]
 struct ReferenceHistory {
     entries: IndexMap<String, HistoryEntry>,
 }
@@ -357,6 +358,146 @@ impl ReferenceHistory {
         list.sort_by(|a, b| reference_frecency(b, now).total_cmp(&reference_frecency(a, now)));
         list.truncate(limit);
         list.into_iter().map(|e| e.url.clone()).collect()
+    }
+}
+
+#[test]
+fn history_transitions_match_ordered_map_and_preserve_prior_snapshots() {
+    const PAGES: [&str; 4] = [
+        "https://a.test/",
+        "https://a.test#section",
+        "https://a.test/#/route",
+        "https://a.test/#!/route",
+    ];
+    fn check(history: &History, model: &ReferenceHistory) {
+        assert_eq!(history.len(), model.entries.len());
+        assert!(history.entries().eq(model.entries.values()));
+        for url in PAGES {
+            assert_eq!(history.get(url), model.entries.get(&page_key(url)));
+        }
+    }
+    fn explore(history: &History, model: &ReferenceHistory, depth: i64) {
+        check(history, model);
+        if depth == 0 {
+            return;
+        }
+        for action in 0..8 {
+            let mut next = history.clone();
+            let mut expected = model.clone();
+            match action {
+                0..4 => {
+                    let url = PAGES[action];
+                    next.record_visit(url, "visit", Some("icon"), depth);
+                    expected.record_visit(url, "visit", Some("icon"), depth);
+                }
+                4 | 5 => {
+                    let url = PAGES[action - 3];
+                    let removed = expected.entries.shift_remove(&page_key(url));
+                    assert_eq!(next.remove(url), removed.is_some());
+                }
+                6 => {
+                    let changed = expected
+                        .entries
+                        .get_mut(&page_key(PAGES[0]))
+                        .is_some_and(|e| {
+                            let changed = e.title != "edited";
+                            e.title = "edited".into();
+                            changed
+                        });
+                    assert_eq!(next.set_title(PAGES[1], "edited"), changed);
+                }
+                _ => {
+                    let before = expected.entries.len();
+                    expected
+                        .entries
+                        .retain(|_, e| !(2..5).contains(&e.last_visit));
+                    assert_eq!(next.remove_between(2, 5), before - expected.entries.len());
+                }
+            }
+            explore(&next, &expected, depth - 1);
+            check(history, model);
+        }
+    }
+    explore(&History::default(), &ReferenceHistory::from_entries([]), 5);
+}
+
+#[test]
+fn history_compaction_keeps_order_lookups_and_untouched_blocks() {
+    let original = build_history(384);
+    let mut rows: Vec<_> = original.entries().cloned().collect();
+    for (at, row) in rows.iter_mut().enumerate() {
+        row.last_visit = at as Millis;
+    }
+    let before = History::from_entries(rows.clone());
+    let mut after = before.clone();
+    let last = &rows[383];
+    assert!(!after.set_title(&last.url, &last.title));
+    assert_eq!(after.remove_between(0, 192), 192);
+    assert!(std::ptr::eq(
+        before.get(&last.url).unwrap(),
+        after.get(&last.url).unwrap()
+    ));
+    assert!(after.entries().eq(rows[192..].iter()));
+    for row in &rows[192..] {
+        assert_eq!(after.get(&row.url), Some(row));
+    }
+    assert!(before.entries().eq(rows.iter()));
+    for row in rows.iter().skip(192).step_by(2) {
+        assert!(after.remove(&row.url));
+    }
+    let survivors = rows[193..].iter().step_by(2);
+    assert!(after.entries().eq(survivors.clone()));
+    assert_eq!(after, History::from_entries(survivors.rev().cloned()));
+}
+
+#[test]
+fn bench_history_store_snapshots() {
+    if std::env::var_os("ARDIA_RUNTIME_BENCH").is_none() {
+        return;
+    }
+    use ardia_state::{Action, BrowserState, BrowserStore, ProfileId};
+    use std::sync::Arc;
+    for (count, rounds) in [(5000, 20), (MAX_ENTRIES, 6)] {
+        let mut state = BrowserState::default();
+        let profile = ProfileId::default_profile();
+        let key = state.engine_profile(&profile);
+        let history = build_history(count);
+        let urls: Vec<_> = history
+            .entries()
+            .step_by(211)
+            .take(rounds)
+            .map(|e| e.url.clone())
+            .collect();
+        Arc::make_mut(&mut state.history).insert(key, Arc::new(history));
+        let store = BrowserStore::in_memory(state, IdGen::with_launch("bench"));
+        let mut snapshots = Vec::with_capacity(urls.len());
+        let start = Instant::now();
+        for url in &urls {
+            snapshots.push(store.snapshot());
+            store
+                .dispatch_at(
+                    Action::RecordVisit {
+                        profile: profile.clone(),
+                        url: url.clone(),
+                        title: "Updated".into(),
+                        favicon: None,
+                    },
+                    NOW + 1,
+                )
+                .unwrap();
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(snapshots.len(), rounds);
+        let current = store.snapshot();
+        for (url, prior) in urls.iter().zip(snapshots) {
+            let original = prior.history_of(&profile).unwrap().get(url).unwrap();
+            let changed = current.history_of(&profile).unwrap().get(url).unwrap();
+            assert_eq!(changed.visits, original.visits + 1);
+        }
+        println!(
+            "PERF history={count} visits={rounds} elapsed_us={}",
+            elapsed.as_micros()
+        );
     }
 }
 

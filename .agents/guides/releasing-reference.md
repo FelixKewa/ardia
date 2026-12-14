@@ -645,7 +645,9 @@ updates a React Native copy in place, and macOS keeps its permissions, keychain 
 **Cutting one.** Dispatch the Release workflow with the version (a nightly, `<next stable>-nightly.<n>`, or a stable,
 `<major>.<minor>.<patch>`, with its notes and `version.env` bumped) and `dry_run`. `gpui_ref` defaults to the dispatched commit. The preflight
 requires a successful full GPUI run from a push to main or a release tag, with all crate tests, Clippy, formatting,
-the schema, the bundle and platform harnesses. A failed or unfinished check on the commit blocks the release.
+the schema, the bundle and platform harnesses. `gpui.yml` skips main pushes that touch none of its paths (a release
+notes or `version.env` bump), so for those the preflight takes the run of the newest main commit before it whose
+GPUI sources are the same. A failed or unfinished check on the commit blocks the release.
 Use the same tested commit for the dry run and release. Locally, run `scripts/release.sh <version>` with
 `RELEASE_PROVISIONING_PROFILE` set.
 

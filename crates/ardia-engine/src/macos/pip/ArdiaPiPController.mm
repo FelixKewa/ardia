@@ -72,6 +72,31 @@ BOOL IsChromeDocumentPictureInPicture(NSWindow *window) {
   return ACPiPIsChromeFramelessWindow(window) && ShowsPage(window.contentView);
 }
 
+BOOL IsPictureInPictureWindow(NSWindow *window) {
+  if (!window) return NO;
+  if ([ArdiaPiPController forWindow:window]) return YES;
+  return IsChromeDocumentPictureInPicture(window) && IsChromeFloatingWindow(window);
+}
+
+BOOL PressHeldOverPictureInPicture() {
+  if (!(NSEvent.pressedMouseButtons & 1)) return NO;
+  const NSInteger number = [NSWindow windowNumberAtPoint:NSEvent.mouseLocation belowWindowWithWindowNumber:0];
+  return IsPictureInPictureWindow([NSApp windowWithWindowNumber:number]);
+}
+
+BOOL PictureInPictureShown() {
+  for (NSWindow *window in NSApp.windows)
+    if (window.visible && IsPictureInPictureWindow(window)) return YES;
+  return NO;
+}
+
+BOOL SightWaitsForFocus() {
+  if (!NSApp.isActive) return NO;
+  NSWindow *key = NSApp.keyWindow;
+  if (!key) return PictureInPictureShown();
+  return IsPictureInPictureWindow(key) || PressHeldOverPictureInPicture();
+}
+
 }
 
 namespace {
@@ -197,6 +222,10 @@ NSString *CornerName(int corner) {
                                               object:window
                                                queue:nil
                                           usingBlock:^(NSNotification *) { [weakSelf stopMotion]; [weakSelf resizeStarted]; }]];
+    [_observers addObject:[center addObserverForName:@"ArdiaPictureInPictureWillHide"
+                                              object:window
+                                               queue:nil
+                                          usingBlock:^(NSNotification *) { [weakSelf cancelInput]; }]];
     [_observers addObject:[center addObserverForName:NSWindowWillCloseNotification
                                               object:window
                                                queue:nil
@@ -210,16 +239,28 @@ NSString *CornerName(int corner) {
   return self;
 }
 
-- (void)detach {
+- (BOOL)acceptsInput {
+  return _window.visible && (!_window.ignoresMouseEvents || ardia_host::Background()) && _view.inPictureInPicture && _view.tab;
+}
+
+- (void)cancelInput {
+  CancelPressOn(_window);
+  _dragging = NO;
+  _dragStamp = nil;
+  _dragSamples.clear();
+  _dragTrace = nil;
+  [self stopMotion];
   [ArdiaPiPZoom dropStandInOn:_window];
   [ArdiaPiPController abandonSwipeOn:_window];
+}
+
+- (void)detach {
+  [self cancelInput];
   for (id observer in _observers) [NSNotificationCenter.defaultCenter removeObserver:observer];
   [_observers removeAllObjects];
   if (_spaceObserver) [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:_spaceObserver];
   _spaceObserver = nil;
-  [self endMomentumWait];
   [NSObject cancelPreviousPerformRequestsWithTarget:self];
-  [_slide invalidate];
   [_resizeCursor detach];
   [_overlay removeFromSuperview];
   objc_setAssociatedObject(_window, kControllerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -297,8 +338,8 @@ NSString *CornerName(int corner) {
 }
 
 - (void)backToTabBecause:(NSString *)why {
+  if (!self.acceptsInput) return;
   ACPiPSource *view = self.view;
-  if (!view) return;
   const BOOL fromOtherApp = ActivateApp(why);
   [view emit:@"activateRequest" payload:@{@"reason" : @"pictureInPicture", @"fromOtherApp" : @(fromOtherApp)}];
   [view exitPictureInPicture];

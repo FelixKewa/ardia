@@ -239,9 +239,6 @@ impl Tx<'_> {
                     ..NewTab::restoring(snapshot)
                 },
             )?;
-            if let Some(t) = self.tab_mut(&id) {
-                t.page = TabPage::loaded_at(&t.url);
-            }
             insert_at = self
                 .s
                 .windows
@@ -437,12 +434,12 @@ impl Tx<'_> {
         {
             g = Arc::clone(parent);
         }
-        let tabs: Vec<TabSnapshot> = g
+        let (open_tabs, tabs): (Vec<TabId>, Vec<TabSnapshot>) = g
             .tab_ids
             .iter()
             .filter_map(|t| self.s.tabs.get(t))
-            .map(|t| t.snapshot())
-            .collect();
+            .map(|t| (t.id.clone(), t.snapshot()))
+            .unzip();
         let private = self
             .s
             .windows
@@ -482,6 +479,7 @@ impl Tx<'_> {
                 group: ClosedGroup::header_of(&g),
                 tabs,
                 tab_ids: Some(engine_ids),
+                closed_tab_ids: open_tabs,
                 nested,
                 window_id: g.window_id.clone(),
                 index: self
@@ -614,6 +612,13 @@ impl Tx<'_> {
         if made.is_empty() {
             return Err(ActionError::Invalid("the group had no tabs"));
         }
+        self.out.reopened_tabs.extend(
+            entry
+                .closed_tab_ids
+                .iter()
+                .cloned()
+                .zip(made.iter().cloned()),
+        );
         let fresh = |taken: &groups::Groups, id: &GroupId, ids: &IdGen| {
             if taken.contains_key(id) {
                 ids.group()

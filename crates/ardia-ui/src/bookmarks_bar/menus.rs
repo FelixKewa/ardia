@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::primitives::a11y::{Accessible, Role};
 use crate::primitives::cover_probe::CoverProbe;
 use crate::scale::px;
+use crate::sidebar::motion_clock;
 use ardia_state::BookmarkId;
 use ardia_state::bookmarks::{BookmarkNode, BookmarkTree};
 use gpui::{
@@ -21,31 +22,8 @@ use crate::pages::bookmarks::edits;
 use crate::pages::bookmarks::open::OpenAll;
 use crate::primitives::virtual_list::{self, VirtualItem, virtual_list};
 
-thread_local! {
-    static PANEL_OPENED: std::cell::RefCell<std::collections::HashMap<String, Option<std::time::Instant>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &str) {
-    PANEL_OPENED.with(|opened| {
-        opened
-            .borrow_mut()
-            .retain(|key, _| !crate::window::forget::owns_after(key, "bookmark-folder:", window))
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![(
-        "bookmarks_bar::menus::PANEL_OPENED",
-        PANEL_OPENED.with(|opened| {
-            opened
-                .borrow()
-                .keys()
-                .filter(|key| crate::window::forget::owns_after(key, "bookmark-folder:", window))
-                .count()
-        }),
-    )]
+crate::window::forget::window_state! {
+    static PANEL_OPENED: std::collections::HashMap<String, Option<std::time::Instant>> where |key: &String, window: &str| crate::window::forget::owns_after(key, "bookmark-folder:", window);
 }
 
 fn row_key(level: usize, id: &BookmarkId) -> String {
@@ -179,7 +157,7 @@ fn hover_row(
     pointer: gpui::Point<gpui::Pixels>,
     cx: &mut App,
 ) {
-    let now = std::time::Instant::now();
+    let now = motion_clock::now();
     let (generation, delay) = ctx.ui.update(cx, |ui, _| {
         ui.hover_generation += 1;
         ui.hovered_row = Some(row_key(level, id));
@@ -332,7 +310,7 @@ fn menu_row(
     let key = row_key(level, id);
     let drag = BarDrag {
         ui: ctx.ui.clone(),
-        since: std::time::Instant::now(),
+        since: motion_clock::now(),
         id: id.clone(),
         title: SharedString::from(title.clone()),
         favicon: favicon.clone(),
@@ -397,7 +375,7 @@ fn menu_row(
         })
         .on_mouse_move(move |event, _, cx| {
             let row_k = row_key(level, &hover_id);
-            let now = std::time::Instant::now();
+            let now = motion_clock::now();
             let release = hover.ui.update(cx, |ui, _| {
                 if open {
                     ui.aim_from = Some((level, event.position));
@@ -516,35 +494,7 @@ fn menu_row(
 }
 
 fn menu_material(p: &crate::look::Palette) -> [AnyElement; 2] {
-    let material = if p.dark {
-        ardia_theme::tokens::POPOVER_MENU_MATERIAL_DARK
-    } else {
-        ardia_theme::tokens::POPOVER_MENU_MATERIAL_LIGHT
-    };
-    let tint = if p.dark {
-        ardia_theme::RgbaColor::new(38.0 / 255.0, 38.0 / 255.0, 38.0 / 255.0, 0.72)
-    } else {
-        ardia_theme::RgbaColor::new(1.0, 1.0, 1.0, 0.7)
-    };
-    let radius = px(ardia_theme::layout::panel::RADIUS);
-    [
-        gpui::visual_effect(gpui::VisualEffectMaterial::Menu)
-            .blending(gpui::VisualEffectBlending::WithinWindow)
-            .appearance(crate::primitives::theme_bridge::backdrop_appearance(
-                p.surface_dark,
-            ))
-            .absolute()
-            .inset_0()
-            .rounded(radius)
-            .bg(crate::primitives::theme_bridge::hsla(material))
-            .into_any_element(),
-        div()
-            .absolute()
-            .inset_0()
-            .rounded(radius)
-            .bg(crate::primitives::theme_bridge::hsla(tint))
-            .into_any_element(),
-    ]
+    crate::primitives::controls::popover_material(ardia_theme::layout::panel::RADIUS, p)
 }
 
 pub const MENU_SCALE_FROM: f32 = crate::primitives::appear::SHRUNK;
@@ -629,7 +579,7 @@ pub fn render_panels(
     window: &mut Window,
     cx: &mut App,
 ) -> Vec<AnyElement> {
-    let now = std::time::Instant::now();
+    let now = motion_clock::now();
     let close_ms = crate::primitives::tokens::duration::FAST;
     let open_ms = crate::primitives::tokens::duration::BASE;
     ctx.ui.update(cx, |ui, _| {

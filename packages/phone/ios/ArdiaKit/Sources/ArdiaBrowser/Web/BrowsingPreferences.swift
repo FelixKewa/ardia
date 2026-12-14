@@ -171,6 +171,15 @@ public final class BrowsingPreferences {
     if hadNightShade { onNightShadeChange?() }
   }
 
+  func updatePageZoom(_ zoom: Double, url: URL?, expectedURL: String?, generation: Int, expectedGeneration: Int?, isPrivate: Bool) -> Bool {
+    if let expectedGeneration, generation != expectedGeneration { return false }
+    if let expectedURL, url?.absoluteString != expectedURL { return false }
+    if let url, let host = BrowserURL.host(of: url.absoluteString) {
+      update(host, isPrivate: isPrivate) { $0.pageZoom = zoom == 1 ? nil : zoom }
+    }
+    return true
+  }
+
   public func update(_ host: String, isPrivate: Bool = false, _ change: (inout SiteSettings) -> Void) {
     let key = BlockingSettings.normalize(host)
     guard !key.isEmpty else { return }

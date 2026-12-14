@@ -1,5 +1,3 @@
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
-
 mod freeze;
 mod hist;
 mod names;
@@ -191,7 +189,8 @@ fn write_trace(write: fn(&Path) -> std::io::Result<usize>) {
 }
 
 pub fn stop() {
-    STOPPING.store(true, Ordering::Release);
+    STOPPING.store(true, Ordering::SeqCst);
+    freeze::stop_watching();
     wake_reporter();
     write_trace(trace::finish);
 }

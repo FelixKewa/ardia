@@ -2,13 +2,9 @@ use ardia_engine::PageFrame;
 use ardia_state::{Action, TabId};
 use gpui::{AppContext as _, NativeViewId, TestAppContext};
 
-use super::support::Browser;
+use super::support::{Browser, handle_of};
 use crate::host::UiHost;
 use crate::window::switch_hold::{SWITCH_ACTIVATE_AFTER, SWITCH_HOLD_MAX};
-
-fn handle_of(raw: usize) -> ardia_engine::NativeViewHandle {
-    ardia_engine::NativeViewHandle(raw as *mut std::ffi::c_void)
-}
 
 fn cold(mark: u64) -> Option<PageFrame> {
     Some(PageFrame {

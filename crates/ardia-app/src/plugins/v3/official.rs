@@ -126,12 +126,6 @@ pub fn intact_receipt(receipt: &Receipt, id: &str, dir: &Path) -> bool {
         && tree_pinned(dir).is_some_and(|pinned| pinned.payload() == receipt.digest)
 }
 
-pub fn intact_copy(receipts: &BTreeMap<String, Receipt>, id: &str, dir: &Path) -> bool {
-    receipts
-        .get(id)
-        .is_some_and(|receipt| intact_receipt(receipt, id, dir))
-}
-
 pub fn verified_manifest(
     catalog: &[PinEntry],
     receipts: &BTreeMap<String, Receipt>,

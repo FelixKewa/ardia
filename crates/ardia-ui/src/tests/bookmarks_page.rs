@@ -1,19 +1,10 @@
+use ardia_state::BookmarkId;
 use ardia_state::bookmarks::BookmarkNode;
-use ardia_state::{BookmarkId, ProfileId};
 use gpui::{TestAppContext, VisualTestContext};
 
-use super::support::Browser;
+use super::support::{Browser, active_profile as profile, bar_titles};
 use crate::UiHost;
 use crate::pages::bookmarks::edits;
-
-fn profile(browser: &Browser) -> ProfileId {
-    browser
-        .state()
-        .tab(browser.active().as_str())
-        .unwrap()
-        .profile_id
-        .clone()
-}
 
 fn seed(browser: &Browser) -> (BookmarkId, Vec<BookmarkId>) {
     let profile = profile(browser);
@@ -32,15 +23,6 @@ fn seed(browser: &Browser) -> (BookmarkId, Vec<BookmarkId>) {
     }
     let folder = edits::add_folder_to_bar(store, &profile, "Work").unwrap();
     (folder, made)
-}
-
-fn bar_titles(browser: &Browser) -> Vec<String> {
-    let state = browser.state();
-    let tree = state.bookmarks_of(&profile(browser)).unwrap();
-    tree.children(tree.bar().as_str())
-        .iter()
-        .map(|id| tree.get(id.as_str()).unwrap().title().to_owned())
-        .collect()
 }
 
 fn click(browser: &Browser, cx: &mut TestAppContext, selector: &'static str) {

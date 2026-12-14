@@ -5,7 +5,6 @@ use ardia_ui::sync_api::{DeviceKind, RemoteProfile, SyncAction, SyncAnswer, Sync
 use serde_json::{Map, Value, json};
 
 use super::kit::{didnt, failed, later, now, profile_arg, refused, tab_of};
-use super::old;
 use super::schema;
 use super::table::{Done, Run, SocketMethod};
 use crate::coordinator::AppCoordinator;
@@ -593,12 +592,22 @@ fn sync_id_params() -> Value {
     )
 }
 
+fn profile_toggle_params() -> Value {
+    schema::obj(
+        json!({
+            "profile": schema::profile(),
+            "on": schema::bool("On or off")
+        }),
+        &["profile", "on"],
+    )
+}
+
 pub const METHODS: &[SocketMethod] = &[
     SocketMethod {
         name: "sync.status",
         mutates: false,
         description: "Sync: on or off, its folder, what syncs, devices and their tabs",
-        params: || old::params("sync.status"),
+        params: schema::empty,
         result: "{status, enabled, folder, types, profiles, devices, remoteTabs, …}",
         run: Run::Now(status),
         wait: None,
@@ -607,7 +616,7 @@ pub const METHODS: &[SocketMethod] = &[
         name: "sync.now",
         mutates: true,
         description: "Sync now, as Settings › General › Advanced › Sync Now does; answers when the cycle ends",
-        params: || old::params("sync.now"),
+        params: schema::empty,
         result: "{status, lastSyncedAt, pending, error, types, profiles}",
         run: Run::Later(now_),
         wait: None,
@@ -616,7 +625,15 @@ pub const METHODS: &[SocketMethod] = &[
         name: "sync.setType",
         mutates: true,
         description: "Choose whether a kind of data syncs, as the checklist in Settings › General does",
-        params: || old::params("sync.setType"),
+        params: || {
+            schema::obj(
+                json!({
+                    "type": schema::one_of(&["bookmarks", "history", "tabs", "pinned", "passwords", "extensions", "settings"], "The kind of data"),
+                    "on": schema::bool("On or off")
+                }),
+                &["type", "on"],
+            )
+        },
         result: "{status, types, profiles, …}",
         run: Run::Later(set_type),
         wait: Some(ACKNOWLEDGED_ANSWER),
@@ -625,7 +642,7 @@ pub const METHODS: &[SocketMethod] = &[
         name: "sync.setProfile",
         mutates: true,
         description: "Choose whether a profile syncs, as Settings › Profiles › Sync This Profile does",
-        params: || old::params("sync.setProfile"),
+        params: profile_toggle_params,
         result: "{status, types, profiles, …}",
         run: Run::Later(set_profile),
         wait: Some(ACKNOWLEDGED_ANSWER),
@@ -634,7 +651,7 @@ pub const METHODS: &[SocketMethod] = &[
         name: "sync.setOpenTabs",
         mutates: true,
         description: "Sync every open tab of a profile, not just pinned ones",
-        params: || old::params("sync.setOpenTabs"),
+        params: profile_toggle_params,
         result: "{status, types, profiles, …}",
         run: Run::Later(set_open_tabs),
         wait: Some(ACKNOWLEDGED_ANSWER),
@@ -661,7 +678,7 @@ pub const METHODS: &[SocketMethod] = &[
         name: "sync.devices",
         mutates: false,
         description: "The devices a profile's tabs can be sent to",
-        params: || old::params("sync.devices"),
+        params: schema::optional_profile,
         result: "[{id, name, kind}]",
         run: Run::Now(devices),
         wait: None,
@@ -670,7 +687,15 @@ pub const METHODS: &[SocketMethod] = &[
         name: "sync.sendTab",
         mutates: true,
         description: "Send a tab to another device, as the tab menu's Send to Device does",
-        params: || old::params("sync.sendTab"),
+        params: || {
+            schema::obj(
+                json!({
+                    "tab": schema::tab(),
+                    "device": schema::id("A device id from sync.devices")
+                }),
+                &["tab", "device"],
+            )
+        },
         result: "{ok, device}",
         run: Run::Later(send_tab),
         wait: Some(ACKNOWLEDGED_ANSWER),

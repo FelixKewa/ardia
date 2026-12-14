@@ -18,14 +18,7 @@ pub fn search_field(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<TextInput> {
-    let style = InputStyle {
-        text: p.text,
-        placeholder: p.placeholder,
-        caret: p.caret,
-        selection: p.selection,
-        font_size: crate::primitives::tokens::type_size::body(),
-        weight: FontWeight::NORMAL,
-    };
+    let style = InputStyle::palette(p);
     let initial = initial.to_owned();
     window.use_keyed_state(ElementId::Name(key.into()), cx, move |_, cx| {
         let mut input = TextInput::new(placeholder, cx);

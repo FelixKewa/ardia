@@ -227,7 +227,10 @@ class GlassReadabilityTest {
     @Test
     fun theRimOnlyLightsARingThinnerThanTheSmallestTextInset() {
         assertTrue(LiquidGlassRules.RIM_SHADER.contains("float inner = 1.0 - smoothstep(band, band + ${LiquidGlassRules.EDGE_FEATHER_PX}, inward);"))
-        val padding = Regex("verticalPadding: (\\d+)").find(tokens.substring(tokens.indexOf("export const toastLayout")))!!.groupValues[1].toFloat()
+        val layout = tokens.substringAfter("export const toastLayout").substringBefore("} as const;")
+        val paddingToken = requireNotNull(Regex("\\bverticalPadding: (\\w+)").find(layout)).groupValues[1]
+        val padding = paddingToken.toFloatOrNull()
+            ?: requireNotNull(Regex("\\bconst ${Regex.escape(paddingToken)} = (\\d+(?:\\.\\d+)?);").find(tokens)).groupValues[1].toFloat()
         for (density in listOf(1f, 1.5f, 2f, 2.75f, 3f, 3.5f, 4f)) {
             val rim = LiquidGlassRules.rim(400, 120, 60f, density, dark = true)
             val reachDp = (rim.band + LiquidGlassRules.EDGE_FEATHER_PX) / density

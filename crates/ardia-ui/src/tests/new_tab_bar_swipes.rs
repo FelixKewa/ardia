@@ -4,21 +4,10 @@ use ardia_state::settings::SettingsPatch;
 use ardia_state::{Action, ProfileId};
 use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, apply_settings_and_redraw as settings};
 
 const STEP: f32 = 30.0;
 const FRAME: Duration = Duration::from_millis(16);
-
-fn settings(browser: &Browser, cx: &mut TestAppContext, patch: SettingsPatch) {
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch,
-            from_sync: false,
-        },
-    );
-    browser.redraw(cx);
-}
 
 fn open_new_tab_bar(browser: &Browser, cx: &mut TestAppContext) {
     settings(

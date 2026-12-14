@@ -309,7 +309,10 @@ fn zoom(me: &AppCoordinator, tab: TabId, steps: i32, merged: bool, consent: Opti
         ardia_telemetry::counts::add_for(consent, "command_scroll_zoom_merged_steps", changed);
     }
     for _ in 0..steps.unsigned_abs() {
-        ardia_ui::UiHost::zoom_step(me, tab.clone(), steps.signum());
+        ardia_ui::UiHost::send(
+            me,
+            ardia_ui::HostCommand::ZoomStep(tab.clone(), steps.signum()),
+        );
     }
     if changed > 0 {
         ardia_telemetry::counts::add_for(consent, "command_scroll_zoom_bubble_asks", 1);

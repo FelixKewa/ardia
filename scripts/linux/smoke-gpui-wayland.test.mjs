@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync,
 import { join } from "node:path";
 import vm from "node:vm";
 import { inflateSync } from "node:zlib";
-import { FIELD_BOX, FULL_SCREEN_KEYS, GRAIN_MIN_TEXTURE, NEW_TAB_KEYS, PAGE_COLOR, FIELD_COLOR, SMOKE_PAGE, TYPED_TEXT, VIRTUAL_POINTER_MANAGER, captureBacktrace, checkWaylandMappings, displayLaunch, encodePng, findPage, grainLook, holdVirtualPointer, menuBoxOverPage, pageShare, ESCAPE_KEYS, latestViewport, fillsOutput, libwaylandPaths, parseArgs, sameViewport, parsePpm, runSmoke, sidebarGrainBox, startSway, swayConfig, swayEnv, texture } from "./smoke-gpui.mjs";
+import { FIELD_BOX, FULL_SCREEN_KEYS, GRAIN_MIN_TEXTURE, NEW_TAB_KEYS, PAGE_COLOR, FIELD_COLOR, SMOKE_PAGE, TYPED_TEXT, VIRTUAL_POINTER_MANAGER, captureBacktrace, checkWaylandMappings, displayLaunch, encodePng, findPage, grainLook, pageBackAt, holdVirtualPointer, menuBoxOverPage, pageShare, ESCAPE_KEYS, latestViewport, fillsOutput, libwaylandPaths, parseArgs, sameViewport, parsePpm, runSmoke, sidebarGrainBox, startSway, swayConfig, swayEnv, texture } from "./smoke-gpui.mjs";
 import { test } from "node:test";
 import { makeTempDir, alive, OUTPUT, PAGE_RECT, FIELD_RECT, script, fakeSway, fakeSwaymsg, fakeWtype, fakeGrim, waylandApp, waylandOptions, withEnv, failingWaylandSmoke } from "./smoke-gpui-fixtures.mjs";
 
@@ -435,7 +435,8 @@ test("the Wayland smoke runs Ardia on sway with no X display, sees its page draw
   assert.match(summary, /PASS  pointer: the page still counts exactly 1 click after the keyboard stage settled/);
   assert.match(summary, new RegExp(`PASS  keyboard: wtype typed '${TYPED_TEXT}' through a virtual keyboard and the focused field holds it exactly once \\(${TYPED_TEXT.length} input events\\)`));
   assert.match(summary, /PASS  full screen: Enter in the page's field called requestFullscreen\(\), the page went full screen and fills the 1280x1024 output/);
-  assert.match(summary, /PASS  full screen: Escape left full screen and the page is back at its 1000x900 viewport/);
+  assert.match(summary, /PASS  full screen: Escape left full screen and the page is back at its 1000x900 viewport, shown again at \(240,100\) \(wayland-fullscreen-left\.png\)/);
+  assert.ok(existsSync(join(out, "wayland-fullscreen-left.png")));
   assert.match(summary, /PASS  menu: the sidebar's context menu draws over the page, covering 100\.0% of the 60x100 box at \(248,276\) \(wayland-menu\.png\)/);
   assert.match(summary, /PASS  menu: Escape closed it and the page shows through the whole box again \(wayland-menu-closed\.png\)/);
   assert.match(summary, /PASS  command bar: Ctrl\+T over the page opened the command bar over it, covering 66000 of the page's pixels \(wayland-command-bar\.png\)/);
@@ -498,6 +499,44 @@ test("a full-screen page that stays at its windowed size fails the Wayland smoke
 
 test("a page that Escape leaves in full screen fails the Wayland smoke", async (t) => {
   await failingWaylandSmoke(t, (dir) => ({ wtype: fakeWtype(dir, { stuckFullScreen: true }) }), /full screen: timed out after 2000 ms waiting for Escape to leave full screen with the page back at its 1000x900 viewport: the page is still in full screen at 1280x1024/);
+});
+
+test("the full-screen exit waits for the page back where it was on screen, not just for its windowed viewport", () => {
+  const viewport = { width: PAGE_RECT.width, height: PAGE_RECT.height, scale: 1 };
+  const windowed = frame((fill) => {
+    fill(PAGE_RECT, PAGE_COLOR);
+    fill(FIELD_RECT, FIELD_COLOR);
+  });
+  assert.equal(pageBackAt(windowed, viewport, PAGE_RECT).ok, true);
+  const fullScreen = frame((fill) => {
+    fill({ x: 0, y: 0, width: OUTPUT.width, height: OUTPUT.height }, PAGE_COLOR);
+    fill(FIELD_BOX, FIELD_COLOR);
+  });
+  assert.match(pageBackAt(fullScreen, viewport, PAGE_RECT).why, /spans 1280x1024 at \(0,0\), not the 1000x900 viewport/);
+  const elsewhere = frame((fill) => {
+    fill({ ...PAGE_RECT, x: 0, y: 0 }, PAGE_COLOR);
+    fill({ ...FIELD_RECT, x: FIELD_BOX.x, y: FIELD_BOX.y }, FIELD_COLOR);
+  });
+  assert.match(pageBackAt(elsewhere, viewport, PAGE_RECT).why, /the page shows at \(0,0\), not back at \(240,100\)/);
+  assert.equal(pageBackAt(windowed, viewport, { ...PAGE_RECT, width: 1100, height: 950 }).ok, true, "the size is checked against the viewport the page reported, the place against where it was");
+});
+
+test("a page that reports its windowed viewport before the compositor shows it there gets the sidebar click only once it is back", async (t) => {
+  const dir = makeTempDir(t);
+  const out = join(dir, "out");
+  const procRoot = join(dir, "proc");
+  writeFileSync(join(waylandApp(dir, procRoot), "libwayland-client.so.0"), "so");
+  const res = await runSmoke(waylandOptions(dir, out, procRoot, { wtype: fakeWtype(dir, { screenLagMs: 600 }) }));
+  assert.equal(res.ok, true, res.results.join("\n"));
+  const calls = readFileSync(join(dir, "swaymsg.log"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const menuAt = calls.find((call) => call.args.includes("set") && Number(call.args.at(-2)) === PAGE_RECT.x - 24);
+  assert.equal(menuAt.fullScreen, false, "the cursor moved to the sidebar only once the compositor showed the windowed layout");
+  assert.ok(res.results.includes("PASS  full screen: Escape left full screen and the page is back at its 1000x900 viewport, shown again at (240,100) (wayland-fullscreen-left.png)"), res.results.join("\n"));
+});
+
+test("a page the compositor never shows back in place after full screen fails the Wayland smoke and keeps its frame", async (t) => {
+  const { out } = await failingWaylandSmoke(t, (dir) => ({ wtype: fakeWtype(dir, { screenLagMs: 60_000 }) }), /full screen: the page reported its 1000x900 viewport after Escape, but the compositor never showed it back at \(240,100\): the page's colour spans 1280x1024 at \(0,0\), not the 1000x900 viewport the page reported \(wayland-fullscreen-left\.png\)/);
+  assert.ok(existsSync(join(out, "wayland-fullscreen-left.png")));
 });
 
 test("a menu that still covers the page after Escape fails the Wayland smoke", async (t) => {

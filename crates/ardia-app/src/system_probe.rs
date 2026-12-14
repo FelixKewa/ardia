@@ -209,10 +209,6 @@ pub fn cached_default_browser(on_change: impl FnOnce() + Send + 'static) -> Opti
     DEFAULT_BROWSER.peek(is_default_browser, on_change)
 }
 
-pub fn prewarm_default_browser() {
-    DEFAULT_BROWSER.prewarm(is_default_browser);
-}
-
 pub fn prewarm_default_browser_then(on_ready: impl FnOnce(bool) + Send + 'static) {
     DEFAULT_BROWSER.prewarm_with(is_default_browser, on_ready);
 }

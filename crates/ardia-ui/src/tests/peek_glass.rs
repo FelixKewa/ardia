@@ -1,16 +1,12 @@
-use std::time::Duration;
-
 use ardia_state::Action;
 use ardia_state::settings::SettingsPatch;
 use gpui::{
     AppContext as _, Bounds, Pixels, Rgba, ScaledPixels, TestAppContext, VisualTestContext,
 };
 
-use super::support::Browser;
 use super::support::MacGlass;
+use super::support::{Browser, FRAME, settle};
 use crate::host::UiHost as _;
-
-const FRAME: Duration = Duration::from_micros(16_667);
 
 #[derive(Debug)]
 struct Glass {
@@ -127,15 +123,6 @@ fn pinned_tiles_on_the_hover_sidebar_are_the_same_native_glass_as_when_docked(
         peek.frost, 0,
         "no painted frost stands in for them: {peek:?}"
     );
-}
-
-fn settle(browser: &Browser, cx: &mut TestAppContext) {
-    for _ in 0..30 {
-        std::thread::sleep(FRAME);
-        cx.executor().advance_clock(FRAME);
-        cx.run_until_parked();
-        browser.redraw(cx);
-    }
 }
 
 fn chips_rest_on_the_card(

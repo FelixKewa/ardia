@@ -1011,6 +1011,7 @@ impl Platform for WindowsPlatform {
         } {
             log::warn!("failed to set the process AppUserModelID: {error}");
         }
+        crate::taskbar_icon::use_app_id(identifier);
         *self.app_identity.borrow_mut() = Some((identifier.to_string(), name.to_string()));
     }
 

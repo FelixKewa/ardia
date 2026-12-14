@@ -298,7 +298,7 @@ extension DownloadNotifications: UNUserNotificationCenterDelegate {
       let id = (content.userInfo["shareID"] as? String).flatMap(UUID.init(uuidString:)),
       let failure = (content.userInfo["failure"] as? String).flatMap(ShareSendFailure.init(rawValue:))
     {
-      _ = await MainActor.run { SystemStore.shared?.acknowledgeFailure(id, failure: failure) }
+      await SystemStore.shared?.acknowledgeFailure(id, failure: failure)
       return
     }
     guard let downloadID = content.userInfo["download"] as? String else { return }

@@ -1,13 +1,9 @@
-use std::time::Duration;
-
 use ardia_state::Action;
 use ardia_state::settings::SettingsPatch;
 use gpui::TestAppContext;
 
-use super::support::Browser;
+use super::support::{Browser, settle};
 use crate::host::UiHost as _;
-
-const FRAME: Duration = Duration::from_micros(16_667);
 
 fn open(cx: &mut TestAppContext, settings: SettingsPatch) -> Browser {
     let browser = Browser::open(cx);
@@ -20,15 +16,6 @@ fn open(cx: &mut TestAppContext, settings: SettingsPatch) -> Browser {
     );
     browser.redraw(cx);
     browser
-}
-
-fn settle(browser: &Browser, cx: &mut TestAppContext) {
-    for _ in 0..30 {
-        std::thread::sleep(FRAME);
-        cx.executor().advance_clock(FRAME);
-        cx.run_until_parked();
-        browser.redraw(cx);
-    }
 }
 
 fn old_new_tab_bar_top(height: f32, under: f32) -> f32 {

@@ -96,9 +96,9 @@ fn a_new_name_or_description_needs_a_fresh_review() {
         ),
         Ok(true)
     );
-    for spoofed in [&renamed, &redescribed] {
-        assert!(super::super::grants::needs_review(spoofed, book.get("a")));
-        assert!(!super::super::grants::effective(spoofed, book.get("a").unwrap()).enabled);
+    for updated in [&renamed, &redescribed] {
+        assert!(!super::super::grants::needs_review(updated, book.get("a")));
+        assert!(super::super::grants::effective(updated, book.get("a").unwrap()).enabled);
     }
 }
 

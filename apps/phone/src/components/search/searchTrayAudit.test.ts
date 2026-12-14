@@ -5,6 +5,8 @@ import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import * as barNavLayout from "../../lib/barNavLayout.ts";
+import { centeredSheetFrame } from "../../lib/sheetFrame.ts";
 
 const SEARCH_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SEARCH_DIR, "../../../../..");
@@ -366,68 +368,6 @@ test("PlainInput clears its controlled initial selection on the first early keys
   assert.equal(second.props.selection, undefined);
 });
 
-test("FloatingBar + lift honors Reduce Motion and avoids glyph squish under system interactive glass", () => {
-  const runtime = createHookRuntime();
-  const mod = loadTsxModule(
-    FLOATING_BAR_PATH,
-    {
-      "react-native": { Platform: { OS: "ios" }, Pressable: Stub("Pressable"), StyleSheet: { create: <T,>(s: T) => s }, Text: Stub("Text"), View: Stub("View") },
-      "react-native-gesture-handler": createGestureMock(),
-      "react-native-reanimated": createReanimatedMock(),
-      "../../state/app/haptics": { haptics: {} },
-      "../../state/tabs/store": { currentTabs: () => ({ order: [] }) },
-      "../../state/search/standbyReveal": { IDLE_PLUS_TOUCH: {}, isTouchRelease: () => false, NO_EARLY_REVEAL: {}, plusTouchDown: () => ({}), plusTouchUp: () => ({}), pressWithReveal: () => undefined, revealStandbyOnPress: () => ({}), useStandbyLayout: () => ({}) },
-      "../../state/search/searchTiming": { useGlassTrace: () => undefined },
-      "../../state/search/store": { searchState: () => ({ open: false }) },
-      "../../platform/lab": { labLog: () => undefined, labTrace: () => undefined, markShownFrame: () => undefined, traceSlice: () => undefined },
-      "../../state/search/omnibox": { display: () => "" },
-      "../../state/browse/store": { canCutDeckFromTap: () => false, cutDeckFromTabsTap: () => undefined, tabsPressedOnPhone: () => undefined, useBrowse: () => null },
-      "../../state/browse/hooks": { useDeckOwnsBar: () => false, usePageInsecure: () => false },
-      "../../state/browse/tabSwitch": { tabSwitchCuts: () => false },
-      "../../state/browse/destination": { destination: () => null, destinationAddresses: () => [], destinationLeafShows: () => false, destinationStandsIn: () => false },
-      "../../state/browse/deckPull": { barReturnedToPage: () => undefined, deckPull: { warm: { value: false } }, pageBarPreviewShown: () => false },
-      "../../state/browse/deckTurn": { deckTurn: { phone: { value: 0 } } },
-      "../../state/page/hooks": { usePageBusy: () => false },
-      "../../lib/addressSecurity": { pageIsInsecure: () => false },
-      "../../lib/bottomBarSpan": { DUO_PLUS_ABOVE: 0 },
-      "../../lib/sharedWords": { pageWords: {} },
-      "../ui": { BarPlusGlyph: Stub("BarPlusGlyph"), capsule: (n: number) => n / 2, chromeLayout: { barCastsShadow: true }, ChromeSurface: Stub("ChromeSurface"), floatingBarLayout: { control: 44, gap: 10, menuSymbol: 18, siteIcon: 14, addressSpacing: 8, addressLead: 14 }, LoadWash: Stub("LoadWash"), PlateInk: Stub("PlateInk"), PressInPlace: Stub("PressInPlace"), Symbol: Stub("Symbol"), useReduceMotion: () => false, useWashTint: () => "rgba(0,0,0,0.08)" },
-      "../ui/PressInPlace": { PressedGlyph: Stub("PressedGlyph"), pressedScale: (_k: string, held: number, reduced = false) => (reduced ? 1 : 1 - 0.06 * held), usePressTouch: () => ({ held: { value: 0 }, touch: {} }) },
-      "../ui/motion": { glassFadeMs: 150 },
-      "../ui/coverFocus": { focusForScreenReader: () => undefined },
-      "../ui/IncognitoSpecs": { privateMark: {} },
-      "../ui/FabricCatchUp": { FabricCatchUp: Stub("FabricCatchUp") },
-      "../ui/UiFrameMark": { UiFrameMark: Stub("UiFrameMark"), uiFrameMarkStyle: {} },
-      "../tabs/DeckBarGlyphs": { DeckLeadingGlyph: Stub("DeckLeadingGlyph"), PlusGlyph: Stub("PlusGlyph"), SearchTabsGlyph: Stub("SearchTabsGlyph"), SearchTabsGlyphs: Stub("SearchTabsGlyphs") },
-      "./BottomBar": { TabStack: Stub("TabStack") },
-      "./PagePull": { PullGhost: Stub("PullGhost"), PullGlyphs: Stub("PullGlyphs") },
-      "./NotSecureLock": { NotSecureLock: Stub("NotSecureLock") },
-      "./barReturn": { useBarReturn: () => ({}) },
-      "./PlusSurface": { PlusSurface: Stub("PlusSurface"), usePlusSystemGlass: () => false },
-      "./BarGlass": { BarGlass: Stub("BarGlass"), barMergeTravel: () => 0, useBarSystemGlass: () => false, usePlusTint: () => ({ glass: null, glyph: null }) },
-      "./AddressFace": { AddressFace: Stub("AddressFace"), AddressLeaf: Stub("AddressLeaf"), DestinationFallbackLeaf: Stub("DestinationFallbackLeaf") },
-      "./DownloadIndicator": { DownloadIndicator: Stub("DownloadIndicator") },
-      "./tabsMenu": { TabsMenuTrigger: Stub("TabsMenuTrigger") },
-      "./addressMenu": { AddressMenuTrigger: Stub("AddressMenuTrigger"), BrowsingPlusMenuTrigger: Stub("BrowsingPlusMenuTrigger") },
-      "./barWords": { newTabLabel: () => "New Tab" },
-      "./pageMenuOpener": { openPageMenuFrom: () => undefined },
-      "./HostPill": { useFoldGlyphs: () => ({}) },
-    },
-    runtime.react,
-  );
-  const plusLiftScale = mod.plusLiftScale as (held: number, reduceMotion: boolean, systemPress?: boolean) => number;
-  const plusGlyphLiftScale = mod.plusGlyphLiftScale as (held: number, reduceMotion: boolean, systemPress?: boolean) => number;
-
-  for (const held of [0, 0.5, 1]) {
-    for (const reduceMotion of [false, true]) {
-      for (const systemPress of [false, true]) {
-        assert.equal(plusLiftScale(held, reduceMotion, systemPress), 1);
-        assert.equal(plusGlyphLiftScale(held, reduceMotion, systemPress), 1);
-      }
-    }
-  }
-});
-
 test("NewTabPins preserves Material You spacing while PanelPins and DockedPins pass their own tile looks", () => {
   const pinsSample = { profileId: "p1", tiles: [{ key: "k1", title: "Example", url: "https://example.com" }] };
   const renderPins = (exportName: "NewTabPins" | "DockedPins" | "PanelPins", props: Record<string, unknown>) => {
@@ -550,6 +490,7 @@ test("StagedTray exposes Close Search, docked pins/rows, and solid panel face wi
         "../../lib/whenIdle": { whenIdle: () => () => undefined },
         "../../lib/stageClose": { closeStageBeforeKeyboard: () => false },
         "../../lib/sheetPresence": { initialPresence: () => ({}), presenceSettled: () => false, presenceShown: () => false, presenceTarget: () => 0 },
+        "../../lib/sheetFrame": { centeredSheetFrame },
         "../../lib/trayScrub": { idleScrub: () => ({}), SCRUB: {}, scrubBegin: () => ({}), scrubEnd: () => ({}), scrubMove: () => ({}) },
         "../../lib/trayRows": { rowFade: () => 1, rowsFadeEdge: () => 0, rowsOverflow: () => false, wholeRowsHeight: () => 0 },
         "../../lib/readableInk": { readableVeil: (c: string) => c },
@@ -674,7 +615,7 @@ test("StagedTray exposes Close Search, docked pins/rows, and solid panel face wi
           tabsLayout: { menuWidth: 220 },
           Tappable: Stub("Tappable"),
           ToggleIconButton: Stub("ToggleIconButton"),
-          trayMotion: { resultsIn: 120, resultsOut: 120, settle: {} },
+          trayMotion: { resultsIn: 120, resultsOut: 120, settle: {}, accessory: { duration: 160, easing: {} } },
           trayShadow: { elevation: 4, opacity: 0.2, radius: 12, offsetY: 4 },
           useTheme: () => ({ dark: options.incognito, trayDim: "rgba(0,0,0,0.2)", separator: "#ccc", foregroundPrimary: "#000", foregroundTertiary: "#666", label: "#000", fieldFill: "#eee", fieldStroke: "#ddd", canvas: "#fff", trayShadow: "#000" }),
           FadeView: Stub("FadeView"),
@@ -845,7 +786,7 @@ test("StagedTray exposes Close Search, docked pins/rows, and solid panel face wi
   assert.ok(noteChild, "Incognito docked caption note must pass touches through to Close Search backdrop");
 });
 
-test("FloatingBar separates anchor visual from reopen touch target during closing and restores fallback plus haptics", () => {
+test("FloatingBar separates anchor visual from reopen touch target during closing and wires navigation haptics", () => {
   const renderBar = (options: { centreShown: boolean; sidesShown: boolean; systemPress: boolean }) => {
     const runtime = createHookRuntime();
     const hapticsPress = () => undefined;
@@ -873,8 +814,9 @@ test("FloatingBar separates anchor visual from reopen touch target during closin
         "../../state/page/hooks": { usePageBusy: () => false },
         "../../lib/addressSecurity": { pageIsInsecure: () => false },
         "../../lib/bottomBarSpan": { DUO_PLUS_ABOVE: 0 },
+        "../../lib/barNavLayout": barNavLayout,
         "../../lib/sharedWords": { pageWords: { untitledTab: "Untitled" } },
-        "../ui": { BarPlusGlyph: Stub("BarPlusGlyph"), capsule: (n: number) => n / 2, chromeLayout: { barCastsShadow: true, barSideInset: 16 }, ChromeSurface: Stub("ChromeSurface"), floatingBarLayout: { control: 44, gap: 10, menuSymbol: 18, siteIcon: 14, addressSpacing: 8, addressLead: 14 }, LoadWash: Stub("LoadWash"), PlateInk: Stub("PlateInk"), PressInPlace, Symbol: Stub("Symbol"), useReduceMotion: () => false, useWashTint: () => "rgba(0,0,0,0.08)" },
+        "../ui": { BarPlusGlyph: Stub("BarPlusGlyph"), capsule: (n: number) => n / 2, chromeLayout: { barCastsShadow: true, barSideInset: 16 }, ChromeSurface: Stub("ChromeSurface"), floatingBarLayout: { control: 44, gap: 10, glyph: 19, menuSymbol: 18, siteIcon: 14, addressSpacing: 8, addressLead: 14 }, LoadWash: Stub("LoadWash"), PlateInk: Stub("PlateInk"), PressInPlace, Symbol: Stub("Symbol"), tabsMotion: { barCollapse: {}, barCollapseReduced: 150 }, useReduceMotion: () => false, useWashTint: () => "rgba(0,0,0,0.08)" },
         "../ui/PressInPlace": { PressedGlyph: Stub("PressedGlyph"), pressedScale: (_k: string, held: number, reduced = false) => (reduced ? 1 : 1 - 0.06 * held), usePressTouch: () => ({ held: { value: 0 }, touch: {} }) },
         "../ui/motion": { glassFadeMs: 150 },
         "../ui/coverFocus": { focusForScreenReader: () => () => undefined },
@@ -917,29 +859,34 @@ test("FloatingBar separates anchor visual from reopen touch target during closin
       runtime.react,
     );
     const FloatingBar = mod.FloatingBar as (p: Record<string, unknown>) => ElementNode;
-    const FloatingPlusButton = mod.FloatingPlusButton as (p: Record<string, unknown>) => ElementNode;
+    const FloatingNavButton = mod.FloatingNavButton as (p: Record<string, unknown>) => ElementNode;
     const tab = { id: "t1", url: "https://example.com", title: "Example", isPrivate: false, faviconUrl: null };
     const tree = runtime.render(FloatingBar, {
       tab,
       order: [tab],
       roles: {},
       dark: false,
-      showsPlus: true,
+      canGoBack: true,
+      canGoForward: false,
       onTabs: () => undefined,
       onTabsMenu: () => undefined,
       onStep: () => undefined,
       onAddress: () => onAddressCalls.push(1),
-      onPlus: () => undefined,
+      onBack: () => undefined,
+      onForward: () => undefined,
       onMore: () => undefined,
     });
-    const plusRuntime = createHookRuntime();
-    const plusTree = plusRuntime.render(FloatingPlusButton, {
+    const navRuntime = createHookRuntime();
+    const navTree = navRuntime.render(FloatingNavButton, {
       tab,
       dark: false,
-      testID: "floatingBarPlus",
-      onPlus: () => undefined,
+      testID: "floatingBarNav",
+      canGoBack: true,
+      canGoForward: false,
+      onBack: () => undefined,
+      onForward: () => undefined,
     });
-    return { tree, plusTree, onAddressCalls, hapticsPress, PressInPlace };
+    return { tree, navTree, onAddressCalls, hapticsPress, PressInPlace };
   };
 
   const closing = renderBar({ centreShown: false, sidesShown: true, systemPress: false });
@@ -970,11 +917,10 @@ test("FloatingBar separates anchor visual from reopen touch target during closin
     if (typeof el.type === "function") return findPressInPlace((el.type as (p: Record<string, unknown>) => unknown)(el.props), target);
     return findPressInPlace(el.props?.children, target);
   };
-  const fallbackPlus = findPressInPlace(closing.plusTree, closing.PressInPlace);
-  assert.equal(fallbackPlus?.props.onPressIn, closing.hapticsPress);
-  const systemPlus = findPressInPlace(atRest.plusTree, atRest.PressInPlace);
-  assert.ok(systemPlus);
-  assert.equal(systemPlus.props.onPressIn, undefined);
+  const navBack = findPressInPlace(closing.navTree, closing.PressInPlace);
+  assert.equal(navBack?.props.onPressIn, closing.hapticsPress);
+  const systemNavBack = findPressInPlace(atRest.navTree, atRest.PressInPlace);
+  assert.equal(systemNavBack?.props.onPressIn, atRest.hapticsPress);
 });
 
 test("PlusSurface native branch respects Match Bar to Page, Glass Clarity, and WCAG-compliant Incognito tint", () => {
@@ -1127,8 +1073,7 @@ test("SpacesParts icon row keeps pins beyond the first row reachable via horizon
         useTheme: () => ({ groupFill: "#eee", secondaryLabel: "#666", label: "#000", tertiaryFill: "#ddd", separator: "#ccc" }),
         ActionButton: Stub("ActionButton"),
         slopToReach: () => undefined,
-        Tappable: Stub("Tappable"),
-        usePressStyle: (_k: string, o: { style: unknown }) => o.style,
+        Press: Pressable,
       },
       "../../lib/sharedWords": { actionWords: { copyLink: "Copy", share: "Share", open: "Open" }, destinationWords: { sync: "Sync" } },
     },

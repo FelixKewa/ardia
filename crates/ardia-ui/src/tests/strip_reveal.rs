@@ -2,14 +2,10 @@ use ardia_state::model::TabLayout;
 use ardia_state::{Action, GroupId, GroupPatch, TabId};
 use gpui::{Bounds, Pixels, TestAppContext};
 
-use super::support::Browser;
+use super::support::{Browser, key};
 use crate::sidebar::motion_clock;
 
 const FRAME: std::time::Duration = std::time::Duration::from_micros(8_333);
-
-fn key(prefix: &str, id: &str) -> &'static str {
-    Box::leak(format!("{prefix}:{id}").into_boxed_str())
-}
 
 fn settle(browser: &Browser, cx: &mut TestAppContext) {
     if !motion_clock::stepped() {
@@ -200,6 +196,7 @@ fn auto_hidden_top_strip_reveals_above_toolbar_and_sidebar_location_moves_tabs(
             from_sync: false,
         },
     );
+    land_the_hidden_strip(&browser, cx);
     assert!(browser.bounds(cx, "strip-peek-edge").is_some());
     assert!(browser.bounds(cx, "strip-peek").is_none());
     let toolbar = browser.bounds(cx, "toolbar").expect("the toolbar");
@@ -317,6 +314,14 @@ fn auto_hidden_top_strip_reveals_above_toolbar_and_sidebar_location_moves_tabs(
     assert!(browser.bounds(cx, "strip-peek").is_none());
 }
 
+fn land_the_hidden_strip(browser: &Browser, cx: &mut TestAppContext) {
+    browser
+        .handle
+        .update(cx, |view, _, _| view.dock.snap(0.0))
+        .expect("the window is open");
+    browser.redraw(cx);
+}
+
 fn auto_hidden_top_strip_with_open_peek(cx: &mut TestAppContext) -> Browser {
     use ardia_state::settings::SettingsPatch;
     use gpui::{Modifiers, VisualTestContext, point, px};
@@ -336,6 +341,7 @@ fn auto_hidden_top_strip_with_open_peek(cx: &mut TestAppContext) -> Browser {
             from_sync: false,
         },
     );
+    land_the_hidden_strip(&browser, cx);
     VisualTestContext::from_window(browser.handle.into(), cx).simulate_mouse_move(
         point(px(200.0), px(2.0)),
         None,
@@ -409,6 +415,72 @@ fn page_full_screen_closes_a_peeked_strip_instead_of_bringing_it_back(cx: &mut T
         "leaving page full screen brings back a strip the pointer is nowhere near"
     );
     crate::sidebar::tab_strip::with_peek(&browser.window, |peek| assert!(!peek.out));
+}
+
+#[gpui::test]
+fn showing_tabs_from_a_peeked_strip_lands_the_strip_at_once_instead_of_popping_the_card(
+    cx: &mut TestAppContext,
+) {
+    use ardia_state::settings::SettingsPatch;
+
+    let browser = auto_hidden_top_strip_with_open_peek(cx);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("autoHideTabs", false),
+            from_sync: false,
+        },
+    );
+    let (dock, running) = browser
+        .handle
+        .update(cx, |view, _, _| {
+            let now = crate::sidebar::motion_clock::now();
+            (view.dock.value(now), view.dock.running(now))
+        })
+        .expect("the window is open");
+    assert_eq!((dock, running), (1.0, false));
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "strip-peek").is_none());
+    let strip = browser.bounds(cx, "tab-strip").expect("the docked strip");
+    assert_eq!(strip.origin.y, gpui::px(0.0));
+}
+
+#[gpui::test]
+fn reduce_motion_shows_the_peeked_strip_in_place_without_sliding(cx: &mut TestAppContext) {
+    use ardia_state::settings::SettingsPatch;
+    use gpui::{Modifiers, VisualTestContext, point, px};
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let browser = Browser::open(cx);
+    browser.act(
+        cx,
+        Action::SetTabLayout {
+            window: Some(browser.window.clone()),
+            layout: TabLayout::Top,
+        },
+    );
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new().set("autoHideTabs", true),
+            from_sync: false,
+        },
+    );
+    land_the_hidden_strip(&browser, cx);
+    VisualTestContext::from_window(browser.handle.into(), cx).simulate_mouse_move(
+        point(px(200.0), px(2.0)),
+        None,
+        Modifiers::none(),
+    );
+    browser.redraw(cx);
+    let rest = browser
+        .view(cx, |view| view.chrome_layout())
+        .expect("a layout")
+        .resting_strip_peek();
+    let peek = browser
+        .bounds(cx, "strip-peek")
+        .expect("the strip shows at once");
+    assert_eq!((peek.origin.x, peek.origin.y), (px(rest.x), px(rest.y)));
 }
 
 #[gpui::test]

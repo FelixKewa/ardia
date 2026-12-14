@@ -15,13 +15,12 @@ use ardia_app::ipc::socket::ControlServer;
 use ardia_app::{AppCoordinator, CoordinatorConfig};
 use ardia_engine::{BrowserEngine, MockBrowserEngine};
 use ardia_state::actions::Action;
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::settings::SettingsPatch;
-use ardia_state::{BrowserState, BrowserStore};
 use ardia_ui::UiHost;
 use ardia_ui::settings::data::SettingsCall;
 use serde_json::Value;
+
+use crate::common::fresh_store;
 
 struct FakePeers(ControlPeer);
 
@@ -66,13 +65,7 @@ impl Rig {
         let dir = tempfile::tempdir().expect("dir");
         let engine = Arc::new(MockBrowserEngine::started());
         let shared: Arc<dyn BrowserEngine> = engine.clone();
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("doorbell"),
-        ));
+        let store = Arc::new(fresh_store("doorbell"));
         let config = CoordinatorConfig {
             data_dir: Some(dir.path().to_path_buf()),
             ..CoordinatorConfig::default()
@@ -83,7 +76,7 @@ impl Rig {
         app.pump();
         app.set_control_policy(policy);
         app.set_control_peers(Arc::new(FakePeers(peer)));
-        set_control(&app, true);
+        assert!(app.store().snapshot().settings.cli_control);
         let server =
             ControlServer::start(dir.path().join("ArdiaControl.sock"), &app).expect("server");
         Self {

@@ -177,6 +177,11 @@ pub enum Action {
         id: EntryId,
         window: Option<WindowId>,
     },
+    RestoreLayout {
+        window: WindowId,
+        layout: Box<crate::saved_layout::SavedLayout>,
+        close_others: bool,
+    },
     ClearRecentlyClosed {
         window: Option<WindowId>,
     },
@@ -590,6 +595,12 @@ pub enum Action {
         window: Option<WindowId>,
     },
     RecordVisit {
+        profile: ProfileId,
+        url: String,
+        title: String,
+        favicon: Option<String>,
+    },
+    UpdateVisit {
         profile: ProfileId,
         url: String,
         title: String,

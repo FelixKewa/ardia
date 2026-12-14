@@ -9,11 +9,10 @@ use ardia_state::{BrowserState, BrowserStore, Interest, Topics};
 use parking_lot::Mutex;
 
 fn store() -> Arc<BrowserStore> {
+    let mut session = SessionData::fresh(LoadOptions::default());
+    session.settings.cli_control = false;
     Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
+        BrowserState::from_session(session, 1_795_000_000_000),
         IdGen::with_launch("commit"),
     ))
 }

@@ -1,9 +1,9 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::scale::px;
+use crate::sidebar::motion_clock;
 use ardia_theme::layout::sidebar;
 use gpui::{
     AnyElement, App, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*,
@@ -52,20 +52,8 @@ struct Hover {
     left_at: Option<Instant>,
 }
 
-thread_local! {
-    static HOVER: RefCell<HashMap<String, Hover>> = RefCell::new(HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &str) {
-    HOVER.with(|hover| crate::window::forget::drop_window_keys(&mut hover.borrow_mut(), window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![(
-        "completed_footer::HOVER",
-        HOVER.with(|hover| crate::window::forget::count_window_keys(&hover.borrow(), window)),
-    )]
+crate::window::forget::window_state! {
+    static HOVER: HashMap<String, Hover>;
 }
 
 pub fn is_open(key: &str, now: Instant) -> bool {
@@ -92,7 +80,7 @@ fn set_hover(key: &str, hovered: bool) {
             state.open = true;
             state.left_at = None;
         } else if state.open {
-            state.left_at = Some(Instant::now());
+            state.left_at = Some(motion_clock::now());
         }
     });
 }
@@ -108,7 +96,7 @@ pub fn footer(
     }
     let p = *c.p;
     let key = format!("{}:{folder}", c.window.id);
-    let open = is_open(&key, Instant::now());
+    let open = is_open(&key, motion_clock::now());
     let leaving = HOVER.with(|h| h.borrow().get(&key).and_then(|s| s.left_at).is_some());
     let colors = live_colors(c);
     let hover_key = key.clone();

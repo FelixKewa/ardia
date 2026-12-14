@@ -1389,10 +1389,12 @@ final class HeldResponses: NSObject, WKURLSchemeHandler {
     for one in ready { one.resume(returning: holding) }
   }
 
-  func release() {
+  func release(failing error: (any Error)? = nil) {
     let releasing = held
     held.removeAll()
-    for task in releasing { answer(task) }
+    for task in releasing {
+      if let error { task.didFailWithError(error) } else { answer(task) }
+    }
   }
 
   private func answer(_ task: any WKURLSchemeTask) {

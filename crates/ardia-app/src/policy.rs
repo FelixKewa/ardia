@@ -549,6 +549,13 @@ impl AppCoordinator {
             return true;
         }
         if browser.kind == WindowKind::LittleArdia
+            && state
+                .active_tab(state_window.as_str())
+                .is_some_and(|tab| ardia_ui::site::prompts::prompt_waits_on_screen(self, tab))
+        {
+            return false;
+        }
+        if browser.kind == WindowKind::LittleArdia
             && state.fullscreen_tab(state_window.as_str()).is_none()
             && !browser.is_full_screen()
         {
@@ -568,7 +575,7 @@ impl AppCoordinator {
             .tab(tab.as_str())
             .map(|entry| entry.live.find.clone())
             .unwrap_or_default();
-        ardia_ui::host::UiHost::stop_finding(self, tab.clone());
+        ardia_ui::host::UiHost::send(self, ardia_ui::HostCommand::StopFinding(tab.clone()));
         self.dispatch_quietly(ardia_state::Action::SetFind {
             tab,
             find: ardia_state::tabs::FindState {
@@ -724,6 +731,13 @@ impl AppCoordinator {
             "findNext" | "findPrevious" => tab.is_some_and(|t| !t.live.find.query.is_empty()),
             "togglePageEngine" => tab
                 .is_some_and(|t| ardia_state::engines::switchable_engine(&state.settings, &t.url)),
+            "toggleAdaptiveDarkModeForSite" => tab.is_some_and(|t| {
+                ardia_ui::site::model::adaptive_dark_offered(
+                    state,
+                    t,
+                    state.app_dark(self.system_dark()),
+                )
+            }),
             _ => true,
         }
     }

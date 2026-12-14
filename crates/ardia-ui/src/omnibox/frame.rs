@@ -38,10 +38,6 @@ pub struct Frame {
     pub width: f32,
 }
 
-pub fn url_text_left(insecure: bool) -> f32 {
-    url_text_left_for(insecure, false)
-}
-
 pub fn url_text_left_for(insecure: bool, incognito_badge: bool) -> f32 {
     use crate::content::toolbar::{FIELD_TEXT_LEFT, LOCK_GAP, LOCK_LEFT, LOCK_WIDTH};
     let icons = usize::from(insecure) + usize::from(incognito_badge);

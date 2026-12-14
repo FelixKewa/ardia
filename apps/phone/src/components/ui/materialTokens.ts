@@ -39,7 +39,6 @@ export const materialSize = {
   iconButton: 40,
   icon: 24,
   dragHandle: { width: 32, height: 4, top: 22 },
-  sheetMaxWidth: 640,
   listItemOneLine: 56,
   listItemTwoLine: 72,
   listInset: 16,

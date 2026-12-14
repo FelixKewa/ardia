@@ -31,6 +31,11 @@ class ArdiaVideoOverlayWindow : public VideoOverlayWindowViews {
   void ShowInactive() override;
   void SetForcedTucking(bool tuck) override;
   void Hide() override;
+  bool CanHandleInput() const override;
+  void OnKeyEvent(ui::KeyEvent* event) override;
+  void OnMouseEvent(ui::MouseEvent* event) override;
+  void OnGestureEvent(ui::GestureEvent* event) override;
+  void OnScrollEvent(ui::ScrollEvent* event) override;
   void SetMediaPosition(const media_session::MediaPosition& position) override;
   void OnNativeWidgetMove() override;
   void OnNativeWidgetDestroyed() override;

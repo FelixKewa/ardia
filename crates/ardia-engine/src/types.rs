@@ -449,7 +449,6 @@ impl Modifiers {
     pub const NUMERIC_PAD: Self = Self(1 << 21);
     pub const HELP: Self = Self(1 << 22);
     pub const FUNCTION: Self = Self(1 << 23);
-    pub const DEVICE_INDEPENDENT: Self = Self(0xffff_0000);
     pub const CHORD: Self =
         Self(Self::SHIFT.0 | Self::CONTROL.0 | Self::OPTION.0 | Self::COMMAND.0 | Self::FUNCTION.0);
 
@@ -711,6 +710,10 @@ pub struct PasswordPrompt {
 pub const PASSWORD_PROMPT_GENERATION: &str = "generation";
 
 impl PasswordPrompt {
+    pub fn asks_to_save(&self) -> bool {
+        matches!(self.state.as_str(), "save" | "update")
+    }
+
     pub fn generation(&self) -> u64 {
         self.extra
             .get(PASSWORD_PROMPT_GENERATION)

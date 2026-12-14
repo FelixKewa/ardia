@@ -7,7 +7,7 @@ use ardia_ui::host::ClearBrowsingData;
 use serde_json::{Value, json};
 
 use super::kit::{bad, didnt, failed, now, page, profile_arg};
-use super::old;
+use super::schema;
 use super::table::{Done, Run, SocketMethod};
 use crate::control_scope::PerScope;
 use crate::coordinator::AppCoordinator;
@@ -431,12 +431,25 @@ fn clear(c: &AppCoordinator, _: u64, p: Value, done: Done) {
         }
     });
 }
+
 pub const METHODS: &[SocketMethod] = &[
     SocketMethod {
         name: "history.search",
         mutates: false,
         description: "Visited pages whose title or URL contains the query, newest first; ids are handles for this connection",
-        params: || old::params("history.search"),
+        params: || {
+            schema::obj(
+                json!({
+                    "profile": schema::profile(),
+                    "query": schema::text("Text to look for"),
+                    "since": schema::int("Milliseconds since 1970", Some(0), None),
+                    "until": schema::int("Milliseconds since 1970", Some(0), None),
+                    "limit": schema::page_limit(),
+                    "offset": schema::page_offset()
+                }),
+                &[],
+            )
+        },
         result: "{items: [{id, url, title, visits, lastVisit, clipped?}], total, nextOffset, truncated, reason?: window | scanLimit}",
         run: Run::Later(search),
         wait: None,
@@ -445,7 +458,16 @@ pub const METHODS: &[SocketMethod] = &[
         name: "history.remove",
         mutates: true,
         description: "Remove pages from history: every visit to each exact URL, as the browser's own Remove from History does",
-        params: || old::params("history.remove"),
+        params: || {
+            schema::obj(
+                json!({
+                    "profile": schema::profile(),
+                    "ids": schema::ids("Ids from history.search on this connection", 1000),
+                    "urls": schema::ids("Exact URLs, none of them clipped (shorter than 32,768 characters)", 1000)
+                }),
+                &[],
+            )
+        },
         result: "{ok}",
         run: Run::Later(remove),
         wait: None,
@@ -454,7 +476,15 @@ pub const METHODS: &[SocketMethod] = &[
         name: "history.clear",
         mutates: true,
         description: "Clear a profile's history, all of it or since a time, as Clear Browsing Data does",
-        params: || old::params("history.clear"),
+        params: || {
+            schema::obj(
+                json!({
+                    "profile": schema::profile(),
+                    "since": schema::int("Milliseconds since 1970", Some(0), None)
+                }),
+                &[],
+            )
+        },
         result: "{ok}",
         run: Run::Later(clear),
         wait: None,
@@ -483,7 +513,8 @@ mod tests {
     #[test]
     fn a_plugin_search_finishes_while_cli_control_is_off_and_a_socket_one_does_not() {
         let c = coordinator();
-        assert!(!c.program_control_on(), "CLI control starts off");
+        c.set_control_by_user(false);
+        assert!(!c.program_control_on());
         assert!(
             still_answering(&c, 0),
             "an approved plugin's search answers without CLI control"

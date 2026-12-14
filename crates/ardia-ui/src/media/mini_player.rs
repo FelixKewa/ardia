@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,15 +12,17 @@ use gpui::{
     Styled, StyledImage, Window, canvas, div, img, prelude::*, relative, rgba,
 };
 
-use crate::host::UiHost;
+use crate::host::{HostCommand, UiHost};
 use crate::icon_picker::symbols::{SymbolWeight, symbol};
 use crate::media::marquee::marquee;
 use crate::media::session::{MediaAction, Session, format_time, transport_icons};
+use crate::media::volume::{PillLook, VolumePill, pill_openness, prune_pills};
 use crate::primitives::a11y::Accessible;
 use crate::primitives::controls::tooltip;
 use crate::primitives::favicon::render_favicon;
 use crate::primitives::theme_bridge::hsla;
 use crate::scale::px;
+use crate::sidebar::motion_clock;
 use crate::window::chrome::Chrome;
 
 pub const WIDTH: f32 = 320.0;
@@ -31,8 +33,14 @@ const TEXT_X: f32 = INSET + ART + 12.0;
 const CONTROLS_WIDTH: f32 = 88.0;
 const HOVER_SEGMENTS: f32 = 40.0;
 const ART_FADE_MS: f32 = 150.0;
-pub const TICK_MS: u64 = 500;
+const MIN_SECOND_TICK_MS: u64 = 100;
+const MAX_SECOND_TICK_MS: u64 = 1000;
+const SECOND_BOUNDARY_MARGIN_MS: u64 = 15;
 pub const ART_HOVER_SCRIM: u32 = 0x0000_0080;
+const SEEK_TOP: f32 = 49.0;
+const SEEK_GAP: f32 = 4.0;
+const SMALL_BUTTON: f32 = 20.0;
+const SMALL_GLYPH: f32 = 11.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MediaTokens {
@@ -66,69 +74,142 @@ pub fn media_tokens(c: &Chrome) -> MediaTokens {
 }
 
 pub fn now_ms() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+    motion_clock::now_ms() as f64
+}
+
+struct PendingTick {
+    redraw: crate::window::panes::Redraw,
+    deadline: Instant,
+    generation: u64,
+}
+
+crate::window::forget::window_state! {
+    static TICKS: HashMap<String, PendingTick> where player_of;
+    static SEEKS: HashMap<String, SeekState> where player_of;
 }
 
 thread_local! {
-    static TICKS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    static SEEKS: RefCell<HashMap<String, SeekState>> = RefCell::new(HashMap::new());
     static ART_SEEN: RefCell<HashMap<String, Instant>> = RefCell::new(HashMap::new());
+    static NEXT_TICK_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-fn player_of(key: &str, window: &str) -> bool {
+pub(crate) fn player_of(key: &str, window: &str) -> bool {
     crate::window::forget::owns_after(key, "mini:", window)
         || crate::window::forget::owns_after(key, "sidebar-player:", window)
 }
 
-pub(crate) fn forget_window(window: &str) {
-    TICKS.with(|ticks| ticks.borrow_mut().retain(|key| !player_of(key, window)));
-    SEEKS.with(|seeks| seeks.borrow_mut().retain(|key, _| !player_of(key, window)));
+fn effective_rate(rate: f64) -> Option<f64> {
+    if !rate.is_finite() || rate < 0.0 {
+        return None;
+    }
+    Some(if rate == 0.0 { 1.0 } else { rate })
 }
 
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![
-        (
-            "mini_player::TICKS",
-            TICKS.with(|ticks| {
-                ticks
-                    .borrow()
-                    .iter()
-                    .filter(|key| player_of(key, window))
-                    .count()
-            }),
-        ),
-        (
-            "mini_player::SEEKS",
-            SEEKS.with(|seeks| {
-                seeks
-                    .borrow()
-                    .keys()
-                    .filter(|key| player_of(key, window))
-                    .count()
-            }),
-        ),
-    ]
+fn tick_after(media_seconds: f64, rate: f64) -> u64 {
+    let wall_ms = ((media_seconds / rate) * 1000.0)
+        .ceil()
+        .clamp(0.0, MAX_SECOND_TICK_MS as f64) as u64;
+    wall_ms
+        .saturating_add(SECOND_BOUNDARY_MARGIN_MS)
+        .max(MIN_SECOND_TICK_MS)
+}
+
+pub fn next_elapsed_tick_ms(
+    position: f64,
+    duration: Option<f64>,
+    playback_rate: f64,
+    looping: bool,
+) -> Option<u64> {
+    if !position.is_finite() {
+        return None;
+    }
+    let rate = effective_rate(playback_rate)?;
+    let pos = position.max(0.0);
+    if let Some(limit) = duration
+        && limit > 0.0
+        && !looping
+        && pos >= limit
+    {
+        return None;
+    }
+    Some(tick_after(pos.floor() + 1.0 - pos, rate))
+}
+
+pub fn next_remaining_tick_ms(remaining: f64, playback_rate: f64, looping: bool) -> Option<u64> {
+    if !remaining.is_finite() {
+        return None;
+    }
+    let rate = effective_rate(playback_rate)?;
+    if remaining <= 0.0 {
+        return looping.then_some(MIN_SECOND_TICK_MS);
+    }
+    Some(tick_after(remaining - remaining.floor(), rate))
+}
+
+fn register_tick(
+    key: &str,
+    redraw: crate::window::panes::Redraw,
+    every: u64,
+    now: Instant,
+) -> Option<u64> {
+    let deadline = now + Duration::from_millis(every);
+    TICKS.with(|t| {
+        let mut ticks = t.borrow_mut();
+        if let Some(existing) = ticks.get_mut(key) {
+            existing.redraw = redraw;
+            if existing.deadline <= deadline {
+                return None;
+            }
+        }
+        let generation = NEXT_TICK_GEN.with(|g| {
+            let next = g.get().wrapping_add(1);
+            g.set(next);
+            next
+        });
+        ticks.insert(
+            key.to_owned(),
+            PendingTick {
+                redraw,
+                deadline,
+                generation,
+            },
+        );
+        Some(generation)
+    })
+}
+
+fn finish_tick(key: &str, generation: u64) -> Option<crate::window::panes::Redraw> {
+    TICKS.with(|t| {
+        let mut ticks = t.borrow_mut();
+        if ticks
+            .get(key)
+            .is_some_and(|pending| pending.generation == generation)
+        {
+            ticks.remove(key).map(|pending| pending.redraw)
+        } else {
+            None
+        }
+    })
 }
 
 pub fn ticker(key: String, every: u64) -> AnyElement {
+    let redraw = crate::window::panes::redraw_here();
     canvas(
         |_, _, _| {},
         move |_, _, window, cx| {
-            let fresh = TICKS.with(|t| t.borrow_mut().insert(key.clone()));
-            if !fresh {
+            let Some(generation) = register_tick(&key, redraw, every, motion_clock::now()) else {
                 return;
-            }
+            };
             let key = key.clone();
             window
                 .spawn(cx, async move |cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(every))
                         .await;
-                    TICKS.with(|t| t.borrow_mut().remove(&key));
-                    let _ = cx.update(|window, _| window.refresh());
+                    let Some(target) = finish_tick(&key, generation) else {
+                        return;
+                    };
+                    let _ = cx.update(|window, cx| target.run(window, cx));
                 })
                 .detach();
         },
@@ -285,10 +366,10 @@ fn seek_bar(
                         }
                         let p = fraction_at(state.bounds, event.position.x);
                         end_seek(&up_key);
-                        host.media_action(
+                        host.send(HostCommand::Media(
                             tab.clone(),
                             MediaAction::SeekTo(f64::from(p) * duration),
-                        );
+                        ));
                         window.refresh();
                     });
                 },
@@ -422,10 +503,10 @@ fn art_fade(url: &str) -> f32 {
         if seen.len() > 64 {
             seen.clear();
         }
-        *seen.entry(url.to_owned()).or_insert_with(Instant::now)
+        *seen.entry(url.to_owned()).or_insert_with(motion_clock::now)
     });
     crate::primitives::appear::timing_default(
-        (started.elapsed().as_secs_f32() * 1000.0 / ART_FADE_MS).clamp(0.0, 1.0),
+        (motion_clock::since(started).as_secs_f32() * 1000.0 / ART_FADE_MS).clamp(0.0, 1.0),
     )
 }
 
@@ -493,6 +574,111 @@ fn transport(
         .into_any_element()
 }
 
+pub fn pip_control(open: bool) -> (&'static str, &'static str) {
+    if open {
+        ("pip.exit", "Exit Picture in Picture")
+    } else {
+        ("pip.enter", "Picture in Picture")
+    }
+}
+
+fn pip_button(c: &Chrome, key: &str, tab: &TabId) -> AnyElement {
+    let (icon, tip) = pip_control(c.host.media_pip_open(tab));
+    let glyph_selector = format!("{key}:{icon}");
+    let id = format!("{key}:pip");
+    let selector = id.clone();
+    let (hover, pressed) = (c.p.toolbar_hover, c.p.toolbar_pressed);
+    let host = Arc::clone(c.host);
+    let pip_tab = tab.clone();
+    div()
+        .id(gpui::SharedString::from(id))
+        .a11y_button(tip)
+        .debug_selector(move || selector)
+        .group(gpui::SharedString::from(format!("{key}:pip-hover")))
+        .flex_none()
+        .size(px(SMALL_BUTTON))
+        .rounded(px(radius::control()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| {
+            s.bg(pressed)
+                .scale(crate::primitives::tokens::press_scale::ICON)
+        })
+        .tooltip(tooltip(tip.into(), c.p))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            host.send(HostCommand::ToggleMediaPip(pip_tab.clone()));
+            window.refresh();
+        })
+        .child(
+            div()
+                .debug_selector(move || glyph_selector)
+                .opacity(0.6)
+                .group_hover(format!("{key}:pip-hover"), |s| s.opacity(1.0))
+                .child(symbol(
+                    c.host.as_ref(),
+                    icon,
+                    SMALL_GLYPH,
+                    SMALL_BUTTON,
+                    SymbolWeight::Regular,
+                    media_tokens(c).label,
+                )),
+        )
+        .into_any_element()
+}
+
+fn volume_pill(c: &Chrome, key: &str, tab: &Tab, session: &Session) -> AnyElement {
+    let tokens = media_tokens(c);
+    let window_key = c.window.id.as_str().to_owned();
+    let focus_key = key.to_owned();
+    let hold_window = c.window.id.as_str().to_owned();
+    let hold_tab = tab.id.clone();
+    let host = Arc::clone(c.host);
+    let tab_for_press = tab.clone();
+    VolumePill {
+        host: Arc::clone(c.host),
+        key: key.to_owned(),
+        selector: "mini-player",
+        tab: tab.id.clone(),
+        page_volume: session.now.volume,
+        silenced: muted(c, tab),
+        enabled: true,
+        tokens,
+        look: PillLook {
+            side: SMALL_BUTTON,
+            glyph: SMALL_GLYPH,
+            icon: tokens.label,
+            rest_alpha: 0.6,
+            surface: c.p.toolbar_hover,
+            pressed: c.p.toolbar_pressed,
+            ring: c.p.form_accent,
+        },
+        palette: *c.p,
+        mute_id: format!("{key}:mute"),
+        mute_tip: mute_title(c, tab),
+        on_mute: Box::new(move |_, _| toggle_mute(&host, &tab_for_press)),
+        hold: Box::new(move |focused| {
+            let shown =
+                crate::sidebar::hover_card::shown_tab(&hold_window).as_ref() == Some(&hold_tab);
+            crate::media::volume::note_focus(&focus_key, focused && shown)
+        }),
+        on_release: Some(std::rc::Rc::new(
+            move |window: &mut Window, cx: &mut App| {
+                if !crate::sidebar::hover_card::pointer_on_card(
+                    &window_key,
+                    window.mouse_position(),
+                ) {
+                    crate::sidebar::hover_card::dismiss(&window_key, window, cx);
+                }
+            },
+        )),
+    }
+    .into_any_element()
+}
+
 pub fn mini_player(
     c: &Chrome,
     tab: &Tab,
@@ -501,6 +687,8 @@ pub fn mini_player(
     let key = format!("mini:{}:{}", c.window.id, tab.id);
     let Some(session) = c.host.media_session(&tab.id) else {
         end_seek(&format!("{key}:seek"));
+        crate::media::volume::end_drag(&key);
+        prune_pills(&key, |_| false);
         return None;
     };
     let tokens = media_tokens(c);
@@ -509,6 +697,9 @@ pub fn mini_player(
     let controls_x = WIDTH - INSET - CONTROLS_WIDTH;
     let tracks = session.now.has_track_controls();
     let call = session.now.is_call(c.host.media_access(&tab.id));
+    if call {
+        crate::media::volume::release(&key);
+    }
     let icons = transport_icons(&session.now);
     let title = if session.now.title.is_empty() {
         tab.display_title()
@@ -522,18 +713,49 @@ pub fn mini_player(
     };
     let reset = format!("{}|{}", session.now.title, session.now.artist);
     let side_size = if tracks { 14.0 } else { 15.0 };
+    let video = session.now.has_video || c.host.media_pip_open(&tab.id);
+    let pill_room = if video { SMALL_BUTTON + SEEK_GAP } else { 0.0 };
+    prune_pills(&format!("mini:{}", c.window.id), |id| {
+        c.state.tab(id.as_str()).is_some() && c.host.media_session(id).is_some()
+    });
+    let open = pill_openness(&key, &tab.id, motion_clock::now());
     let act = |action: MediaAction| {
         let host = Arc::clone(c.host);
         let id = tab.id.clone();
-        move |_: &mut Window, _: &mut App| host.media_action(id.clone(), action)
+        move |_: &mut Window, _: &mut App| host.send(HostCommand::Media(id.clone(), action))
     };
+    let tick_ms = playing
+        .then(|| {
+            let now = now_ms();
+            let pos = session.now.position_at(now);
+            let elapsed = next_elapsed_tick_ms(
+                pos,
+                session.now.duration,
+                session.now.rate,
+                session.now.looping,
+            );
+            let remaining = session
+                .now
+                .duration
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .and_then(|d| {
+                    next_remaining_tick_ms(d - pos, session.now.rate, session.now.looping)
+                });
+            match (elapsed, remaining) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        })
+        .flatten();
     Some(
         div()
             .debug_selector(|| "mini-player".into())
             .relative()
             .w(px(WIDTH))
             .h(px(HEIGHT))
-            .when(playing, |this| this.child(ticker(key.clone(), TICK_MS)))
+            .when_some(tick_ms, |this, every| {
+                this.child(ticker(key.clone(), every))
+            })
             .child(album_art(c, tab, &session, tokens, on_back))
             .child(
                 div()
@@ -625,17 +847,43 @@ pub fn mini_player(
                     .absolute()
                     .left(px(TEXT_X))
                     .right(px(INSET))
-                    .top(px(50.0))
-                    .h(px(18.0))
+                    .top(px(SEEK_TOP))
+                    .h(px(SMALL_BUTTON))
                     .flex()
-                    .child(time_bar(
-                        c.host,
-                        format!("{key}:seek"),
-                        &tab.id,
-                        &session,
-                        tokens,
-                        false,
-                    )),
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SEEK_GAP))
+                    .when(!call, |this| {
+                        this.child(div().flex_none().size(px(SMALL_BUTTON)))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(18.0))
+                            .flex()
+                            .opacity(1.0 - open)
+                            .child(time_bar(
+                                c.host,
+                                format!("{key}:seek"),
+                                &tab.id,
+                                &session,
+                                tokens,
+                                false,
+                            )),
+                    )
+                    .when(video, |this| this.child(pip_button(c, &key, &tab.id)))
+                    .when(!call, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right(px(pill_room))
+                                .top_0()
+                                .h(px(SMALL_BUTTON))
+                                .child(volume_pill(c, &key, tab, &session)),
+                        )
+                    }),
             )
             .into_any_element(),
     )
@@ -748,6 +996,7 @@ fn album_art(
                         .left_0()
                         .top_0()
                         .size(px(ART))
+                        .rounded(px(radius::tile()))
                         .bg(rgba(ART_HOVER_SCRIM))
                         .flex()
                         .items_center()
@@ -837,9 +1086,74 @@ mod tests {
     }
 
     #[test]
+    fn the_pip_glyphs_draw_without_sf_symbols() {
+        for open in [false, true] {
+            let (name, _) = pip_control(open);
+            crate::icon_picker::symbols::assert_draws_own_bundled_glyph(name);
+        }
+    }
+
+    #[test]
     fn hover_snaps_to_one_of_forty_segment_centers() {
         assert_eq!(hover_segment(0.0), 0.0125);
         assert_eq!(hover_segment(1.0), 0.9875);
         assert_eq!(hover_segment(0.5), 0.5125);
+    }
+
+    #[test]
+    fn media_ticks_align_to_displayed_second_boundaries_and_stop_at_end() {
+        assert_eq!(next_elapsed_tick_ms(12.25, None, 1.0, false), Some(765));
+        assert_eq!(next_elapsed_tick_ms(12.0, None, 1.0, false), Some(1015));
+        assert_eq!(next_elapsed_tick_ms(12.25, None, 0.0, false), Some(765));
+        assert_eq!(next_elapsed_tick_ms(12.25, None, 2.0, false), Some(390));
+        assert_eq!(next_elapsed_tick_ms(60.0, Some(60.0), 1.0, false), None);
+        assert_eq!(
+            next_elapsed_tick_ms(60.0, Some(60.0), 1.0, true),
+            Some(1015)
+        );
+        assert_eq!(
+            next_elapsed_tick_ms(12.25, None, 0.001, false),
+            Some(1015),
+            "a crawling rate still wakes once a second"
+        );
+        assert_eq!(
+            next_elapsed_tick_ms(3.5, Some(0.0), 1.0, false),
+            Some(515),
+            "position_at never clamps a zero duration, so its elapsed label keeps ticking"
+        );
+        assert_eq!(next_elapsed_tick_ms(f64::NAN, None, 1.0, false), None);
+        assert_eq!(next_elapsed_tick_ms(1.0, None, -1.0, false), None);
+
+        assert_eq!(next_remaining_tick_ms(5.75, 1.0, false), Some(765));
+        assert_eq!(next_remaining_tick_ms(5.7, 1.0, false), Some(716));
+        assert_eq!(next_remaining_tick_ms(4.985, 1.0, false), Some(1001));
+        assert_eq!(next_remaining_tick_ms(4.985, 0.0, false), Some(1001));
+        assert_eq!(next_remaining_tick_ms(4.985, 2.0, false), Some(508));
+        assert_eq!(next_remaining_tick_ms(5.0, 1.0, false), Some(100));
+        assert_eq!(next_remaining_tick_ms(0.0, 1.0, false), None);
+        assert_eq!(next_remaining_tick_ms(0.0, 1.0, true), Some(100));
+        assert_eq!(next_remaining_tick_ms(-1.0, 1.0, false), None);
+    }
+
+    #[gpui::test]
+    fn pending_media_tick_updates_its_redraw_target_across_sidebar_presentation_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Marker;
+        let pane_entity = cx.new(|_| Marker);
+        let key = "sidebar-player:w-test:default:left";
+        let docked = crate::window::panes::in_pane_for_test(pane_entity.entity_id(), || {
+            crate::window::panes::redraw_here()
+        });
+        let floating = crate::window::panes::redraw_here();
+        assert_ne!(docked, floating);
+        let t0 = motion_clock::now();
+        let g1 = register_tick(key, docked, 815, t0).expect("first tick arms");
+        assert_eq!(register_tick(key, floating, 900, t0), None);
+        let g2 = register_tick(key, floating, 295, t0).expect("earlier deadline replaces pending");
+        assert_ne!(g1, g2);
+        assert_eq!(finish_tick(key, g1), None);
+        assert_eq!(finish_tick(key, g2), Some(floating));
+        assert_eq!(finish_tick(key, g2), None);
     }
 }

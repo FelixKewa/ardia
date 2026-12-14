@@ -69,9 +69,9 @@ struct SystemStoreTests {
     let mac = SystemDevice(id: "mac", name: "Mac", kind: .mac)
     let send = SystemInboxItem(action: .send(to: mac), url: "https://old.example/", title: "Send", created: old)
     for item in [open, stale, send] { #expect(store.enqueue(item)) }
-    #expect(store.takeOpenInbox(now: now) == [open.url.flatMap(URL.init(string:))!])
+    #expect(store.pendingShareOpens(now: now) == [open])
     #expect(!store.contains(stale.id))
-    #expect(store.pendingInbox() == [send])
+    #expect(store.pendingInbox().map(\.id).sorted() == [open.id, send.id].sorted())
   }
 
   @Test func `the exported Spaces include the selected profile beyond the cap`() {
@@ -211,14 +211,14 @@ struct SystemStoreTests {
       return false
     }
     #expect(store.pendingInbox() == [expiry])
-    #expect(!store.acknowledgeFailure(item.id, failure: .notSent))
+    #expect(!(await store.acknowledgeFailure(item.id, failure: .notSent)))
     if throwsOnDelivery {
-      #expect(store.acknowledgeFailure(item.id, failure: .expired))
+      #expect(await store.acknowledgeFailure(item.id, failure: .expired))
     } else {
       await store.presentFailure(expiry) { true }
     }
     #expect(store.pendingInbox().isEmpty)
-    #expect(!store.acknowledgeFailure(item.id, failure: .expired))
+    #expect(!(await store.acknowledgeFailure(item.id, failure: .expired)))
   }
 
   @Test func `an item written by the older share sheet still decodes`() throws {

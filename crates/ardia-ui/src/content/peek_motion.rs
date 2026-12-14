@@ -4,6 +4,7 @@ use ardia_state::TabId;
 use ardia_state::settings::PeekButtons;
 
 use crate::content::peek_overlay::peek_geometry;
+use crate::sidebar::motion_clock;
 use crate::window::layout::Rect;
 
 pub const OPEN_AT: f64 = 0.3;
@@ -773,7 +774,7 @@ pub struct PeekDriver {
 impl Default for PeekDriver {
     fn default() -> Self {
         PeekDriver {
-            epoch: Instant::now(),
+            epoch: motion_clock::now(),
             motion: PeekMotion::default(),
             tab: None,
             unshown: None,

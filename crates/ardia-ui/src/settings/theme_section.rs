@@ -125,8 +125,8 @@ const PREVIEW_RADIUS: f64 = 8.0;
 
 fn corner_coverage(x: f64, y: f64, width: f64, height: f64, radius: f64) -> f64 {
     let radius = radius.min(width / 2.0).min(height / 2.0).max(0.0);
-    let cx = x.clamp(radius, width - radius);
-    let cy = y.clamp(radius, height - radius);
+    let cx = x.clamp(radius, (width - radius).max(radius));
+    let cy = y.clamp(radius, (height - radius).max(radius));
     let distance = (x - cx).hypot(y - cy);
     (radius - distance + 0.5).clamp(0.0, 1.0)
 }

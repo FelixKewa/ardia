@@ -4,9 +4,7 @@ on:
   pull_request:
     paths: &windows
       - "crates/**"
-      - "third_party/gpui/gpui/**"
-      - "third_party/gpui/gpui_platform/**"
-      - "third_party/gpui/gpui_windows/**"
+      - "third_party/gpui/**"
       - "third_party/bangs/**"
       - "third_party/liquid-dom/**"
       - "third_party/liquid-glass/**"
@@ -24,10 +22,18 @@ on:
       - "packages/core-rs/crates/ardia-crypto/**"
       - "packages/core-rs/crates/ardia-update-core/**"
       - "packages/core-rs/crates/ardia-update-verify/**"
+      - "apps/browser/official-plugins.json"
+      - "packages/core/src/tlds.ts"
+      - "packages/core/src/bangList.json"
+      - "engine/chromium/src/chrome/browser/ardia/**"
+      - "engine/ardiacore/src/ardia/core/**"
       - "scripts/windows/**"
+      - "scripts/release/windows-*"
       - "scripts/verify-packaged-features.mjs"
       - "scripts/lib/instance.mjs"
       - ".github/workflows/windows.yml"
+      - "scripts/ci/rustup.sh"
+      - "scripts/ci/gpui-plan.py"
       - ".github/actions/rust-env/**"
       - ".github/actions/rust-cache-save/**"
       - ".github/actions/ubo/**"
@@ -97,13 +103,17 @@ jobs:
       version: ${{ steps.identity.outputs.version }}
       build: ${{ steps.identity.outputs.build }}
       full: ${{ steps.depth.outputs.full }}
+      package_build: ${{ steps.depth.outputs.package_build }}
+      arm64_build: ${{ steps.depth.outputs.arm64_build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           fetch-depth: 0
           filter: blob:none
-          sparse-checkout: version.env
+          sparse-checkout: |
+            version.env
+            scripts/ci/gpui-plan.py
           sparse-checkout-cone-mode: false
       - id: identity
         env:
@@ -125,24 +135,29 @@ jobs:
           script: |
             const { execFileSync } = require("child_process");
             let full = context.eventName !== "pull_request";
+            let build = full;
+            let arm64 = full;
             if (!full) {
               const firstAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1) === 1;
               const pr = firstAttempt
                 ? context.payload.pull_request
                 : (await github.rest.pulls.get({ ...context.repo, pull_number: context.payload.pull_request.number })).data;
-              full = (pr.labels || []).some((label) => label.name === "full-ci");
+              full = build = arm64 = (pr.labels || []).some((label) => label.name === "full-ci");
               if (!full && process.env.BASE) {
                 try {
-                  const changed = execFileSync("git", ["diff", "--name-only", process.env.BASE, "HEAD", "--", "scripts/windows", "scripts/verify-packaged-features.mjs", ".github/workflows/windows.yml"], { encoding: "utf8" }).trim();
-                  full = changed.length > 0;
+                  ({ full, build } = JSON.parse(execFileSync("python3", ["-I", "scripts/ci/gpui-plan.py", "--package", "windows", "--base", process.env.BASE], { encoding: "utf8" })));
                 } catch (error) {
                   core.warning(`the packaging diff failed, so this runs the full checks: ${error.message}`);
-                  full = true;
+                  full = build = arm64 = true;
                 }
               }
             }
             core.setOutput("full", full ? "true" : "false");
-            core.info(full ? "Full run: build ArdiaApp.dll, package, smoke test and build installers." : "Fast run: build ArdiaApp.dll, assemble and smoke test.");
+            core.setOutput("package_build", build ? "true" : "false");
+            core.setOutput("arm64_build", arm64 ? "true" : "false");
+            core.info(full ? "Full run: build ArdiaApp.dll, package, smoke test and build installers."
+              : build ? "Fast run: build ArdiaApp.dll, assemble and smoke test."
+              : "Regular pull request: it changes no Windows packaging, platform, engine or dependency file, so Windows GPUI skips the release build, smoke test and installer. Main and the full-ci label run them.");
 
   source:
     needs: identity
@@ -177,7 +192,7 @@ jobs:
     name: Windows GPUI (x64)
     needs: [gate, identity]
     if: ${{ !cancelled() && needs.identity.result == 'success' && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
-    runs-on: windows-latest
+    runs-on: ${{ needs.identity.outputs.package_build == 'true' && 'blacksmith-8vcpu-windows-2025' || 'ubuntu-24.04' }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -186,41 +201,58 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
       SMOKE: "true"
       FULL: ${{ needs.identity.outputs.full }}
+      PACKAGE_BUILD: ${{ needs.identity.outputs.package_build }}
       VERSION: ${{ needs.identity.outputs.version }}
       BUILD: ${{ needs.identity.outputs.build }}
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
     steps: &gpui_steps
-      - name: Line endings as committed
+      - name: Skip the package build on a regular pull request
+        if: env.PACKAGE_BUILD != 'true'
         shell: bash
-        run: git config --global core.autocrlf false
+        run: |
+          if [ "$SLUG" = arm64 ]; then
+            echo "::notice::Windows GPUI (arm64) skips pull requests without the full-ci label. Main, releases and the full-ci label build Windows Arm64."
+          else
+            echo "::notice::Windows GPUI skips the release build, smoke test and installer: this pull request changes no Windows packaging, platform, engine or dependency file. Main and the full-ci label run the full Windows build."
+          fi
+      - name: Line endings as committed
+        if: env.PACKAGE_BUILD == 'true'
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.PACKAGE_BUILD == 'true'
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        if: env.PACKAGE_BUILD == 'true'
         with:
           node-version: 24
       - name: Check GPUI layout and installer refusals
-        if: env.SLUG == 'x64'
+        if: env.PACKAGE_BUILD == 'true' && env.SLUG == 'x64'
         shell: pwsh
         run: scripts/windows/gpui-layout.test.ps1
       - name: Check the PE import reader
-        if: env.SLUG == 'x64'
+        if: env.PACKAGE_BUILD == 'true' && env.SLUG == 'x64'
         shell: pwsh
         run: scripts/windows/pe-imports.test.ps1
       - name: Check how the installer picks its Inno Setup compiler
-        if: env.SLUG == 'x64'
+        if: env.PACKAGE_BUILD == 'true' && env.SLUG == 'x64'
         shell: pwsh
         run: scripts/windows/inno-compiler.test.ps1
       - name: Check the Windows update verifier script
-        if: env.SLUG == 'x64'
+        if: env.PACKAGE_BUILD == 'true' && env.SLUG == 'x64'
         shell: pwsh
         run: scripts/windows/update-verify.test.ps1
       - id: ubo
+        if: env.PACKAGE_BUILD == 'true'
         uses: ./.github/actions/ubo
         with:
           out_dir: ${{ runner.temp }}/gpui-ubo
       - id: env
+        if: env.PACKAGE_BUILD == 'true'
         uses: ./.github/actions/rust-env
         with:
           cache_prefix: gpui-win-app-v3-${{ env.SLUG }}
@@ -233,6 +265,7 @@ jobs:
           target: ${{ env.TARGET }}
           use_lld: "true"
       - id: verify-cache
+        if: env.PACKAGE_BUILD == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: packages/core-rs/target
@@ -240,6 +273,7 @@ jobs:
           restore-keys: gpui-win-verify-v1-${{ env.SLUG }}-
       - name: Build ArdiaApp.dll, update verifier and fetch engine
         id: build
+        if: env.PACKAGE_BUILD == 'true'
         shell: bash
         env:
           ARDIA_RELEASE_VERSION: ${{ env.VERSION }}
@@ -252,10 +286,10 @@ jobs:
           mkdir -p "$work"
           profile=()
           if [ "$FAST_CODEGEN" = true ]; then
-            for crate in ardia-state ardia-ui ardia-app ardia-app-host; do
+            for crate in ardia-theme ardia-state ardia-sync-merge ardia-omnibox ardia-content-rules ardia-engine ardia-import-readers ardia-fs ardia-sync ardia-webkit ardia-ui ardia-app ardia-app-host ardia-telemetry ardia-profile ardia-shell; do
               profile+=(--config "profile.release.package.$crate.opt-level=0")
             done
-            echo "Fast PR build: ardia-state, ardia-ui, ardia-app and ardia-app-host at opt-level 0, every dependency at the shipped release profile; label the PR full-ci to build and smoke test the shipped profile" >> "$GITHUB_STEP_SUMMARY"
+            echo "Fast PR build: workspace ardia-* crates at opt-level 0, every dependency at the shipped release profile; label the PR full-ci to build and smoke test the shipped profile" >> "$GITHUB_STEP_SUMMARY"
           fi
           cargo build --locked --release "${profile[@]}" -p ardia-app-host --target "$TARGET" >"$work/app.log" 2>&1 &
           app_pid=$!
@@ -345,6 +379,7 @@ jobs:
         shell: pwsh
         run: scripts/windows/release-files.ps1 -Installer "${{ runner.temp }}/installer-gpui" -Identity "${{ runner.temp }}/ArdiaGPUI/Ardia.build.json" -Cpu $env:SLUG -Out "${{ runner.temp }}/release"
       - uses: ./.github/actions/rust-cache-save
+        if: env.PACKAGE_BUILD == 'true'
         with:
           key_prefix: ${{ steps.env.outputs.key_prefix }}
           lock: ${{ steps.env.outputs.lock }}
@@ -376,7 +411,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
-      - if: ${{ always() && env.SMOKE == 'true' }}
+      - if: ${{ always() && env.PACKAGE_BUILD == 'true' && env.SMOKE == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: smoke-gpui-windows-${{ env.SLUG }}
@@ -389,7 +424,7 @@ jobs:
             ${{ runner.temp }}/smoke-gpui/scratch-data/session.json
           if-no-files-found: ignore
           retention-days: 14
-      - if: ${{ always() && env.SMOKE == 'true' }}
+      - if: ${{ always() && env.PACKAGE_BUILD == 'true' && env.SMOKE == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: peek-clicks-windows-${{ env.SLUG }}
@@ -405,7 +440,7 @@ jobs:
     name: Windows GPUI (arm64)
     needs: [gate, identity]
     if: ${{ !cancelled() && needs.identity.result == 'success' && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
-    runs-on: windows-11-arm
+    runs-on: ${{ needs.identity.outputs.arm64_build == 'true' && 'windows-11-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -414,6 +449,7 @@ jobs:
       TARGET: aarch64-pc-windows-msvc
       SMOKE: "false"
       FULL: ${{ needs.identity.outputs.full }}
+      PACKAGE_BUILD: ${{ needs.identity.outputs.arm64_build }}
       VERSION: ${{ needs.identity.outputs.version }}
       BUILD: ${{ needs.identity.outputs.build }}
       CARGO_TERM_COLOR: never

@@ -320,7 +320,7 @@ pub fn note_left_out(host: &Arc<dyn UiHost>, made: &Made) {
             left_out_message(made.skipped),
             ardia_state::windows::ToastKind::Info,
             None,
-            ardia_state::store::now_ms(),
+            crate::sidebar::motion_clock::now_ms(),
         ),
     });
 }

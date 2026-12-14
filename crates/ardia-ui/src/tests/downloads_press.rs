@@ -1,21 +1,15 @@
+use ardia_state::windows::Popover;
+use ardia_state::{Action, TabId};
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
 
-use super::support::MacGlass;
+use super::support::{MacGlass, SteppedClock};
+use super::support::{page_holds_focus, popover};
 use crate::mock::HostCall;
 use crate::msg::{MenuTarget, Msg};
 use crate::site::SitePage;
 use crate::site::model::PermissionAsk;
 use crate::tests::support::Browser;
 use crate::tests::usage_sharing::sharing_on;
-use ardia_state::windows::Popover;
-use ardia_state::{Action, TabId};
-
-fn popover(browser: &Browser) -> Option<Popover> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .and_then(|w| w.chrome.popover.clone())
-}
 
 fn open_downloads_as_a_download_does(browser: &Browser, cx: &mut TestAppContext) {
     browser.act(
@@ -159,17 +153,6 @@ fn a_press_on_the_button_that_slid_off_does_not_swallow_the_next_click(cx: &mut 
     assert_eq!(popover(&browser), None);
     browser.click(cx, "downloads-button");
     assert_eq!(popover(&browser), Some(Popover::Downloads));
-}
-
-fn page_holds_focus(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) -> bool {
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.natives
-                .focus_handle(tab, cx)
-                .is_some_and(|handle| handle.is_focused(window))
-        })
-        .expect("the window is open")
 }
 
 fn attach_and_focus_page(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) {
@@ -354,14 +337,6 @@ fn a_press_on_the_close_confirmation_dialog_keeps_the_downloads_panel_open(
 
 type Surface = (String, Option<[[f32; 2]; 3]>, [f32; 4]);
 
-struct SteppedMotionClock;
-
-impl Drop for SteppedMotionClock {
-    fn drop(&mut self) {
-        crate::sidebar::motion_clock::run_freely();
-    }
-}
-
 fn downloads_surfaces(cx: &mut TestAppContext, glass: bool) -> Vec<Surface> {
     use gpui::AppContext as _;
     let browser = Browser::open(cx);
@@ -376,8 +351,7 @@ fn downloads_surfaces(cx: &mut TestAppContext, glass: bool) -> Vec<Surface> {
             from_sync: false,
         },
     );
-    crate::sidebar::motion_clock::step_by_hand();
-    let _clock = SteppedMotionClock;
+    let _clock = SteppedClock::start();
     open_downloads_as_a_download_does(&browser, cx);
     crate::sidebar::motion_clock::advance(std::time::Duration::from_millis(150));
     cx.update_window(browser.handle.into(), |_, window, cx| {

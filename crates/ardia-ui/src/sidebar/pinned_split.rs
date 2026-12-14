@@ -131,7 +131,7 @@ pub fn split_frame(
     let backed = card_backed(quiet, open, bare);
     let theme = IconTheme::Default;
     let selection = (open && !quiet).then(|| {
-        let look = top_app_look(selected_tile_look(theme, c), setting, c.p);
+        let look = top_app_look(selected_tile_look(theme, c.look), setting, c.p);
         if glass {
             glass_ring(glass_selection(look), theme)
         } else {

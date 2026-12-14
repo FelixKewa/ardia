@@ -516,7 +516,7 @@ impl AppCoordinator {
                 }
             }
             LinkAction::Peek if little || in_peek => {
-                ardia_ui::UiHost::navigate(self, window, tab, url);
+                ardia_ui::UiHost::send(self, ardia_ui::HostCommand::Navigate(window, tab, url));
             }
             LinkAction::Peek => {
                 let action = match click_px {

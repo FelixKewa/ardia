@@ -633,9 +633,8 @@ pub fn sheet(view: &SettingsWindowView, sheet: &RuleSheet) -> AnyElement {
             item.checked = false;
         }
     }
-    let cancel = view.emit.clone();
     let mut dialog = Dialog::sheet("rule-sheet", SheetSize::M, &p)
-        .on_dismiss(move |window, cx| cancel.send(command("sheetClose", ""), window, cx))
+        .on_dismiss(view.emit.dismiss(command("sheetClose", "")))
         .child(dialog_title(
             if editing { "Edit Rule" } else { "Add Rule" },
             Some(SharedString::new_static(
@@ -704,11 +703,8 @@ pub fn sheet(view: &SettingsWindowView, sheet: &RuleSheet) -> AnyElement {
     }
     if let Some(error) = sheet.error.clone() {
         dialog = dialog.child(
-            div()
+            crate::primitives::sheets::sheet_note(p.destructive)
                 .debug_selector(|| "rule-error".into())
-                .mt(px(10.))
-                .text_size(px(crate::primitives::tokens::type_size::caption()))
-                .text_color(p.destructive)
                 .child(error),
         );
     }

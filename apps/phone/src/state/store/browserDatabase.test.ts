@@ -49,10 +49,10 @@ function fresh() {
   return db;
 }
 
-test("the schema has Android's tables, and migrating twice is a no-op", () => {
+test("both phones use the same browser tables, and migrating twice is a no-op", () => {
   const db = fresh();
   const tables = db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").map((r) => r.name);
-  assert.deepEqual(tables, ["preferences", "tab_state", "tabs", "visits"]);
+  assert.deepEqual(tables, ["preferences", "share_add_acknowledgements", "tab_state", "tabs", "visits"]);
   assert.deepEqual(migrate(db), { from: SCHEMA_VERSION, to: SCHEMA_VERSION });
 });
 

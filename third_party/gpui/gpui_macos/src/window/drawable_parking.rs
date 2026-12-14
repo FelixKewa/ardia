@@ -38,8 +38,12 @@ impl Default for DrawableParking {
 
 impl DrawableParking {
     pub(super) fn from_env() -> Self {
+        Self::from_setting(std::env::var(PARK_DRAWABLES_ENV).ok().as_deref())
+    }
+
+    pub(super) fn from_setting(setting: Option<&str>) -> Self {
         Self {
-            enabled: std::env::var(PARK_DRAWABLES_ENV).map_or(true, |value| value != "0"),
+            enabled: setting != Some("0"),
             parked: None,
             pool_user: None,
         }
@@ -182,6 +186,7 @@ fn area(size: Size<DevicePixels>) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2::Message;
 
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
         size(DevicePixels(width), DevicePixels(height))
@@ -203,11 +208,7 @@ mod tests {
 
     #[test]
     fn disabled_parking_leaves_the_drawables_alone() {
-        let mut parking = DrawableParking {
-            enabled: false,
-            parked: None,
-            pool_user: None,
-        };
+        let mut parking = DrawableParking::from_setting(Some("0"));
         assert_eq!(parking.park(device_size(2400, 1520)), None);
         assert_eq!(parking.park_idle(device_size(2400, 1520)), None);
         assert!(!parking.is_parked());
@@ -256,7 +257,12 @@ mod tests {
 
         assert!(unpark_layer(&mut parking, &mut renderer));
         assert_eq!(layer_size(&renderer), device_size(640, 400));
-        let drawable = renderer.layer().unwrap().nextDrawable().unwrap();
+        let drawable = super::super::frame_drawable::Acquisition::default()
+            .acquire(
+                renderer.layer().unwrap().retain(),
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap();
         let texture = objc2_quartz_core::CAMetalDrawable::texture(&*drawable);
         assert_eq!(
             (

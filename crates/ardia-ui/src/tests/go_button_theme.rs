@@ -1,16 +1,13 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use ardia_state::actions::ProfilePatch;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::{Action, ProfileId};
 use gpui::{Hsla, TestAppContext, VisualTestContext};
 
-use super::support::Browser;
+use super::support::{Browser, FRAME};
 use crate::UiHost as _;
 use crate::mock::MockUiHost;
-
-const FRAME: Duration = Duration::from_micros(16_667);
 
 fn two_tone(vivid: [f32; 3]) -> Arc<ardia_theme::ProfileTheme> {
     let [r, g, b] = vivid;

@@ -47,10 +47,6 @@ const REVIEWED: &[(&str, &str)] = &[
         "token-captured",
     ),
     ("favicons.rs start_with_prune_idle thread", "token-captured"),
-    ("file_coordination.rs moving block", "synchronous"),
-    ("file_coordination.rs read block", "synchronous"),
-    ("file_coordination.rs with_deadline thread", "no-telemetry"),
-    ("file_coordination.rs write block", "synchronous"),
     ("folder_watch.rs drop dispatch", "per-event"),
     ("folder_watch.rs post dispatch", "per-event"),
     ("folder_watch.rs post dispatch", "per-event"),
@@ -148,6 +144,7 @@ const REVIEWED: &[(&str, &str)] = &[
     ("shell.rs apply executor", "token-captured"),
     ("shell.rs apply executor", "token-captured"),
     ("shell.rs ask_about_downloads executor", "token-captured"),
+    ("shell.rs install executor", "no-telemetry"),
     ("shell.rs install executor", "per-event"),
     ("shell.rs install executor", "token-captured"),
     ("shell.rs prewarm_ui_fonts executor", "no-telemetry"),
@@ -156,12 +153,6 @@ const REVIEWED: &[(&str, &str)] = &[
     ("symbols.rs warm_from_last_launch thread", "no-telemetry"),
     ("sync_engine/actions.rs pick_folder block", "no-telemetry"),
     ("sync_engine/actions.rs save_panel block", "no-telemetry"),
-    (
-        "sync_engine/mod.rs queue_setting_edit thread",
-        "sync-store-rewrite",
-    ),
-    ("sync_engine/mod.rs start_loop thread", "sync-store-rewrite"),
-    ("sync_engine/owner_check.rs evaluate block", "no-telemetry"),
     (
         "sync_engine/recovery_kit.rs remove_temporary_kits_in_background thread",
         "token-captured",
@@ -291,7 +282,6 @@ const REVIEWED_QUEUES: &[(&str, &str)] = &[
     ("coordinator.rs events_ahead", "data"),
     ("coordinator.rs jobs", "token-captured"),
     ("coordinator.rs page_icon_queue", "no-telemetry"),
-    ("coordinator.rs pending_restores", "data"),
     ("download_hooks.rs order", "data"),
     ("download_mover.rs record_order", "data"),
     ("events_pump.rs outer", "data"),
@@ -317,12 +307,7 @@ const REVIEWED_QUEUES: &[(&str, &str)] = &[
     ("shell.rs waiters", "data"),
     ("strip_follow.rs echoes", "data"),
     ("strip_follow.rs inserted", "data"),
-    ("sync_engine/adapters/extensions.rs queued", "data"),
-    ("sync_engine/mod.rs queue", "sync-store-rewrite"),
-    (
-        "sync_engine/store/writer.rs acks_queued",
-        "sync-store-rewrite",
-    ),
+    ("sync_engine/host.rs sender", "data"),
     ("webkit/autofill.rs queue", "no-telemetry"),
     ("webkit/page.rs CLOSED_HELD", "data"),
     ("webkit/page_safety.rs waiting", "no-telemetry"),
@@ -334,18 +319,12 @@ const REVIEWED_QUEUES: &[(&str, &str)] = &[
     ("control_doorbell.rs senders", "data"),
     ("control_events.rs held_navigations", "token-captured"),
     ("control_events.rs pending_replay", "token-captured"),
-    ("file_coordination.rs PENDING", "no-telemetry"),
     ("import_run.rs Pending", "data"),
     ("power_up.rs WORKER", "no-telemetry"),
     ("recorder.rs PENDING_CLOSE", "data"),
     ("recorder.rs withheld", "data"),
-    ("report.rs draft_saver", "no-telemetry"),
-    ("sync_engine/adapters/extensions.rs pending", "data"),
-    (
-        "sync_engine/store/writer.rs pending_read",
-        "sync-store-rewrite",
-    ),
-    ("webkit/content_rules/user_filters.rs pending", "data"),
+    ("report.rs queue", "no-telemetry"),
+    ("content_rules/user_filters.rs pending", "data"),
     ("webkit/logins.rs pending", "no-telemetry"),
     ("webkit/page.rs HELD", "data"),
     ("webkit/page.rs held_decisions", "no-telemetry"),
@@ -721,25 +700,37 @@ fn test_only(relative: &str) -> bool {
         || relative.contains("/tests/")
 }
 
-pub(super) fn crate_continuations(root: &Path) -> Vec<String> {
-    let mut files = Vec::new();
-    sources(root, &mut files);
+fn scan_sources(root: &Path, scan: fn(&str, &str) -> Vec<String>) -> Vec<String> {
+    let webkit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ardia-webkit/src");
     let mut found = Vec::new();
-    for file in files {
-        let relative = file
-            .strip_prefix(root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        if test_only(&relative) {
-            continue;
+    let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ardia-content-rules/src");
+    for (prefix, dir) in [
+        ("", root),
+        ("webkit/", webkit.as_path()),
+        ("content_rules/", rules.as_path()),
+    ] {
+        let mut files = Vec::new();
+        sources(dir, &mut files);
+        for file in files {
+            let path = file
+                .strip_prefix(dir)
+                .expect("source below crate root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let relative = format!("{prefix}{path}");
+            if test_only(&relative) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).expect("read Rust source");
+            found.extend(scan(&relative, &text));
         }
-        let Ok(text) = std::fs::read_to_string(&file) else {
-            continue;
-        };
-        found.extend(raw_continuations(&relative, &text));
     }
     found.sort();
     found
+}
+
+pub(super) fn crate_continuations(root: &Path) -> Vec<String> {
+    scan_sources(root, raw_continuations)
 }
 
 fn tally<'a>(keys: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, usize> {
@@ -903,24 +894,7 @@ pub(super) fn raw_queues(file: &str, text: &str) -> Vec<String> {
 }
 
 pub(super) fn crate_queues(root: &Path) -> Vec<String> {
-    let mut files = Vec::new();
-    sources(root, &mut files);
-    let mut found = Vec::new();
-    for file in files {
-        let relative = file
-            .strip_prefix(root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        if test_only(&relative) {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&file) else {
-            continue;
-        };
-        found.extend(raw_queues(&relative, &text));
-    }
-    found.sort();
-    found
+    scan_sources(root, raw_queues)
 }
 
 #[test]
@@ -1075,24 +1049,7 @@ pub(super) fn raw_samples(file: &str, text: &str) -> Vec<String> {
 }
 
 pub(super) fn crate_samples(root: &Path) -> Vec<String> {
-    let mut files = Vec::new();
-    sources(root, &mut files);
-    let mut found = Vec::new();
-    for file in files {
-        let relative = file
-            .strip_prefix(root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        if test_only(&relative) {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&file) else {
-            continue;
-        };
-        found.extend(raw_samples(&relative, &text));
-    }
-    found.sort();
-    found
+    scan_sources(root, raw_samples)
 }
 
 #[test]

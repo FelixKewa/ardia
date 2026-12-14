@@ -26,6 +26,7 @@ xcframework=(
   packages/core-rs/crates/ardia-apple-ffi
   ":(exclude,glob)packages/core-rs/crates/*/tests/**"
   .github/actions/core-rs-xcframework
+  scripts/ci/rustup.sh
 )
 shared=(
   .github/workflows/ios.yml
@@ -41,6 +42,7 @@ app=(
   apps/phone/app.json
   apps/phone/patches
   apps/phone/scripts/check-privacy-keys
+  scripts/ci/pod-install.sh
   packages/phone/ios
   packages/phone/package.json
   packages/phone/expo-module.config.json

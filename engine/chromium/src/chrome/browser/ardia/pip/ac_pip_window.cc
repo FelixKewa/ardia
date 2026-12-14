@@ -21,6 +21,7 @@
 #include "ui/compositor/layer.h"
 #include "ui/display/display.h"
 #include "ui/display/screen.h"
+#include "ui/events/event.h"
 #include "ui/gfx/font_list.h"
 #include "ui/gfx/geometry/resize_utils.h"
 #include "ui/gfx/text_constants.h"
@@ -85,12 +86,17 @@ void ArdiaVideoOverlayWindow::SetUpViews() {
 
   back_to_tab_button_ = ReplaceView(
       back_to_tab_button_,
-      std::make_unique<ArdiaBackToTabButton>(base::BindRepeating([] {
-        PictureInPictureWindowManager::GetInstance()
-            ->ExitPictureInPictureViaWindowUi(
-                PictureInPictureWindowManager::UiBehavior::
-                    kCloseWindowAndFocusOpener);
-      })));
+      std::make_unique<ArdiaBackToTabButton>(base::BindRepeating(
+          [](ArdiaVideoOverlayWindow* window) {
+            if (!window->CanHandleInput()) {
+              return;
+            }
+            PictureInPictureWindowManager::GetInstance()
+                ->ExitPictureInPictureViaWindowUi(
+                    PictureInPictureWindowManager::UiBehavior::
+                        kCloseWindowAndFocusOpener);
+          },
+          base::Unretained(this))));
   close_controls_view_ = ReplaceView(
       close_controls_view_,
       std::make_unique<ArdiaCloseButton>(base::BindRepeating(
@@ -263,6 +269,7 @@ void ArdiaVideoOverlayWindow::SetForcedTucking(bool tuck) {}
 
 void ArdiaVideoOverlayWindow::ShowInactive() {
   ac_hide_timer_.Stop();
+  GetRootView()->SetCanProcessEventsWithinSubtree(true);
   ResetArdiaPictureInPictureFade(GetNativeWindow());
   SetVisibilityChangedAnimationsEnabled(false);
   SetOpacity(1.0f);
@@ -275,6 +282,10 @@ void ArdiaVideoOverlayWindow::ShowInactive() {
 }
 
 void ArdiaVideoOverlayWindow::Hide() {
+  GetRootView()->SetCanProcessEventsWithinSubtree(false);
+  hide_controls_timer_.Stop();
+  OnMouseCaptureLost();
+  ReleaseCapture();
   SavePendingBounds();
   RemoveOverlayViewIfExists();
   if (fade_animator_) {
@@ -302,7 +313,50 @@ void ArdiaVideoOverlayWindow::FinishHide() {
   views::Widget::Hide();
 }
 
+bool ArdiaVideoOverlayWindow::CanHandleInput() const {
+  return !IsClosed() && views::Widget::IsVisible() &&
+         GetRootView()->GetCanProcessEventsWithinSubtree() &&
+         controller_->GetWebContents() && controller_->GetOrigin().has_value();
+}
+
+void ArdiaVideoOverlayWindow::OnMouseEvent(ui::MouseEvent* event) {
+  if (!CanHandleInput()) {
+    OnMouseCaptureLost();
+    ReleaseCapture();
+    event->SetHandled();
+    return;
+  }
+  VideoOverlayWindowViews::OnMouseEvent(event);
+}
+
+void ArdiaVideoOverlayWindow::OnKeyEvent(ui::KeyEvent* event) {
+  if (!CanHandleInput()) {
+    event->SetHandled();
+    return;
+  }
+  VideoOverlayWindowViews::OnKeyEvent(event);
+}
+
+void ArdiaVideoOverlayWindow::OnGestureEvent(ui::GestureEvent* event) {
+  if (!CanHandleInput()) {
+    event->SetHandled();
+    return;
+  }
+  VideoOverlayWindowViews::OnGestureEvent(event);
+}
+
+void ArdiaVideoOverlayWindow::OnScrollEvent(ui::ScrollEvent* event) {
+  if (!CanHandleInput()) {
+    event->SetHandled();
+    return;
+  }
+  VideoOverlayWindowViews::OnScrollEvent(event);
+}
+
 void ArdiaVideoOverlayWindow::OnCloseButtonPressed() {
+  if (!CanHandleInput()) {
+    return;
+  }
   ac_hide_fade_ = kCloseFade;
   if (g_ardia_pip_close_pauses_video) {
     CloseAndPauseIfAvailable();

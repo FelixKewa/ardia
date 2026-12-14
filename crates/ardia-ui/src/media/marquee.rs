@@ -1,16 +1,15 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui::{
-    App, Bounds, ContentMask, Element, ElementId, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, LayoutId, Length, Pixels, ShapedLine, SharedString, Style, TextAlign,
-    TextRun, Window, point,
+    App, Bounds, ContentMask, Element, FontWeight, GlobalElementId, Hsla, InspectorElementId,
+    LayoutId, Length, Pixels, ShapedLine, SharedString, Style, TextAlign, TextRun, Window, point,
 };
 use smallvec::SmallVec;
 
 use crate::primitives::fade_label::single_line;
 use crate::scale;
+use crate::sidebar::motion_clock;
 
 pub const FADE: f32 = 12.0;
 pub const FADE_STEPS: usize = 6;
@@ -26,8 +25,8 @@ struct Group {
     started: Instant,
 }
 
-thread_local! {
-    static GROUPS: RefCell<HashMap<String, Group>> = RefCell::new(HashMap::new());
+crate::window::forget::window_state! {
+    static GROUPS: HashMap<String, Group> where crate::media::mini_player::player_of;
 }
 
 fn max_overflow(overflows: &HashMap<&'static str, f32>) -> f32 {
@@ -63,12 +62,12 @@ fn sync_group(key: &str, reset: &str, iterations: i32) {
             reset: reset.to_owned(),
             iterations,
             overflows: HashMap::new(),
-            started: Instant::now(),
+            started: motion_clock::now(),
         });
         if group.reset != reset || group.iterations != iterations {
             group.reset = reset.to_owned();
             group.iterations = iterations;
-            group.started = Instant::now();
+            group.started = motion_clock::now();
         }
     });
 }
@@ -83,7 +82,7 @@ fn report(key: &str, line: &'static str, overflow: f32) {
             let before = max_overflow(&group.overflows);
             group.overflows.insert(line, overflow);
             if (max_overflow(&group.overflows) - before).abs() > f32::EPSILON {
-                group.started = Instant::now();
+                group.started = motion_clock::now();
             }
         }
     });
@@ -92,7 +91,7 @@ fn report(key: &str, line: &'static str, overflow: f32) {
 fn group_progress(key: &str) -> (f32, bool) {
     GROUPS.with(|groups| {
         groups.borrow().get(key).map_or((0.0, false), |group| {
-            let elapsed = group.started.elapsed().as_secs_f64() * 1000.0;
+            let elapsed = motion_clock::since(group.started).as_secs_f64() * 1000.0;
             progress_at(elapsed, max_overflow(&group.overflows), group.iterations)
         })
     })
@@ -100,29 +99,6 @@ fn group_progress(key: &str) -> (f32, bool) {
 
 pub fn forget_group(key: &str) {
     GROUPS.with(|groups| groups.borrow_mut().remove(key));
-}
-
-fn group_of(key: &str, window: &str) -> bool {
-    crate::window::forget::owns_after(key, "mini:", window)
-        || crate::window::forget::owns_after(key, "sidebar-player:", window)
-}
-
-pub(crate) fn forget_window(window: &str) {
-    GROUPS.with(|groups| groups.borrow_mut().retain(|key, _| !group_of(key, window)));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![(
-        "marquee::GROUPS",
-        GROUPS.with(|groups| {
-            groups
-                .borrow()
-                .keys()
-                .filter(|key| group_of(key, window))
-                .count()
-        }),
-    )]
 }
 
 pub fn edge_strengths(progress: f32) -> (f32, f32) {
@@ -228,14 +204,6 @@ pub struct Prepared {
 impl Element for Marquee {
     type RequestLayoutState = ();
     type PrepaintState = Prepared;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
 
     fn request_layout(
         &mut self,

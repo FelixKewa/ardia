@@ -60,9 +60,7 @@ runs:
           "$manager" --install "ndk;$ndk" > /dev/null
         fi
         export ANDROID_NDK_HOME="$sdk/ndk/$ndk"
-        if ! command -v rustup >/dev/null && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
-        fi
+        scripts/ci/rustup.sh
         export PATH="$HOME/.cargo/bin:$PATH"
         started=$(date +%s)
         dir="$(apps/phone/scripts/build-phonon-android --abi "$ABIS" --print-dir)"

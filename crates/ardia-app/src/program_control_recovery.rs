@@ -202,6 +202,8 @@ fn an_engine_without_a_control_server_leaves_control_on() {
         let _scope = crate::control_scope::ControlScope::isolated();
         let dir = tempfile::tempdir().expect("data");
         let run = launch(dir.path(), false);
+        person(&run.app, false);
+        run.pump();
         let asked = Arc::new(AtomicU64::new(0));
         let counted = asked.clone();
         run.engine

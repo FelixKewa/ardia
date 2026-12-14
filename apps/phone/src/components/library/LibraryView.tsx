@@ -16,7 +16,6 @@ import {
   LIBRARY_CLEAR_DATA,
   LIBRARY_NAMES,
   LIBRARY_SEARCH_PROMPTS,
-  LIBRARY_SECTIONS,
   loadDownloads,
   loadMoreHistory,
   openFromLibrary,
@@ -24,10 +23,8 @@ import {
   previewDownload,
   pushLibraryPage,
   shareDownload,
-  showLibrarySection,
   useLibrary,
   type DownloadedFile,
-  type LibrarySection,
 } from "../../state/library/store";
 import { useSelectedProfile, useSyncEnabled } from "../../state/sync/hooks";
 import { useRunningDownloads } from "../../state/downloads/running";
@@ -41,7 +38,8 @@ import { EmptyState } from "../settings/SettingsKit";
 import { MenuTrigger, confirmInSheet } from "../ui/MenuTrigger";
 import { actionWords, dismissWords, listWords } from "../../lib/sharedWords";
 import { listSheetWords } from "./listSheetWords";
-import { ActionButton, ConfirmSheet, Favicon, iconRoles, LoadingState, NoResultsState, FloatingMenu, font, LookBackdrop, radius, space, SwipeToDelete, Symbol, tabsLayout, tabsMotion, useSheetFrame, useTheme, type Confirmation, type MenuItem, type SymbolName, Tappable, FieldAccessory, controlSize, smoothCorners } from "../ui";
+import { ActionButton, ConfirmSheet, Favicon, iconRoles, LoadingState, NoResultsState, FloatingMenu, font, LookBackdrop, radius, space, SwipeToDelete, Symbol, tabsLayout, tabsMotion, useSheetFrame, useTheme, type Confirmation, type MenuItem, Press, FieldAccessory, controlSize, settingsLayout, smoothCorners } from "../ui";
+import { LibrarySwitcher } from "./LibrarySwitcher";
 import { libraryLayout, listRowLayout } from "./listSheetTokens";
 
 const AnimatedSectionList = Animated.createAnimatedComponent(SectionList) as unknown as typeof SectionList;
@@ -50,9 +48,6 @@ const FOLDER = "folder:";
 const ROW_FAVICON = 20;
 const ROW_FAVICON_SCALE_CAP = 2;
 const DEVICE_GLYPH = 13;
-const SWITCHER_FILL_INSET = (controlSize.hitTarget - libraryLayout.drawnSwitcherHeight) / 2 - space.hair;
-
-const SECTION_SYMBOLS: Record<LibrarySection, SymbolName> = { history: "clockArrow", bookmarks: "star", downloads: "arrowDownCircle" };
 
 const shareable = (url: string) => /^https?:\/\//i.test(url);
 
@@ -157,59 +152,31 @@ export function LibraryView() {
       <View style={[styles.column, { paddingTop: frame ? 0 : insets.top }]}>
         <View style={styles.top}>
           {folderKey ? (
-            <Tappable kind="icon" label="Back" onPress={popLibraryPage} style={styles.topButton}>
+            <Press kind="icon" label="Back" onPress={popLibraryPage} style={styles.topButton}>
               <Symbol name="chevronLeft" size={20} color={theme.spaceAccentInk} />
-            </Tappable>
+            </Press>
           ) : (
-            <Tappable kind="text" label={dismissWords.done} onPress={closeLibrary} style={styles.topButton}>
+            <Press kind="text" label={dismissWords.done} onPress={closeLibrary} style={styles.topButton}>
               <Text style={[font.body, styles.bold, { color: theme.spaceAccentInk }]}>{dismissWords.done}</Text>
-            </Tappable>
+            </Press>
           )}
           <Text accessibilityRole="header" numberOfLines={1} style={[font.body, styles.bold, styles.title, { color: theme.label }]}>
             {folderKey ? folder?.title || "Untitled Folder" : LIBRARY_NAMES[section]}
           </Text>
           <MenuTrigger items={items} trigger="tap" place={{ right: space.s, width: Math.min(tabsLayout.menuWidth, width - space.l) }}>
             {({ onPress }) => (
-              <Tappable kind="icon" label={actionWords.more} onPress={onPress ?? (() => undefined)} style={[styles.topButton, styles.end]}>
+              <Press kind="icon" label={actionWords.more} onPress={onPress ?? (() => undefined)} style={[styles.topButton, styles.end]}>
                 <Symbol name={iconRoles.more} size={22} color={theme.spaceAccentInk} />
-              </Tappable>
+              </Press>
             )}
           </MenuTrigger>
         </View>
-        {folderKey || alone ? null : <Switcher section={section} />}
+        {folderKey || alone ? null : <LibrarySwitcher section={section} budget={width - space.l * 2} chrome="drawn" />}
         {prompt ? <SearchField prompt={prompt} query={query} onChange={setQuery} /> : null}
         {content}
       </View>
       {rowMenu ? <FloatingMenu items={rowMenu.items} at={rowMenu.at} dimmed place={{ width: Math.min(tabsLayout.menuWidth, width - space.xl * 2) }} onDismiss={() => setRowMenu(null)} /> : null}
       {confirmation ? <ConfirmSheet confirmation={confirmation} onClose={() => setConfirmation(null)} /> : null}
-    </View>
-  );
-}
-
-function Switcher({ section }: { section: LibrarySection }) {
-  const theme = useTheme();
-  return (
-    <View testID="librarySwitcher" accessibilityRole="tablist" style={styles.switcher}>
-      <View pointerEvents="none" style={[styles.switcherFill, { backgroundColor: theme.fieldFill }]} />
-      {LIBRARY_SECTIONS.map((item) => {
-        const selected = item === section;
-        return (
-          <Tappable
-            key={item}
-            kind="icon"
-            testID={`librarySection:${item}`}
-            role="tab"
-            label={LIBRARY_NAMES[item]}
-            selected={selected}
-            onPress={() => showLibrarySection(item)}
-            style={styles.segmentSlot}
-          >
-            <View testID={`librarySectionFace:${item}`} style={[styles.segment, selected ? { backgroundColor: theme.groupFill } : null]}>
-              <Symbol name={SECTION_SYMBOLS[item]} size={libraryLayout.drawnSectionGlyph} color={selected ? theme.label : theme.secondaryLabel} />
-            </View>
-          </Tappable>
-        );
-      })}
     </View>
   );
 }
@@ -240,6 +207,20 @@ function SearchField({ prompt, query, onChange }: { prompt: string; query: strin
 const noResults = (query: string) => <NoResultsState query={query.trim()} />;
 
 type MenuOpener = (items: MenuItem[], at: Point) => void;
+
+function CardCell({ index, count, inset, children }: { index: number; count: number; inset: number; children: ReactNode }) {
+  const theme = useTheme();
+  const first = index === 0;
+  const last = index === count - 1;
+  return (
+    <View style={[styles.card, { backgroundColor: theme.groupFill }, first ? styles.cardTop : null, last ? styles.cardBottom : null]}>
+      {children}
+      {last ? null : <View style={[styles.cardDivider, { marginLeft: inset, backgroundColor: theme.separator }]} />}
+    </View>
+  );
+}
+
+const cardInset = (iconSize: number) => space.l + iconSize + space.m;
 
 function SectionHeader({ title }: { title: string }) {
   const theme = useTheme();
@@ -282,7 +263,11 @@ function HistoryList({ query, bottom, onMenu }: { query: string; bottom: number;
         {...frame?.list(false)}
         contentContainerStyle={{ paddingBottom: bottom }}
         renderSectionHeader={({ section }) => <SectionHeader title={section.title} />}
-        renderItem={({ item }) => <HistoryRow entry={item} iconSize={iconSize} onMenu={onMenu} onDelete={() => remove([item])} />}
+        renderItem={({ item, index, section }) => (
+          <CardCell index={index} count={section.data.length} inset={cardInset(iconSize)}>
+            <HistoryRow entry={item} iconSize={iconSize} onMenu={onMenu} onDelete={() => remove([item])} />
+          </CardCell>
+        )}
         onEndReached={failed ? undefined : loadMoreHistory}
         onEndReachedThreshold={2}
       />
@@ -316,14 +301,14 @@ function HistoryRow({ entry, iconSize, onMenu, onDelete }: { entry: HistoryEntry
 function LibraryRow({ title, label, icon, onPress, onLongPress, hint = "Opens the page.", children }: { title: string; label?: string; icon: ReactNode; onPress: () => void; onLongPress?: (at: Point) => void; hint?: string; children?: ReactNode }) {
   const theme = useTheme();
   return (
-    <Pressable
+    <Press kind="row"
       accessibilityRole="button"
       accessibilityLabel={label}
       accessibilityHint={hint}
       onPress={onPress}
       onLongPress={onLongPress ? (event) => onLongPress({ x: event.nativeEvent.pageX, y: event.nativeEvent.pageY }) : undefined}
       delayLongPress={tabsMotion.longPress}
-      style={({ pressed }) => [styles.row, pressed ? { backgroundColor: theme.rowHighlight } : null]}
+      style={styles.row}
     >
       <View style={styles.icon}>{icon}</View>
       <View style={styles.label}>
@@ -332,7 +317,7 @@ function LibraryRow({ title, label, icon, onPress, onLongPress, hint = "Opens th
         </Text>
         {children}
       </View>
-    </Pressable>
+    </Press>
   );
 }
 
@@ -356,7 +341,11 @@ function BookmarkList({ bookmarks, query, bottom, onMenu }: { bookmarks: Bookmar
       {...frame?.list(false)}
       contentContainerStyle={{ paddingBottom: bottom }}
       renderSectionHeader={({ section }) => (section.title ? <SectionHeader title={section.title} /> : null)}
-      renderItem={({ item }) => <BookmarkRow item={item} iconSize={iconSize} onMenu={onMenu} />}
+      renderItem={({ item, index, section }) => (
+        <CardCell index={index} count={section.data.length} inset={cardInset(iconSize)}>
+          <BookmarkRow item={item} iconSize={iconSize} onMenu={onMenu} />
+        </CardCell>
+      )}
     />
   );
 }
@@ -373,7 +362,11 @@ function BookmarkFolder({ folder, bottom, onMenu }: { folder: BookmarkItem | nul
       keyExtractor={(item) => item.key}
       {...frame?.list(false)}
       contentContainerStyle={{ paddingBottom: bottom }}
-      renderItem={({ item }) => <BookmarkRow item={item} iconSize={iconSize} onMenu={onMenu} />}
+      renderItem={({ item, index }) => (
+        <CardCell index={index} count={children.length} inset={cardInset(iconSize)}>
+          <BookmarkRow item={item} iconSize={iconSize} onMenu={onMenu} />
+        </CardCell>
+      )}
     />
   );
 }
@@ -413,6 +406,7 @@ function DownloadList({ bottom, onMenu }: { bottom: number; onMenu: MenuOpener }
   const running = useRunningDownloads((s) => s.running);
   const failed = useDownloadOutcomes((s) => s.failed);
   const [refreshing, setRefreshing] = useState(false);
+  const iconSize = useRowIcon();
   useEffect(() => {
     if (!open) return;
     void loadDownloads();
@@ -432,16 +426,21 @@ function DownloadList({ bottom, onMenu }: { bottom: number; onMenu: MenuOpener }
         {running.length ? (
           <View testID="libraryRunning">
             <SectionHeader title={DOWNLOADS_IN_PROGRESS} />
-            {running.map((row) => (
-              <RunningRow key={row.id} row={row} />
+            {running.map((row, index) => (
+              <CardCell key={row.id} index={index} count={running.length} inset={cardInset(iconSize)}>
+                <RunningRow row={row} />
+              </CardCell>
             ))}
           </View>
         ) : null}
         {failed.length ? (
           <View testID="libraryFailed">
             {headers.failed ? <SectionHeader title={FAILED_DOWNLOADS} /> : null}
-            {failed.map((entry) => (
-              <FailedRow key={entry.id} entry={entry} onMenu={onMenu} />
+            {headers.failed ? null : <View style={styles.cardGap} />}
+            {failed.map((entry, index) => (
+              <CardCell key={entry.id} index={index} count={failed.length} inset={cardInset(iconSize)}>
+                <FailedRow entry={entry} onMenu={onMenu} />
+              </CardCell>
             ))}
           </View>
         ) : null}
@@ -457,7 +456,11 @@ function DownloadList({ bottom, onMenu }: { bottom: number; onMenu: MenuOpener }
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}
       contentContainerStyle={{ paddingBottom: bottom }}
       ListHeaderComponent={header}
-      renderItem={({ item }) => <DownloadRow file={item} onMenu={onMenu} />}
+      renderItem={({ item, index }) => (
+        <CardCell index={index} count={files.length} inset={cardInset(iconSize)}>
+          <DownloadRow file={item} onMenu={onMenu} />
+        </CardCell>
+      )}
     />
   );
 }
@@ -491,9 +494,9 @@ function FailedRow({ entry, onMenu }: { entry: FailedDownload; onMenu: MenuOpene
           </Text>
         </Pressable>
         {canRetry ? (
-          <Tappable kind="text" testID="libraryFailedRetry" label={retryDownloadLabel(entry.fileName)} hitSlop={RETRY_SLOP} onPress={() => retryDownload(entry.id)} style={[styles.retry, { backgroundColor: theme.fieldFill }]}>
+          <Press kind="text" testID="libraryFailedRetry" label={retryDownloadLabel(entry.fileName)} hitSlop={RETRY_SLOP} onPress={() => retryDownload(entry.id)} style={[styles.retry, { backgroundColor: theme.fieldFill }]}>
             <Text style={[font.footnote, styles.bold, { color: theme.label }]}>{actionWords.retry}</Text>
-          </Tappable>
+          </Press>
         ) : null}
       </View>
     </SwipeToDelete>
@@ -523,9 +526,9 @@ function RunningRow({ row }: { row: RunningDownload }) {
           <View testID="libraryRunningBar" style={[styles.fill, { backgroundColor: theme.spaceAccentInk, width: fraction === null ? RUNNING_UNKNOWN_SHARE : `${Math.round(fraction * 100)}%` }, fraction === null ? styles.fillUnknown : null]} />
         </View>
       </View>
-      <Tappable kind="icon" testID="libraryRunningCancel" label={cancelDownloadLabel(row.fileName)} onPress={() => cancelDownload(row.id)} style={styles.cancel}>
+      <Press kind="icon" testID="libraryRunningCancel" label={cancelDownloadLabel(row.fileName)} onPress={() => cancelDownload(row.id)} style={styles.cancel}>
         <Symbol name="xmarkCircleFill" size={libraryLayout.runningCancelGlyph} color={theme.secondaryLabel} />
-      </Tappable>
+      </Press>
     </View>
   );
 }
@@ -571,10 +574,6 @@ const styles = StyleSheet.create({
   end: { alignItems: "flex-end" },
   title: { flexShrink: 1, textAlign: "center" },
   bold: { fontWeight: "600" },
-  switcher: { flexDirection: "row", alignSelf: "center", paddingHorizontal: space.hair, marginTop: space.xs - SWITCHER_FILL_INSET, marginBottom: -SWITCHER_FILL_INSET },
-  switcherFill: { position: "absolute", left: 0, right: 0, top: SWITCHER_FILL_INSET, bottom: SWITCHER_FILL_INSET, borderRadius: radius.field - space.xs, ...smoothCorners },
-  segmentSlot: { minWidth: libraryLayout.drawnSwitcherSegment, height: controlSize.hitTarget, alignItems: "center", justifyContent: "center" },
-  segment: { minWidth: libraryLayout.drawnSwitcherSegment, height: libraryLayout.drawnSwitcherHeight, alignItems: "center", justifyContent: "center", borderRadius: radius.field - space.xs - space.hair, ...smoothCorners },
   search: {
     flexDirection: "row",
     alignItems: "center",
@@ -588,7 +587,12 @@ const styles = StyleSheet.create({
   input: { flex: 1, paddingVertical: space.s },
   historyError: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.s, paddingHorizontal: space.l },
   section: { paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xs, fontWeight: "600" },
-  row: { flexDirection: "row", alignItems: "flex-start", gap: space.m, paddingHorizontal: space.l, paddingVertical: space.s, marginHorizontal: space.s, borderRadius: radius.row },
+  row: { flexDirection: "row", alignItems: "flex-start", gap: space.m, paddingHorizontal: space.l, paddingVertical: space.s },
+  card: { marginHorizontal: space.l, overflow: "hidden" },
+  cardTop: { borderTopLeftRadius: settingsLayout.groupRadius, borderTopRightRadius: settingsLayout.groupRadius, ...smoothCorners },
+  cardBottom: { borderBottomLeftRadius: settingsLayout.groupRadius, borderBottomRightRadius: settingsLayout.groupRadius, ...smoothCorners },
+  cardDivider: { height: StyleSheet.hairlineWidth },
+  cardGap: { height: space.l },
   icon: { paddingTop: space.tight, alignSelf: "flex-start" },
   label: { flex: 1, gap: space.hair },
   subtitle: { flexDirection: "row", alignItems: "center", gap: space.xs },

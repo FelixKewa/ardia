@@ -10,9 +10,24 @@ pub fn move_to_trash(path: &str) -> Trashed {
     os::move_to_trash(path)
 }
 
-pub fn open_file_path(path: &str) -> bool {
+pub type Opening = futures::future::BoxFuture<'static, bool>;
+
+pub fn open_file_path(path: &str) -> Opening {
     let path = Path::new(path);
-    path.is_absolute() && os::open(path)
+    if !path.is_absolute() {
+        return Box::pin(std::future::ready(false));
+    }
+    opening(os::open(path))
+}
+
+#[cfg(target_os = "macos")]
+fn opening(opening: Opening) -> Opening {
+    opening
+}
+
+#[cfg(not(target_os = "macos"))]
+fn opening(opened: bool) -> Opening {
+    Box::pin(std::future::ready(opened))
 }
 
 pub fn reveal_path(path: &str) -> bool {
@@ -25,6 +40,7 @@ pub(crate) mod freedesktop {
     use std::path::PathBuf;
 
     const KEPT_IN_URIS: &[u8] = b"-_.~/";
+    #[cfg(unix)]
     const NAME_ATTEMPTS: u32 = 1000;
 
     pub(crate) fn percent_encoded(bytes: &[u8]) -> String {
@@ -90,6 +106,7 @@ pub(crate) mod freedesktop {
     #[cfg(unix)]
     pub(crate) use on_unix::{find_landed, local_deletion_date, trash_into};
 
+    #[cfg(not(windows))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum NotTrashed {
         Unsafe,
@@ -396,10 +413,13 @@ mod os {
         }
     }
 
-    pub fn open(path: &Path) -> bool {
-        ardia_engine::macos::platform::open_path(path).unwrap_or_else(|problem| {
-            log::warn!("couldn't open a file: {problem}");
-            false
+    pub fn open(path: &Path) -> super::Opening {
+        let opening = ardia_engine::macos::platform::open_path(path);
+        Box::pin(async move {
+            opening.await.unwrap_or_else(|problem| {
+                log::warn!("couldn't open a file: {problem}");
+                false
+            })
         })
     }
 
@@ -1085,7 +1105,9 @@ mod tests {
 
     #[test]
     fn a_relative_path_is_never_opened_revealed_or_trashed() {
-        assert!(!super::open_file_path("relative/file.txt"));
+        assert!(!futures::executor::block_on(super::open_file_path(
+            "relative/file.txt"
+        )));
         assert!(!super::reveal_path("relative/file.txt"));
         assert_eq!(
             super::move_to_trash("relative/file.txt"),

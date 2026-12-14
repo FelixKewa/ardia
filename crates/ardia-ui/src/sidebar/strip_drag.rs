@@ -9,6 +9,7 @@ use crate::sidebar::drag::{
     PreviewLook, SPLIT_HOLD_MS, SPLIT_REST_SLOP, SPLIT_STAGE_MS, SplitHalf,
 };
 use crate::sidebar::drag_motion::{MORPH_OMEGA, Preview, ROOM_OMEGA, Slide, aim_preview};
+use crate::sidebar::motion_clock;
 use crate::sidebar::strip_layout::{GAP, STRIP_HEIGHT, Slot};
 
 pub const INCOMING_REACH: f32 = 24.0;
@@ -342,10 +343,6 @@ pub fn begin_local(window: &WindowId, tab: &TabId, from_split: Vec<TabId>, point
             },
         );
     });
-}
-
-pub fn local_active(window: &WindowId) -> bool {
-    with(|c| c.locals.contains_key(window))
 }
 
 pub fn local_dragged(window: &WindowId) -> Option<TabId> {
@@ -894,14 +891,15 @@ pub const EXTERNAL_LINGER: Duration = Duration::from_millis(200);
 
 pub fn external_moved(window: &WindowId, point: (f32, f32)) {
     with(|c| {
-        c.external.insert(window.clone(), (point, Instant::now()));
+        c.external
+            .insert(window.clone(), (point, motion_clock::now()));
     });
 }
 
 pub fn external(window: &WindowId) -> Option<(f32, f32)> {
     with(|c| {
         let (point, at) = c.external.get(window).copied()?;
-        if at.elapsed() > EXTERNAL_LINGER {
+        if motion_clock::since(at) > EXTERNAL_LINGER {
             c.external.remove(window);
             return None;
         }

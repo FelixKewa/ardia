@@ -172,17 +172,10 @@ fn zen_tiling_shell_mounts_the_window_root_and_leaves_nothing_behind_when_disabl
         .install_from(&zen_source())
         .expect("the reference plugin installs");
     assert_eq!(id, ZEN);
-    for toggle in [
-        AccessToggle::Enabled,
-        AccessToggle::WindowRoot,
-        AccessToggle::TabViewport,
-    ] {
-        assert_eq!(
-            world.manager.set_grant(&id, toggle, true),
-            Ok(true),
-            "{toggle:?}"
-        );
-    }
+    assert_eq!(
+        world.manager.set_grant(&id, AccessToggle::Enabled, true),
+        Ok(true)
+    );
     world.manager.enable(&id).expect("the plugin starts");
     let ctx = world.manager.running(&id).expect("the plugin runs");
     assert!(ctx.effective.window_root && ctx.effective.tab_viewport && ctx.effective.ui_overrides);

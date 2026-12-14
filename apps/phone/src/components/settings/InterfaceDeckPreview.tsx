@@ -83,7 +83,7 @@ export function InterfaceDeckPreview({ choice }: { choice: InterfaceStyleChoice 
 }
 
 const styles = StyleSheet.create({
-  frame: { height: 72, borderRadius: 9, overflow: "hidden", ...smoothCorners },
+  frame: { aspectRatio: 3 / 2, borderRadius: 9, overflow: "hidden", ...smoothCorners },
   scene: { ...StyleSheet.absoluteFill, overflow: "hidden" },
   materialBar: {
     position: "absolute",
@@ -97,9 +97,9 @@ const styles = StyleSheet.create({
   },
   materialField: { flex: 1, height: materialPreviewSize(materialBottomBar.field), flexDirection: "row", alignItems: "center", borderRadius: materialShape.full, paddingLeft: 4 },
   materialControl: { width: materialPreviewSize(materialBottomBar.field), alignItems: "center", justifyContent: "center" },
-  card: { position: "absolute", top: -10, width: "70%", height: 58, borderWidth: StyleSheet.hairlineWidth, borderRadius: 8, justifyContent: "flex-end", padding: space.xs, paddingBottom: 14, gap: 3 },
-  backCard: { left: "5%", height: 48 },
-  middleCard: { left: "13%", height: 53 },
+  card: { position: "absolute", top: "-14%", width: "70%", height: "81%", borderWidth: StyleSheet.hairlineWidth, borderRadius: 8, justifyContent: "flex-end", padding: space.xs, paddingBottom: 14, gap: 3 },
+  backCard: { left: "5%", height: "67%" },
+  middleCard: { left: "13%", height: "74%" },
   frontCard: { right: "5%" },
   line: { height: 2, borderRadius: 1 },
   accentLine: { width: "83%" },

@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -175,22 +174,8 @@ impl SitePanelMotion {
     }
 }
 
-thread_local! {
-    static SITE_PANELS: RefCell<HashMap<String, SitePanelMotion>> = RefCell::new(HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &str) {
-    SITE_PANELS
-        .with(|panels| crate::window::forget::drop_window_keys(&mut panels.borrow_mut(), window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![(
-        "closing::SITE_PANELS",
-        SITE_PANELS
-            .with(|panels| crate::window::forget::count_window_keys(&panels.borrow(), window)),
-    )]
+crate::window::forget::window_state! {
+    static SITE_PANELS: HashMap<String, SitePanelMotion>;
 }
 
 pub fn site_panels(

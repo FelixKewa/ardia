@@ -9,7 +9,7 @@ import { useIncognito, useSelectedTab } from "../../state/tabs/hooks";
 import { isSyncableUrl, type BrowserTab } from "../../state/tabs/tabModels";
 import { shownTone, toolbarIsDark } from "../../lib/pageTone";
 import { usePreferences } from "../../state/settings/hooks";
-import { capsule, controlRadius, floatingBarLayout, iconRoles, isDarkColor, PlateSymbol, PressInPlace, smoothCorners, Symbol, Tappable, useDesign, useSurfaceInk, useTheme, type SymbolName } from "../ui";
+import { capsule, controlRadius, floatingBarLayout, iconRoles, isDarkColor, PlateSymbol, PressInPlace, smoothCorners, Symbol, Press, useDesign, useSurfaceInk, useTheme, type SymbolName } from "../ui";
 import { PressedGlyph } from "../ui/PressInPlace";
 import { ChromeGlass } from "../browsing/ChromeGlass";
 import { AddressFace } from "../browsing/AddressFace";
@@ -88,9 +88,9 @@ function RoundButton({ icon, label, dark, incognito, enabled, onPress, buttonRef
 
 function AddressCapsule({ tab, dark, sidebarShown, onToggleSidebar }: { tab: BrowserTab | null; dark: boolean; sidebarShown: boolean; onToggleSidebar: () => void }) {
   const toggle = (
-    <Tappable kind="icon" scales={false} label={sidebarShown ? "Hide Sidebar" : "Show Sidebar"} onPress={onToggleSidebar} style={styles.sidebarButton}>
+    <Press kind="icon" label={sidebarShown ? "Hide Sidebar" : "Show Sidebar"} onPress={onToggleSidebar} style={styles.sidebarButton}>
       <PlateSymbol name={iconRoles.sidebar} size={DUO.sidebarGlyph} role="foregroundPrimary" />
-    </Tappable>
+    </Press>
   );
   return <DuoAddressField layout="toolbar" tab={tab} dark={dark} leading={toggle} onPress={tab ? editPageQuery : newTab} />;
 }
@@ -118,12 +118,12 @@ export function DuoAddressField({ layout, tab, dark, leading, onPress }: { layou
 function NewTabFace({ style, onPress }: { style: StyleProp<ViewStyle>; onPress: () => void }) {
   const ink = useSurfaceInk().chrome;
   return (
-    <Tappable testID="duoNewTab" kind="text" scales={false} label={actionWords.newTab} onPress={onPress} style={style}>
+    <Press testID="duoNewTab" kind="text" label={actionWords.newTab} onPress={onPress} style={style}>
       <Symbol name={iconRoles.newTab} size={floatingBarLayout.siteIcon} color={ink.secondary} />
       <Text testID="duoHost" maxFontSizeMultiplier={floatingBarLayout.maxTextScale} numberOfLines={1} style={[styles.newTabLabel, { color: ink.secondary }]}>
         {actionWords.newTab}
       </Text>
-    </Tappable>
+    </Press>
   );
 }
 

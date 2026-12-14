@@ -8,6 +8,7 @@ use ardia_state::settings::{NewTabLinksOpenIn, PeekModifier};
 use ardia_state::windows::WindowKind;
 use ardia_state::{BrowserState, TabId, WindowId};
 use ardia_telemetry::Consent;
+use ardia_ui::{HostCommand, UiHost};
 
 use crate::coordinator::AppCoordinator;
 use crate::peek_links::{KEY_SHIFT, MouseUp};
@@ -138,7 +139,7 @@ impl AppCoordinator {
         let state = self.store().snapshot();
         let keys = click_keys(
             &crate::peek_links::last_mouse_up(),
-            Instant::now(),
+            self.clock_now(),
             crate::peek_links::peek_test_hooks(),
         )
         .filter(|_| self.opened_by_click(engine_tab, disposition));
@@ -156,10 +157,7 @@ impl AppCoordinator {
                 match opened.ok().and_then(|outcome| outcome.tab) {
                     Some(peek) => {
                         log::info!("a {disposition} link from {opener} opens in a peek");
-                        self.bridge
-                            .lock()
-                            .link_peeks
-                            .insert(peek.clone(), Instant::now());
+                        self.bridge.lock().set_link_peek(&peek, Instant::now());
                         if disposition == "window" {
                             ardia_telemetry::counts::count("shift_click_window_peeks");
                         }
@@ -182,20 +180,18 @@ impl AppCoordinator {
                     Some(target) => {
                         ardia_telemetry::counts::count("little_ardia_link_rewrites_kept");
                         crate::control_decide::passing_gate(|| {
-                            ardia_ui::UiHost::navigate(
-                                self,
+                            self.send(HostCommand::Navigate(
                                 window.clone(),
                                 opener.clone(),
                                 target.to_owned(),
-                            )
+                            ))
                         });
                     }
-                    None => ardia_ui::UiHost::navigate(
-                        self,
+                    None => self.send(HostCommand::Navigate(
                         window.clone(),
                         opener.clone(),
                         url.to_owned(),
-                    ),
+                    )),
                 }
                 true
             }

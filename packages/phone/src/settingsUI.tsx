@@ -48,6 +48,15 @@ export const SettingsIconTile = piece<SettingsPieceProps & { systemImage: string
 
 export const SettingsRowLabel = piece<SettingsPieceProps & { title: string; systemImage: string; tint: SettingsTintName }>("SettingsRowLabelView");
 
+type PageZoomStepperProps = { percent: string; context: string; canIncrement: boolean; canDecrement: boolean };
+type PageZoomStep = { direction: -1 | 1; context: string };
+
+const NativePageZoomStepper = piece<SettingsPieceProps & PageZoomStepperProps & { onStep: (event: { nativeEvent: PageZoomStep }) => void }>("PageZoomStepperView");
+
+export function PageZoomStepper({ onStep, ...props }: PageZoomStepperProps & { onStep: (direction: -1 | 1, context: string) => void }) {
+  return createElement(NativePageZoomStepper, { ...props, onStep: ({ nativeEvent }) => onStep(nativeEvent.direction, nativeEvent.context) });
+}
+
 export const SettingsHeroContent = piece<SettingsPieceProps & { title: string; subtitle: string; subtitleIsWarning?: boolean; systemImage: string; tint: SettingsTintName }>("SettingsHeroContentView");
 
 export const SetupStepRow = piece<SettingsPieceProps & { number: number; title: string; detail: string; progress: SetupProgress }>("SetupStepRowView");
@@ -154,6 +163,8 @@ export const profileLook = (look: LookColors & { usesGlass?: boolean }) =>
   ardia("profileLook", { color: look.color ?? null, themeColors: look.themeColors ?? [], darkThemeColors: look.darkThemeColors ?? null, usesGlass: look.usesGlass ?? true });
 
 export const navigationBarBackButtonHidden = (hidden: boolean) => ardia("navigationBarBackButtonHidden", { hidden });
+
+export const navigationBarHidden = (hidden: boolean) => ardia("navigationBarHidden", { hidden });
 
 export const minListRowHeight = (height: number) => ardia("minListRowHeight", { height });
 

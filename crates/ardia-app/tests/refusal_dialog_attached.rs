@@ -13,6 +13,8 @@ fn main() {
     feature = "attached-harness"
 ))]
 fn main() {
+    #[cfg(target_os = "linux")]
+    os::check_capture_waits_for_a_drawn_frame();
     if !harness::run() {
         return;
     }
@@ -381,6 +383,58 @@ mod os {
     const RETURN: u32 = 0xff0d;
     const ESCAPE: u32 = 0xff1b;
 
+    fn drew_something(rgb: &[u8]) -> bool {
+        let (pixels, _) = rgb.as_chunks::<3>();
+        pixels
+            .first()
+            .is_some_and(|first| pixels.iter().any(|pixel| pixel != first))
+    }
+
+    fn first_drawn_frame(
+        wait: impl FnOnce(&mut dyn FnMut() -> bool),
+        mut grab: impl FnMut() -> Option<Vec<u8>>,
+    ) -> Vec<u8> {
+        let mut frame = Vec::new();
+        wait(&mut || {
+            frame = grab().unwrap_or_default();
+            drew_something(&frame)
+        });
+        frame
+    }
+
+    pub fn check_capture_waits_for_a_drawn_frame() {
+        let blank = vec![40, 40, 40, 40, 40, 40];
+        let tinted = vec![200, 30, 90, 200, 30, 90];
+        let drawn = vec![40, 40, 40, 250, 250, 250];
+        assert!(!drew_something(&[]));
+        assert!(!drew_something(&blank));
+        assert!(
+            !drew_something(&tinted),
+            "one colour over every pixel is still a blank window"
+        );
+        assert!(drew_something(&drawn));
+        let mut frames = vec![None, Some(blank), Some(tinted), Some(drawn.clone())].into_iter();
+        let mut grabs = 0;
+        let mut turns = 0;
+        let captured = first_drawn_frame(
+            |done| {
+                while !done() {
+                    turns += 1;
+                }
+            },
+            || {
+                grabs += 1;
+                frames
+                    .next()
+                    .expect("a drawn frame before the frames run out")
+            },
+        );
+        assert_eq!(captured, drawn, "capture keeps the first drawn frame");
+        assert_eq!(grabs, 4, "capture grabs again after every undrawn frame");
+        assert_eq!(turns, 3, "capture pumps the loop between grabs");
+        eprintln!("refusal_dialog_attached: capture waits for a drawn frame");
+    }
+
     impl Host {
         pub fn new() -> Option<Host> {
             let required = std::env::var_os("GPUI_ATTACHED_REQUIRE_DISPLAY").is_some();
@@ -590,9 +644,7 @@ mod os {
             String::from_utf8(clipboard.value).expect("UTF8_STRING contains UTF-8")
         }
 
-        pub fn capture(&self, shown: &Shown, path: &std::path::Path) {
-            let window = Self::window(shown);
-            let geometry = self.input.get_geometry(window).unwrap().reply().unwrap();
+        fn window_rgb(&self, window: xproto::Window, width: u16, height: u16) -> Option<Vec<u8>> {
             let image = self
                 .input
                 .get_image(
@@ -600,27 +652,36 @@ mod os {
                     window,
                     0,
                     0,
-                    geometry.width,
-                    geometry.height,
+                    width,
+                    height,
                     u32::MAX,
                 )
-                .unwrap()
+                .ok()?
                 .reply()
-                .unwrap();
-            let pixels = usize::from(geometry.width) * usize::from(geometry.height);
+                .ok()?;
+            let pixels = usize::from(width) * usize::from(height);
             assert_eq!(
                 image.data.len(),
                 pixels * 4,
                 "a 32-bit Z pixmap of the dialog"
             );
-            let rgb: Vec<u8> = image
-                .data
-                .chunks_exact(4)
-                .flat_map(|bgrx| [bgrx[2], bgrx[1], bgrx[0]])
-                .collect();
-            assert!(
-                rgb.iter().any(|channel| *channel != rgb[0]),
-                "the dialog drew something"
+            Some(
+                image
+                    .data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|&[blue, green, red, _]| [red, green, blue])
+                    .collect(),
+            )
+        }
+
+        pub fn capture(&self, shown: &Shown, path: &std::path::Path) {
+            let window = Self::window(shown);
+            let geometry = self.input.get_geometry(window).unwrap().reply().unwrap();
+            let rgb = first_drawn_frame(
+                |drawn| self.pump_until(drawn, "the dialog to draw into its X11 window"),
+                || self.window_rgb(window, geometry.width, geometry.height),
             );
             image::RgbImage::from_raw(u32::from(geometry.width), u32::from(geometry.height), rgb)
                 .expect("the pixels fill the image")

@@ -342,8 +342,7 @@ export function fixesFilm({ id, release, before, channel, segments }: FixesFilm)
     const out = interpolate(frame, [INTRO - 20, INTRO], [1, 0], clamp);
     return (
       <AbsoluteFill style={{ justifyContent: "center", paddingLeft: 140, opacity: out }}>
-        <div style={{ ...label, fontSize: 26, color: color.blue, ...rise(4) }}>{`${channel === "stable" ? "Stable" : "Nightly"} · before and after`}</div>
-        <div style={{ marginTop: 20, fontFamily: font.poster, fontWeight: 860, fontStretch: "75%", fontSize: 230, lineHeight: 0.9, color: color.ink, ...rise(12) }}>
+        <div style={{ fontFamily: font.poster, fontWeight: 860, fontStretch: "75%", fontSize: 230, lineHeight: 0.9, color: color.ink, ...rise(12) }}>
           Ardia
         </div>
         <div style={{ marginTop: 18, fontFamily: font.poster, fontWeight: 700, fontStretch: "87.5%", fontSize: 92, color: color.stamp, ...rise(24) }}>{release}</div>

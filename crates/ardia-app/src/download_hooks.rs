@@ -66,10 +66,6 @@ pub fn claim_download(id: &str) {
     with_hooks(|hooks| hooks.handled.insert(id, HANDLED_CAP));
 }
 
-pub fn set_download_claimant(claimant: Option<Claimant>) {
-    with_hooks(|hooks| hooks.claimant = claimant);
-}
-
 pub fn remember_download_move(id: &str, from: &str, to: &str) {
     if let Some(mover) = with_hooks(|hooks| hooks.mover.clone()) {
         mover.remember_move(id, from, to);

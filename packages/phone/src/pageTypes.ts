@@ -36,6 +36,7 @@ export type PageState = PageNavigationState & {
   isLive: boolean;
   isPrivate: boolean;
   document?: number;
+  navigationGeneration?: number;
 };
 
 export type PageTone = { top: string | null; bottom: string | null; barDark?: boolean };

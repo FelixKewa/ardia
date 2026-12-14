@@ -128,10 +128,6 @@ impl<T> Responder<T> {
     pub fn send(self, result: EngineResult<T>) {
         let _ = self.sender.send(result);
     }
-
-    pub fn is_wanted(&self) -> bool {
-        !self.sender.is_canceled()
-    }
 }
 
 #[derive(Default, PartialEq, Eq)]

@@ -252,7 +252,7 @@ pub fn install(coordinator_ref: Weak<AppCoordinator>) {
 
 impl AppCoordinator {
     pub(crate) fn navigate_from_page(&self, tab: TabId, direction: PageDirection) {
-        use ardia_ui::UiHost;
+        use ardia_ui::{HostCommand, UiHost};
         let state = self.store.snapshot();
         let Some(listed) = state.tab(tab.as_str()) else {
             return;
@@ -266,8 +266,8 @@ impl AppCoordinator {
         }
         let webkit = crate::webkit::page::has(&tab);
         match direction {
-            PageDirection::Back => self.go_back(tab),
-            PageDirection::Forward => self.go_forward(tab),
+            PageDirection::Back => self.send(HostCommand::GoBack(tab)),
+            PageDirection::Forward => self.send(HostCommand::GoForward(tab)),
         }
         if webkit {
             crate::webkit::telemetry::note_webkit_count("mouseNavigation");

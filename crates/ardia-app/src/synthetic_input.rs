@@ -369,23 +369,26 @@ fn parse_action(action: &Value, steps: &mut Vec<Step>) -> Result<(), String> {
                     modifiers: mods,
                 });
             }
-            if kind != "up" {
-                steps.push(Step::Down {
-                    x,
-                    y,
-                    button,
-                    clicks,
-                    modifiers: mods,
-                });
-            }
-            if kind != "down" {
-                steps.push(Step::Up {
-                    x,
-                    y,
-                    button,
-                    clicks,
-                    modifiers: mods,
-                });
+            let first = if kind == "click" { 1 } else { clicks };
+            for count in first..=clicks {
+                if kind != "up" {
+                    steps.push(Step::Down {
+                        x,
+                        y,
+                        button,
+                        clicks: count,
+                        modifiers: mods,
+                    });
+                }
+                if kind != "down" {
+                    steps.push(Step::Up {
+                        x,
+                        y,
+                        button,
+                        clicks: count,
+                        modifiers: mods,
+                    });
+                }
             }
         }
         "scroll" if action.get("native").and_then(Value::as_bool) == Some(true) => {
@@ -605,6 +608,7 @@ pub fn native_key_code(key: &str) -> Option<u16> {
     })
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn native_key_characters(keystroke: &Keystroke) -> Option<(String, String)> {
     let m = keystroke.modifiers;
     let special = |code: u32| char::from_u32(code).map(String::from);
@@ -1156,6 +1160,22 @@ mod tests {
             other => panic!("expected a press, got {other:?}"),
         }
         assert!(matches!(steps[2], Step::Up { clicks: 1, .. }));
+    }
+
+    #[test]
+    fn a_double_click_presses_twice_counting_up_like_a_person() {
+        let steps = parse(&json!({ "type": "click", "x": 10, "y": 20, "clicks": 2 })).unwrap();
+        let counts: Vec<(bool, usize)> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Down { clicks, .. } => Some((true, *clicks)),
+                Step::Up { clicks, .. } => Some((false, *clicks)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, [(true, 1), (false, 1), (true, 2), (false, 2)]);
+        let pressed = parse(&json!({ "type": "down", "x": 10, "y": 20, "clicks": 2 })).unwrap();
+        assert!(matches!(pressed[..], [Step::Down { clicks: 2, .. }]));
     }
 
     #[test]

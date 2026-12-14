@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use crate::content::load_fill::ease_enter;
-use crate::content::toolbar::ToolbarInk;
+use crate::content::toolbar::{ToolbarInk, reload_enabled};
 use crate::host::UiHost;
 use crate::look::Palette;
 use crate::msg::{Emit, Msg};
@@ -145,11 +145,6 @@ pub fn reload_poses(loading: bool, since: Option<Duration>) -> (Pose, Pose) {
         x: 0.0,
     };
     (reload, stop)
-}
-
-pub fn breathe_level(elapsed: Duration) -> f32 {
-    let t = elapsed.as_secs_f32() / BREATHE_CYCLE.as_secs_f32();
-    (1.0 - (std::f32::consts::TAU * t.fract()).cos()) / 2.0
 }
 
 pub fn handoff_poses(direction: i32, elapsed: Duration) -> (Pose, Pose) {
@@ -619,7 +614,7 @@ pub fn reload_click(tab: &Tab, loading: bool, platform: bool, shift: bool) -> Ms
 }
 
 pub fn reload_middle_click(tab: &Tab, platform: bool, shift: bool, alt: bool) -> Vec<Msg> {
-    if tab.url.is_empty() {
+    if !reload_enabled(tab) {
         return Vec::new();
     }
     let background = open_mode_for(platform, shift, alt, true) == OpenMode::Background;
@@ -676,7 +671,7 @@ impl RenderOnce for ReloadButton {
             window.request_animation_frame();
         }
         let (reload, stop) = reload_poses(loading, since);
-        let enabled = self.tab.as_ref().is_some_and(|tab| !tab.url.is_empty());
+        let enabled = self.tab.as_deref().is_some_and(reload_enabled);
         let color = if enabled {
             self.ink.icon
         } else {
@@ -802,8 +797,6 @@ mod tests {
             (reload.opacity, reload.rotation, stop.opacity),
             (1.0, 0.0, 0.0)
         );
-        assert!(breathe_level(Duration::ZERO).abs() < 1e-6);
-        assert!((breathe_level(BREATHE_CYCLE / 2) - 1.0).abs() < 1e-4);
     }
 
     #[test]

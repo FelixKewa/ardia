@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::primitives::a11y::{Accessible, Role};
 use crate::scale::px;
+use crate::sidebar::motion_clock;
 use ardia_state::bookmarks::{BookmarkNode, BookmarkTree};
 use ardia_state::settings::{BookmarksBar as BarMode, SettingsPatch};
 use ardia_state::windows::{BrowserWindow, Popover, WindowKind};
@@ -24,7 +25,7 @@ use gpui::{
 
 use self::fit::{ItemHit, Spot, ZoneItem};
 use crate::content::toolbar::{ToolbarInk, ink};
-use crate::host::{NativeMenuItem, UiHost, UtilityWindowKind};
+use crate::host::{HostCommand, NativeMenuItem, UiHost, UtilityWindowKind};
 use crate::look::Palette;
 use crate::msg::{Emit, Msg};
 use crate::pages::bookmarks::edits;
@@ -160,7 +161,7 @@ impl BarUi {
     }
 
     fn retire(&mut self, keep: impl Fn(&Panel) -> bool) {
-        let now = Instant::now();
+        let now = motion_clock::now();
         self.hover_generation += 1;
         self.aim_from = None;
         self.aim_hold = None;
@@ -219,7 +220,7 @@ impl BarUi {
         } else {
             self.sprung || sprung
         };
-        let now = Instant::now();
+        let now = motion_clock::now();
         self.closing
             .retain(|(gone, _)| appear_key(gone) != appear_key(&panel));
         self.appear.insert(appear_key(&panel), now);
@@ -237,7 +238,8 @@ impl BarUi {
             return;
         }
         if self.last_closed.as_ref().is_some_and(|(key, at)| {
-            key == &panel.key && at.elapsed() < Duration::from_millis(fit::TOGGLE_CLOSE_MS)
+            key == &panel.key
+                && motion_clock::since(*at) < Duration::from_millis(fit::TOGGLE_CLOSE_MS)
         }) {
             return;
         }
@@ -250,7 +252,7 @@ impl BarUi {
 
     pub fn close_all(&mut self, outside: bool) {
         if outside && let Some(root) = self.panels.iter().find(|p| p.level == 0) {
-            self.last_closed = Some((root.key.clone(), Instant::now()));
+            self.last_closed = Some((root.key.clone(), motion_clock::now()));
         }
         self.retire(|_| false);
         self.sprung = false;
@@ -491,7 +493,7 @@ pub fn open_bookmark_url(host: &Arc<dyn UiHost>, window: &WindowId, url: &str, m
             .active_tab(window.as_str())
             .map(|t| t.id.clone());
         if let Some(tab) = active {
-            host.run_bookmarklet(tab, url.trim().to_owned());
+            host.send(HostCommand::RunBookmarklet(tab, url.trim().to_owned()));
         }
         return;
     }
@@ -601,10 +603,6 @@ pub fn restore_arc(
     profile: &ProfileId,
 ) {
     groups::restore_arc_folders(host, holder, Some(window), profile);
-}
-
-pub fn menu_alternate(window: &Window) -> bool {
-    window.modifiers().alt
 }
 
 pub fn show_native(
@@ -748,7 +746,7 @@ fn run_bar_choice(
 impl BarDrag {
     pub fn restarted(&self) -> BarDrag {
         BarDrag {
-            since: Instant::now(),
+            since: motion_clock::now(),
             ..self.clone()
         }
     }
@@ -776,7 +774,7 @@ pub struct BarDrag {
 impl Render for BarDrag {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let p = self.p;
-        let shown = ghost_shown(self.since, Instant::now());
+        let shown = ghost_shown(self.since, motion_clock::now());
         if shown < 1.0 {
             window.request_animation_frame();
         }
@@ -1080,7 +1078,7 @@ impl RenderOnce for BarView {
             Some(Spot::Into(id)) => Some(id.clone()),
             _ => None,
         };
-        let now = Instant::now();
+        let now = motion_clock::now();
         let shown_ids: Vec<BookmarkId> = items
             .iter()
             .take(hidden_from)
@@ -1464,7 +1462,7 @@ fn bar_item(
     let (hover_id, middle_url, menu_id) = (item.id.clone(), item.url.clone(), item.id.clone());
     let drag = BarDrag {
         ui: ctx.ui.clone(),
-        since: Instant::now(),
+        since: motion_clock::now(),
         id: item.id.clone(),
         title: item.title.clone().into(),
         favicon: item.favicon.clone(),
@@ -1813,7 +1811,7 @@ pub fn dragged_tab_ids(window: &WindowId, tab: &TabId, state: &BrowserState) -> 
             .unwrap_or_default();
     }
     let moving = crate::sidebar::drag::with_drag(window.as_str(), |s| {
-        (s.dragging.as_ref() == Some(tab)).then(|| s.moving.to_vec())
+        (&s.tab == tab).then(|| s.moving.to_vec())
     })
     .unwrap_or_default();
     if moving.len() > 1 && moving.contains(tab) {
@@ -2103,11 +2101,12 @@ pub fn run_command(
             let active = state.active_tab(ctx.window.as_str()).map(|t| t.id.clone());
             if let (Some(url), Some(tab)) = (url, active) {
                 if is_bookmarklet(&url) {
-                    ctx.host.run_bookmarklet(tab, url);
+                    ctx.host.send(HostCommand::RunBookmarklet(tab, url));
                 } else if keeps_pinned_page(&state, &ctx.window, OpenMode::Current) {
                     open_beside_pinned_tab(&ctx.host, &ctx.window, &url);
                 } else {
-                    ctx.host.navigate(ctx.window.clone(), tab, url);
+                    ctx.host
+                        .send(HostCommand::Navigate(ctx.window.clone(), tab, url));
                 }
             }
         }

@@ -127,6 +127,18 @@ pub fn glass_shadow(size: GlassShadowSize) -> Vec<gpui::BoxShadow> {
         .collect()
 }
 
+pub const GLASS_SHADOW_CONTROL_LIGHT_ALPHA: f32 = 0.5;
+
+pub fn control_glass_shadow(dark: bool) -> Vec<gpui::BoxShadow> {
+    let mut shadows = glass_shadow(GlassShadowSize::Control);
+    if !dark {
+        for shadow in &mut shadows {
+            shadow.color = shadow.color.opacity(GLASS_SHADOW_CONTROL_LIGHT_ALPHA);
+        }
+    }
+    shadows
+}
+
 pub const CONTROL_GLASS_ID: &str = "control-glass";
 pub const PANEL_GLASS_ID: &str = "panel-glass";
 pub const PINNED_GRID_GLASS_GROUP: u64 = 0x7069_6e6e_6564_6772;
@@ -146,6 +158,63 @@ pub fn liquid_glass_shell(corner: f32, tint: gpui::Hsla) -> Div {
                 .style(LiquidGlassStyle::Regular)
                 .tint(Rgba::from(tint)),
         )
+}
+
+pub fn regular_glass_fill(radius: f32, tint: Option<gpui::Hsla>) -> gpui::AnyElement {
+    let glass = liquid_glass()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .style(LiquidGlassStyle::Regular);
+    match tint {
+        Some(color) => glass.tint(Rgba::from(color)).into_any_element(),
+        None => glass.into_any_element(),
+    }
+}
+
+pub fn clear_glass_plate(
+    id: Option<SharedString>,
+    radius: f32,
+    alpha: f32,
+    tint: Rgba,
+) -> gpui::AnyElement {
+    let glass = liquid_glass()
+        .alpha(alpha)
+        .absolute()
+        .inset_0()
+        .corner_radius(px(radius))
+        .style(LiquidGlassStyle::Clear)
+        .tint(tint);
+    match id {
+        Some(name) => glass.id(name).into_any_element(),
+        None => glass.into_any_element(),
+    }
+}
+
+pub fn vibrancy_backdrop(
+    material: gpui::VisualEffectMaterial,
+    id: &'static str,
+    radius: f32,
+    keep_active: bool,
+    appearance: gpui::BackdropAppearance,
+    layers: gpui::VisualEffectLayers,
+    under: Rgba,
+) -> gpui::Stateful<gpui::VisualEffect> {
+    gpui::visual_effect(material)
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .state(if keep_active {
+            gpui::VisualEffectState::Active
+        } else {
+            gpui::VisualEffectState::FollowsWindowActiveState
+        })
+        .emphasized(true)
+        .appearance(appearance)
+        .layers(layers)
+        .bg(under)
 }
 
 pub fn pinned_grid_glass_group(profile: &str) -> u64 {
@@ -183,10 +252,6 @@ impl Element for ControlGlassLayer {
 
     fn id(&self) -> Option<ElementId> {
         Some(ElementId::Name(SharedString::new_static(CONTROL_GLASS_ID)))
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
     }
 
     fn request_layout(
@@ -261,7 +326,7 @@ fn control_glass_in(look: &Look, radius: f32, state: GlassState, group: Option<u
         .absolute()
         .inset_0()
         .rounded(px(radius))
-        .shadow(glass_shadow(GlassShadowSize::Control))
+        .shadow(control_glass_shadow(look.dark))
         .shadow_outside_only()
         .child(ControlGlassLayer {
             radius: px(radius),

@@ -61,40 +61,16 @@ struct FieldBounds {
     toolbar: HashMap<TabId, Bounds<Pixels>>,
 }
 
+crate::window::forget::window_state! {
+    static SLIDES: HashMap<String, Slides>;
+    static HELD: HashMap<String, bool>;
+    static FIELD_BOUNDS: HashMap<String, FieldBounds>;
+}
+
 thread_local! {
-    static SLIDES: RefCell<HashMap<String, Slides>> = RefCell::new(HashMap::new());
-    static HELD: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
-    static FIELD_BOUNDS: RefCell<HashMap<String, FieldBounds>> = RefCell::new(HashMap::new());
     static NATIVE_MENUS: Cell<usize> = const { Cell::new(0) };
     static NATIVE_MENU_WINDOWS: RefCell<HashMap<gpui::WindowId, usize>> =
         RefCell::new(HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &str) {
-    SLIDES.with(|slides| crate::window::forget::drop_window_keys(&mut slides.borrow_mut(), window));
-    HELD.with(|held| crate::window::forget::drop_window_keys(&mut held.borrow_mut(), window));
-    FIELD_BOUNDS
-        .with(|bounds| crate::window::forget::drop_window_keys(&mut bounds.borrow_mut(), window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![
-        (
-            "hover_hold::SLIDES",
-            SLIDES
-                .with(|slides| crate::window::forget::count_window_keys(&slides.borrow(), window)),
-        ),
-        (
-            "hover_hold::HELD",
-            HELD.with(|held| crate::window::forget::count_window_keys(&held.borrow(), window)),
-        ),
-        (
-            "hover_hold::FIELD_BOUNDS",
-            FIELD_BOUNDS
-                .with(|bounds| crate::window::forget::count_window_keys(&bounds.borrow(), window)),
-        ),
-    ]
 }
 
 pub fn record_sidebar_field(window: &str, bounds: Bounds<Pixels>) {

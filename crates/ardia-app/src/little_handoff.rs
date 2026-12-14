@@ -164,6 +164,11 @@ pub fn forget_opening(window: &WindowId) {
     });
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn opens_link_over_other_spaces(window: &WindowId, background: bool) -> bool {
+    !background && PENDING.with(|p| p.borrow().link_opens.contains_key(window))
+}
+
 pub fn take_opening(window: &WindowId) -> Opening {
     PENDING.with(|p| {
         let mut pending = p.borrow_mut();
@@ -249,12 +254,14 @@ pub fn app_link_opened_from(tab: Option<ardia_state::TabId>) {
 }
 
 impl crate::coordinator::AppCoordinator {
+    #[cfg(target_os = "macos")]
     pub(crate) fn native_of_window(&self, window: &WindowId) -> Option<usize> {
         let engine_window = self.bridge.try_lock()?.windows.by_left(window).copied()?;
         let native = self.hosted_native_window(engine_window)?;
         Some(native.handle().as_ptr() as usize).filter(|native| *native != 0)
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn close_little_ardia_for_app_link(&self, window: &WindowId) {
         let little = self
             .store()
@@ -382,16 +389,6 @@ mod mac {
 
     fn observe_workspace_activations() {
         unsafe {
-            let workspace: Option<Retained<AnyObject>> =
-                msg_send![class!(NSWorkspace), sharedWorkspace];
-            let Some(workspace) = workspace else {
-                return;
-            };
-            let center: Option<Retained<AnyObject>> = msg_send![&*workspace, notificationCenter];
-            let queue: Option<Retained<AnyObject>> = msg_send![class!(NSOperationQueue), mainQueue];
-            let (Some(center), Some(queue)) = (center, queue) else {
-                return;
-            };
             let block = RcBlock::new(|note: NonNull<AnyObject>| {
                 let info: Option<Retained<AnyObject>> = msg_send![note.as_ref(), userInfo];
                 let key = NSString::from_str("NSWorkspaceApplicationKey");
@@ -399,39 +396,23 @@ mod mac {
                     info.and_then(|info| msg_send![&*info, objectForKey: &*key]);
                 note_active(app);
             });
-            let name = NSString::from_str("NSWorkspaceDidActivateApplicationNotification");
-            let nothing: *const AnyObject = std::ptr::null();
-            let observer: Option<Retained<AnyObject>> = msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: nothing,
-                queue: &*queue,
-                usingBlock: &*block
-            ];
-            std::mem::forget(observer);
+            crate::note_center::observe_forever(
+                crate::note_center::Center::Workspace,
+                "NSWorkspaceDidActivateApplicationNotification",
+                crate::note_center::Queue::Main,
+                &block,
+            );
         }
     }
 
     fn observe_resign_active() {
-        unsafe {
-            let center: Option<Retained<AnyObject>> =
-                msg_send![class!(NSNotificationCenter), defaultCenter];
-            let queue: Option<Retained<AnyObject>> = msg_send![class!(NSOperationQueue), mainQueue];
-            let (Some(center), Some(queue)) = (center, queue) else {
-                return;
-            };
-            let block = RcBlock::new(|_: NonNull<AnyObject>| user_left_ardia());
-            let name = NSString::from_str("NSApplicationDidResignActiveNotification");
-            let nothing: *const AnyObject = std::ptr::null();
-            let observer: Option<Retained<AnyObject>> = msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: nothing,
-                queue: &*queue,
-                usingBlock: &*block
-            ];
-            std::mem::forget(observer);
-        }
+        let block = RcBlock::new(|_: NonNull<AnyObject>| user_left_ardia());
+        crate::note_center::observe_forever(
+            crate::note_center::Center::App,
+            "NSApplicationDidResignActiveNotification",
+            crate::note_center::Queue::Main,
+            &block,
+        );
     }
 
     fn note_active(app: Option<Retained<AnyObject>>) {
@@ -891,6 +872,18 @@ mod tests {
         assert_eq!(returns.left_ardia(), 2);
         assert_eq!(returns.closed(&id("w1"), t0()), Closed::Kept);
         assert_eq!(returns.left_ardia(), 0);
+    }
+
+    #[test]
+    fn preparing_a_link_window_never_consumes_the_handoff_or_marks_a_shortcut() {
+        link_opened(&id("link"), None);
+        summon_opened(&id("shortcut"));
+        assert!(opens_link_over_other_spaces(&id("link"), false));
+        assert!(!opens_link_over_other_spaces(&id("link"), true));
+        assert!(!opens_link_over_other_spaces(&id("shortcut"), false));
+        assert!(take_opening(&id("link")).from_link);
+        assert!(!opens_link_over_other_spaces(&id("link"), false));
+        assert!(take_opening(&id("shortcut")).summoned);
     }
 
     #[test]

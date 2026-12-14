@@ -4,12 +4,8 @@ use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext, point}
 use serde_json::{Map, Value};
 
 use super::page_chrome_counts::{Sharing, sharing_on};
-use super::support::{Browser, tab_row_selector};
+use super::support::{Browser, dot_selector, tab_row_selector};
 use crate::UiHost;
-
-fn dot_selector(profile: &ProfileId) -> &'static str {
-    Box::leak(format!("profile-dot:{}", profile.as_str()).into_boxed_str())
-}
 
 fn frames(browser: &Browser, cx: &mut TestAppContext) {
     for _ in 0..4 {

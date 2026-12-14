@@ -6,6 +6,10 @@ on:
       - ".gitattributes"
       - "apps/browser/**"
       - "crates/**"
+      - "third_party/gpui/**/*.rs"
+      - "third_party/gpui/**/Cargo.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "apps/site/**"
       - "apps/phone/**"
       - "apps/cli/**"
@@ -14,12 +18,13 @@ on:
       - "engine/**"
       - "scripts/**"
       - "extras/**"
-      - "tests/**"
       - "spec/privacy.md"
       - "spec/engine/build.md"
       - "scripts/benchmarks/perf/vs-browsers.md"
       - "apps/site/src/content/release-notes/**"
       - "infra/site/**"
+      - "infra/docs/**"
+      - "infra/hexclave-cli/**"
       - ".agents/**"
       - ".claude/**"
       - ".github/**"
@@ -84,12 +89,14 @@ jobs:
       code: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.code == 'true' }}
       repo: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.repo == 'true' }}
       phone: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.phone == 'true' }}
+      docs: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.docs == 'true' }}
       pin: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.pin == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: github.event_name == 'push'
         with:
           persist-credentials: false
+          sparse-checkout: .github
       - id: filter
         if: github.event_name != 'pull_request' || github.event.pull_request.changed_files < 3000
         continue-on-error: true
@@ -113,7 +120,6 @@ jobs:
               - "spec/engine/build.md"
               - "scripts/lib/**"
               - "scripts/security/**"
-              - "tests/**"
               - "package.json"
               - "pnpm-lock.yaml"
               - "pnpm-workspace.yaml"
@@ -128,6 +134,10 @@ jobs:
               - "scripts/benchmarks/perf/vs-browsers.md"
               - "apps/browser/src/**"
               - "crates/**"
+              - "third_party/gpui/**/*.rs"
+              - "third_party/gpui/**/Cargo.toml"
+              - "Cargo.toml"
+              - "Cargo.lock"
               - "scripts/**"
               - "extras/**"
               - "apps/site/**"
@@ -142,6 +152,8 @@ jobs:
               - "engine/**"
               - "apps/site/src/content/release-notes/**"
               - "infra/site/**"
+              - "infra/docs/**"
+              - "infra/hexclave-cli/**"
               - ".agents/**"
               - ".claude/**"
               - ".github/**"
@@ -153,6 +165,11 @@ jobs:
               - "**/*Tests.swift"
               - "**/test_*.py"
               - "**/*Test.kt"
+            docs:
+              - "apps/docs/**"
+              - "infra/docs/**"
+              - "infra/hexclave-cli/**"
+              - ".github/workflows/checks.yml"
             phone:
               - "apps/phone/**"
               - "packages/phone/**"
@@ -173,9 +190,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - name: Parallel checkout
+        run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/tune-runner
+        with:
+          eatmydata: "true"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
@@ -201,9 +223,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Parallel checkout
+        run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/tune-runner
+        with:
+          eatmydata: "true"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
@@ -212,6 +239,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Repository tests
         run: node --run test:root
+      - name: Verify the Hexclave docs upload
+        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs == 'true') }}
+        run: |
+          npm ci --prefix infra/hexclave-cli --ignore-scripts --no-audit --no-fund
+          infra/docs/deploy.sh build
+          node infra/hexclave-cli/check-docs.mjs
       - name: Verify pinned official plugin artifacts
         if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.pin == 'true') }}
         run: |
@@ -241,9 +274,15 @@ jobs:
       run:
         working-directory: apps/phone
     steps:
+      - name: Parallel checkout
+        working-directory: .
+        run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/tune-runner
+        with:
+          eatmydata: "true"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:

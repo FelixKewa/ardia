@@ -1,16 +1,15 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::primitives::a11y::Accessible;
 use crate::scale::px;
 use ardia_state::tabs::Tab;
+pub use ardia_state::tile_letters::{MAX, MAX_LENGTH, clean_tile_letters};
 use ardia_state::{BrowserState, TabId};
 use gpui::{
     AnchoredPositionMode, AnyElement, App, Bounds, Context, Entity, FontWeight, Hsla, IntoElement,
     MouseButton, ParentElement, Pixels, Render, RenderOnce, Styled, Window, anchored, canvas,
     deferred, div, point, prelude::*,
 };
-use unicode_segmentation::UnicodeSegmentation;
 
 use crate::look::Palette;
 use crate::msg::{Emit, Msg};
@@ -19,8 +18,6 @@ use crate::primitives::text_input::{InputEvent, InputStyle, TextInput};
 use crate::primitives::theme_bridge::hsla;
 use crate::window::chrome::Chrome;
 
-pub const MAX: usize = 2;
-pub const MAX_LENGTH: usize = 24;
 pub const WIDTH: f32 = 236.0;
 pub const PAD: f32 = 8.0;
 pub const GAP: f32 = 8.0;
@@ -29,20 +26,6 @@ pub const WINDOW_MARGIN: f32 = 8.0;
 pub const RADIUS: f32 = 16.0;
 const SECOND_LEVEL: [&str; 9] = ["co", "com", "net", "org", "gov", "edu", "ac", "ne", "or"];
 const SECOND_LEVEL_GO: &str = "go";
-
-fn is_invisible(ch: char) -> bool {
-    matches!(ch as u32,
-        0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F
-        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x2800 | 0x3164
-        | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFF8 | 0x1BCA0..=0x1BCA3
-        | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
-}
-
-fn is_unseen(ch: char) -> bool {
-    ch.is_whitespace()
-        || ch.is_control()
-        || matches!(ch as u32, 0x180E | 0xFEFF | 0xE000..=0xF8FF | 0xF0000..=0x10FFFF)
-}
 
 fn is_letter(ch: char) -> bool {
     ch.is_alphabetic() && !matches!(ch as u32, 0x115F | 0x1160 | 0x3164 | 0xFFA0)
@@ -89,59 +72,31 @@ pub fn tile_letter_of(url: &str, title: &str) -> String {
         .unwrap_or_else(|| "•".to_owned())
 }
 
-fn clean_once(text: &str) -> String {
-    let shown: String = text
-        .chars()
-        .filter(|c| !is_unseen(*c))
-        .collect::<String>()
-        .to_uppercase()
-        .chars()
-        .filter(|c| !is_unseen(*c))
-        .collect();
-    let mut kept = String::new();
-    let mut count = 0;
-    for cluster in shown.graphemes(true) {
-        if count == MAX {
-            break;
-        }
-        let Some(first) = cluster.chars().next() else {
-            continue;
-        };
-        if first.is_control() || (is_invisible(first) && cluster.chars().count() == 1) {
-            continue;
-        }
-        if !cluster.chars().any(|c| !is_invisible(c)) {
-            continue;
-        }
-        if kept.encode_utf16().count() + cluster.encode_utf16().count() > MAX_LENGTH {
-            break;
-        }
-        kept.push_str(cluster);
-        count += 1;
-    }
-    kept
-}
-
-pub fn clean_tile_letters(input: &str) -> Option<String> {
-    let window: String = input.graphemes(true).take(MAX_LENGTH * 64).collect();
-    let mut kept = clean_once(&window);
-    for _ in 0..4 {
-        let again = clean_once(&kept);
-        if again == kept {
-            break;
-        }
-        kept = again;
-    }
-    (!kept.is_empty()).then_some(kept)
+fn site_letter_of(tab: &Tab) -> String {
+    let home = tab.pin_home();
+    let site = if ardia_state::omnibox::url::host_of(home).is_empty() {
+        &tab.url
+    } else {
+        home
+    };
+    tile_letter_of(site, tab.custom_title.as_deref().unwrap_or(&tab.title))
 }
 
 pub fn tile_letters_of(tab: &Tab) -> String {
     tab.tile_letters
         .as_deref()
         .and_then(clean_tile_letters)
-        .unwrap_or_else(|| {
-            tile_letter_of(&tab.url, tab.custom_title.as_deref().unwrap_or(&tab.title))
-        })
+        .unwrap_or_else(|| site_letter_of(tab))
+}
+
+pub fn letters_face(letters: String) -> gpui::Div {
+    div()
+        .debug_selector(|| format!("tile-letter-face:{letters}"))
+        .child(letters)
+}
+
+pub fn tab_letters_face(tab: &Tab) -> gpui::Div {
+    letters_face(tile_letters_of(tab))
 }
 
 pub fn shows_tile_letters(state: &BrowserState, tab: &Tab) -> bool {
@@ -212,9 +167,9 @@ pub fn place(anchor: Option<(f32, f32, f32, f32)>, room: (f32, f32), height: f32
     (top, left)
 }
 
-thread_local! {
-    static OPEN: RefCell<HashMap<String, TabId>> = RefCell::new(HashMap::new());
-    static ANCHORS: RefCell<HashMap<(String, TabId), Bounds<Pixels>>> = RefCell::new(HashMap::new());
+crate::window::forget::window_state! {
+    static OPEN: HashMap<String, TabId>;
+    static ANCHORS: HashMap<(String, TabId), Bounds<Pixels>>;
 }
 
 pub fn open(window: &str, tab: Option<TabId>) {
@@ -233,29 +188,6 @@ pub fn open(window: &str, tab: Option<TabId>) {
 
 pub fn open_tab(window: &str) -> Option<TabId> {
     OPEN.with(|o| o.borrow().get(window).cloned())
-}
-
-pub(crate) fn forget_window(window: &str) {
-    open(window, None);
-    ANCHORS.with(|anchors| {
-        crate::window::forget::drop_window_pairs(&mut anchors.borrow_mut(), window)
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![
-        (
-            "tile_letters::OPEN",
-            usize::from(open_tab(window).is_some()),
-        ),
-        (
-            "tile_letters::ANCHORS",
-            ANCHORS.with(|anchors| {
-                crate::window::forget::count_window_pairs(&anchors.borrow(), window)
-            }),
-        ),
-    ]
 }
 
 pub fn anchor_probe(window: &str, tab: &TabId) -> AnyElement {
@@ -361,6 +293,7 @@ impl Render for LettersView {
             .child(text_field_box(&p, false).child(self.input.clone()))
             .child(
                 div()
+                    .debug_selector(|| format!("tile-letters-site:{}", self.site_letter))
                     .text_size(px(crate::primitives::tokens::type_size::caption()))
                     .text_color(p.text_tertiary)
                     .child(letters_hint(&draft, &self.site_letter)),
@@ -390,10 +323,7 @@ pub fn tile_letters_panel(c: &Chrome) -> Option<AnyElement> {
     Some(
         LettersSlot {
             key,
-            site_letter: tile_letter_of(
-                &tab.url,
-                tab.custom_title.as_deref().unwrap_or(&tab.title),
-            ),
+            site_letter: site_letter_of(&tab),
             own: tab.tile_letters.clone().unwrap_or_default(),
             tab: tab.id.clone(),
             anchor,
@@ -445,12 +375,9 @@ impl RenderOnce for LettersSlot {
                     let mut input = TextInput::new(site_letter.clone(), cx);
                     input.set_style(
                         InputStyle {
-                            text: p.text,
-                            placeholder: p.placeholder,
                             caret: p.text,
                             selection: p.row_selected,
-                            font_size: crate::primitives::tokens::type_size::body(),
-                            weight: FontWeight::NORMAL,
+                            ..InputStyle::palette(&p)
                         },
                         cx,
                     );
@@ -535,6 +462,59 @@ mod tests {
         assert_eq!(tile_letter_of("https://www.bbc.co.uk/news", "News"), "B");
         assert_eq!(tile_letter_of("", "hello"), "H");
         assert_eq!(tile_letter_of("", "123"), "•");
+    }
+
+    #[test]
+    fn a_tile_keeps_its_pinned_sites_letter_while_its_tab_is_on_another_site() {
+        use ardia_state::model::TabPin;
+        use ardia_state::{ProfileId, WindowId};
+        let tile = |url: &str, pinned: Option<&str>| {
+            let mut tab = Tab::new(
+                TabId::new("t"),
+                WindowId::new("w"),
+                ProfileId::default_profile(),
+                url,
+                0,
+            );
+            tab.title = "Sign in - Google Accounts".into();
+            tab.pin = Some(TabPin::Tile { folder: None });
+            tab.pinned_url = pinned.map(str::to_owned);
+            tab
+        };
+        let away = tile(
+            "https://accounts.google.com/signin",
+            Some("https://www.notion.so/"),
+        );
+        assert_eq!(tile_letters_of(&away), "N");
+        assert_eq!(
+            tile_letters_of(&tile(
+                "https://www.notion.so/home",
+                Some("https://www.notion.so/")
+            )),
+            "N"
+        );
+        assert_eq!(
+            tile_letters_of(&tile("https://accounts.google.com/signin", Some(""))),
+            "G",
+            "a tile with no pinned address names the site its tab is on"
+        );
+        assert_eq!(
+            tile_letters_of(&tile("https://accounts.google.com/signin", None)),
+            "G"
+        );
+        assert_eq!(
+            tile_letters_of(&tile("https://www.notion.so/home", Some("about:blank"))),
+            "N",
+            "a pinned address with no host leaves the letter to the site the tab is on"
+        );
+        let mut lettered = away;
+        lettered.tile_letters = Some("wk".into());
+        assert_eq!(tile_letters_of(&lettered), "WK");
+        assert_eq!(
+            site_letter_of(&lettered),
+            "N",
+            "the letter editor offers the pinned site's letter"
+        );
     }
 
     #[test]

@@ -539,7 +539,10 @@ impl ImageSource {
             }
             ImageSource::Custom(loading_fn) => loading_fn(window, cx),
             ImageSource::Render(data) => Some(Ok(data.to_owned())),
-            ImageSource::Image(data) => window.use_asset::<AssetLogger<ImageDecoder>>(data, cx),
+            ImageSource::Image(data) => {
+                cx.track_image(data, window.window_handle().window_id());
+                window.use_asset::<AssetLogger<ImageDecoder>>(data, cx)
+            }
         }
     }
 
@@ -559,7 +562,10 @@ impl ImageSource {
             }
             ImageSource::Custom(loading_fn) => loading_fn(window, cx),
             ImageSource::Render(data) => Some(Ok(data.to_owned())),
-            ImageSource::Image(data) => window.get_asset::<AssetLogger<ImageDecoder>>(data, cx),
+            ImageSource::Image(data) => {
+                cx.track_image(data, window.window_handle().window_id());
+                window.get_asset::<AssetLogger<ImageDecoder>>(data, cx)
+            }
         }
     }
 
@@ -572,6 +578,12 @@ impl ImageSource {
             ImageSource::Custom(_) | ImageSource::Render(_) => {}
             ImageSource::Image(data) => cx.remove_asset::<AssetLogger<ImageDecoder>>(data),
         }
+    }
+
+    #[allow(missing_docs)]
+    pub fn take_resource_asset(resource: &Resource, cx: &mut App) -> Option<Arc<RenderImage>> {
+        cx.take_asset::<ImgResourceLoader>(resource)
+            .and_then(Result::ok)
     }
 
     /// Check whether this image source is present in the asset system (loading
@@ -587,7 +599,7 @@ impl ImageSource {
 }
 
 #[derive(Clone)]
-enum ImageDecoder {}
+pub(crate) enum ImageDecoder {}
 
 impl Asset for ImageDecoder {
     type Source = Arc<Image>;

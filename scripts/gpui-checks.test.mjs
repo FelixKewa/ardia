@@ -31,6 +31,10 @@ const member = (name, features, dependencies) => ({
 });
 const metadata = {
   packages: [
+    member("ardia-import-readers", ["test-hooks"], [dependency("ardia-fs"), dependency("ardia-state"), dependency("ardia-theme")]),
+    member("ardia-fs", ["test-hooks"], []),
+    member("ardia-sync", ["test-hooks"], [dependency("ardia-fs"), dependency("ardia-state"), dependency("ardia-theme")]),
+    member("ardia-webkit", ["test-hooks"], [dependency("ardia-state"), dependency("ardia-engine"), dependency("ardia-telemetry"), dependency("ardia-profile"), dependency("ardia-import-readers", { target: 'cfg(target_os = "macos")' })]),
     member("ardia-state", ["test-hooks"], []),
     member("ardia-theme", ["test-hooks"], []),
     member("ardia-shell", [], [dependency("gpui"), dependency("gpui", { kind: "dev" })]),
@@ -41,6 +45,10 @@ const metadata = {
       dependency("gpui_platform", { kind: "dev", target: 'cfg(target_os = "macos")' }),
     ]),
     member("ardia-app", ["attached-harness"], [
+      dependency("ardia-import-readers"),
+      dependency("ardia-fs"),
+      dependency("ardia-sync"),
+      dependency("ardia-webkit"),
       dependency("ardia-ui"),
       dependency("gpui_platform"),
       dependency("gpui_macos", { target: 'cfg(target_os = "macos")' }),
@@ -112,6 +120,10 @@ test("a Mac without a Metal compiler builds Metal crates with gpui_macos runtime
   const workspace = onlyCall(run(["check"]), "cargo check");
   assert.equal(workspace, "cargo check --locked --workspace --all-targets --features gpui_apple/runtime_shaders,gpui_macos/runtime_shaders,gpui_platform/runtime_shaders,mac_backend/runtime_shaders");
   const all = onlyCall(run(["clippy"]), "cargo clippy");
+  assert.match(all, /-p ardia-import-readers\b/);
+  assert.match(all, /-p ardia-fs\b/);
+  assert.match(all, /-p ardia-sync\b/);
+  assert.match(all, /-p ardia-webkit\b/);
   assert.deepEqual(featuresOf(all), ["gpui_macos/runtime_shaders", "gpui_platform/runtime_shaders"]);
 });
 
@@ -123,7 +135,7 @@ test("a Metal crate reached only through gpui_platform or a renamed dependency g
 });
 
 test("a Mac without a Metal compiler passes no feature to crates that never build Metal", () => {
-  for (const crates of ["ardia-state", "ardia-theme", "ardia-shell", "gpui_linux", "ardia-state,ardia-theme"]) {
+  for (const crates of ["ardia-import-readers", "ardia-fs", "ardia-sync", "ardia-webkit", "ardia-state", "ardia-theme", "ardia-shell", "gpui_linux", "ardia-state,ardia-theme"]) {
     const line = onlyCall(run(["--crates", crates, "clippy"]), "cargo clippy");
     assert.doesNotMatch(line, /--features/, crates);
   }
@@ -219,7 +231,7 @@ test("every flag the real workspace gets is one Cargo accepts, and it turns runt
   const cargo = execFileSync("sh", ["-c", "command -v cargo"], { encoding: "utf8" }).trim();
   writeFileSync(join(realBin, "cargo"), `#!/bin/sh\nif [ "$1" = metadata ]; then exec "${cargo}" "$@" --offline --manifest-path "${join(repo, "Cargo.toml")}"; fi\necho "cargo $*" >> "$FAKE_LOG"\n`);
   chmodSync(join(realBin, "cargo"), 0o755);
-  for (const crate of ["ardia-app", "ardia-app-host", "ardia-ui", "ardia-state", "ardia-theme", "ardia-shell", "gpui", "gpui_macos", "gpui_platform", "gpui_apple"]) {
+  for (const crate of ["ardia-app", "ardia-app-host", "ardia-ui", "ardia-import-readers", "ardia-fs", "ardia-sync", "ardia-webkit", "ardia-state", "ardia-theme", "ardia-shell", "gpui", "gpui_macos", "gpui_platform", "gpui_apple"]) {
     const log = join(root, `real-${crate}.log`);
     writeFileSync(log, "");
     const result = spawnSync(join(tree, "scripts", "gpui-checks.sh"), ["--crates", crate, "clippy"], {

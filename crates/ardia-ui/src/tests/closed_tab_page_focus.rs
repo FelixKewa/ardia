@@ -1,42 +1,13 @@
-use std::time::Duration;
-
 use ardia_state::model::Orientation;
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, TabId};
-use gpui::{AppContext as _, Focusable as _, TestAppContext};
+use gpui::{Focusable as _, TestAppContext};
 
-use super::support::Browser;
+use super::support::{
+    Browser, advance_frames, outlast_page_focus_wait, page_holds_focus, retry_frames,
+    send_and_park, sleep_frames as frames,
+};
 use crate::host::UiHost as _;
-use crate::window::browser_window::{PAGE_FOCUS_RESTORE_WINDOW, PAGE_FOCUS_RETRY};
-
-const FRAME: Duration = Duration::from_micros(16_667);
-
-fn frames(browser: &Browser, cx: &mut TestAppContext, count: usize) {
-    for _ in 0..count {
-        std::thread::sleep(FRAME);
-        cx.executor().advance_clock(FRAME);
-        cx.update_window(browser.handle.into(), |_, window, cx| {
-            window.simulate_next_frame(cx);
-        })
-        .expect("the window is open");
-        cx.run_until_parked();
-    }
-}
-
-fn retry_frames() -> usize {
-    (PAGE_FOCUS_RETRY.as_micros() / FRAME.as_micros()) as usize + 3
-}
-
-fn page_holds_focus(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) -> bool {
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.natives
-                .focus_handle(tab, cx)
-                .is_some_and(|handle| handle.is_focused(window))
-        })
-        .expect("the window is open")
-}
 
 fn any_page_holds_focus(browser: &Browser, cx: &mut TestAppContext) -> bool {
     browser
@@ -45,24 +16,24 @@ fn any_page_holds_focus(browser: &Browser, cx: &mut TestAppContext) -> bool {
         .expect("the window is open")
 }
 
+fn page_view_of(index: usize) -> ardia_engine::NativeViewHandle {
+    ardia_engine::NativeViewHandle((0x1000 * (index + 1)) as *mut std::ffi::c_void)
+}
+
 fn pages_with_views(cx: &mut TestAppContext, count: usize) -> (Browser, Vec<TabId>) {
     let browser = Browser::open(cx);
     let tabs: Vec<TabId> = (0..count)
         .map(|i| {
             let tab = browser.new_tab(cx, &format!("https://closed{i}.test/page"));
-            browser.host.set_native_views(
-                tab.clone(),
-                Some(ardia_engine::NativeViewHandle(
-                    (0x1000 * (i + 1)) as *mut std::ffi::c_void,
-                )),
-                None,
-            );
+            browser
+                .host
+                .set_native_views(tab.clone(), Some(page_view_of(i)), None);
             tab
         })
         .collect();
     browser.redraw(cx);
     browser.settle_rows(cx);
-    std::thread::sleep(PAGE_FOCUS_RESTORE_WINDOW + Duration::from_millis(50));
+    outlast_page_focus_wait(cx);
     frames(&browser, cx, retry_frames());
     (browser, tabs)
 }
@@ -249,6 +220,50 @@ fn split_with_focus_on_the_inactive_pane(
 }
 
 #[gpui::test]
+fn a_page_view_at_a_freed_views_address_still_activates_its_pane_on_focus(cx: &mut TestAppContext) {
+    let (browser, tabs) = pages_with_views(cx, 3);
+    focused_on(&browser, cx, &tabs[1]);
+    browser.act(
+        cx,
+        Action::SplitTabs {
+            tabs: vec![tabs[0].clone(), tabs[1].clone()],
+            orientation: Orientation::Horizontal,
+        },
+    );
+    frames(&browser, cx, retry_frames());
+    let active = browser.active();
+    let (other_index, other) = tabs
+        .iter()
+        .enumerate()
+        .take(2)
+        .find(|(_, tab)| **tab != active)
+        .map(|(index, tab)| (index, tab.clone()))
+        .expect("the split has an inactive pane");
+    let freed_address = page_view_of(other_index);
+    browser.host.set_native_views(other.clone(), None, None);
+    browser.redraw(cx);
+    browser
+        .host
+        .set_native_views(other.clone(), Some(freed_address), None);
+    browser.redraw(cx);
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            assert!(
+                view.natives.focus(&other, window, cx),
+                "the pane's new page view takes keyboard focus"
+            );
+        })
+        .expect("the window is open");
+    frames(&browser, cx, retry_frames());
+    assert_eq!(
+        browser.active(),
+        other,
+        "focusing the pane's new page view activates its tab"
+    );
+}
+
+#[gpui::test]
 fn a_closed_page_that_held_focus_without_becoming_active_returns_focus_to_the_active_page(
     cx: &mut TestAppContext,
 ) {
@@ -297,4 +312,97 @@ fn a_closed_page_that_held_focus_under_a_peek_leaves_the_keyboard_on_the_browser
             .is_none(),
         "escape still reaches the browser window and dismisses the peek"
     );
+}
+
+#[gpui::test]
+fn search_tabs_releases_the_keyboard_when_the_field_disappears(cx: &mut TestAppContext) {
+    let (browser, tabs) = pages_with_views(cx, 2);
+    focused_on(&browser, cx, &tabs[0]);
+    let window = browser.window.as_str();
+    for (query, key, expected) in [
+        ("", "escape", &tabs[0]),
+        ("nothingmatches", "enter", &tabs[0]),
+        ("closed0", "enter", &tabs[0]),
+        ("closed1", "enter", &tabs[1]),
+    ] {
+        browser.keys(cx, "cmd-shift-a");
+        assert!(crate::sidebar::search_tabs::is_open(window));
+        assert!(!any_page_holds_focus(&browser, cx));
+        if !query.is_empty() {
+            browser.typed(cx, query);
+        }
+        let asks = browser.host.page_focus_asks().len();
+        browser.keys(cx, key);
+        assert!(!crate::sidebar::search_tabs::is_open(window));
+        assert_eq!(&browser.active(), expected);
+        assert!(page_holds_focus(&browser, cx, expected), "{query} {key}");
+        advance_frames(&browser, cx, 4);
+        assert_eq!(
+            browser.host.page_focus_asks()[asks..].last(),
+            Some(expected)
+        );
+    }
+}
+
+#[gpui::test]
+fn search_tabs_leaves_a_newly_focused_command_bar_alone(cx: &mut TestAppContext) {
+    let (browser, tabs) = pages_with_views(cx, 2);
+    focused_on(&browser, cx, &tabs[0]);
+    browser.keys(cx, "cmd-shift-a");
+    browser.keys(cx, "cmd-l");
+    assert!(!crate::sidebar::search_tabs::is_open(
+        browser.window.as_str()
+    ));
+    browser.keys(cx, "cmd-shift-a");
+    assert!(crate::sidebar::search_tabs::is_open(
+        browser.window.as_str()
+    ));
+    browser.keys(cx, "escape");
+    browser.typed(cx, "stilltyping");
+    assert!(
+        browser
+            .handle
+            .update(cx, |view, window, cx| {
+                view.panel.input.focus_handle(cx).is_focused(window)
+                    && view.panel.input.read(cx).text() == "stilltyping"
+            })
+            .unwrap()
+    );
+}
+
+#[gpui::test]
+fn search_tabs_returns_typing_to_the_new_tab_field(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    browser.new_tab(cx, "");
+    assert!(browser.view(cx, |view| view.panel.is_hero()));
+    browser.keys(cx, "cmd-shift-a");
+    assert!(crate::sidebar::search_tabs::is_open(
+        browser.window.as_str()
+    ));
+    browser.keys(cx, "escape");
+    browser.typed(cx, "typing");
+    browser
+        .handle
+        .update(cx, |view, _, cx| {
+            assert_eq!(view.panel.input.read(cx).text(), "typing");
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn closing_sidebar_editors_returns_the_keyboard_to_the_page(cx: &mut TestAppContext) {
+    let (browser, tabs) = pages_with_views(cx, 2);
+    focused_on(&browser, cx, &tabs[0]);
+    let key = browser.window.as_str();
+    send_and_park(&browser, cx, crate::msg::Msg::command("changeTabIcon"));
+    assert!(crate::sidebar::icon_picker::is_open(key));
+    browser.keys(cx, "escape");
+    assert!(!crate::sidebar::icon_picker::is_open(key));
+    assert!(page_holds_focus(&browser, cx, &tabs[0]));
+    crate::sidebar::tile_letters::open(key, Some(tabs[0].clone()));
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "tile-letters").is_some());
+    browser.keys(cx, "escape");
+    assert!(crate::sidebar::tile_letters::open_tab(key).is_none());
+    assert!(page_holds_focus(&browser, cx, &tabs[0]));
 }

@@ -23,8 +23,6 @@ pub const RIM_TOP_DARK: f32 = 0.5;
 pub const RIM_BOTTOM_DARK: f32 = 0.14;
 pub const RIM_TOP_LIGHT: f32 = 1.0;
 pub const RIM_BOTTOM_LIGHT: f32 = 0.55;
-pub const LIFT_SHADOW_DARK: f32 = 0.5;
-pub const LIFT_SHADOW_LIGHT: f32 = 0.2;
 pub const CACHE_LIMIT: usize = 512;
 
 pub fn glow(rgb: [f64; 3]) -> ([f64; 3], f64) {
@@ -228,14 +226,6 @@ fn rounded_rect(path: &mut PathBuilder, bounds: Bounds<Pixels>, radius: Pixels) 
     path.line_to(point(left, top + radius));
     path.curve_to(point(left + radius, top), point(left, top));
     path.close();
-}
-
-pub fn lift_shadow_opacity(dark: bool) -> f32 {
-    if dark {
-        LIFT_SHADOW_DARK
-    } else {
-        LIFT_SHADOW_LIGHT
-    }
 }
 
 #[cfg(test)]

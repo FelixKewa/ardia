@@ -1,17 +1,9 @@
 use ardia_state::ProfileId;
 use gpui::{AppContext as _, TestAppContext};
 
-use super::support::Browser;
+use super::support::{Browser, send_and_park as send};
 use crate::msg::Msg;
 use crate::profiles::layer::{PeopleMsg, ProfilePlace};
-
-fn send(browser: &Browser, cx: &mut TestAppContext, msg: Msg) {
-    browser
-        .handle
-        .update(cx, |view, window, cx| view.handle(msg, window, cx))
-        .expect("the window is open");
-    cx.run_until_parked();
-}
 
 fn people<R>(
     browser: &Browser,

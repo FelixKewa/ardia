@@ -45,7 +45,7 @@ use super::{
     PostReport, Responder, RichNotification,
 };
 
-pub const APP_ID: &str = "Ardia.Browser";
+pub const APP_ID: &str = crate::shell::WINDOWS_APP_ID;
 pub const MAX_TITLE_BYTES: usize = 1024;
 pub const MAX_BODY_BYTES: usize = 4096;
 

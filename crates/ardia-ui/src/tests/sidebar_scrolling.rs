@@ -3,12 +3,8 @@ use std::time::Duration;
 use ardia_state::{Action, TabId};
 use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, leak};
 use crate::sidebar::scroll_edge;
-
-fn leak(text: String) -> &'static str {
-    Box::leak(text.into_boxed_str())
-}
 
 #[gpui::test]
 fn an_overflowing_tab_list_scrolls_by_wheel_and_draws_no_scroll_bar(cx: &mut TestAppContext) {

@@ -1,3 +1,4 @@
+use crate::window::caption_buttons::WindowFrame;
 use ardia_state::model::EffectiveLayout;
 use ardia_theme::layout::{PageFrame, lights, sidebar, tab_strip, toolbar};
 
@@ -8,6 +9,8 @@ pub const ARC_FIELD_GAP: f32 = 6.0;
 pub const PEEK_OVERRUN: f32 = 12.0;
 pub const RESIZE_HANDLE: f32 = 8.0;
 pub const COLLAPSED_HEADER_MIN: f32 = 6.0;
+pub const STRIP_PEEK_PAD: f32 = 8.0;
+pub const STRIP_PEEK_HEIGHT: f32 = tab_strip::ITEM_HEIGHT + STRIP_PEEK_PAD * 2.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -47,6 +50,7 @@ pub struct LayoutInput {
     pub peek: f32,
     pub compact: bool,
     pub full_screen: bool,
+    pub titled_by_desktop: bool,
     pub page_full_screen: bool,
     pub has_sidebar: bool,
     pub field_hidden: bool,
@@ -76,6 +80,7 @@ pub struct ChromeLayout {
     pub toolbar_row: f32,
     pub custom_bar: bool,
     pub page_full_screen: bool,
+    pub window_frame: WindowFrame,
     pub strip: Option<Rect>,
     pub lights: Option<[f32; 2]>,
     pub controls: Option<[f32; 2]>,
@@ -110,10 +115,6 @@ impl ChromeLayout {
         }
         self.card.w = narrowed;
         self.undocked_card_width = (self.undocked_card_width - undocked_room).max(0.0);
-    }
-
-    pub fn reserve_dock_room(&mut self, sizes: [f32; 4]) -> [Option<Rect>; 4] {
-        self.reserve_dock_room_with_side_room(sizes, 0.0)
     }
 
     fn reserve_dock_room_with_side_room(
@@ -247,6 +248,14 @@ impl ChromeLayout {
         self.sidebar.or(self.peek)
     }
 
+    pub fn resting_strip_peek(&self) -> Rect {
+        strip_peek_rect(self.frame, self.width, 1.0)
+    }
+
+    pub fn strip_peek_at(&self, slide: f32) -> Rect {
+        strip_peek_rect(self.frame, self.width, slide)
+    }
+
     pub fn shows_strip_peek(&self, page_full_screen: bool) -> bool {
         self.layout == EffectiveLayout::TopStrip && self.strip.is_none() && !page_full_screen
     }
@@ -280,23 +289,23 @@ pub fn window_corner_in(measured: Option<crate::host::WindowCorner>) -> crate::h
     }
 }
 
-fn wants_corner(spot: crate::window::caption_buttons::Spot, full_screen: bool) -> bool {
+fn wants_corner(spot: crate::window::caption_buttons::Spot, frame: WindowFrame) -> bool {
     let platform = crate::window::caption_buttons::platform();
-    crate::window::caption_buttons::wants_corner(platform, spot, full_screen)
+    crate::window::caption_buttons::wants_corner(platform, spot, frame)
 }
 
-pub fn caption_row_height(arc: bool, full_screen: bool) -> f32 {
+pub fn caption_row_height(arc: bool, frame: WindowFrame) -> f32 {
     use crate::window::caption_buttons::{CAPTION_ROW_HEIGHT, Spot, caption_row, platform};
-    if arc && caption_row(platform(), Spot::ArcSidebar, full_screen) {
+    if arc && caption_row(platform(), Spot::ArcSidebar, frame) {
         CAPTION_ROW_HEIGHT
     } else {
         0.0
     }
 }
 
-fn sidebar_holds_controls(full_screen: bool) -> bool {
+fn sidebar_holds_controls(frame: WindowFrame) -> bool {
     use crate::window::caption_buttons::{Spot, placement, platform};
-    !placement(platform(), Spot::DiaSidebar, false, full_screen)
+    !placement(platform(), Spot::DiaSidebar, false, frame)
         .spot
         .is_empty()
 }
@@ -307,6 +316,46 @@ fn caption_corner(card: Rect, row: &toolbar::ToolbarRow, full_screen: bool) -> O
 
 fn ease(value: f32) -> f32 {
     value.clamp(0.0, 1.0)
+}
+
+fn on_whole_points_between(from: f32, to: f32, dock: f32) -> f32 {
+    let dock = ease(dock);
+    if dock <= 0.0 {
+        from
+    } else if dock >= 1.0 {
+        to
+    } else {
+        (from + (to - from) * dock).round()
+    }
+}
+
+fn strip_card_top(inset: f32, dock: f32) -> f32 {
+    on_whole_points_between(inset, tab_strip::CARD_TOP, dock)
+}
+
+fn strip_rect(width: f32, dock: f32) -> Rect {
+    let height = tab_strip::CARD_TOP;
+    Rect::new(
+        0.0,
+        on_whole_points_between(-height, 0.0, dock),
+        width,
+        height,
+    )
+}
+
+pub fn strip_peek_rect(frame: PageFrame, width: f32, slide: f32) -> Rect {
+    let gap = frame.peek;
+    let rest = Rect::new(
+        gap.left,
+        gap.top,
+        (width - 2.0 * gap.left).max(0.0),
+        STRIP_PEEK_HEIGHT,
+    );
+    let shift = (1.0 - ease(slide)) * (rest.h + PEEK_OVERRUN);
+    Rect {
+        y: rest.y - shift,
+        ..rest
+    }
 }
 
 pub fn chrome_layout(input: LayoutInput) -> ChromeLayout {
@@ -344,13 +393,17 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
     let arc = input.layout == EffectiveLayout::ArcSidebar;
     let sidebar_field = arc && !input.field_hidden;
     let lights_y = lights::center(inset, input.compact)[1];
-    let caption_row = caption_row_height(arc, input.full_screen);
+    let window_frame = WindowFrame {
+        full_screen: input.full_screen,
+        titled_by_desktop: input.titled_by_desktop,
+    };
+    let caption_row = caption_row_height(arc, window_frame);
     let header_collapsed = input.full_screen
         && input.has_sidebar
         && input.layout == EffectiveLayout::Sidebar
         && !input.trailing
         && !input.profile_indicator
-        && !sidebar_holds_controls(input.full_screen);
+        && !sidebar_holds_controls(window_frame);
     let header = if header_collapsed {
         inset.max(COLLAPSED_HEADER_MIN)
     } else if arc {
@@ -368,14 +421,20 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
             header + (sidebar::PINNED_TOP - sidebar::HEADER)
         };
     if input.layout == EffectiveLayout::TopStrip || !input.has_sidebar {
-        let top = if input.layout == EffectiveLayout::TopStrip && input.has_sidebar {
-            tab_strip::CARD_TOP
+        let strip_dock = if input.layout == EffectiveLayout::TopStrip && input.has_sidebar {
+            ease(input.dock)
         } else {
-            inset
+            0.0
         };
+        let top = strip_card_top(inset, strip_dock);
         let card = Rect::new(inset, top, width - 2.0 * inset, height - top - inset);
-        let strip = (input.layout == EffectiveLayout::TopStrip && input.has_sidebar)
-            .then(|| Rect::new(0.0, 0.0, width, tab_strip::CARD_TOP));
+        let strip = (strip_dock > 0.0).then(|| strip_rect(width, strip_dock));
+        let strip_spot = strip.map(|rect| {
+            [
+                lights::TOP_STRIP_CENTER[0],
+                lights::TOP_STRIP_CENTER[1] + rect.y,
+            ]
+        });
         return ChromeLayout {
             layout: input.layout,
             width,
@@ -396,11 +455,10 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
             toolbar_row: row.height,
             custom_bar: false,
             page_full_screen: false,
+            window_frame,
             strip,
-            lights: strip
-                .filter(|_| !input.full_screen)
-                .map(|_| lights::TOP_STRIP_CENTER),
-            controls: strip.map(|_| lights::TOP_STRIP_CENTER),
+            lights: strip_spot.filter(|_| !input.full_screen),
+            controls: strip_spot,
             caption_corner: wants_corner(
                 if strip.is_some() {
                     crate::window::caption_buttons::Spot::Strip
@@ -409,10 +467,12 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
                 } else {
                     crate::window::caption_buttons::Spot::BareToolbar
                 },
-                input.full_screen,
+                window_frame,
             )
             .then(|| match strip {
-                Some(_) if !input.full_screen => Some([card.right(), lights::TOP_STRIP_CENTER[1]]),
+                Some(rect) if !input.full_screen => {
+                    Some([card.right(), lights::TOP_STRIP_CENTER[1] + rect.y])
+                }
                 _ => caption_corner(card, row, input.full_screen),
             })
             .flatten(),
@@ -486,12 +546,13 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
         crate::window::caption_buttons::controls_on_screen(
             *spot,
             width,
+            sidebar_width,
             if arc {
                 crate::window::caption_buttons::Spot::ArcSidebar
             } else {
                 crate::window::caption_buttons::Spot::DiaSidebar
             },
-            input.full_screen,
+            window_frame,
         )
     });
     ChromeLayout {
@@ -514,6 +575,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
         toolbar_row: if arc { 0.0 } else { row.height },
         custom_bar: false,
         page_full_screen: false,
+        window_frame,
         strip: None,
         lights: visible_lights,
         controls: on_screen_spot,
@@ -524,7 +586,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
                 Some(_) if arc => crate::window::caption_buttons::Spot::ArcSidebar,
                 Some(_) => crate::window::caption_buttons::Spot::DiaSidebar,
             },
-            input.full_screen,
+            window_frame,
         )
         .then(|| caption_corner(card, row, input.full_screen))
         .flatten(),
@@ -676,6 +738,7 @@ pub(crate) fn floating_for_tests(trailing: bool, peek: f32) -> ChromeLayout {
         peek,
         compact: false,
         full_screen: false,
+        titled_by_desktop: false,
         page_full_screen: false,
         has_sidebar: true,
         field_hidden: false,
@@ -757,6 +820,7 @@ mod tests {
             peek: 0.0,
             compact: false,
             full_screen: false,
+            titled_by_desktop: false,
             page_full_screen: false,
             has_sidebar: true,
             field_hidden: false,

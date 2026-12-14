@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::time::{Duration, Instant};
 
 use crate::scale::px;
@@ -14,6 +14,7 @@ use gpui::{
 };
 
 use crate::msg::Msg;
+use crate::popovers::toast_keys::{self, keycap_chars};
 use crate::popovers::toast_motion::{self, IconMotion, Pose};
 use crate::primitives::a11y::{Accessible, Role};
 use crate::primitives::icons::{Icon, IconElement, symbol_icon};
@@ -21,14 +22,15 @@ use crate::primitives::sheets::{
     TOAST_ICON, TOAST_ICON_BOX, chip_button, chip_button_focusable, toast_capsule,
     toast_card_lines as sheet_toast, toast_glyph,
 };
-use crate::primitives::tokens::{Curve, duration, toast_layout};
+use crate::primitives::tokens::{Curve, duration, space, toast_layout};
 use crate::sidebar::motion_clock;
 use crate::window::chrome::Chrome;
 use crate::window::layout::Rect;
 use crate::window::page_overlays::window_colors;
 
+pub use ardia_state::windows::{TOAST_ACTION_MS, next_toast_id};
 pub const TOAST_MS: i64 = 2_600;
-pub const TOAST_ACTION_MS: i64 = 4_000;
+
 pub const NEW_TAB_ACTION: &str = ardia_state::windows::NEW_TAB_TOAST_ACTION;
 pub const NEW_TAB_TITLE: &str = "New Tab Created";
 pub const NEW_TAB_LABEL: &str = "New tab opened. Go to the new tab.";
@@ -133,8 +135,6 @@ fn action_title(toast: &Toast, action: &str) -> &'static str {
         "Open"
     }
 }
-
-static NEXT_TOAST: AtomicU64 = AtomicU64::new(1);
 
 pub const UNDO_CLEAR_ACTION: &str = ardia_state::windows::UNDO_CLEAR_TOAST_ACTION;
 
@@ -296,10 +296,6 @@ pub fn icon_motion(toast: &Toast) -> Option<IconMotion> {
     } else {
         None
     }
-}
-
-pub fn next_toast_id() -> u64 {
-    NEXT_TOAST.fetch_add(1, Ordering::Relaxed)
 }
 
 pub fn toast(message: impl Into<String>, kind: ToastKind, action: Option<&str>, now: i64) -> Toast {
@@ -530,13 +526,11 @@ impl ToastTimers {
         let Some(toast) = toasts.iter().find(|toast| toast.id == id) else {
             return;
         };
-        let armed = self.armed.remove(&id);
+        self.armed.remove(&id);
         let deadline = hold.deadline(&stack.as_shown(toast));
         let now = motion_clock::now_ms();
         let deadline = match deadline {
-            Some(deadline) if deadline <= now || armed.is_some_and(|armed| deadline <= armed) => {
-                deadline
-            }
+            Some(deadline) if deadline <= now => deadline,
             _ => {
                 stack.stop_leaving(id);
                 self.schedule(state, host, &window, &toasts, hold, stack, on_deadline, cx);
@@ -552,13 +546,24 @@ impl ToastTimers {
         }
         stack.start_leaving(toast, deadline, now);
         self.armed.insert(id, deadline);
-        let leave = Duration::from_millis(toast_motion::LEAVE_MS as u64);
+        self.arm_leave(window, id, toast_motion::LEAVE_MS, on_left, cx);
+        cx.notify();
+    }
+
+    fn arm_leave<V: 'static>(
+        &mut self,
+        window: ardia_state::WindowId,
+        id: u64,
+        after_ms: i64,
+        on_left: fn(&mut V, ardia_state::WindowId, u64, &mut gpui::Context<V>),
+        cx: &mut gpui::Context<V>,
+    ) {
+        let leave = Duration::from_millis(after_ms.max(0) as u64);
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(leave).await;
             let _ = this.update(cx, |view, cx| on_left(view, window, id, cx));
         });
         self.timers.insert(id, task);
-        cx.notify();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -571,6 +576,7 @@ impl ToastTimers {
         hold: &mut ToastHold,
         stack: &mut ToastStack,
         on_deadline: fn(&mut V, ardia_state::WindowId, u64, &mut gpui::Context<V>),
+        on_left: fn(&mut V, ardia_state::WindowId, u64, &mut gpui::Context<V>),
         cx: &mut gpui::Context<V>,
     ) {
         self.timers.remove(&id);
@@ -583,7 +589,12 @@ impl ToastTimers {
         let Some(toast) = toasts.iter().find(|toast| toast.id == id) else {
             return;
         };
-        if stack.leave_still_due(toast, hold) {
+        if let Some(started) = stack.leave_start_for(toast, hold) {
+            let left = started + toast_motion::LEAVE_MS - motion_clock::now_ms();
+            if left > 0 {
+                self.arm_leave(window, id, left, on_left, cx);
+                return;
+            }
             host.dispatch(ardia_state::Action::DismissToast { window, id });
         } else {
             stack.stop_leaving(id);
@@ -679,10 +690,6 @@ pub fn toast_opacity_now(
     toast_pose_now(toast, hold, now, false, leave_start).opacity
 }
 
-pub fn toast_moving(toast: &Toast, now: i64, leave_start: Option<i64>) -> bool {
-    toast_moving_late(toast, 0, now, leave_start)
-}
-
 pub fn toast_moving_late(toast: &Toast, late: i64, now: i64, leave_start: Option<i64>) -> bool {
     let age = (now - toast.created_at - late) as f32;
     age < toast_motion::ARRIVE_MS
@@ -763,10 +770,6 @@ fn chips(c: &Chrome, toast: &Toast, focusable: bool) -> Vec<AnyElement> {
         .collect()
 }
 
-pub fn icon_age(toast: &Toast, now: i64) -> Duration {
-    Duration::from_millis((now - toast.created_at).max(0) as u64)
-}
-
 pub fn capsule_chars(room: Option<f32>) -> usize {
     let text = crate::primitives::sheets::toast_width(room, false)
         - toast_layout::CAPSULE_ICON_INSET
@@ -785,12 +788,6 @@ pub fn fits_capsule(toast: &Toast, room: Option<f32>) -> bool {
             .action
             .as_deref()
             .is_none_or(|_| opened_tab(toast).is_some() || hinted_keys(toast).is_some())
-}
-
-fn keycap_chars(keys: &str) -> usize {
-    let cap = crate::primitives::controls::KEY_CAP_MIN_WIDTH
-        .max(keys.chars().count() as f32 * CAPSULE_CHAR_WIDTH);
-    ((cap + toast_layout::CAPSULE_GAP) / CAPSULE_CHAR_WIDTH).ceil() as usize
 }
 
 fn toast_glyph_of(
@@ -961,7 +958,8 @@ fn toast_card(
     let glyph = toast_glyph_of(c, toast, late, still, now);
     let opened = opened_tab(toast).map(str::to_owned);
     let pressed_hover = window_colors(c.look.dark).notice_hover;
-    let keycap = hinted_keys(toast).map(|keys| {
+    let keys = hinted_keys(toast);
+    let mut keycap = keys.map(|keys| {
         div()
             .flex_none()
             .debug_selector(|| "toast-keys".into())
@@ -981,15 +979,17 @@ fn toast_card(
         )
         .children(keycap)
     } else {
+        let (title, stack_keys) = toast_keys::title_beside_keys(title, keys, &mut keycap, room);
         sheet_toast(
             &p,
-            SharedString::from(title),
+            title,
             detail,
             glyph,
             Some(room),
             actions.into_iter().chain(keycap).collect(),
             lines,
         )
+        .when(stack_keys, |card| card.py(px(space::XXS)))
     };
     let emit = c.emit.clone();
     card.id(SharedString::from(format!("toast:{id}")))
@@ -1009,7 +1009,7 @@ fn toast_card(
             })
         })
         .when_some(
-            hinted_keys(toast).map(|keys| format!("{} {keys}", toast.message)),
+            keys.map(|keys| format!("{} {keys}", toast.message)),
             |card, label| card.a11y_raw(Role::Status, label),
         )
         .when_some(opened, |card, tab| {
@@ -1327,7 +1327,32 @@ impl ToastStack {
     }
 }
 
-pub fn toasts(c: &Chrome, page: Rect, stack: &ToastStack) -> Option<AnyElement> {
+pub fn stack_top(
+    layout: &crate::window::layout::ChromeLayout,
+    page: Rect,
+    shown: &[&Toast],
+) -> f32 {
+    let widest = shown
+        .iter()
+        .map(|toast| crate::primitives::sheets::toast_width(Some(page.w), has_two_buttons(toast)))
+        .fold(0.0, f32::max);
+    let edge = crate::window::caption_buttons::page_top_clear_of_corner(
+        layout,
+        page.x + (page.w - widest) / 2.0,
+        widest,
+        page.y,
+    );
+    let gap = if edge > page.y {
+        panel::POPOVER_MARGIN
+            .max(toast_motion::ARRIVE_DROP)
+            .max(toast_motion::LEAVE_RISE)
+    } else {
+        panel::POPOVER_MARGIN
+    };
+    edge + gap
+}
+
+pub fn toasts(c: &Chrome, page: Rect, stack: &ToastStack) -> Option<gpui::Stateful<gpui::Div>> {
     let shown: Vec<&Toast> = shown_toasts(c.state, c.window).collect();
     if shown.is_empty() {
         return None;
@@ -1336,6 +1361,7 @@ pub fn toasts(c: &Chrome, page: Rect, stack: &ToastStack) -> Option<AnyElement> 
     let still = motion_clock::still();
     let now = motion_clock::now();
     let now_ms = stack.frame_ms();
+    let top = stack_top(c.layout, page, &shown);
     Some(
         div()
             .id("toasts")
@@ -1343,7 +1369,7 @@ pub fn toasts(c: &Chrome, page: Rect, stack: &ToastStack) -> Option<AnyElement> 
             .absolute()
             .left(px(page.x))
             .w(px(page.w))
-            .top(px(page.y + panel::POPOVER_MARGIN))
+            .top(px(top))
             .flex()
             .flex_col()
             .items_center()
@@ -1369,14 +1395,19 @@ pub fn toasts(c: &Chrome, page: Rect, stack: &ToastStack) -> Option<AnyElement> 
                     ))
                     .child(measure(toast.id))
                     .into_any_element()
-            }))
-            .into_any_element(),
+            })),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl ToastTimers {
+        pub(crate) fn pending(&self) -> usize {
+            self.timers.len()
+        }
+    }
 
     fn timed(id: u64, created_at: i64, expires_at: i64, action: Option<&str>) -> Toast {
         Toast {

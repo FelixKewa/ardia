@@ -11,7 +11,7 @@ import { sfPointSizePerSide } from "../ui/sfSymbolNames";
 import { IncognitoMark } from "../ui/IncognitoMark";
 import { FabricCatchUp } from "../ui/FabricCatchUp";
 import { countRender } from "../../state/app/interactionPerf";
-import { AppState, Keyboard, Platform, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View, type ScrollViewInstance, type ViewInstance } from "react-native";
+import { AppState, Keyboard, Platform, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View, type ScrollViewInstance, type ViewInstance, type ViewStyle } from "react-native";
 import { SheetScrollContext, SheetScrollView, type SheetScroll } from "../ui/Sheet";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, { cancelAnimation, FadeIn, FadeInLeft, FadeOut, FadeOutLeft, ReduceMotion, runOnJS, runOnUI, useAnimatedProps, useAnimatedReaction, useAnimatedStyle, useDerivedValue, useSharedValue, withSpring, withTiming, type SharedValue } from "react-native-reanimated";
@@ -28,6 +28,7 @@ import { SearchStage, SearchStagePanel, searchStageIsNative, type SearchStageHan
 import { useScreenLayout } from "../../state/app/screenLayout";
 import { isOpenDuo } from "../../lib/bottomBarSpan";
 import { initialPresence, presenceSettled, presenceShown, presenceTarget } from "../../lib/sheetPresence";
+import { centeredSheetFrame } from "../../lib/sheetFrame";
 import { beginListPull, clampedProgress, createDockedScrollState, dockedScrollAtEnd, dockedScrollContentSized, dockedScrollsOver, keyboardIsUp, keyboardProgress, listPullDismissSpeed, liveLift, stepListPull, syncDockedScrollQuery, TRAY_LIFT, trayArrivalOrigin, trayArrivalPose, trayDragDismisses, trayDragOffset, trayDragReleasesKeyboard, trayDragTranslation, trayOffset, trayVelocity, type DockedScrollState, type ListPullState } from "../../lib/trayMotion";
 import { useOnboarding } from "../../state/onboarding/store";
 import { useVoice } from "../../state/voice/store";
@@ -50,7 +51,7 @@ import { useIncognito, useSelectedTab, useSelectedTabId } from "../../state/tabs
 import { useTabs } from "../../state/tabs/store";
 import { countUsage, reportLaunchTray } from "../../state/telemetry/telemetry";
 import { readableVeil } from "../../lib/readableInk";
-import { browseLayout, closingGate, concentricRadius, departBezier, shadowCss, DeckLookBackdrop, Favicon, FieldAccessory, iconRoles, smoothCorners, FloatingMenu, font, ink, LookFrost, MotionView, moveTo, radius, screenReaderActions, type MotionCurve, type MotionTarget, trayLandingDelayMs, space, stageMotion, barReturnMotion, slotAround, Symbol, SURFACES_FROST, tabsCurve, stroke, tabsInk, tabsLayout, Tappable, ToggleIconButton, trayMotion, trayShadow, useTheme, FadeView, fadeIsNative, floatingPanelLayout, useDesign, useReduceMotion } from "../ui";
+import { browseLayout, closingGate, concentricRadius, departBezier, shadowCss, Favicon, FieldAccessory, iconRoles, smoothCorners, FloatingMenu, font, ink, LookFrost, MotionView, moveTo, radius, screenReaderActions, type MotionCurve, type MotionTarget, trayLandingDelayMs, space, stageMotion, barReturnMotion, slotAround, Symbol, SURFACES_FROST, tabsCurve, stroke, tabsInk, tabsLayout, Tappable, ToggleIconButton, trayMotion, trayShadow, useTheme, FadeView, fadeIsNative, floatingPanelLayout, useDesign, useReduceMotion } from "../ui";
 import { plateMaterial, SEARCH_PANEL_FACE, useSolidChrome, usesGlass, type PlateMaterial } from "../ui/LookViews";
 import { actionWords } from "../../lib/sharedWords";
 import { panelRowLayout, panelTitleLines, SuggestionRow } from "./SuggestionRow";
@@ -60,8 +61,6 @@ import { TrayInput, type TrayInputHandle, TRAY_PLACEHOLDER } from "./TrayInput";
 import { canSearchByVoice } from "../../state/voice/store";
 import { presentVoiceSearchFrom } from "./VoiceSearchView";
 import { commandBarMotion, commandPanelPlace, useCommandBar } from "../duo/CommandBar";
-
-const LARGE_FONT_SCALE = 1.5;
 import { rememberedKeyboardHeight, usePrepareTabPage, useTrayKeyboard } from "./useTrayKeyboard";
 import { tabSwitchCuts } from "../../state/browse/tabSwitch";
 import { useKeyboardTopFromBottom } from "./useKeyboardHeight";
@@ -69,6 +68,8 @@ import { chromeInk, chromeLayout, nativeClassicChrome } from "../ui/tokens";
 import { incognitoTheme, type Theme } from "../ui/theme";
 import { searchFieldHeight, searchFieldInnerHeight, searchFieldRadius, searchPanel, searchPanelFieldCenter, searchPanelInk, searchPanelPlace, searchPanelPlacement, searchPanelRadius, searchTrayHeight, type SearchPanelCorners, type SearchPanelPlace } from "./searchPanelTokens";
 import type { Point } from "../../lib/menuPlace";
+
+const LARGE_FONT_SCALE = 1.5;
 
 
 type TrayList = { drag: GestureType; scroll: SheetScroll };
@@ -82,10 +83,6 @@ const SearchPanelRowRadius = createContext<number | undefined>(undefined);
 const DockedContext = createContext(false);
 
 const SEARCH_DOCK_PLACE: SearchPanelPlace = { corners: "all", cardInset: searchPanel.fieldInset, cardGap: searchPanel.dockGap, fieldInset: 0, fieldTop: 0, gapAbove: 0, gapAboveKeyboard: searchPanel.dockGap, underKeyboard: 0 };
-
-const DOCKED_SPRING = { duration: 280, dampingRatio: 1 } as const;
-
-const DOCKED_SEPARATOR_INSET = searchPanel.rowInset + searchPanel.rowLeading + searchPanel.iconSlot + searchPanel.iconGap;
 
 const TRAY_ROWS_INSET = searchPanel.fieldInset;
 
@@ -432,11 +429,16 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
   const panelRadius = searchPanelRadius(fieldHeight);
   const placement = searchPanelPlacement(arcPanel, command !== null);
   const place = searchPanelPlace(placement, resting);
+  const panelLeft = insets.left + place.cardInset;
+  const panelRight = insets.right + place.cardInset;
+  const androidPanelFrame = android ? centeredSheetFrame(window.width, panelLeft, panelRight) : null;
+  const panelFrame = androidPanelFrame ?? { left: panelLeft, right: panelRight };
+  const pinsWidth = androidPanelFrame && androidPanelFrame.width < window.width - panelLeft - panelRight ? androidPanelFrame.width : undefined;
   const corners = place.corners;
   const [rowsHeight, setRowsHeight] = useState(ROWS_FALLBACK * browseLayout.suggestionPitch * window.fontScale);
   const measuredRows = useCallback((height: number) => setRowsHeight((was) => (Math.abs(was - height) < 1 ? was : height)), []);
   const baseTrayHeight = searchTrayHeight({ commandBarMaxHeight: command?.maxHeight ?? null, placement, place, fieldHeight, fontScale: window.fontScale, rowsHeight, windowHeight: window.height, safeTop: insets.top, resting });
-  const pinsBlock = usePanelPins({ closing, standby, room: arcPanel && furnished ? pinsRoom(window.height, insets.top, place, resting, baseTrayHeight) : 0 });
+  const pinsBlock = usePanelPins({ closing, standby, availableWidth: pinsWidth, room: arcPanel && furnished ? pinsRoom(window.height, insets.top, place, resting, baseTrayHeight) : 0 });
   const liveTrayHeight = baseTrayHeight + pinsBlock.height;
   const openTrayHeight = useRef(liveTrayHeight);
   const trayHeight = submitting ? openTrayHeight.current : liveTrayHeight;
@@ -511,14 +513,7 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
   };
   useEffect(() => cancelSettleAfterDrag, []);
 
-  const voice = useVoice((state) => state.presented);
-  const voiceWasUp = useRef(voice);
-  useEffect(() => {
-    if (closing || standby) return;
-    if (voice) trayInput?.blur();
-    else if (voiceWasUp.current && mayFocusTray()) focusTray();
-    voiceWasUp.current = voice;
-  }, [voice, closing]);
+  const voice = useVoiceFieldFocus(closing, standby);
 
   const heightNow = useSharedValue(trayHeight);
   const bottomNow = useSharedValue(safeBottom);
@@ -554,7 +549,7 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
           if (!released.value && trayDragReleasesKeyboard(translation)) {
             released.value = true;
             if (heldLift.value < 0) heldLift.value = liveLift(keyboard.height.value, bottomNow.value, hasLanded.value, isClosing.value);
-            runOnJS(letKeyboardGo)();
+            runOnJS(putKeyboardAway)();
           }
           drag.value = trayDragOffset(translation);
         })
@@ -673,9 +668,9 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
     return departurePose.value?.lift ?? liftOf(heldLift.value, frameHeight ?? keyboard.height.value, keyboard.full.value, hasLanded.value, isClosing.value, pinned.value, floor.value, typesOnHardware.value);
   };
   const dimStyle = useAnimatedStyle(() => ({ opacity: dim.value * trayArrivalPose(arrival.value, reduceMotion).opacity * (1 - clampedProgress(drag.value, trayHeight + currentLift())) }), [trayHeight, safeBottom, reduceMotion]);
+  const frostsPage = origin === "page" && panel && !solid && !standby && usesGlass() && Platform.OS === "android" && Platform.Version >= 33;
   const covered = useTrayCovers((state) => state.covers > 0);
-  const voicePresented = useVoice((state) => state.presented);
-  const trayOnTop = !closing && !covered && !voicePresented && !standby;
+  const trayOnTop = !closing && !covered && !voice && !standby;
   useEffect(() => {
     if (!trayOnTop) return;
     const stop = followTrayBack({
@@ -721,6 +716,7 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
       {closing || standby ? null : <FabricCatchUp motion={trayMotionNow} testID="trayFabricCatchUp" />}
       {bornStandby ? <UiFrameMark testID="traySearchUiMark" style={[uiFrameMarkStyle, revealStyle]} animatedProps={shownMark} /> : null}
       <Animated.View testID="trayDim" style={[StyleSheet.absoluteFill, dimStyle]}>
+        {frostsPage ? <LookFrost source={SURFACES_FROST} variant="glass" cornerRadius={0} fill={ink.clear} dark incognito={incognito} style={StyleSheet.absoluteFill} /> : null}
         <GestureDetector gesture={backdropTap}>
           <View
             testID="trayDimTap"
@@ -730,7 +726,7 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
             {...screenReaderActions([{ name: "activate", run: closeFromTouch }])}
             onAccessibilityEscape={closeFromTouch}
             collapsable={false}
-            style={[StyleSheet.absoluteFill, { backgroundColor: origin === "page" ? theme.trayDim : ink.clear }]}
+            style={[StyleSheet.absoluteFill, { backgroundColor: origin === "page" && !frostsPage ? theme.trayDim : ink.clear }]}
           />
         </GestureDetector>
       </Animated.View>
@@ -739,7 +735,7 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
         <Animated.View
           testID="trayPanel"
           style={[
-            command ? commandPanelPlace(command, fieldHeight) : [styles.searchPanelSheet, { left: insets.left + place.cardInset, right: insets.right + place.cardInset, bottom: -extend, height: trayHeight + extend }],
+            command ? commandPanelPlace(command, fieldHeight) : [styles.searchPanelSheet, { ...panelFrame, bottom: -extend, height: trayHeight + extend }],
             panelCornerStyle(panelRadius, corners),
             { boxShadow: Platform.OS === "android" && !solid ? undefined : shadowCss("floating", incognito) },
             trayStyle,
@@ -768,8 +764,7 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
           styles.sheet,
           panelCornerStyle(panelRadius, corners),
           {
-            left: insets.left + place.cardInset,
-            right: insets.right + place.cardInset,
+            ...panelFrame,
             bottom: place.cardGap - extend,
             height: trayHeight + extend,
             backgroundColor: incognito ? theme.canvas : ink.clear,
@@ -874,7 +869,7 @@ function StagedTray() {
   const [lift, setLift] = useState<SearchStageLift>({ lift: knownLift, up: false });
   const [fieldHeight, setFieldHeight] = useState(knownFieldHeight || searchFieldHeight(window.fontScale));
   const [rowsHeight, setRowsHeight] = useState(knownRowsHeight || ROWS_FALLBACK * browseLayout.suggestionPitch * window.fontScale);
-  const live = useRef<{ mounted: number | null; closing: boolean; revealed: boolean; velocity: number; dragged: boolean; morphAllowed: boolean; morphs: boolean; presentation: number }>({ mounted: null, closing: false, revealed: false, velocity: 0, dragged: false, morphAllowed: false, morphs: false, presentation: 0 });
+  const live = useRef<{ mounted: number | null; closing: boolean; velocity: number; dragged: boolean; morphAllowed: boolean; morphs: boolean; presentation: number }>({ mounted: null, closing: false, velocity: 0, dragged: false, morphAllowed: false, morphs: false, presentation: 0 });
   const heldRelease = useRef<ReturnType<typeof setTimeout> | null>(null);
   const drag = useSharedValue(0);
   const grabbed = useSharedValue(0);
@@ -884,16 +879,13 @@ function StagedTray() {
   const resting = Math.max(lift.lift, safeBottom);
   const command = useCommandBar(resting);
   const editsPage = useSearchEditsPage();
-  const arcPanel = mounted !== null && searchPanelShown(phoneLayout, command !== null);
-  const docked = arcPanel;
+  const wouldDock = searchPanelShown(phoneLayout, command !== null);
+  const docked = mounted !== null && wouldDock;
   const panelRadius = docked ? searchFieldRadius(fieldHeight) : searchPanelRadius(fieldHeight);
-  const placement = searchPanelPlacement(arcPanel, command !== null);
+  const placement = searchPanelPlacement(docked, command !== null);
   const place = docked ? SEARCH_DOCK_PLACE : searchPanelPlace(placement, resting);
   const corners = place.corners;
-  const baseTrayHeight = docked ? fieldHeight : searchTrayHeight({ commandBarMaxHeight: command?.maxHeight ?? null, placement, place, fieldHeight, fontScale: window.fontScale, rowsHeight, windowHeight: window.height, safeTop: insets.top, resting });
-  const pinsBlock = usePanelPins({ closing, room: mounted !== null && arcPanel && !docked && command === null ? pinsRoom(window.height, insets.top, place, resting, baseTrayHeight) : 0 });
-  const trayHeight = baseTrayHeight + pinsBlock.height;
-  const underKeyboard = place.underKeyboard;
+  const trayHeight = docked ? fieldHeight : searchTrayHeight({ commandBarMaxHeight: command?.maxHeight ?? null, placement, place, fieldHeight, fontScale: window.fontScale, rowsHeight, windowHeight: window.height, safeTop: insets.top, resting });
   const morphAllowed = phoneLayout && !reduceMotion && command === null;
   const morphs = morphAllowed && hasPill;
   live.current.morphAllowed = morphAllowed;
@@ -919,7 +911,7 @@ function StagedTray() {
     markSearchPhase("present");
     live.current.presentation = presentation;
     setPresentation(presentation);
-    if (!editsPage && searchPanelShown(phoneLayout, command !== null) && !useTabs.getState().incognito) countUsage("new_tab_search_opened");
+    if (!editsPage && wouldDock && !useTabs.getState().incognito) countUsage("new_tab_search_opened");
     setPresented(false);
     const launch = searchState().arrival === "atRest";
     const activeFrom = searchState().from;
@@ -952,7 +944,6 @@ function StagedTray() {
       const presents = now.mounted === null || now.closing;
       now.mounted = session;
       now.closing = false;
-      now.revealed = false;
       now.velocity = 0;
       now.dragged = false;
       liftHeld.current = false;
@@ -1017,7 +1008,6 @@ function StagedTray() {
 
   const revealed = ({ late }: { late: boolean }) => {
     markSearchPhase(late ? "revealedLate" : "revealed");
-    live.current.revealed = true;
     if (!live.current.closing) setHoldsScroll(false);
     if (late && !useTabs.getState().incognito) countUsage("search_reveals_late");
   };
@@ -1026,7 +1016,7 @@ function StagedTray() {
     if (next.up && !next.predicted && next.lift > safeBottom) knownLift = next.lift;
     setLift((was) => (was.lift === next.lift && was.up === next.up ? was : next));
   };
-  const dimUp = arcPanel ? !closing : lift.up;
+  const dimUp = docked ? !closing : lift.up;
   useEffect(() => {
     dim.value = withTiming(dimUp ? 1 : 0, { duration: reduceMotion ? barReturnMotion.fadeMs : stageMotion.dimMs, easing: tabsCurve.easeOut });
   }, [dimUp]);
@@ -1048,14 +1038,7 @@ function StagedTray() {
     setFieldHeight((was) => (Math.abs(was - height) < 0.5 ? was : height));
   }, []);
 
-  const voice = useVoice((state) => state.presented);
-  const voiceWasUp = useRef(voice);
-  useEffect(() => {
-    if (closing) return;
-    if (voice) trayInput?.blur();
-    else if (voiceWasUp.current && mayFocusTray()) focusTray();
-    voiceWasUp.current = voice;
-  }, [voice, closing]);
+  useVoiceFieldFocus(closing);
 
   const closeFromTouch = () => {
     if (searchState().open && searchState().session === live.current.mounted) cancelSearch();
@@ -1180,7 +1163,7 @@ function StagedTray() {
   const dockedShown = useSharedValue(0);
   const dockedUp = docked && !closing;
   useEffect(() => {
-    dockedShown.value = reduceMotion ? withTiming(dockedUp ? 1 : 0, { duration: barReturnMotion.fadeMs }) : withSpring(dockedUp ? 1 : 0, DOCKED_SPRING);
+    dockedShown.value = reduceMotion ? withTiming(dockedUp ? 1 : 0, { duration: barReturnMotion.fadeMs }) : withSpring(dockedUp ? 1 : 0, trayMotion.dock);
   }, [dockedUp, reduceMotion]);
   const dockedFade = useAnimatedStyle(() => ({ opacity: dockedShown.value * (1 - clampedProgress(drag.value, travel.value)) }));
   const barSystemGlass = useBarSystemGlass();
@@ -1190,11 +1173,9 @@ function StagedTray() {
   const clarity = useGlassClarity();
   const morphCorners = useMemo(() => ({ panel: panelRadius, field: searchFieldRadius(fieldHeight) }), [panelRadius, fieldHeight]);
   const overPage = origin === "page";
-  const dimTakesTouches = (arcPanel || lift.up) && !closing;
+  const dimTakesTouches = (docked || lift.up) && !closing;
   const backdropTap = useBackdropTap(closeFromTouch, dimTakesTouches);
   const dockedBlur = !solid && systemGlassIsNative();
-  const nativeBackdrop = searchStageIsNative() && dockedBlur;
-  const wouldDock = searchPanelShown(phoneLayout, command !== null);
   const field = useMemo<StagedField>(() => ({ holdsScroll, presented, onFieldHeight: measuredField }), [holdsScroll, presented, measuredField]);
 
   return (
@@ -1208,15 +1189,15 @@ function StagedTray() {
       focusNativeId={SEARCH_FIELD_ID}
       revealNativeId={SEARCH_REVEAL_ID}
       rowsRevealNativeId={SEARCH_ROWS_REVEAL_ID}
-      fieldCenter={docked ? fieldHeight / 2 : searchPanelFieldCenter(fieldHeight) + pinsBlock.height}
+      fieldCenter={docked ? fieldHeight / 2 : searchPanelFieldCenter(fieldHeight)}
       cardInset={place.cardInset}
       cardGap={place.cardGap}
       fieldInset={place.fieldInset}
-      fieldTop={docked ? 0 : place.fieldTop + pinsBlock.height}
+      fieldTop={docked ? 0 : place.fieldTop}
       commandTop={command ? command.top : null}
       landsDirectly={landsDirectly}
       docked={wouldDock}
-      backdropNativeId={wouldDock && nativeBackdrop ? SEARCH_BACKDROP_ID : null}
+      backdropNativeId={wouldDock && dockedBlur ? SEARCH_BACKDROP_ID : null}
       panelFaceNativeId={wouldDock ? SEARCH_PANEL_FACE_ID : null}
       morphLook={morphLook}
       morphCorners={morphCorners}
@@ -1241,9 +1222,7 @@ function StagedTray() {
         accessibilityElementsHidden={!dimTakesTouches}
         style={[StyleSheet.absoluteFill, { backgroundColor: wouldDock ? (dockedBlur ? ink.clear : theme.trayDim) : overPage ? theme.trayDim : ink.clear }, wouldDock && dockedBlur ? dragFade : dimStyle]}
       >
-        {docked && dockedBlur && !nativeBackdrop ? <SystemGlass testID="trayBackdrop" backdrop incognito={incognito} shown={dimUp} shownMs={stageMotion.dimMs} style={StyleSheet.absoluteFill} /> : null}
         {docked ? null : overPage && !solid && !(usesGlass() && systemGlassIsNative()) ? <LookFrost source={SURFACES_FROST} variant="thin" cornerRadius={0} fill={theme.trayDim} dark={incognito || theme.dark} style={StyleSheet.absoluteFill} /> : null}
-        {arcPanel && !docked && !overPage && !incognito ? <DeckLookBackdrop /> : null}
       </Animated.View>
       </GestureDetector>
       {docked && mounted !== null ? (
@@ -1264,7 +1243,7 @@ function StagedTray() {
           </View>
         </Animated.View>
       ) : null}
-      <SearchStagePanel testID="trayPanel" pointerEvents="box-none" style={command ? [styles.stagePanel, { top: command.top }] : [styles.stagePanel, { bottom: -underKeyboard }]}>
+      <SearchStagePanel testID="trayPanel" pointerEvents="box-none" style={command ? [styles.stagePanel, { top: command.top }] : [styles.stagePanel, { bottom: 0 }]}>
         <Animated.View testID="trayDrag" collapsable={false} style={dragStyle}>
           {mounted !== null ? (
             <View
@@ -1275,32 +1254,27 @@ function StagedTray() {
               onLayout={stagedContentLaidOut}
               {...closingGate(closing)}
             >
-              <View testID="traySurface" style={[panelCornerStyle(panelRadius, corners), { height: trayHeight + underKeyboard, boxShadow: docked || (Platform.OS === "android" && !solid) ? undefined : shadowCss("floating", incognito) }]}>
+              <View testID="traySurface" style={[panelCornerStyle(panelRadius, corners), { height: trayHeight, boxShadow: docked || (Platform.OS === "android" && !solid) ? undefined : shadowCss("floating", incognito) }]}>
                 <SearchPanelFace incognito={incognito} dark={theme.dark} panelRadius={panelRadius} corners={corners} systemGlass={panelSystemGlass} nativeID={docked ? SEARCH_PANEL_FACE_ID : undefined} />
-                <View style={[styles.clip, panelCornerStyle(panelRadius, corners), { height: trayHeight + underKeyboard }]}>
-                  <TrayContentContext.Provider value={measuredRows}>
-                  <SearchPanelContext.Provider value={arcPanel}>
-                  <SearchPanelRowRadius.Provider value={panelRowRadius(panelRadius)}>
-                    <TrayListContext.Provider value={arcPanel ? trayList : null}>
-                    {docked ? null : <PanelPins block={pinsBlock} closing={closing} anchorShift={lift.up ? -lift.lift : 0} />}
-                    <StagedFieldContext.Provider value={field}>
-                      <DockedContext.Provider value={docked}>
-                        <GestureDetector gesture={dismissDrag}>
-                          <View collapsable={false}>
-                            <TrayField key={mounted} closing={closing} />
-                          </View>
-                        </GestureDetector>
-                      </DockedContext.Provider>
-                    </StagedFieldContext.Provider>
-                    {docked ? null : (
-                      <View testID="trayRowsReveal" nativeID={SEARCH_ROWS_REVEAL_ID} collapsable={false} style={[styles.rows, { paddingBottom: underKeyboard }]}>
-                        <TrayRows dismissDrag={dismissDrag} />
-                      </View>
-                    )}
-                    </TrayListContext.Provider>
-                  </SearchPanelRowRadius.Provider>
-                  </SearchPanelContext.Provider>
-                  </TrayContentContext.Provider>
+                <View style={[styles.clip, panelCornerStyle(panelRadius, corners), { height: trayHeight }]}>
+                  <StagedFieldContext.Provider value={field}>
+                    <DockedContext.Provider value={docked}>
+                      <GestureDetector gesture={dismissDrag}>
+                        <View collapsable={false}>
+                          <TrayField key={mounted} closing={closing} />
+                        </View>
+                      </GestureDetector>
+                    </DockedContext.Provider>
+                  </StagedFieldContext.Provider>
+                  {docked ? null : (
+                    <TrayContentContext.Provider value={measuredRows}>
+                      <SearchPanelRowRadius.Provider value={panelRowRadius(panelRadius)}>
+                        <View testID="trayRowsReveal" nativeID={SEARCH_ROWS_REVEAL_ID} collapsable={false} style={styles.rows}>
+                          <TrayRows dismissDrag={dismissDrag} />
+                        </View>
+                      </SearchPanelRowRadius.Provider>
+                    </TrayContentContext.Provider>
+                  )}
                 </View>
               </View>
             </View>
@@ -1350,13 +1324,23 @@ const putKeyboardAway = () => {
   Keyboard.dismiss();
 };
 
-const letKeyboardGo = () => putKeyboardAway();
+function useVoiceFieldFocus(closing: boolean, standby = false): boolean {
+  const voice = useVoice((state) => state.presented);
+  const wasUp = useRef(voice);
+  useEffect(() => {
+    if (closing || standby) return;
+    if (voice) trayInput?.blur();
+    else if (wasUp.current && mayFocusTray()) focusTray();
+    wasUp.current = voice;
+  }, [voice, closing]);
+  return voice;
+}
 
 const resultsIn = FadeIn.duration(trayMotion.resultsIn);
 const resultsOut = FadeOut.duration(trayMotion.resultsIn);
 
 const labelSlide = 25;
-const modeAccessoryMotion = { duration: 200, easing: tabsCurve.easeInOut };
+const modeAccessoryMotion = trayMotion.accessory;
 const micIn = FadeInLeft.duration(modeAccessoryMotion.duration).easing(modeAccessoryMotion.easing);
 const micOut = FadeOutLeft.duration(modeAccessoryMotion.duration).easing(modeAccessoryMotion.easing);
 
@@ -1512,6 +1496,7 @@ function VoiceButton({ panel }: { panel: boolean }) {
 const VOICE_SEARCH = "Voice Search";
 
 const INCOGNITO = "Incognito";
+const INCOGNITO_CAPTION = "You’re browsing Incognito";
 
 const INCOGNITO_SYMBOL = { off: "eyes", on: "eyes.inverse" } as const;
 
@@ -1522,11 +1507,11 @@ function TrayIncognitoGlyph({ on, color }: { on: boolean; color: string }) {
   return <NativeGlyph systemName={on ? INCOGNITO_SYMBOL.on : INCOGNITO_SYMBOL.off} pointSize={pointSize} weight="regular" color={color} style={styles.incognitoGlyph} />;
 }
 
-function IncognitoToggle() {
+function IncognitoToggle({ style }: { style?: ViewStyle }) {
   const theme = useTrayTheme();
   const on = useIncognito();
   return (
-    <ToggleIconButton testID="trayIncognito" checked={on} onChange={toggleTrayIncognito} label={INCOGNITO} role="switch" visual={searchPanel.eyes}>
+    <ToggleIconButton testID="trayIncognito" checked={on} onChange={toggleTrayIncognito} label={INCOGNITO} role="switch" visual={searchPanel.eyes} style={style}>
       <View testID="trayIncognitoGlyph">
         <TrayIncognitoGlyph on={on} color={Platform.OS === "android" || !on ? theme.foregroundTertiary : theme.label} />
       </View>
@@ -1535,7 +1520,6 @@ function IncognitoToggle() {
 }
 
 function PanelIncognitoToggle() {
-  const theme = useTrayTheme();
   const on = useIncognito();
   const { fontScale } = useWindowDimensions();
   const showLabel = on && fontScale <= LARGE_FONT_SCALE;
@@ -1578,11 +1562,7 @@ function PanelIncognitoToggle() {
           </Animated.Text>
         </Pressable>
       ) : null}
-      <ToggleIconButton testID="trayIncognito" checked={on} onChange={toggleTrayIncognito} label={INCOGNITO} role="switch" visual={searchPanel.eyes} style={styles.panelIncognitoToggle}>
-        <View testID="trayIncognitoGlyph">
-          <TrayIncognitoGlyph on={on} color={Platform.OS === "android" || !on ? theme.foregroundTertiary : theme.label} />
-        </View>
-      </ToggleIconButton>
+      <IncognitoToggle style={styles.panelIncognitoToggle} />
     </View>
   );
 }
@@ -1621,7 +1601,7 @@ const TrayRows = memo(function TrayRows({ dismissDrag }: { dismissDrag: GestureT
   const [menu, setMenu] = useState<{ row: TrayRow; at: Point } | null>(null);
   const confirm = useRowConfirm();
   const ownedActions = useCallback((actions: readonly RowAction[]) => confirm.guarded(actions).map((action) => ({ ...action, run: () => (ownsField() ? action.run() : undefined) })), [confirm.guarded, ownsField]);
-  const rowMenus = useMemo(() => rows.map((row) => ownedActions(trayRowActions(row))), [rows, ownedActions]);
+  const rowMenus = useMemo(() => rows.map((row) => ownedActions(trayRowActions(row))), [rows, incognito, ownedActions]);
   const menuOpen = menu !== null;
   useEffect(() => (menuOpen ? coverTray() : undefined), [menuOpen]);
   const window = useWindowDimensions();
@@ -1639,7 +1619,6 @@ const TrayRows = memo(function TrayRows({ dismissDrag }: { dismissDrag: GestureT
   );
   const arc = useContext(SearchPanelContext);
   const docked = useContext(DockedContext);
-  const separator = useTheme().separator;
   const session = useSearchSession();
   const dockedList = useRef<ScrollViewInstance>(null);
   const dockedFrame = useRef<DockedScrollState>(createDockedScrollState());
@@ -1670,35 +1649,31 @@ const TrayRows = memo(function TrayRows({ dismissDrag }: { dismissDrag: GestureT
     rows.map((_row, index) => bottoms[index] ?? 0),
     room,
   );
-  if (caption && docked) {
-    return (
-      <Animated.View key="caption" testID="searchPanelCaption" pointerEvents="box-none" entering={resultsIn} exiting={resultsOut} style={styles.rows}>
-        {currentPage ? <View style={styles.searchPanelRowsContent}>{currentPage}</View> : null}
-        <View pointerEvents="none" style={[styles.rows, styles.incognitoNote]}>
-          <Text style={[styles.searchPanelCaption, styles.centered, { color: searchPanel.incognito.caption }]}>You’re browsing Incognito</Text>
-        </View>
-      </Animated.View>
-    );
-  }
   if (caption && arc) {
-    return (
-      <GestureDetector gesture={dismissDrag}>
-        <Animated.View key="caption" testID="searchPanelCaption" entering={resultsIn} exiting={resultsOut} style={styles.rows}>
-          {currentPage ? <View style={styles.searchPanelRowsContent}>{currentPage}</View> : null}
+    const captionText = <Text style={[styles.searchPanelCaption, styles.centered, { color: searchPanel.incognito.caption }]}>{INCOGNITO_CAPTION}</Text>;
+    const body = (
+      <Animated.View key="caption" testID="searchPanelCaption" pointerEvents={docked ? "box-none" : undefined} entering={resultsIn} exiting={resultsOut} style={styles.rows}>
+        {currentPage ? <View style={styles.searchPanelRowsContent}>{currentPage}</View> : null}
+        {docked ? (
+          <View pointerEvents="none" style={[styles.rows, styles.incognitoNote]}>
+            {captionText}
+          </View>
+        ) : (
           <View style={[styles.rows, styles.incognitoNote]}>
             {Platform.OS === "android" ? <IncognitoMark size={64} color={searchPanel.incognito.caption} /> : null}
-            <Text style={[styles.searchPanelCaption, styles.centered, { color: searchPanel.incognito.caption }]}>You’re browsing Incognito</Text>
+            {captionText}
           </View>
-        </Animated.View>
-      </GestureDetector>
+        )}
+      </Animated.View>
     );
+    return docked ? body : <GestureDetector gesture={dismissDrag}>{body}</GestureDetector>;
   }
   if (caption) {
     return (
       <GestureDetector gesture={dismissDrag}>
         <Animated.View key="caption" entering={resultsIn} exiting={resultsOut} style={[styles.rows, styles.incognitoNote]}>
           {Platform.OS === "android" ? <IncognitoMark size={64} color={tabsInk.onDarkSoft} /> : null}
-          <Text style={[font.title3, styles.semibold, styles.centered, { color: tabsInk.onDarkSoft }]}>You’re browsing Incognito</Text>
+          <Text style={[font.title3, styles.semibold, styles.centered, { color: tabsInk.onDarkSoft }]}>{INCOGNITO_CAPTION}</Text>
         </Animated.View>
       </GestureDetector>
     );
@@ -1728,6 +1703,14 @@ const TrayRows = memo(function TrayRows({ dismissDrag }: { dismissDrag: GestureT
       {confirm.dialog}
     </>
   );
+  if (!docked && window.fontScale <= LARGE_FONT_SCALE && !arc) {
+    return (
+      <Animated.View key="rows" testID="trayRows" entering={resultsIn} exiting={resultsOut} style={styles.rows} onLayout={(event) => setRoom(event.nativeEvent.layout.height)}>
+        <ScrubbedRows rows={rows} typed={typed} rowRadius={rowRadius} budget={room} menus={rowMenus} onRefine={refine} onMenu={showMenu} onContentHeight={(height) => reportRowsHeight(reportRows, height)} />
+        {menuView}
+      </Animated.View>
+    );
+  }
   const measure = (index: number, layout: { y: number; height: number }) => {
     const bottom = layout.y + layout.height;
     setBottoms((known) => (known[index] === bottom ? known : Object.assign([...known], { [index]: bottom })));
@@ -1786,12 +1769,7 @@ const TrayRows = memo(function TrayRows({ dismissDrag }: { dismissDrag: GestureT
             }
           }}
         >
-          {rowViews.map((view, index) => (
-            <View key={index}>
-              {view}
-              {index > 0 ? <View style={[styles.dockedSeparator, { backgroundColor: separator }]} /> : null}
-            </View>
-          )).reverse()}
+          {rowViews.map((view, index) => <View key={index}>{view}</View>).reverse()}
           {currentPage}
         </ScrollView>
     );
@@ -1806,14 +1784,6 @@ const TrayRows = memo(function TrayRows({ dismissDrag }: { dismissDrag: GestureT
         ) : (
           dockedScroll
         )}
-        {menuView}
-      </Animated.View>
-    );
-  }
-  if (window.fontScale <= LARGE_FONT_SCALE && !arc) {
-    return (
-      <Animated.View key="rows" testID="trayRows" entering={resultsIn} exiting={resultsOut} style={styles.rows} onLayout={(event) => setRoom(event.nativeEvent.layout.height)}>
-        <ScrubbedRows rows={rows} typed={typed} rowRadius={rowRadius} budget={room} guard={ownedActions} onRefine={refine} onMenu={showMenu} onContentHeight={(height) => reportRowsHeight(reportRows, height)} />
         {menuView}
       </Animated.View>
     );
@@ -1902,13 +1872,13 @@ type ScrubbedProps = {
   typed: string;
   rowRadius: number | undefined;
   budget: number;
+  menus: readonly RowAction[][];
   onRefine: (row: TrayRow) => void;
   onMenu: (row: TrayRow, at: Point) => void;
-  guard: (actions: readonly RowAction[]) => RowAction[];
   onContentHeight: (height: number) => void;
 };
 
-function ScrubbedRows({ rows, typed, rowRadius, budget, guard, onRefine, onMenu, onContentHeight }: ScrubbedProps) {
+function ScrubbedRows({ rows, typed, rowRadius, budget, menus, onRefine, onMenu, onContentHeight }: ScrubbedProps) {
   const leaving = useLeavingActions();
   const theme = useTrayTheme();
   const latest = useRef({ rows, budget, leaving });
@@ -1942,8 +1912,6 @@ function ScrubbedRows({ rows, typed, rowRadius, budget, guard, onRefine, onMenu,
     },
     [onMenu],
   );
-  const incognito = useIncognito();
-  const menus = useMemo(() => rows.map((row) => guard(trayRowActions(row))), [rows, incognito, guard]);
 
   const gesture = useMemo(
     () =>
@@ -2061,7 +2029,6 @@ const styles = StyleSheet.create({
   dockedRows: { flexGrow: 0, flexShrink: 1 },
   dockedField: { backgroundColor: ink.clear, borderColor: ink.clear },
   dockedRowsContent: { flexGrow: 1, justifyContent: "flex-end", paddingHorizontal: searchPanel.rowInset },
-  dockedSeparator: { height: StyleSheet.hairlineWidth, marginStart: DOCKED_SEPARATOR_INSET - searchPanel.rowInset },
   dockedCompanion: { position: "absolute", left: 0, right: 0 },
   dockedReveal: { flex: 1, justifyContent: "flex-end" },
   stagePanel: { position: "absolute", left: 0, right: 0 },

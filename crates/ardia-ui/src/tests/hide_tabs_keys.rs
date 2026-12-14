@@ -1,12 +1,10 @@
-use std::sync::Arc;
-
 use ardia_state::shortcuts::{Platform, Shortcut};
-use ardia_state::windows::WindowKind;
 use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
 
+use super::support::open_settings as settings;
+use crate::UiHost;
 use crate::mock::MockUiHost;
 use crate::settings::SettingsWindowView;
-use crate::{UiHost, bind_global_keybindings, open_settings_window};
 
 struct Sharing {
     on: Option<ardia_telemetry::consent::Consent>,
@@ -50,21 +48,6 @@ fn taken(sharing: &Sharing) -> (u64, u64) {
         field("auto_hide_tabs_keys_changed"),
         field("auto_hide_tabs_keys_cleared"),
     )
-}
-
-fn settings(cx: &mut TestAppContext) -> (Arc<MockUiHost>, WindowHandle<SettingsWindowView>) {
-    cx.update(bind_global_keybindings);
-    let host = MockUiHost::fresh();
-    host.open_window(WindowKind::Main, Some("https://example.com"))
-        .expect("a main window");
-    let shared: Arc<dyn UiHost> = host.clone();
-    let handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    cx.run_until_parked();
-    (host, handle)
 }
 
 fn bounds_of(

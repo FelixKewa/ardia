@@ -3,24 +3,24 @@ import { useRef } from "react";
 import { StyleSheet, View, type ViewInstance } from "react-native";
 import type { BrowserTab } from "../../state/tabs/tabModels";
 import { display } from "../../state/search/omnibox";
-import { BarPlusGlyph, browseLayout, capsule, PressInPlace, shadowRadius, Symbol, TabFace, tabsInk, tabsLayout, type ColorRoles } from "../ui";
-import { newTabLabel } from "./barWords";
+import { browseLayout, capsule, PressInPlace, shadowRadius, Symbol, TabFace, tabsInk, tabsLayout, type ColorRoles } from "../ui";
 import { openPageMenuFrom } from "./pageMenuOpener";
 
 type Props = {
   order: BrowserTab[];
   roles: ColorRoles;
-  showsPlus: boolean;
-  incognito?: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
   onTabs: () => void;
   onTabsMenu: () => void;
   onStep: (delta: -1 | 1) => void;
-  onPlus: () => void;
+  onBack: () => void;
+  onForward: () => void;
   onMore: () => void;
 };
 
-export function BottomBar({ order, roles, showsPlus, incognito = false, onTabs, onTabsMenu, onStep, onPlus, onMore }: Props) {
-  const plus = browseLayout.plusCapsule;
+export function BottomBar({ order, roles, canGoBack = false, canGoForward = false, onTabs, onTabsMenu, onStep, onBack, onForward, onMore }: Props) {
+  const nav = browseLayout.plusCapsule;
   const count = order.length;
   const menuButton = useRef<ViewInstance>(null);
   return (
@@ -47,17 +47,29 @@ export function BottomBar({ order, roles, showsPlus, incognito = false, onTabs, 
           )}
         </TabsMenuTrigger>
       </View>
-      <View style={{ width: plus.width, height: plus.height }}>
-        {showsPlus ? (
+      <View
+        style={[
+          styles.navCapsule,
+          { minWidth: nav.width, height: nav.height, borderRadius: capsule(nav.height), backgroundColor: roles.plusFill, borderColor: roles.controlEdge },
+        ]}
+      >
+        <PressInPlace
+          label="Back"
+          disabled={!canGoBack}
+          onPress={onBack}
+          grow
+          style={[styles.navButton, { height: nav.height }]}
+        >
+          <Symbol name="chevronLeft" size={19} color={canGoBack ? roles.foregroundPrimary : roles.foregroundTertiary} />
+        </PressInPlace>
+        {canGoForward ? (
           <PressInPlace
-            label={newTabLabel(incognito)}
-            onPress={onPlus}
-            style={[
-              styles.center,
-              { width: plus.width, height: plus.height, borderRadius: capsule(plus.height), backgroundColor: roles.plusFill, borderColor: roles.controlEdge },
-            ]}
+            label="Forward"
+            onPress={onForward}
+            grow
+            style={[styles.navButton, { height: nav.height }]}
           >
-            <BarPlusGlyph color={roles.foregroundPrimary} />
+            <Symbol name="chevronRight" size={19} color={roles.foregroundPrimary} />
           </PressInPlace>
         ) : null}
       </View>
@@ -131,6 +143,8 @@ const styles = StyleSheet.create({
   side: { flex: 1, alignItems: "flex-start", justifyContent: "center" },
   end: { alignItems: "flex-end" },
   tabs: { width: tabsLayout.tabStackButton, height: browseLayout.hitTarget, alignItems: "center", justifyContent: "center", left: -2.8 },
+  navCapsule: { flexDirection: "row", alignItems: "center", borderWidth: StyleSheet.hairlineWidth, overflow: "hidden" },
+  navButton: { minWidth: 44, alignItems: "center", justifyContent: "center" },
   center: { alignItems: "center", justifyContent: "center", borderWidth: StyleSheet.hairlineWidth },
   more: { width: browseLayout.hitTarget, height: browseLayout.hitTarget, alignItems: "center", justifyContent: "center" },
   chevron: { width: browseLayout.chevronCircle, height: browseLayout.chevronCircle },

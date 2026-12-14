@@ -12,7 +12,6 @@ pub const SHARED_IMAGE_LIFETIME: Duration = Duration::from_secs(3600);
 pub const LARGEST_SHARED_IMAGE: usize = 32 * 1024 * 1024;
 pub const STAGING_PREFIX: &str = "Ardia Share Staging ";
 const ROOT_NAME: &str = "Ardia Shared Images";
-const LONGEST_NAME: usize = 80;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shared {
@@ -139,44 +138,7 @@ pub fn image_name(source: Option<&str>, mime: &str) -> String {
     format!("{stem}.{}", extension(mime))
 }
 
-pub fn file_stem(source: Option<&str>) -> Option<String> {
-    source
-        .and_then(|source| url::Url::parse(source).ok())
-        .and_then(|url| {
-            url.path_segments()
-                .and_then(|mut segments| segments.next_back().map(str::to_owned))
-        })
-        .map(|last| {
-            let decoded = percent_decoded(&last);
-            let stem = match decoded.rfind('.') {
-                Some(dot) if dot > 0 => decoded[..dot].to_owned(),
-                _ => decoded,
-            };
-            stem.chars()
-                .map(|c| {
-                    if c == ':' || c == '/' || c == '\\' || c.is_control() {
-                        '-'
-                    } else {
-                        c
-                    }
-                })
-                .collect::<String>()
-                .trim()
-                .trim_start_matches('.')
-                .chars()
-                .take(LONGEST_NAME)
-                .collect::<String>()
-        })
-        .filter(|stem| !stem.is_empty())
-}
-
-fn percent_decoded(text: &str) -> String {
-    let escaped = text.replace('+', "%2B").replace('&', "%26");
-    url::form_urlencoded::parse(format!("x={escaped}").as_bytes())
-        .next()
-        .map(|(_, value)| value.into_owned())
-        .unwrap_or_else(|| text.to_owned())
-}
+pub use ardia_webkit::context_menu::file_stem;
 
 #[cfg(not(unix))]
 fn private_dir(path: &Path) -> bool {
@@ -336,7 +298,7 @@ fn clone_checked(from: &std::fs::File, file: &Path, limit: u64) -> Option<bool> 
     Some(fits)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn clone_checked(_: &std::fs::File, _: &Path, _: u64) -> Option<bool> {
     None
 }

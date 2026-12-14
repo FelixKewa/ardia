@@ -16,11 +16,11 @@ use ardia_engine::{
 #[cfg(not(target_os = "macos"))]
 use ardia_engine::{BrowserEngine, MockBrowserEngine};
 use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::settings::SettingsPatch;
-use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
+use ardia_state::{TabId, WindowId};
 use serde_json::{Value, json};
+
+use crate::common::fresh_store;
 
 struct Rig {
     app: Arc<AppCoordinator>,
@@ -44,13 +44,7 @@ impl Rig {
         let dir = tempfile::tempdir().expect("dir");
         let engine = Arc::new(MockBrowserEngine::started());
         let shared: Arc<dyn BrowserEngine> = engine.clone();
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("areas"),
-        ));
+        let store = Arc::new(fresh_store("areas"));
         let config = CoordinatorConfig {
             data_dir: Some(dir.path().to_path_buf()),
             background,
@@ -405,6 +399,7 @@ fn settings_answer_like_the_old_socket() {
         .iter()
         .find(|r| r["key"] == "cliControl")
         .expect("cliControl row");
+    assert_eq!(cli["default"], true);
     assert_eq!(cli["writable"], false);
     assert_eq!(
         cli["why"],

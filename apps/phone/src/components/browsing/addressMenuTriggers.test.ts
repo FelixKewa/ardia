@@ -77,6 +77,7 @@ test("AddressFace only announces link options when hasMenu is true, even without
     Text,
     TextInput,
     View,
+    useWindowDimensions: () => ({ width: 412, height: 915 }),
     StyleSheet: { create: <T,>(s: T) => s, absoluteFill: {} },
   };
   const mod = loadTsx(ADDRESS_FACE_PATH, {
@@ -125,6 +126,7 @@ test("MaterialBarPill exposes the address long-press menu and screen-reader acti
     Pressable,
     Text,
     View,
+    useWindowDimensions: () => ({ width: 412, height: 915 }),
     StyleSheet: { create: <T,>(s: T) => s, absoluteFill: {} },
   };
   const mod = loadTsx(PERSISTENT_MATERIAL_BAR_PATH, {
@@ -146,6 +148,7 @@ test("MaterialBarPill exposes the address long-press menu and screen-reader acti
     "../../state/search/hooks": { useSearchOpen: () => false },
     "../../state/tabs/hooks": { useSelectedTab: () => null },
     "../../state/toasts/store": { noteDeckBarTop: () => undefined, watchDeckBar: () => undefined },
+    "../../lib/bottomBarSpan": { boundedBottomBarSide: () => 16 },
     "../ui": {
       Favicon: Symbol("Favicon"),
       LoadWash: Symbol("LoadWash"),

@@ -27,9 +27,6 @@ const demoSrc = `${base}/demo/?embed`;
               alt="Ardia in light mode with pinned tiles and tabs in the sidebar and Wikipedia open on the right."
               sizes="(max-width: 1440px) 88vw, 1240px"
             />
-            <button type="button" class="btn demo-play" data-demo-play hidden aria-label="Play Ardia walkthrough video">
-              Watch walkthrough
-            </button>
           </div>
           <div class="demo-stage" data-demo-stage>
             <iframe
@@ -40,23 +37,11 @@ const demoSrc = `${base}/demo/?embed`;
               allow="clipboard-write; fullscreen"
               loading={fullPage ? "eager" : "lazy"}></iframe>
           </div>
-          <video
-            class="demo-video"
-            data-demo-video
-            data-src={`${base}/release-videos/dia-look.mp4`}
-            poster={`${base}/release-videos/dia-look.jpg`}
-            controls
-            playsinline
-            preload="none"
-            hidden
-            aria-label="Ardia walkthrough showing the sidebar, split view, and command bar"
-          />
         </div>
       </Plate>
       <div class="demo-controls" data-demo-controls hidden>
         <div class="demo-actions">
           <a class="btn demo-action" href={`${base}/demo/`} data-liquid-glass="light">Open full screen</a>
-          <button type="button" class="btn demo-action" data-demo-video-toggle data-liquid-glass="light">Watch walkthrough</button>
         </div>
       </div>
     </figure>
@@ -134,9 +119,6 @@ const demoSrc = `${base}/demo/?embed`;
   .demo[data-live] .demo-cue {
     visibility: visible;
   }
-  .demo[data-video] .demo-cue {
-    visibility: hidden;
-  }
   .demo-cue-swap {
     display: grid;
     color: var(--sun-pale);
@@ -174,8 +156,7 @@ const demoSrc = `${base}/demo/?embed`;
     padding-top: clamp(50px, 6.5%, 78px);
   }
   .demo-poster,
-  .demo-stage,
-  .demo-video {
+  .demo-stage {
     position: absolute;
     inset: 0;
     width: 100%;
@@ -185,26 +166,6 @@ const demoSrc = `${base}/demo/?embed`;
     box-shadow:
       0 1px 2px rgb(22 19 15 / 0.14),
       0 22px 44px rgb(22 19 15 / 0.2);
-  }
-  .demo-video {
-    z-index: 4;
-    object-fit: cover;
-    background: #1b1a1f;
-  }
-  .demo-video[hidden],
-  .demo-play[hidden] {
-    display: none;
-  }
-  .demo-play {
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    transform: translate(-50%, -50%);
-    z-index: 3;
-    --h: 46px;
-    padding: 0 22px;
-    cursor: pointer;
-    border: 0;
   }
   .demo-stage {
     z-index: 2;
@@ -218,10 +179,6 @@ const demoSrc = `${base}/demo/?embed`;
   }
   .demo[data-live] .demo-poster {
     visibility: hidden;
-  }
-  .demo[data-video] .demo-stage {
-    visibility: hidden;
-    pointer-events: none;
   }
   .demo-frame {
     display: block;

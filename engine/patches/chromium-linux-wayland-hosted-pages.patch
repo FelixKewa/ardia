@@ -440,7 +440,7 @@ diff --git a/ui/ozone/platform/wayland/host/wayland_hosted_window.cc b/ui/ozone/
 new file mode 100644
 --- /dev/null
 +++ b/ui/ozone/platform/wayland/host/wayland_hosted_window.cc
-@@ -0,0 +1,654 @@
+@@ -0,0 +1,655 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -885,9 +885,8 @@ new file mode 100644
 +  if (event && event->IsLocatedEvent() && !applied_clip_dip_.IsEmpty() &&
 +      !applied_clip_dip_.origin().IsOrigin()) {
 +    LocatedEvent* located = event->AsLocatedEvent();
-+    const gfx::Vector2dF shift(applied_clip_dip_.x(), applied_clip_dip_.y());
-+    located->set_location_f(located->location_f() + shift);
-+    located->set_root_location_f(located->root_location_f() + shift);
++    located->set_location_f(PointInPage(located->location_f()));
++    located->set_root_location_f(PointInPage(located->root_location_f()));
 +  }
 +  if (event && IsPress(*event)) {
 +    auto weak_this = weak_ptr_factory_.GetWeakPtr();
@@ -974,7 +973,8 @@ new file mode 100644
 +      clip_dip_.IsEmpty()
 +          ? latched_state().size_px
 +          : gfx::ScaleToCeiledSize(clip_dip_.size(),
-+                                   latched_state().window_scale);
++                                   latched_state().window_scale *
++                                       latched_state().ui_scale);
 +  auto region = IsOpaqueWindow() ? std::optional<std::vector<gfx::Rect>>(
 +                                       {gfx::Rect(visible_px)})
 +                                 : std::nullopt;
@@ -1007,13 +1007,14 @@ new file mode 100644
 +  }
 +}
 +
-+void ArdiaWaylandHostedSetClip(gfx::AcceleratedWidget widget,
-+                               int x_dip,
-+                               int y_dip,
-+                               int width_dip,
-+                               int height_dip) {
++void ArdiaWaylandHostedSetGeometry(gfx::AcceleratedWidget widget,
++                                   const gfx::Size& logical_size,
++                                   const gfx::Rect& logical_clip) {
 +  if (WaylandHostedWindow* hosted = WaylandHostedWindow::FromWidget(widget)) {
-+    hosted->SetClip(gfx::Rect(x_dip, y_dip, width_dip, height_dip));
++    const float to_dip = 1.f / hosted->applied_state().ui_scale;
++    hosted->SetBoundsInDIP(gfx::ScaleToEnclosingRectIgnoringError(
++        gfx::Rect(logical_size), to_dip));
++    hosted->SetClip(gfx::ScaleToEnclosingRectIgnoringError(logical_clip, to_dip));
 +  }
 +}
 +
@@ -1097,7 +1098,7 @@ new file mode 100644
 +}
 --- /dev/null
 +++ b/ui/ozone/platform/wayland/host/wayland_hosted_window.h
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,147 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1222,11 +1223,9 @@ new file mode 100644
 +void* ArdiaWaylandHostedHostSurface(gfx::AcceleratedWidget widget);
 +void ArdiaWaylandHostedExpectCommit(gfx::AcceleratedWidget widget,
 +                                    uint64_t seq);
-+void ArdiaWaylandHostedSetClip(gfx::AcceleratedWidget widget,
-+                               int x_dip,
-+                               int y_dip,
-+                               int width_dip,
-+                               int height_dip);
++void ArdiaWaylandHostedSetGeometry(gfx::AcceleratedWidget widget,
++                                   const gfx::Size& logical_size,
++                                   const gfx::Rect& logical_clip);
 +bool ArdiaWaylandHostedHasKeyboardFocus(gfx::AcceleratedWidget widget);
 +bool ArdiaWaylandHostedAttach(gfx::AcceleratedWidget widget,
 +                              void* host_surface,

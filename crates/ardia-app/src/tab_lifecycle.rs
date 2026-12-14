@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use ardia_engine::{BrowserEngine, EngineTabId};
 use ardia_state::actions::{Action, PageUpdate};
 use ardia_state::model::{Millis, PageKind};
-use ardia_state::settings::{BatterySaverWhen, MemorySaverMode, NewTabOpens, Settings};
+use ardia_state::settings::{BatterySaverWhen, MemorySaverMode, NewTabOpens, OnLaunch, Settings};
 use ardia_state::store::{Interest, Subscription};
 use ardia_state::tabs::Tab;
 use ardia_state::windows::{BrowserWindow, Toast, ToastKind, WindowKind};
@@ -28,7 +28,9 @@ const MINUTE_MS: Millis = 60_000;
 const RECENTLY_SEEN_MS: Millis = 10 * MINUTE_MS;
 const RECENTLY_AUDIBLE_MS: Millis = MINUTE_MS;
 const FREQUENT_SWITCHES: u32 = 15;
+const FREQUENT_STALE_MS: Millis = 4 * 60 * MINUTE_MS;
 const SLEEPS_PER_TICK: usize = 4;
+const BACKLOG_SWEEP_MS: Millis = 1_000;
 const SWEEP_EVERY_MS: Millis = MINUTE_MS;
 const PRESSURE_ARMS_AFTER: Duration = Duration::from_secs(10);
 const ASK_AGAIN_MS: Millis = 10 * MINUTE_MS;
@@ -159,7 +161,11 @@ pub fn sleep_veto(tab: &TabSleepFacts, now: Millis, rules: &SleepRules) -> Optio
     if now - tab.last_audible_at < RECENTLY_AUDIBLE_MS {
         return Some(SleepVeto::RecentlyAudible);
     }
-    if tab.switches >= FREQUENT_SWITCHES {
+    let frequent_window = (rules.hidden_ms.saturating_mul(4)).max(FREQUENT_STALE_MS);
+    if tab.switches >= FREQUENT_SWITCHES
+        && rules.pressure == MemoryPressure::Normal
+        && now - tab.last_seen_at < frequent_window
+    {
         return Some(SleepVeto::FrequentlyUsed);
     }
     if tab.reopened_soon && rules.pressure == MemoryPressure::Normal {
@@ -211,7 +217,10 @@ pub fn unused_tabs_to_sleep(awake: &[TabSleepFacts], now: Millis, after_ms: Mill
         every_ms: UNUSED_SWEEP_MS,
     };
     let mut ordered: Vec<&TabSleepFacts> = awake.iter().collect();
-    ordered.sort_by_key(|t| t.last_seen_at);
+    ordered.sort_by_key(|t| {
+        let eligible_at = t.last_seen_at.saturating_add(seen_window_ms(&rules));
+        (eligible_at.max(t.ask_again_at), t.last_seen_at)
+    });
     let mut plan = SleepPlan::default();
     for tab in ordered {
         let plain = TabSleepFacts {
@@ -470,34 +479,52 @@ pub fn shown_or_mounted(
     shown
 }
 
+fn is_web_page(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+}
+
+fn eligible_for_reload(state: &BrowserState, tab: &Tab, now: Millis) -> bool {
+    restored_lazily(tab)
+        && tab.last_active_at >= now - RECENT_TABS_WITHIN_MS
+        && tab.page.pending_restore().is_none()
+        && is_web_page(&tab.url)
+        && state
+            .window(tab.window_id.as_str())
+            .is_some_and(|window| window.profile_id == tab.profile_id)
+}
+
 pub fn recent_tabs_to_reload(
     state: &BrowserState,
     shown: &HashSet<TabId>,
     count: usize,
     now: Millis,
 ) -> Vec<TabId> {
-    let since = now - RECENT_TABS_WITHIN_MS;
-    let mut found: Vec<&Tab> = state
-        .tabs
-        .values()
-        .map(|tab| &**tab)
-        .filter(|tab| restored_lazily(tab) && !shown.contains(&tab.id))
-        .filter(|tab| !ardia_ui::pages::is_internal(&tab.url) && tab.last_active_at >= since)
-        .filter(|tab| {
-            state
-                .window(tab.window_id.as_str())
-                .is_some_and(|window| window.profile_id == tab.profile_id)
-        })
-        .collect();
-    found.sort_by_key(|tab| std::cmp::Reverse(tab.last_active_at));
-    found
-        .into_iter()
-        .take(count)
-        .map(|tab| tab.id.clone())
-        .collect()
+    if count == 0 || state.settings.on_launch() == OnLaunch::KeepTabsUnloaded {
+        return Vec::new();
+    }
+    let mut found: Vec<&Tab> = Vec::with_capacity(count.min(state.tabs.len()));
+    for tab in state.tabs.values() {
+        if found.len() == count && found[count - 1].last_active_at >= tab.last_active_at {
+            continue;
+        }
+        if tab.created_at >= now || !eligible_for_reload(state, tab, now) || shown.contains(&tab.id)
+        {
+            continue;
+        }
+        let index = found.partition_point(|other| other.last_active_at >= tab.last_active_at);
+        if found.len() == count {
+            found.pop();
+        }
+        found.insert(index, tab);
+    }
+    found.into_iter().map(|tab| tab.id.clone()).collect()
 }
 
-type BusySample = (Option<Vec<crate::busy_tabs::CpuReading>>, Millis, u64);
+type BusyWarning = (Vec<i32>, Millis, u64);
 
 fn is_awake_engine_tab(
     bridge: &crate::coordinator::Bridge,
@@ -506,10 +533,7 @@ fn is_awake_engine_tab(
 ) -> bool {
     state.tab(tab.as_str()).is_some_and(|listed| {
         !matches!(listed.page.kind, PageKind::Asleep | PageKind::Frozen { .. })
-            && !bridge
-                .applied
-                .get(tab)
-                .is_some_and(|applied| applied.asleep)
+            && !bridge.runtime(tab).asleep()
     })
 }
 
@@ -664,7 +688,7 @@ pub struct LifecycleBook {
     watch: LifecycleWatch,
     pub(crate) system: Option<SystemState>,
     pending_system: Option<SystemState>,
-    pending_busy: Option<BusySample>,
+    pending_busy: Option<BusyWarning>,
     tick_queued: bool,
     memory_saver_sent: Option<Value>,
     memory_saver_retry_at: Option<Millis>,
@@ -679,6 +703,7 @@ pub struct LifecycleBook {
     ask_again_at: HashMap<TabId, Millis>,
     kept_at: HashMap<TabId, Millis>,
     last_sweep_at: Option<Millis>,
+    sweep_backlog: bool,
     last_pressure: MemoryPressure,
     slept_at: HashMap<TabId, (Millis, Option<Consent>)>,
     reopened_soon: HashMap<TabId, Option<Consent>>,
@@ -887,21 +912,53 @@ impl LifecycleBook {
         due
     }
 
+    pub(crate) fn forget_tab(&mut self, tab: &TabId) {
+        self.slept_at.remove(tab);
+        self.reopened_soon.remove(tab);
+        self.unused_ask_again_at.remove(tab);
+        self.on_screen.remove(tab);
+        self.reopening.remove(tab);
+        self.counted_vetoes.retain(|(listed, _)| listed != tab);
+        self.seen_at.remove(tab);
+        self.audible.remove(tab);
+        self.last_audible_at.remove(tab);
+        self.switches.remove(tab);
+        self.front.retain(|_, front| front != tab);
+        self.ask_again_at.remove(tab);
+        self.kept_at.remove(tab);
+        self.menu_sleeps.remove(tab);
+        self.history_bound.remove(tab);
+    }
+
+    fn next_sweep_at(&self, rules: &SleepRules) -> Option<Millis> {
+        let delay = if self.sweep_backlog {
+            BACKLOG_SWEEP_MS
+        } else {
+            rules.every_ms
+        };
+        self.last_sweep_at.map(|at| at.saturating_add(delay))
+    }
+
     fn forget_missing(&mut self, state: &BrowserState, now: Millis) {
         let listed = |tab: &TabId| state.tab(tab.as_str()).is_some();
         self.slept_at.retain(|tab, _| listed(tab));
         self.reopened_soon.retain(|tab, _| listed(tab));
-        self.unused_ask_again_at
-            .retain(|tab, at| listed(tab) && *at > now);
+        self.unused_ask_again_at.retain(|tab, _| listed(tab));
         self.on_screen.retain(|tab| listed(tab));
         self.reopening.retain(|tab, _| listed(tab));
         self.counted_vetoes.retain(|(tab, _)| listed(tab));
         self.seen_at.retain(|tab, _| listed(tab));
+        self.audible.retain(|tab| listed(tab));
         self.last_audible_at.retain(|tab, _| listed(tab));
         self.switches.retain(|tab, _| listed(tab));
+        self.front
+            .retain(|window, tab| state.window(window.as_str()).is_some() && listed(tab));
         self.ask_again_at.retain(|tab, at| listed(tab) && *at > now);
         self.kept_at
             .retain(|tab, at| listed(tab) && now - *at < KEPT_RECENTLY_MS);
+        self.menu_sleeps
+            .retain(|tab, (at, _)| listed(tab) && now - *at < MENU_SLEEP_SETTLES_MS);
+        self.history_bound.retain(|tab| listed(tab));
     }
 }
 
@@ -967,16 +1024,21 @@ impl LifecycleTicker {
         let now = ardia_state::store::now_ms();
         let state = coordinator.store().snapshot();
         coordinator.note_seen_since_wake(wake, &state, now);
-        let busy = coordinator.begin_busy_tick(&state, now).map(|generation| {
-            let readings = crate::child_cpu::sample();
-            (readings, now, generation)
-        });
-        let had_busy = busy.is_some();
+        let mut ran_busy = false;
+        let busy = coordinator
+            .begin_busy_tick(&state, now)
+            .and_then(|generation| {
+                ran_busy = true;
+                let readings = crate::child_cpu::sample();
+                coordinator
+                    .settle_busy_tick(readings, now, generation)
+                    .map(|pids| (pids, now, generation))
+            });
         let queued = coordinator.queue_lifecycle_tick(&state, system, busy, now);
         if queued {
             self.last_queued = Some(Instant::now());
             on_queue(&coordinator);
-        } else if !had_busy && next_wait == Some(Duration::ZERO) {
+        } else if !ran_busy && next_wait == Some(Duration::ZERO) {
             wake.wait(Some(Duration::from_millis(50)));
         }
         true
@@ -1105,7 +1167,10 @@ impl AppCoordinator {
         self.push_memory_saver();
         self.update_battery_saver(false, true);
         self.load_profiles_eagerly();
-        delay_then(self.weak(), RECENT_TABS_AFTER, Self::reload_recent_tabs);
+        let launched_at = ardia_state::store::now_ms();
+        delay_then(self.weak(), RECENT_TABS_AFTER, move |app| {
+            app.reload_recent_tabs(launched_at)
+        });
         let me = self.weak();
         let spawned = std::thread::Builder::new()
             .name("ardia-tab-lifecycle-tick".into())
@@ -1169,32 +1234,40 @@ impl AppCoordinator {
         self.bridge.lock().lifecycle.note_front(window, tab);
     }
 
-    fn reload_recent_tabs(&self) {
+    fn reload_recent_tabs(&self, launched_at: Millis) {
         let Some(system) = self.bridge.lock().lifecycle.system else {
             return;
         };
+        let count = recent_reload_count(&system);
         let state = self.store().snapshot();
+        if count == 0 || state.settings.on_launch() == OnLaunch::KeepTabsUnloaded {
+            return;
+        }
         let shown = self.shown_or_mounted_everywhere(&state);
-        let ids = recent_tabs_to_reload(
-            &state,
-            &shown,
-            recent_reload_count(&system),
-            ardia_state::store::now_ms(),
-        );
+        let ids = recent_tabs_to_reload(&state, &shown, count, launched_at);
         for (index, tab) in ids.into_iter().enumerate() {
             let wait = RECENT_TABS_STEP * (index as u32 + 1);
             delay_then(self.weak(), wait, move |coordinator| {
-                coordinator.wake_restored_tab(&tab);
+                coordinator.wake_restored_tab(&tab, index);
             });
         }
     }
 
-    fn wake_restored_tab(&self, tab: &TabId) {
+    fn wake_restored_tab(&self, tab: &TabId, index: usize) {
+        let Some(system) = self.bridge.lock().lifecycle.system else {
+            return;
+        };
+        if index >= recent_reload_count(&system) {
+            return;
+        }
         let state = self.store().snapshot();
         let Some(listed) = state.tab(tab.as_str()) else {
             return;
         };
-        if !restored_lazily(listed) || ardia_state::pin_share::holder_of(&state, tab).is_some() {
+        if state.settings.on_launch() == OnLaunch::KeepTabsUnloaded
+            || !eligible_for_reload(&state, listed, ardia_state::store::now_ms())
+            || ardia_state::pin_share::holder_of(&state, tab).is_some()
+        {
             return;
         }
         self.mark_page_awake(listed);
@@ -1460,9 +1533,7 @@ impl AppCoordinator {
         }
         if let Some(rules) = sleep_rules(&state.settings, Some(&system))
             && (rules.pressure == MemoryPressure::Normal || book.pressure_armed(Instant::now()))
-            && book
-                .last_sweep_at
-                .is_none_or(|at| now - at >= rules.every_ms)
+            && book.next_sweep_at(&rules).is_none_or(|at| now >= at)
         {
             let awake = bridge
                 .tabs
@@ -1567,8 +1638,8 @@ impl AppCoordinator {
                 .filter(|(tab, _)| is_awake_engine_tab(bridge, state, tab))
                 .count();
             if awake > rules.tabs {
-                let sweep_wait = match book.last_sweep_at {
-                    Some(at) => ms_until(at + rules.every_ms),
+                let sweep_wait = match book.next_sweep_at(&rules) {
+                    Some(at) => ms_until(at),
                     None => Duration::ZERO,
                 };
                 let pressure_wait = if rules.pressure != MemoryPressure::Normal
@@ -1602,7 +1673,7 @@ impl AppCoordinator {
         &self,
         state: &BrowserState,
         system: SystemState,
-        busy: Option<BusySample>,
+        busy: Option<BusyWarning>,
         now: Millis,
     ) -> bool {
         self.note_profiles_in_use(state, now);
@@ -1645,14 +1716,14 @@ impl AppCoordinator {
         self.wake_lifecycle();
     }
 
-    fn lifecycle_tick_with(&self, system: SystemState, sampled_busy: Option<BusySample>) {
+    fn lifecycle_tick_with(&self, system: SystemState, sampled_busy: Option<BusyWarning>) {
         self.lifecycle_tick_at(system, sampled_busy, ardia_state::store::now_ms());
     }
 
     fn lifecycle_tick_at(
         &self,
         system: SystemState,
-        sampled_busy: Option<BusySample>,
+        sampled_busy: Option<BusyWarning>,
         now: Millis,
     ) {
         let state = self.store().snapshot();
@@ -1672,6 +1743,7 @@ impl AppCoordinator {
             let book = &mut bridge.lifecycle;
             book.system = Some(system);
             book.note_audible(playing, now);
+            book.forget_missing(&state, now);
             let before = std::mem::replace(&mut book.last_pressure, system.memory_pressure);
             before != system.memory_pressure && system.memory_pressure != MemoryPressure::Normal
         };
@@ -1689,8 +1761,8 @@ impl AppCoordinator {
         self.sweep_if_due(&state, now, pressure_rose);
         self.sweep_unused_if_due(now);
         self.tend_profiles(&state, now);
-        if let Some((readings, sampled_at, generation)) = sampled_busy {
-            self.finish_busy_tick(readings, sampled_at, generation);
+        if let Some((pids, sampled_at, generation)) = sampled_busy {
+            self.finish_busy_warning(pids, sampled_at, generation);
         }
     }
 
@@ -1702,16 +1774,11 @@ impl AppCoordinator {
     ) -> TabSleepFacts {
         let bridge = self.bridge.lock();
         let book = &bridge.lifecycle;
-        let capturing = bridge
-            .media_access
-            .get(&tab.id)
-            .is_some_and(|access| access.camera || access.microphone || access.screen);
+        let capturing = bridge.runtime(&tab.id).capturing();
         let playing = book.audible.contains(&tab.id);
-        let lowered = tab.url.to_ascii_lowercase();
         TabSleepFacts {
             id: tab.id.clone(),
-            sleepable: (lowered.starts_with("http://") || lowered.starts_with("https://"))
-                && state.tab(tab.id.as_str()).is_some(),
+            sleepable: is_web_page(&tab.url) && state.tab(tab.id.as_str()).is_some(),
             shown: shown.contains(&tab.id),
             cli_session: crate::control_tabs::held_by_cli(&tab.id),
             last_seen_at: tab
@@ -1728,72 +1795,48 @@ impl AppCoordinator {
         }
     }
 
-    fn awake_engine_tabs(&self, state: &BrowserState) -> Vec<(Tab, EngineTabId)> {
+    fn awake_engine_tabs<'a>(&self, state: &'a BrowserState) -> Vec<&'a Tab> {
         let bridge = self.bridge.lock();
         bridge
             .tabs
             .iter()
-            .filter_map(|(tab, engine_tab)| {
-                is_awake_engine_tab(&bridge, state, tab)
-                    .then(|| {
-                        state
-                            .tab(tab.as_str())
-                            .map(|listed| ((**listed).clone(), *engine_tab))
-                    })
-                    .flatten()
-            })
+            .filter(|(tab, _)| is_awake_engine_tab(&bridge, state, tab))
+            .filter_map(|(tab, _)| state.tab(tab.as_str()).map(Arc::as_ref))
             .collect()
     }
 
     fn sweep_if_due(&self, state: &BrowserState, now: Millis, pressure_rose: bool) {
-        let (rules, armed) = {
+        let rules = {
             let bridge = self.bridge.lock();
-            (
-                sleep_rules(&state.settings, bridge.lifecycle.system.as_ref()),
-                bridge.lifecycle.pressure_armed(Instant::now()),
-            )
-        };
-        let Some(rules) = rules else {
-            return;
+            let book = &bridge.lifecycle;
+            let Some(rules) = sleep_rules(&state.settings, book.system.as_ref()) else {
+                return;
+            };
+            if (rules.pressure != MemoryPressure::Normal && !book.pressure_armed(Instant::now()))
+                || (!pressure_rose && book.next_sweep_at(&rules).is_some_and(|at| now < at))
+                || bridge.tabs.len() <= rules.tabs
+            {
+                return;
+            }
+            rules
         };
         let awake = self.awake_engine_tabs(state);
         if awake.len() <= rules.tabs {
             return;
         }
-        if rules.pressure != MemoryPressure::Normal && !armed {
-            return;
-        }
         {
             let mut bridge = self.bridge.lock();
-            let book = &mut bridge.lifecycle;
-            let due = book
-                .last_sweep_at
-                .is_none_or(|at| now - at >= rules.every_ms || pressure_rose);
-            if !due {
-                return;
-            }
-            book.last_sweep_at = Some(now);
+            bridge.lifecycle.last_sweep_at = Some(now);
+            bridge.lifecycle.sweep_backlog = false;
         }
         self.sweep(state, &awake, &rules, now);
     }
 
-    fn sweep(
-        &self,
-        state: &BrowserState,
-        awake: &[(Tab, EngineTabId)],
-        rules: &SleepRules,
-        now: Millis,
-    ) {
+    fn sweep(&self, state: &BrowserState, awake: &[&Tab], rules: &SleepRules, now: Millis) {
         let Some(engine) = self.engine().filter(|engine| engine.is_started()) else {
             return;
         };
-        let shown_ids: Vec<TabId> = self
-            .shown_or_mounted_everywhere(state)
-            .into_iter()
-            .collect();
-        let shown: HashSet<TabId> = ardia_state::pin_share::with_shared_family(state, &shown_ids)
-            .into_iter()
-            .collect();
+        let shown = self.shown_family(state);
         {
             let mut bridge = self.bridge.lock();
             let book = &mut bridge.lifecycle;
@@ -1804,7 +1847,7 @@ impl AppCoordinator {
         }
         let facts: Vec<TabSleepFacts> = awake
             .iter()
-            .map(|(tab, _)| self.sleep_facts(state, tab, &shown))
+            .map(|tab| self.sleep_facts(state, tab, &shown))
             .collect();
         let plan = tabs_to_sleep(&facts, now, rules);
         let consent = crate::counted::token();
@@ -1815,16 +1858,9 @@ impl AppCoordinator {
                 book.note_veto(tab, *veto, consent.as_ref());
             }
             let kept = &book.kept_at;
-            let (fresh, again): (Vec<TabId>, Vec<TabId>) = plan
-                .sleep
-                .iter()
-                .cloned()
-                .partition(|tab| !kept.contains_key(tab));
-            let asking: Vec<TabId> = fresh
-                .into_iter()
-                .chain(again)
-                .take(rules.per_tick)
-                .collect();
+            let fresh = plan.sleep.iter().filter(|tab| !kept.contains_key(*tab));
+            let again = plan.sleep.iter().filter(|tab| kept.contains_key(*tab));
+            let asking: Vec<_> = fresh.chain(again).take(rules.per_tick).cloned().collect();
             let skipped_loading = plan
                 .vetoed
                 .iter()
@@ -1861,6 +1897,7 @@ impl AppCoordinator {
             let book = &mut bridge.lifecycle;
             match answer {
                 Ok(kept_by) if kept_by.is_empty() => {
+                    book.sweep_backlog = plan.sleep.len() > rules.per_tick;
                     book.note_slept_over_budget(&tab, now, rules.pressure, consent.as_ref());
                     log::debug!("{tab} slept: more tabs were awake than Memory Saver keeps");
                 }
@@ -1879,12 +1916,7 @@ impl AppCoordinator {
     }
 
     pub(crate) fn mark_slept(&self, tab: &TabId) {
-        self.bridge
-            .lock()
-            .applied
-            .entry(tab.clone())
-            .or_default()
-            .asleep = true;
+        self.bridge.lock().runtime_mut(tab).applied_mut().asleep = true;
         self.suspend_media_for_discard(tab);
         self.dispatch_quietly(Action::SleepTabs {
             tabs: vec![tab.clone()],
@@ -1897,17 +1929,6 @@ impl AppCoordinator {
         if self.bridge.lock().lifecycle.unused_sweep_due(wanted, now) {
             self.sleep_unused_tabs(now);
         }
-    }
-
-    fn unused_candidate(&self, tab: &TabId) -> Option<(Tab, EngineTabId)> {
-        let state = self.store().snapshot();
-        let listed = state.tab(tab.as_str())?;
-        if !listed.page.has_page() {
-            return None;
-        }
-        self.awake_engine_tabs(&state)
-            .into_iter()
-            .find(|(awake, _)| awake.id == *tab)
     }
 
     fn unused_facts(
@@ -1949,8 +1970,8 @@ impl AppCoordinator {
         let facts: Vec<TabSleepFacts> = self
             .awake_engine_tabs(&state)
             .iter()
-            .filter(|(tab, _)| tab.page.has_page())
-            .map(|(tab, _)| self.unused_facts(&state, tab, &shown))
+            .filter(|tab| tab.page.has_page())
+            .map(|tab| self.unused_facts(&state, tab, &shown))
             .collect();
         let plan = unused_tabs_to_sleep(&facts, now, planned);
         {
@@ -1961,16 +1982,26 @@ impl AppCoordinator {
         }
         let mut slept = Vec::new();
         for tab in plan.sleep.into_iter().take(SLEEPS_PER_TICK) {
-            let Some(after_ms) = unused_after_ms(&self.store().snapshot().settings) else {
+            let fresh = self.store().snapshot();
+            let Some(after_ms) = unused_after_ms(&fresh.settings) else {
                 break;
             };
-            let Some((listed, engine_tab)) = self.unused_candidate(&tab) else {
+            let Some(listed) = fresh.tab(tab.as_str()).filter(|t| t.page.has_page()) else {
                 continue;
             };
-            let fresh = self.store().snapshot();
+            let engine_tab = {
+                let bridge = self.bridge.lock();
+                let Some(id) = bridge.tabs.by_left(&tab) else {
+                    continue;
+                };
+                if !is_awake_engine_tab(&bridge, &fresh, &tab) {
+                    continue;
+                }
+                *id
+            };
             let fresh_shown = self.shown_family(&fresh);
             let recheck = unused_tabs_to_sleep(
-                &[self.unused_facts(&fresh, &listed, &fresh_shown)],
+                &[self.unused_facts(&fresh, listed, &fresh_shown)],
                 now,
                 after_ms,
             );
@@ -1988,6 +2019,11 @@ impl AppCoordinator {
                 .sleep_if_unused(engine_tab, seconds)
                 .or_else(|_| engine.sleep_if_hidden(engine_tab, seconds));
             let Ok(kept_by) = answer else {
+                self.bridge
+                    .lock()
+                    .lifecycle
+                    .unused_ask_again_at
+                    .insert(tab, now);
                 continue;
             };
             let past_soft_keeps = slept_past_soft_keeps(&kept_by);
@@ -2007,6 +2043,11 @@ impl AppCoordinator {
                 }
                 continue;
             }
+            self.bridge
+                .lock()
+                .lifecycle
+                .unused_ask_again_at
+                .remove(&tab);
             self.mark_slept(&tab);
             let counted = |field| ardia_telemetry::counts::add_for(consent.as_ref(), field, 1);
             counted("tabs_slept_unused");
@@ -2032,10 +2073,7 @@ impl AppCoordinator {
                 .get(&tab.id)
                 .is_some_and(|session| session.now.is_playing())
             || bridge.media.book.pip_open.contains(&tab.id)
-            || bridge
-                .media_access
-                .get(&tab.id)
-                .is_some_and(|access| access.camera || access.microphone || access.screen)
+            || bridge.runtime(&tab.id).capturing()
     }
 
     pub(crate) fn sleep_when_asked(
@@ -2362,6 +2400,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn delayed_reloads_recheck_power_pressure_and_launch_settings() {
+        let world = World::new(1);
+        let tab = &world.hidden[0];
+        let app = &world.app;
+        let mut state = (*app.store().snapshot()).clone();
+        let listed = Arc::make_mut(Arc::make_mut(&mut state.tabs).get_mut(tab).unwrap());
+        listed.page = TabPage::IDLE;
+        listed.last_active_at = ardia_state::store::now_ms();
+        let settings = Arc::make_mut(&mut state.settings);
+        settings.restore_session = true;
+        settings.restore_tabs_unloaded = true;
+        app.store().replace(state.clone());
+        let try_reload = |system, index| {
+            app.bridge.lock().lifecycle.system = Some(system);
+            app.wake_restored_tab(tab, index);
+            app.store()
+                .snapshot()
+                .tab(tab.as_str())
+                .unwrap()
+                .page
+                .kind
+                .clone()
+        };
+        assert_eq!(try_reload(system(48), 0), PageKind::Idle);
+        Arc::make_mut(&mut state.settings).restore_tabs_unloaded = false;
+        app.store().replace(state);
+        for busy in [
+            SystemState {
+                on_battery: true,
+                ..system(48)
+            },
+            SystemState {
+                memory_pressure: MemoryPressure::Warning,
+                ..system(48)
+            },
+            SystemState {
+                low_power_mode: true,
+                ..system(48)
+            },
+        ] {
+            assert_eq!(try_reload(busy, 0), PageKind::Idle);
+        }
+        assert_eq!(try_reload(system(8), 1), PageKind::Idle);
+        assert_eq!(try_reload(system(8), 0), PageKind::Loaded);
+    }
+
+    #[test]
     fn only_recent_lazy_web_tabs_in_the_window_profile_reload() {
         let now = 100 * RECENT_TABS_WITHIN_MS;
         let window = WindowId::new("w");
@@ -2418,6 +2503,34 @@ pub(crate) mod tests {
             ),
             tab("empty", "", now - 1, &profile, TabPage::IDLE),
             tab(
+                "copied",
+                "https://copy.example/",
+                now,
+                &profile,
+                TabPage::IDLE,
+            ),
+            tab(
+                "file",
+                "file:///tmp/document",
+                now - 1,
+                &profile,
+                TabPage::IDLE,
+            ),
+            tab(
+                "extension",
+                "chrome-extension://id/page",
+                now - 1,
+                &profile,
+                TabPage::IDLE,
+            ),
+            tab(
+                "restore",
+                "https://restore.example/",
+                now - 1,
+                &profile,
+                TabPage::from_value(&json!({"kind":"idle","wake":"restore:tab-1"})),
+            ),
+            tab(
                 "second",
                 "https://f.example/",
                 now - 20,
@@ -2442,10 +2555,34 @@ pub(crate) mod tests {
                 .map(|t| (t.id.clone(), std::sync::Arc::new(t))),
         );
         let shown = HashSet::from([TabId::new("shown")]);
+        assert!(recent_tabs_to_reload(&state, &shown, 0, now).is_empty());
         assert_eq!(
             recent_tabs_to_reload(&state, &shown, 4, now),
             vec![TabId::new("newest"), TabId::new("second")]
         );
+        assert_eq!(
+            recent_tabs_to_reload(&state, &shown, 1, now),
+            vec![TabId::new("newest")]
+        );
+        let mut tied = state.clone();
+        let tabs = Arc::make_mut(&mut tied.tabs);
+        Arc::make_mut(tabs.get_mut("second").unwrap()).last_active_at = now - 10;
+        assert_eq!(
+            recent_tabs_to_reload(&tied, &shown, 1, now),
+            vec![TabId::new("newest")]
+        );
+        Arc::make_mut(Arc::make_mut(&mut tied.tabs).get_mut("second").unwrap()).last_active_at =
+            now;
+        assert_eq!(
+            recent_tabs_to_reload(&tied, &shown, 1, now),
+            vec![TabId::new("second")]
+        );
+        std::sync::Arc::make_mut(&mut state.settings).restore_tabs_unloaded = true;
+        assert!(
+            recent_tabs_to_reload(&state, &shown, 4, now).is_empty(),
+            "Keep tabs unloaded wakes no restored tab behind the user's back"
+        );
+        std::sync::Arc::make_mut(&mut state.settings).restore_session = false;
         assert_eq!(
             recent_tabs_to_reload(&state, &shown, 1, now),
             vec![TabId::new("newest")]
@@ -2558,6 +2695,41 @@ pub(crate) mod tests {
         assert_eq!(
             unused_tabs_to_sleep(&[kept], now, 60 * MINUTE_MS).vetoed,
             vec![(TabId::new("t"), SleepVeto::KeptRecently)]
+        );
+    }
+
+    #[test]
+    fn frequently_used_veto_yields_to_memory_pressure_and_extended_inactivity() {
+        let now = 1_000 * MINUTE_MS;
+        let normal = SleepRules {
+            tabs: 0,
+            hidden_ms: 60 * MINUTE_MS,
+            pressure: MemoryPressure::Normal,
+            per_tick: SLEEPS_PER_TICK,
+            every_ms: SWEEP_EVERY_MS,
+        };
+        let warning = SleepRules {
+            pressure: MemoryPressure::Warning,
+            hidden_ms: 5 * MINUTE_MS,
+            ..normal
+        };
+        let mut frequent_recent = facts("recent", now - 90 * MINUTE_MS);
+        frequent_recent.switches = FREQUENT_SWITCHES;
+        assert_eq!(
+            sleep_veto(&frequent_recent, now, &normal),
+            Some(SleepVeto::FrequentlyUsed)
+        );
+        assert_eq!(
+            sleep_veto(&frequent_recent, now, &warning),
+            None,
+            "memory pressure must sleep frequently used hidden tabs instead of pinning RAM"
+        );
+        let mut frequent_stale = facts("stale", now - 250 * MINUTE_MS);
+        frequent_stale.switches = FREQUENT_SWITCHES;
+        assert_eq!(
+            sleep_veto(&frequent_stale, now, &normal),
+            None,
+            "extended inactivity must expire the frequent-use veto"
         );
     }
 
@@ -2885,6 +3057,75 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn expired_unused_retries_run_before_later_arrivals() {
+        let now = 1000 * MINUTE_MS;
+        let mut retry = facts("retry", now - 300 * MINUTE_MS);
+        retry.ask_again_at = now - MINUTE_MS;
+        let waiting = facts("waiting", now - 90 * MINUTE_MS);
+        let recent = facts("recent", now - 60 * MINUTE_MS);
+        let plan = unused_tabs_to_sleep(&[recent, retry, waiting], now, 60 * MINUTE_MS);
+        assert_eq!(plan.sleep, ["waiting", "retry", "recent"].map(TabId::new));
+    }
+
+    #[test]
+    fn unused_sweeps_reach_idle_pages_behind_repeated_engine_refusals() {
+        let _started = crate::telemetry::test_client::start(true);
+        let world = World::new(12);
+        world.unused_after("1h");
+        world.engine.set_sleeps_unused_natively(false);
+        let now = ardia_state::store::now_ms() + 16 * 60 * MINUTE_MS;
+        for (index, tab) in world.hidden.iter().enumerate() {
+            world.seen(tab, now - (200 - index as Millis) * MINUTE_MS);
+            if index < 8 {
+                world.engine.set_soft_keeps(world.engine_tab(tab), vec![25]);
+            }
+        }
+        for round in 0..3 {
+            let asked = &world.hidden[round * 4..round * 4 + 4];
+            let expected: Vec<_> = asked
+                .iter()
+                .map(|id| (world.engine_tab(id), 3600.0))
+                .collect();
+            let slept = world
+                .app
+                .sleep_unused_tabs(now + round as Millis * UNUSED_SWEEP_MS);
+            assert_eq!(world.unused_asks(), expected);
+            assert_eq!(slept, if round == 2 { asked } else { &[] });
+        }
+        assert!(world.hidden[..8].iter().all(|id| !world.asleep(id)));
+        let released = &world.hidden[0];
+        world
+            .engine
+            .set_soft_keeps(world.engine_tab(released), vec![]);
+        assert_eq!(
+            world.app.sleep_unused_tabs(now + 3 * UNUSED_SWEEP_MS),
+            vec![released.clone()]
+        );
+    }
+
+    #[test]
+    fn unused_sweeps_pass_tabs_that_have_lost_their_engine_page() {
+        let _started = crate::telemetry::test_client::start(true);
+        let world = World::new(5);
+        world.unused_after("1h");
+        let now = ardia_state::store::now_ms() + 16 * 60 * MINUTE_MS;
+        for (index, tab) in world.hidden.iter().enumerate() {
+            world.seen(tab, now - (200 - index as Millis) * MINUTE_MS);
+            if index < 4 {
+                world
+                    .engine
+                    .remove_tab_losing_its_events(world.engine_tab(tab));
+            }
+        }
+        assert!(world.app.sleep_unused_tabs(now).is_empty());
+        assert_eq!(
+            world.app.sleep_unused_tabs(now + UNUSED_SWEEP_MS),
+            vec![world.hidden[4].clone()]
+        );
+        assert!(world.hidden[..4].iter().all(|id| !world.asleep(id)));
+    }
+
+    #[test]
     fn an_engine_without_the_unused_tab_call_is_asked_the_plain_sleep_which_never_passes_a_keep() {
         let started = crate::telemetry::test_client::start(true);
         let consent = ardia_telemetry::consent_now();
@@ -3113,7 +3354,7 @@ pub(crate) mod tests {
 
     #[test]
     fn menu_sleeps_count_the_tabs_kept_awake_and_those_slept_past_automatic_protections() {
-        use ardia_ui::UiHost;
+        use ardia_ui::{HostCommand, UiHost};
         let started = crate::telemetry::test_client::start(true);
         let consent = ardia_telemetry::consent_now();
         let world = World::new(3);
@@ -3123,9 +3364,11 @@ pub(crate) mod tests {
             .set_soft_keeps(world.engine_tab(past), vec![13]);
         world.engine.set_soft_keeps(world.engine_tab(kept), vec![2]);
         taken(consent.as_ref());
-        world
-            .app
-            .sleep_tabs_from_menu(vec![past.clone(), kept.clone(), plain.clone()]);
+        world.app.send(HostCommand::SleepTabsFromMenu(vec![
+            past.clone(),
+            kept.clone(),
+            plain.clone(),
+        ]));
         world.pump();
         assert!(world.asleep(past) && world.asleep(plain));
         assert!(!world.asleep(kept));
@@ -3153,7 +3396,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_menu_sleep_kept_awake_records_which_protection_kept_it() {
-        use ardia_ui::UiHost;
+        use ardia_ui::{HostCommand, UiHost};
         let started = crate::telemetry::test_client::start(true);
         let consent = ardia_telemetry::consent_now();
         let world = World::new(2);
@@ -3165,13 +3408,17 @@ pub(crate) mod tests {
             .engine
             .set_soft_keeps(world.engine_tab(capturing), vec![16]);
         taken(consent.as_ref());
-        world.app.sleep_tabs_from_menu(vec![playing.clone()]);
+        world
+            .app
+            .send(HostCommand::SleepTabsFromMenu(vec![playing.clone()]));
         world.pump();
         assert!(!world.asleep(playing), "audio keeps the tab awake");
         let counts = taken(consent.as_ref());
         assert_eq!(field(&counts, "menu_sleeps_kept_awake"), 1);
         assert_eq!(counts.get("menu_sleep_kept_reason"), Some(&json!("audio")));
-        world.app.sleep_tabs_from_menu(vec![capturing.clone()]);
+        world
+            .app
+            .send(HostCommand::SleepTabsFromMenu(vec![capturing.clone()]));
         world.pump();
         let counts = taken(consent.as_ref());
         assert_eq!(
@@ -3240,14 +3487,14 @@ pub(crate) mod tests {
             .simulate_capture(engine_tab, true)
             .expect("capture");
         world.pump();
-        assert!(world.app.bridge.lock().media_access.contains_key(tab));
+        assert!(world.app.bridge.lock().runtime(tab).media_access.is_some());
         taken(consent.as_ref());
         world
             .engine
             .simulate_renderer_crash(engine_tab)
             .expect("crash");
         world.pump();
-        assert!(!world.app.bridge.lock().media_access.contains_key(tab));
+        assert!(world.app.bridge.lock().runtime(tab).media_access.is_none());
         assert_eq!(counted(consent.as_ref(), "capture_indicators_cleared"), 1);
         world
             .engine
@@ -3360,7 +3607,7 @@ pub(crate) mod tests {
         assert!(!bridge.media.frames.contains_key(tab));
         assert!(!bridge.media.book.pip_open.contains(tab));
         assert!(!bridge.media.pip_kinds.contains_key(tab));
-        assert!(!bridge.media_access.contains_key(tab));
+        assert!(bridge.runtime(tab).media_access.is_none());
         drop(bridge);
         assert!(
             world
@@ -3880,6 +4127,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn over_budget_backlogs_recheck_the_budget_and_activity_between_bounded_batches() {
+        let _started = crate::telemetry::test_client::start(true);
+        let world = World::new(17);
+        let system = SystemState {
+            physical_memory: 8 << 30,
+            ..SystemState::default()
+        };
+        world.app.bridge.lock().lifecycle.system = Some(system);
+        let now = ardia_state::store::now_ms() + 16 * 60 * MINUTE_MS;
+        for (index, tab) in world.hidden.iter().enumerate() {
+            world.seen(tab, now - (200 - index as Millis) * MINUTE_MS);
+        }
+        let sweep = |at| {
+            let state = world.app.store().snapshot();
+            let rules = sleep_rules(&state.settings, Some(&system)).unwrap();
+            assert_eq!(rules.tabs, 10);
+            world.app.sweep_if_due(&state, at, false);
+            let next = world.app.bridge.lock().lifecycle.next_sweep_at(&rules);
+            let asleep = world.hidden.iter().filter(|id| world.asleep(id)).count();
+            (next, asleep)
+        };
+        let next = now + BACKLOG_SWEEP_MS;
+        assert_eq!(sweep(now), (Some(next), 4));
+        assert_eq!(sweep(next - 1), (Some(next), 4));
+        world.seen(&world.hidden[4], next);
+        assert_eq!(sweep(next), (Some(next + SWEEP_EVERY_MS), 8));
+        assert!(!world.asleep(&world.hidden[4]));
+        assert!(!world.asleep(&world.front));
+    }
+
+    #[test]
+    fn a_fully_vetoed_batch_returns_to_the_regular_sweep_interval() {
+        let _started = crate::telemetry::test_client::start(true);
+        let world = World::new(17);
+        let now = ardia_state::store::now_ms() + 16 * 60 * MINUTE_MS;
+        let system = SystemState {
+            physical_memory: 8 << 30,
+            ..SystemState::default()
+        };
+        world.app.bridge.lock().lifecycle.system = Some(system);
+        let state = world.app.store().snapshot();
+        let rules = sleep_rules(&state.settings, Some(&system)).unwrap();
+        for tab in &world.hidden {
+            world.engine.set_soft_keeps(world.engine_tab(tab), vec![26]);
+        }
+        world.app.sweep_if_due(&state, now, false);
+        let bridge = world.app.bridge.lock();
+        assert_eq!(bridge.lifecycle.ask_again_at.len(), SLEEPS_PER_TICK);
+        assert_eq!(
+            bridge.lifecycle.next_sweep_at(&rules),
+            Some(now + rules.every_ms)
+        );
+    }
+
+    #[test]
     fn sleeping_tabs_over_budget_do_not_defeat_the_idle_lifecycle_gate() {
         let world = World::new(7);
         world.app.dispatch_quietly(Action::UpdateSettings {
@@ -3897,7 +4199,7 @@ pub(crate) mod tests {
         {
             let mut bridge = world.app.bridge.lock();
             for tab in &world.hidden {
-                bridge.applied.entry(tab.clone()).or_default().asleep = true;
+                bridge.runtime_mut(tab).applied_mut().asleep = true;
             }
         }
         world.app.lifecycle_tick_at(tight, None, t0);
@@ -4652,6 +4954,65 @@ pub(crate) mod tests {
             "audible state changes must wake tab lifecycle"
         );
         assert!(wake.take_seen().heard.contains(&world.front));
+    }
+
+    #[test]
+    fn idle_busy_tab_ticks_settle_in_background_without_queuing_main_thread_work() {
+        let world = World::new(1);
+        let state = world.app.store().snapshot();
+        let system = crate::system_state::current_for(world.app.config.force_low_power);
+        let t0 = ardia_state::store::now_ms();
+        {
+            let mut bridge = world.app.bridge.lock();
+            bridge.lifecycle.system = Some(system);
+            bridge.lifecycle.last_sweep_at = Some(t0);
+            bridge.lifecycle.unused_slot = None;
+            bridge.lifecycle.busy.last_tick_at = None;
+        }
+        let generation = world
+            .app
+            .begin_busy_tick(&state, t0)
+            .expect("busy tick begins");
+        let cool = vec![crate::busy_tabs::CpuReading {
+            pid: 5150,
+            started: 3.0,
+            cpu_ms: 10.0,
+        }];
+        let warning = world.app.settle_busy_tick(Some(cool), t0, generation);
+        assert!(warning.is_none());
+        assert!(!world.app.bridge.lock().lifecycle.busy.ticking);
+        assert!(
+            !world.app.queue_lifecycle_tick(&state, system, None, t0),
+            "cool busy tick must not wake the main thread"
+        );
+
+        let mut cpu = 0.0;
+        let mut warning = None;
+        for step in 0..=12 {
+            let at = t0 + (step + 1) * crate::busy_tabs::BUSY_TICK_MS;
+            let tick_gen = world.app.begin_busy_tick(&state, at).expect("due tick");
+            let hot = vec![crate::busy_tabs::CpuReading {
+                pid: 5150,
+                started: 3.0,
+                cpu_ms: cpu,
+            }];
+            cpu += 0.8 * crate::busy_tabs::BUSY_TICK_MS as f64;
+            warning = world
+                .app
+                .settle_busy_tick(Some(hot), at, tick_gen)
+                .map(|pids| (pids, at, tick_gen));
+        }
+        let (pids, at, tick_gen) = warning.expect("sustained busy process produces warning");
+        assert_eq!(pids, vec![5150]);
+        assert!(world.app.bridge.lock().lifecycle.busy.ticking);
+        assert!(world.app.queue_lifecycle_tick(
+            &state,
+            system,
+            Some((pids, at, tick_gen)),
+            t0 + 13 * crate::busy_tabs::BUSY_TICK_MS,
+        ));
+        world.app.drain_lifecycle_tick();
+        assert!(!world.app.bridge.lock().lifecycle.busy.ticking);
     }
 }
 

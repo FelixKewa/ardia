@@ -1,13 +1,4 @@
 {
-  "layout": {},
-  "imports": {},
-  "native-calls": {},
-  "tokens": {},
-  "scale": {},
-  "get-state": {},
-  "set-state": {},
-  "store-reads": {},
-  "store-shape": {},
   "native-loops": {},
   "size": {
     "packages/phone/android/src/main/java/com/ardia/blocking/FilterLists.kt": 1,
@@ -59,7 +50,6 @@
     "scripts/agent/cpu-cap": 3,
     "scripts/agent/locked": 1,
     "scripts/benchmarks/desktop/processes.test.mjs": 1,
-    "scripts/lib/worktree-deps.test.mjs": 2,
     "scripts/release/cli-bootstrap-smoke.sh": 5,
     "scripts/release/launch-check.sh": 1
   },

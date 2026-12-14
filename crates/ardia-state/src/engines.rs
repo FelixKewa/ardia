@@ -301,8 +301,12 @@ fn engine_of(state: &BrowserState, tab: &Tab, depth: usize) -> PageEngine {
 pub fn tab_engine(state: &BrowserState, tab_id: &str) -> PageEngine {
     state.tab(tab_id).map_or_else(
         || default_engine(&state.settings),
-        |tab| engine_of(state, tab, 0),
+        |tab| page_engine_of(state, tab),
     )
+}
+
+pub fn page_engine_of(state: &BrowserState, tab: &Tab) -> PageEngine {
+    engine_of(state, tab, 0)
 }
 
 pub fn engine_under_mode(state: &BrowserState, settings: &Settings, tab: &Tab) -> PageEngine {

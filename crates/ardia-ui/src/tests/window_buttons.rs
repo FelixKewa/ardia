@@ -720,3 +720,718 @@ fn linux_hidden_top_strip_puts_menu_in_peek_not_floating_corner(cx: &mut TestApp
         browser.redraw(cx);
     }
 }
+
+struct DesktopLayout;
+
+impl DesktopLayout {
+    fn of(left: &[gpui::WindowButton], right: &[gpui::WindowButton]) -> DesktopLayout {
+        let side = |buttons: &[gpui::WindowButton]| {
+            let mut slots = [None; gpui::MAX_BUTTONS_PER_SIDE];
+            for (slot, button) in slots.iter_mut().zip(buttons) {
+                *slot = Some(*button);
+            }
+            slots
+        };
+        crate::window::caption_buttons::lay_out_as(Some(Some(gpui::WindowButtonLayout {
+            left: side(left),
+            right: side(right),
+        })));
+        DesktopLayout
+    }
+}
+
+impl Drop for DesktopLayout {
+    fn drop(&mut self) {
+        crate::window::caption_buttons::lay_out_as(None);
+    }
+}
+
+struct SideCase {
+    name: &'static str,
+    left: &'static [gpui::WindowButton],
+    right: &'static [gpui::WindowButton],
+    leading: &'static [&'static str],
+    trailing: &'static [&'static str],
+}
+
+const SIDE_CASES: [SideCase; 4] = {
+    use gpui::WindowButton as B;
+    [
+        SideCase {
+            name: "close,minimize:",
+            left: &[B::Close, B::Minimize],
+            right: &[],
+            leading: &["caption-close", "caption-minimize"],
+            trailing: &["app-menu"],
+        },
+        SideCase {
+            name: ":close,maximize,minimize",
+            left: &[],
+            right: &[B::Close, B::Maximize, B::Minimize],
+            leading: &[],
+            trailing: &[
+                "app-menu",
+                "caption-close",
+                "caption-maximize",
+                "caption-minimize",
+            ],
+        },
+        SideCase {
+            name: "close:minimize,maximize",
+            left: &[B::Close],
+            right: &[B::Minimize, B::Maximize],
+            leading: &["caption-close"],
+            trailing: &["app-menu", "caption-minimize", "caption-maximize"],
+        },
+        SideCase {
+            name: "appmenu:",
+            left: &[],
+            right: &[],
+            leading: &[],
+            trailing: &[],
+        },
+    ]
+};
+
+fn not_listed(case: &SideCase) -> Vec<&'static str> {
+    CAPTIONS
+        .into_iter()
+        .filter(|selector| !case.leading.contains(selector) && !case.trailing.contains(selector))
+        .collect()
+}
+
+#[gpui::test]
+fn linux_native_buttons_take_the_desktop_side_and_order_in_every_layout(cx: &mut TestAppContext) {
+    let _linux = DrawnAsLinux::on();
+    let browser = Browser::open(cx);
+    let tab = browser.new_tab(cx, "https://example.com/");
+    let strip_tab: &'static str = Box::leak(format!("strip-tab:{tab}").into_boxed_str());
+    set(&browser, cx, "windowButtons", "native");
+    for (tabs, address) in [
+        ("sidebar", "toolbar"),
+        ("sidebar", "sidebar"),
+        ("top", "toolbar"),
+    ] {
+        set(&browser, cx, "tabLayout", tabs);
+        set(&browser, cx, "addressBar", address);
+        for case in &SIDE_CASES {
+            let _desktop = DesktopLayout::of(case.left, case.right);
+            browser.redraw(cx);
+            let row = Row {
+                browser: &browser,
+                case: format!("{tabs} tabs, address in the {address}, {}", case.name),
+            };
+            let middle = middle(&browser, cx);
+            row.absent(cx, &LIGHTS);
+            row.absent(cx, &not_listed(case));
+            let arc = tabs == "sidebar" && address == "sidebar";
+            if !case.leading.is_empty() {
+                row.left_to_right(cx, case.leading);
+                let last = row.at(cx, case.leading[case.leading.len() - 1]);
+                let first = row.at(cx, case.leading[0]);
+                assert!(
+                    first.left() < gpui::px(20.0) && last.right() < middle,
+                    "{}: the left group sits where the traffic lights do {first:?}..{last:?}",
+                    row.case
+                );
+                let next = if arc {
+                    Some(row.at(cx, case.trailing[0]))
+                } else if tabs == "top" {
+                    Some(row.at(cx, strip_tab))
+                } else {
+                    browser.bounds(cx, "profile-indicator")
+                };
+                if let Some(next) = next {
+                    assert!(
+                        last.right() <= next.left(),
+                        "{}: {last:?} ends before {next:?}",
+                        row.case
+                    );
+                }
+                for selector in case.leading {
+                    let button = row.at(cx, selector);
+                    assert_eq!(
+                        f32::from(button.size.width) / crate::scale::current(),
+                        30.0,
+                        "{}: {selector} keeps the native button size",
+                        row.case
+                    );
+                }
+            }
+            if case.trailing.is_empty() {
+                let menu = row.at(cx, "app-menu");
+                assert!(
+                    menu.left() > gpui::px(40.0),
+                    "{}: the menu sits where Hidden puts it, never in the traffic-light slot {menu:?}",
+                    row.case
+                );
+                continue;
+            }
+            row.left_to_right(cx, case.trailing);
+            let first = row.at(cx, case.trailing[0]);
+            let last = row.at(cx, case.trailing[case.trailing.len() - 1]);
+            if arc && !case.leading.is_empty() {
+                assert!(
+                    sidebar_right(&browser, cx) - last.right() < gpui::px(16.0),
+                    "{}: the right group ends the sidebar's caption row {last:?}",
+                    row.case
+                );
+            } else if arc {
+                assert!(first.left() < gpui::px(20.0), "{}: {first:?}", row.case);
+            } else {
+                let corner = row.at(cx, "caption-corner");
+                assert!(
+                    corner.left() > middle,
+                    "{}: the right group sits at the top right {corner:?}",
+                    row.case
+                );
+                for selector in case.trailing {
+                    assert!(
+                        corner.contains(&row.at(cx, selector).center()),
+                        "{}: {selector} in the corner",
+                        row.case
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn linux_left_buttons_press_the_window_they_sit_in(cx: &mut TestAppContext) {
+    use gpui::WindowButton as B;
+    let _linux = DrawnAsLinux::on();
+    let browser = Browser::open(cx);
+    browser.new_tab(cx, "https://example.com/");
+    set(&browser, cx, "windowButtons", "native");
+    let _desktop = DesktopLayout::of(&[B::Maximize, B::Minimize], &[B::Close]);
+    browser.redraw(cx);
+    let (maximized, minimized) = window_state(&browser, cx);
+    press(&browser, cx, "caption-maximize");
+    let after = window_state(&browser, cx);
+    assert_ne!(after.0, maximized, "maximize on the left zooms the window");
+    press(&browser, cx, "caption-minimize");
+    assert!(
+        window_state(&browser, cx).1 > minimized,
+        "minimize on the left minimizes the window"
+    );
+}
+
+#[gpui::test]
+fn linux_left_buttons_join_the_corner_while_the_sidebar_is_hidden(cx: &mut TestAppContext) {
+    use gpui::WindowButton as B;
+    let _linux = DrawnAsLinux::on();
+    for (address_bar, drawn) in [
+        (
+            "sidebar",
+            &["caption-close", "caption-minimize", "caption-maximize"][..],
+        ),
+        (
+            "toolbar",
+            &[
+                "caption-close",
+                "app-menu",
+                "caption-minimize",
+                "caption-maximize",
+            ][..],
+        ),
+    ] {
+        let browser = Browser::open(cx);
+        browser.new_tab(cx, "https://example.com/");
+        set(&browser, cx, "addressBar", address_bar);
+        set(&browser, cx, "windowButtons", "native");
+        browser
+            .handle
+            .update(cx, |view, window, cx| {
+                view.handle(crate::msg::Msg::command("toggleSidebar"), window, cx);
+                view.dock.snap(0.0);
+            })
+            .expect("the window is open");
+        let _desktop = DesktopLayout::of(&[B::Close], &[B::Minimize, B::Maximize]);
+        browser.redraw(cx);
+        let row = Row {
+            browser: &browser,
+            case: format!("hidden sidebar, address in the {address_bar}, close:minimize,maximize"),
+        };
+        row.left_to_right(cx, drawn);
+        let corner = row.at(cx, "caption-corner");
+        assert!(
+            corner.left() > middle(&browser, cx),
+            "{}: {corner:?}",
+            row.case
+        );
+        for selector in drawn {
+            assert!(
+                corner.contains(&row.at(cx, selector).center()),
+                "{}: {selector} stays reachable in the corner",
+                row.case
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn linux_profile_name_keeps_its_place_after_the_left_buttons_while_the_sidebar_slides(
+    cx: &mut TestAppContext,
+) {
+    use gpui::WindowButton as B;
+    let _linux = DrawnAsLinux::on();
+    let browser = two_profiles(cx, "Personal");
+    browser.new_tab(cx, "https://example.com/");
+    set(&browser, cx, "addressBar", "toolbar");
+    set(&browser, cx, "windowButtons", "native");
+    let _desktop = DesktopLayout::of(&[B::Close, B::Minimize, B::Maximize], &[]);
+    browser.redraw(cx);
+    let offset = |browser: &Browser, cx: &mut TestAppContext| {
+        let header = browser
+            .bounds(cx, "sidebar-header")
+            .expect("the sidebar header is drawn");
+        let name = browser
+            .bounds(cx, "profile-indicator")
+            .or_else(|| browser.bounds(cx, "profile-indicator-icon"))
+            .expect("the profile name is drawn");
+        name.left() - header.left()
+    };
+    let docked = offset(&browser, cx);
+    let maximize = browser
+        .bounds(cx, "caption-maximize")
+        .expect("the left buttons are drawn");
+    let name = browser
+        .bounds(cx, "profile-indicator")
+        .or_else(|| browser.bounds(cx, "profile-indicator-icon"))
+        .expect("the profile name is drawn");
+    assert!(
+        maximize.right() <= name.left(),
+        "{maximize:?} ends before {name:?}"
+    );
+    browser
+        .handle
+        .update(cx, |view, _, _| view.dock.snap(0.05))
+        .expect("the window is open");
+    browser.redraw(cx);
+    assert!(
+        browser.bounds(cx, "sidebar-header").is_some(),
+        "the sidebar is still partly shown"
+    );
+    let sliding = offset(&browser, cx);
+    assert!(
+        (f32::from(sliding - docked)).abs() < 0.5,
+        "the profile name holds its place mid-slide: {docked:?} then {sliding:?}"
+    );
+}
+
+#[gpui::test]
+fn linux_narrow_sidebar_keeps_update_and_downloads_inside_beside_three_left_buttons(
+    cx: &mut TestAppContext,
+) {
+    use gpui::WindowButton as B;
+    let _linux = DrawnAsLinux::on();
+    for side in ["left", "right"] {
+        let browser = Browser::open(cx);
+        browser.new_tab(cx, "https://example.com/");
+        set(&browser, cx, "addressBar", "toolbar");
+        set(&browser, cx, "windowButtons", "native");
+        browser.act(
+            cx,
+            Action::UpdateSettings {
+                patch: SettingsPatch::new().set(
+                    "sidebarWidth",
+                    f64::from(ardia_theme::layout::SIDEBAR_MIN_WIDTH),
+                ),
+                from_sync: false,
+            },
+        );
+        set(&browser, cx, "sidebarSide", side);
+        add_download(&browser, cx);
+        browser
+            .host
+            .set_pending_update(Some(crate::host::PendingUpdate {
+                version: "0.2.51 Nightly 2".into(),
+                downloaded: true,
+            }));
+        let _desktop = DesktopLayout::of(&[B::Close, B::Minimize, B::Maximize], &[]);
+        browser.redraw(cx);
+        let case = format!("160 pt {side} sidebar, close,minimize,maximize:");
+        let sidebar = browser.bounds(cx, "sidebar").expect("the sidebar");
+        assert_eq!(
+            f32::from(sidebar.size.width) / crate::scale::current(),
+            ardia_theme::layout::SIDEBAR_MIN_WIDTH,
+            "{case}: the sidebar is at its narrowest"
+        );
+        let viewport = browser
+            .handle
+            .update(cx, |_, window, _| window.viewport_size().width)
+            .expect("the window is open");
+        let maximize = browser
+            .bounds(cx, "caption-maximize")
+            .unwrap_or_else(|| panic!("{case}: the left buttons are drawn"));
+        assert!(
+            sidebar.contains(&maximize.center()),
+            "{case}: the left buttons sit in the sidebar {maximize:?} in {sidebar:?}"
+        );
+        for selector in ["update-button", "downloads-button"] {
+            let action = browser
+                .bounds(cx, selector)
+                .unwrap_or_else(|| panic!("{case}: {selector} is still offered"));
+            assert!(
+                action.left() >= sidebar.left() && action.right() <= sidebar.right(),
+                "{case}: {selector} {action:?} inside {sidebar:?}"
+            );
+            assert!(
+                action.right() <= viewport,
+                "{case}: {selector} {action:?} inside the window"
+            );
+            assert!(
+                apart(action, maximize) || action.top() >= maximize.bottom(),
+                "{case}: {selector} {action:?} clear of the left buttons {maximize:?}"
+            );
+        }
+    }
+}
+
+fn titled_by_desktop(window: gpui::AnyWindowHandle, cx: &mut TestAppContext, titled: bool) {
+    let decorations = if titled {
+        gpui::Decorations::Server
+    } else {
+        gpui::Decorations::Client {
+            tiling: gpui::Tiling::default(),
+        }
+    };
+    cx.simulate_window_decorations_change(window, decorations);
+    cx.run_until_parked();
+}
+
+const PLACED: [&str; 7] = [
+    "app-menu",
+    "arc-sidebar-toggle",
+    "arc-back",
+    "arc-reload",
+    "sidebar-header",
+    "caption-corner",
+    "tab-strip",
+];
+
+fn placed(browser: &Browser, cx: &mut TestAppContext) -> Vec<Option<Bounds<Pixels>>> {
+    PLACED
+        .iter()
+        .map(|selector| browser.bounds(cx, selector))
+        .collect()
+}
+
+#[gpui::test]
+fn linux_window_the_desktop_titles_keeps_only_the_menu_where_hidden_puts_it(
+    cx: &mut TestAppContext,
+) {
+    let _linux = DrawnAsLinux::on();
+    let browser = Browser::open(cx);
+    browser.new_tab(cx, "https://example.com/");
+    for (layout, address) in [
+        ("sidebar", "sidebar"),
+        ("sidebar", "toolbar"),
+        ("top", "toolbar"),
+    ] {
+        set(&browser, cx, "tabLayout", layout);
+        set(&browser, cx, "addressBar", address);
+        set(&browser, cx, "windowButtons", "hidden");
+        let hidden = placed(&browser, cx);
+        assert!(
+            hidden[0].is_some(),
+            "{layout} {address}: Hidden keeps the menu"
+        );
+        for (style, close) in [
+            ("native", "caption-close"),
+            ("trafficLights", "traffic-light-close"),
+        ] {
+            let case = format!("{layout} tabs, address in the {address}, {style}");
+            set(&browser, cx, "windowButtons", style);
+            titled_by_desktop(browser.handle.into(), cx, true);
+            let row = Row {
+                browser: &browser,
+                case: format!("{case}, titled by the desktop"),
+            };
+            row.absent(cx, &CAPTIONS);
+            row.absent(cx, &LIGHTS);
+            assert_eq!(placed(&browser, cx), hidden, "{case}: laid out as Hidden");
+            titled_by_desktop(browser.handle.into(), cx, false);
+            assert!(
+                browser.bounds(cx, close).is_some(),
+                "{case}: the buttons come back once Ardia draws the frame"
+            );
+        }
+    }
+}
+
+fn caption_buttons_in(window: gpui::AnyWindowHandle, cx: &mut TestAppContext) -> usize {
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.run_until_parked();
+    CAPTIONS
+        .iter()
+        .filter(|selector| visual.debug_bounds(selector).is_some())
+        .count()
+}
+
+#[gpui::test]
+fn linux_settings_and_little_ardia_leave_the_window_buttons_to_a_desktop_title_bar(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::Arc;
+
+    use ardia_state::windows::WindowKind;
+
+    let _linux = DrawnAsLinux::on();
+    let (_host, settings) = super::support::open_settings(cx);
+    let host = crate::mock::MockUiHost::fresh();
+    let id = host
+        .open_window(WindowKind::LittleArdia, Some("https://news.example/story"))
+        .expect("a little window");
+    let shared: Arc<dyn UiHost> = host;
+    let little = cx
+        .update(|cx| {
+            crate::open_little_ardia_window(
+                shared,
+                crate::OpenWindowTarget {
+                    window_id: id,
+                    ..crate::OpenWindowTarget::default()
+                },
+                cx,
+            )
+        })
+        .expect("little ardia opens");
+    cx.run_until_parked();
+    for (name, window) in [("Settings", settings.into()), ("Little Ardia", little)] {
+        assert_eq!(caption_buttons_in(window, cx), 3, "{name}: its own frame");
+        titled_by_desktop(window, cx, true);
+        assert_eq!(
+            caption_buttons_in(window, cx),
+            0,
+            "{name}: titled by the desktop"
+        );
+        titled_by_desktop(window, cx, false);
+        assert_eq!(
+            caption_buttons_in(window, cx),
+            3,
+            "{name}: its own frame again"
+        );
+    }
+}
+
+fn decorations_of(window: gpui::AnyWindowHandle, cx: &mut TestAppContext) -> gpui::Decorations {
+    cx.update(|cx| {
+        window
+            .update(cx, |_, window, _| window.window_decorations())
+            .expect("the window is open")
+    })
+}
+
+fn outer_corners(window: gpui::AnyWindowHandle, cx: &mut TestAppContext) -> [f32; 4] {
+    VisualTestContext::from_window(window, cx).update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let r = window.rendered_scene().client_corner_radii;
+        [r.top_left, r.top_right, r.bottom_right, r.bottom_left].map(|r| r.0 / scale)
+    })
+}
+
+#[gpui::test]
+fn linux_windows_draw_their_own_frame_unless_the_window_buttons_are_hidden(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::Arc;
+
+    use ardia_state::windows::WindowKind;
+
+    let _linux = DrawnAsLinux::on();
+    let browser = Browser::open(cx);
+    let shared: Arc<dyn UiHost> = browser.host.clone();
+    let settings = cx
+        .update(|cx| crate::open_settings_window(Arc::clone(&shared), cx))
+        .expect("settings open");
+    let id = browser
+        .host
+        .open_window(WindowKind::LittleArdia, Some("https://news.example/story"))
+        .expect("a little window");
+    let little = cx
+        .update(|cx| {
+            crate::open_little_ardia_window(
+                shared,
+                crate::OpenWindowTarget {
+                    window_id: id,
+                    ..crate::OpenWindowTarget::default()
+                },
+                cx,
+            )
+        })
+        .expect("little ardia opens");
+    cx.run_until_parked();
+    let own = gpui::Decorations::Client {
+        tiling: gpui::Tiling::default(),
+    };
+    let windows = [
+        ("browser", browser.handle.into()),
+        ("Settings", settings),
+        ("Little Ardia", little),
+    ];
+    for (style, wanted) in [
+        ("native", own),
+        ("hidden", gpui::Decorations::Server),
+        ("trafficLights", own),
+    ] {
+        set(&browser, cx, "windowButtons", style);
+        cx.run_until_parked();
+        for (name, window) in windows {
+            assert_eq!(decorations_of(window, cx), wanted, "{name}, {style}");
+            assert_eq!(
+                outer_corners(window, cx),
+                if wanted == own { [16.; 4] } else { [0.; 4] },
+                "{name}, {style}"
+            );
+            let mut visual = VisualTestContext::from_window(window, cx);
+            visual.run_until_parked();
+            assert_eq!(
+                visual.debug_bounds("resize-edge-bottom-right").is_some(),
+                wanted == own,
+                "{name}, {style}: resize edges only on its own frame"
+            );
+        }
+    }
+    assert!(
+        browser.bounds(cx, "traffic-light-close").is_some(),
+        "the lights are back once Ardia draws the frame again"
+    );
+}
+
+#[gpui::test]
+fn linux_corners_follow_tiling_maximize_and_fullscreen(cx: &mut TestAppContext) {
+    let _linux = DrawnAsLinux::on();
+    let browser = Browser::open(cx);
+    let window = browser.handle.into();
+    for right in [true, false] {
+        cx.simulate_window_decorations_change(
+            window,
+            gpui::Decorations::Client {
+                tiling: gpui::Tiling {
+                    right,
+                    ..Default::default()
+                },
+            },
+        );
+        let edge = if right { 0. } else { 16. };
+        assert_eq!(outer_corners(window, cx), [16., edge, edge, 16.]);
+    }
+    for toggle in [gpui::Window::zoom_window, gpui::Window::toggle_fullscreen] {
+        for expected in [0., 16.] {
+            VisualTestContext::from_window(window, cx).update(|window, _| toggle(window));
+            assert_eq!(outer_corners(window, cx), [expected; 4]);
+        }
+    }
+}
+
+#[gpui::test]
+fn linux_native_content_clears_the_outer_curve_without_changing_the_page_frame(
+    cx: &mut TestAppContext,
+) {
+    let _linux = DrawnAsLinux::on();
+    let browser = Browser::open(cx);
+    browser.host.set_native_views(
+        browser.active(),
+        Some(ardia_engine::NativeViewHandle(
+            0x4210_0100 as *mut std::ffi::c_void,
+        )),
+        None,
+    );
+    for frame in [0, 4, 5, 9] {
+        browser.act(
+            cx,
+            Action::UpdateSettings {
+                patch: SettingsPatch::new()
+                    .set("pageFrame", frame)
+                    .set("tabLayout", "top"),
+                from_sync: false,
+            },
+        );
+        browser.redraw(cx);
+        browser
+            .handle
+            .update(cx, |view, window, _| {
+                let layout = view.chrome_layout().expect("layout");
+                assert_eq!(layout.frame.inset, frame as f32);
+                let scale = window.scale_factor();
+                let bounds = window
+                    .rendered_scene()
+                    .attached_native_views()
+                    .next()
+                    .expect("native page")
+                    .bounds;
+                let inset = frame.max(5) as f32;
+                assert_eq!(bounds.left().0 / scale, inset);
+                assert_eq!(layout.width - bounds.right().0 / scale, inset);
+                assert_eq!(layout.height - bounds.bottom().0 / scale, inset);
+            })
+            .expect("browser open");
+    }
+}
+
+#[gpui::test]
+fn linux_frame_keeps_the_split_seam_and_tiled_edges_flush(cx: &mut TestAppContext) {
+    let _linux = DrawnAsLinux::on();
+    let browser = Browser::open(cx);
+    let first = browser.active();
+    let second = browser.new_tab(cx, "https://second.example");
+    for (index, tab) in [first.clone(), second.clone()].into_iter().enumerate() {
+        browser.host.set_native_views(
+            tab,
+            Some(ardia_engine::NativeViewHandle(
+                (0x4210_0200 + index) as *mut std::ffi::c_void,
+            )),
+            None,
+        );
+    }
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("pageFrame", 0)
+                .set("tabLayout", "top")
+                .set("interfaceScale", 1.1),
+            from_sync: false,
+        },
+    );
+    browser.act(
+        cx,
+        Action::SplitTabs {
+            tabs: vec![first, second],
+            orientation: ardia_state::model::Orientation::Horizontal,
+        },
+    );
+    cx.simulate_window_decorations_change(
+        browser.handle.into(),
+        gpui::Decorations::Client {
+            tiling: gpui::Tiling {
+                right: true,
+                ..Default::default()
+            },
+        },
+    );
+    browser.redraw(cx);
+    browser
+        .handle
+        .update(cx, |view, window, _| {
+            let mut panes = window
+                .rendered_scene()
+                .attached_native_views()
+                .map(|view| view.bounds)
+                .collect::<Vec<_>>();
+            panes.sort_by(|a, b| a.left().0.total_cmp(&b.left().0));
+            assert_eq!(panes.len(), 2);
+            assert_eq!(panes[0].left().0, 5. * window.scale_factor());
+            let gap = view.chrome_layout().expect("layout").frame.split_gap;
+            let seam = panes[1].left().0 - panes[0].right().0;
+            assert!((seam - gap * 1.1 * window.scale_factor()).abs() <= 1.);
+            assert_eq!(
+                panes[1].right().0,
+                f32::from(window.viewport_size().width) * window.scale_factor()
+            );
+        })
+        .expect("browser open");
+}

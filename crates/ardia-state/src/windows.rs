@@ -6,6 +6,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 string_enum!(WindowKind {
     Main = "main",
@@ -115,6 +116,13 @@ pub struct Toast {
     pub icon: Option<String>,
     pub created_at: Millis,
     pub expires_at: Option<Millis>,
+}
+
+pub const TOAST_ACTION_MS: i64 = 4_000;
+static NEXT_TOAST: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_toast_id() -> u64 {
+    NEXT_TOAST.fetch_add(1, Ordering::Relaxed)
 }
 
 pub const MAX_TOASTS: usize = 3;

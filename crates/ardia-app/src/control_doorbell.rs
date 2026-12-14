@@ -8,7 +8,9 @@ use ardia_ui::settings::data::SettingsQuery;
 use parking_lot::Mutex;
 
 use crate::control_approvals::StoredApproval;
-use crate::control_peer::{ControlPeer, HALF_HOUR_SECONDS, PeerToken, Policy, Verdict, plain};
+#[cfg(not(windows))]
+use crate::control_peer::Verdict;
+use crate::control_peer::{ControlPeer, HALF_HOUR_SECONDS, PeerToken, Policy, plain};
 use crate::coordinator::{AppCoordinator, ShellEffect};
 
 pub const ASK_SECONDS: f64 = 60.0;
@@ -937,6 +939,7 @@ impl AppCoordinator {
         }
     }
 
+    #[cfg(not(windows))]
     fn control_check(&self, gate: &ControlGate, peers: &dyn PeerSource) {
         self.prune_left(gate);
         let ended = gate
@@ -955,10 +958,6 @@ impl AppCoordinator {
             .prompts
             .answered(ask, result, now_seconds());
         self.run_prompt_steps(steps);
-    }
-
-    pub fn showing_control_ask(&self) -> Option<u64> {
-        self.control_gate().state.lock().prompts.showing()
     }
 
     fn run_prompt_steps(&self, steps: Vec<PromptStep>) {
@@ -2505,6 +2504,7 @@ mod tests {
         (app, engine)
     }
 
+    #[cfg(not(windows))]
     fn program_grant() -> Grant {
         Grant {
             key: Some("agent".into()),

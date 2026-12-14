@@ -1,3 +1,4 @@
+#import "../src/macos/bridge.h"
 #import "ArdiaPictureInPictureInternal.h"
 
 #import <objc/runtime.h>
@@ -27,6 +28,46 @@ static int gFailures;
 static void Expect(bool held, const char *what) {
   printf("%s %s\n", held ? "ok" : "FAILED", what);
   if (!held) gFailures++;
+}
+
+@interface ACMainWindowStandIn : NSWindow
+@property(nonatomic) BOOL fullScreenElsewhere;
+@end
+
+@implementation ACMainWindowStandIn
+- (NSWindowStyleMask)styleMask {
+  return self.fullScreenElsewhere ? super.styleMask | NSWindowStyleMaskFullScreen : super.styleMask;
+}
+- (BOOL)isOnActiveSpace {
+  return !self.fullScreenElsewhere;
+}
+@end
+
+static void CheckLittleLinkWindow() {
+  ACMainWindowStandIn *main = [[ACMainWindowStandIn alloc] initWithContentRect:NSMakeRect(0, 0, 800, 600)
+                                                                    styleMask:NSWindowStyleMaskTitled
+                                                                      backing:NSBackingStoreBuffered
+                                                                        defer:NO];
+  NSWindow *preview = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 500, 350)
+                                                 styleMask:NSWindowStyleMaskTitled
+                                                   backing:NSBackingStoreBuffered
+                                                     defer:NO];
+  main.releasedWhenClosed = preview.releasedWhenClosed = NO;
+  const auto original = preview.collectionBehavior;
+  ardia_bridge_prepare_little_link_window((__bridge void *)preview);
+  Expect(preview.collectionBehavior == original && ![preview _isNonactivatingPanel], "an ordinary desktop keeps its link behavior");
+  main.fullScreenElsewhere = YES;
+  ardia_bridge_prepare_little_link_window((__bridge void *)preview);
+  Expect(!preview.visible && [preview _isNonactivatingPanel], "the link preview can join another app before first display");
+  Expect((preview.collectionBehavior & NSWindowCollectionBehaviorFullScreenAuxiliary) &&
+             (preview.collectionBehavior & NSWindowCollectionBehaviorMoveToActiveSpace) &&
+             !(preview.collectionBehavior & NSWindowCollectionBehaviorCanJoinAllSpaces),
+         "only the active Space gets the preview");
+  Expect(preview.level == NSNormalWindowLevel && !ardia_pip::PreventsActivation(preview), "normal stacking and click activation remain");
+  Expect(![main _isNonactivatingPanel], "the main browser window is unchanged");
+  main.fullScreenElsewhere = NO;
+  [preview close];
+  [main close];
 }
 
 static BOOL ChromeFramelessWindow(id, SEL, NSWindow *window) { return window && window == gChromeWindow; }
@@ -69,6 +110,7 @@ int main() {
     FakeChromeClasses();
     [NSApplication sharedApplication];
     ardia_pip::Install();
+    CheckLittleLinkWindow();
     NSWindow *window = DocumentWindow();
     ArdiaCoreTab *tab = (ArdiaCoreTab *)[ACFakeTab new];
 

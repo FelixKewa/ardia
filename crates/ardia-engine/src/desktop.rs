@@ -2464,7 +2464,6 @@ fn tab_method(command: &TabCommand) -> Option<(&'static str, Value)> {
             "openBlockedPopup",
             json!({ "id": popup_id, "always": always }),
         ),
-        TabCommand::SetFrozen { frozen } => ("setFrozen", json!({ "frozen": frozen })),
         TabCommand::ResolveUnresponsive { terminate } => {
             ("resolveUnresponsive", json!({ "terminate": terminate }))
         }
@@ -2617,6 +2616,38 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
 
     fn end_tracing(&self, keep: bool) -> Reply<Option<String>> {
         self.end_tracing_op(keep)
+    }
+
+    fn read_clipboard_text(&self) -> Reply<String> {
+        if self.backend() != EngineBackend::Linux {
+            return Reply::err(EngineError::Unsupported("read the clipboard"));
+        }
+        if let Err(error) = self
+            .on_owner()
+            .and_then(|_| self.require_host("read the clipboard"))
+        {
+            return Reply::err(error);
+        }
+        let (responder, reply) = Reply::channel();
+        self.transport.host_call(
+            "engine.op",
+            &json!({ "op": "readClipboardText" }),
+            0,
+            Box::new(move |result| {
+                responder.send(result.and_then(|answer| {
+                    answer
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            EngineError::BadReply(format!(
+                                "readClipboardText answered {answer} without text"
+                            ))
+                        })
+                }))
+            }),
+        );
+        reply
     }
 
     fn hold_tabs_for_cli(&self, holds: &[CliHold]) -> EngineResult<CliHoldsKept> {
@@ -5521,6 +5552,36 @@ mod tests {
         assert!(matches!(
             events.drain().as_slice(),
             [EngineEvent::TabOffered { offer }] if offer.profile == "Work"
+        ));
+    }
+
+    #[test]
+    fn linux_reads_clipboard_text_through_the_engine() {
+        let (engine, host, _, _) = desktop();
+        let before = host.calls.lock().len();
+        assert!(matches!(
+            engine.read_clipboard_text().block(),
+            Err(EngineError::Unsupported(_))
+        ));
+        assert_eq!(host.calls.lock().len(), before);
+        *host.linux.lock() = true;
+        script(
+            &host,
+            "engine.op",
+            "",
+            json!({ "text": "https://ardia.dev/" }),
+        );
+        assert_eq!(
+            engine.read_clipboard_text().block().unwrap(),
+            "https://ardia.dev/"
+        );
+        let (verb, args, _) = host.calls.lock().last().cloned().unwrap();
+        assert_eq!(verb, "engine.op");
+        assert_eq!(args, json!({ "op": "readClipboardText" }));
+        script(&host, "engine.op", "", json!({}));
+        assert!(matches!(
+            engine.read_clipboard_text().block(),
+            Err(EngineError::BadReply(_))
         ));
     }
 

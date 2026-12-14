@@ -4,13 +4,12 @@ use ardia_state::windows::Popover;
 use gpui::AppContext as _;
 use gpui::{Quad, TestAppContext};
 
-use super::support::Browser;
+use super::support::{Browser, FRAME, send_msg as send};
 use crate::msg::Msg;
 use crate::primitives::appear::SHRUNK;
 use crate::primitives::tokens::{Curve, duration};
 use crate::site::parts::{SITE_PANEL_WIDTH, ZOOM_WIDTH};
 
-const FRAME: Duration = Duration::from_micros(16_667);
 const OPACITY_SLACK: f32 = 0.12;
 const SCALE_SLACK: f32 = 0.008;
 
@@ -42,13 +41,6 @@ pub struct GlassFilm {
     pub name: &'static str,
     pub open: Vec<Shot>,
     pub close: Vec<Shot>,
-}
-
-fn send(browser: &Browser, cx: &mut TestAppContext, msg: Msg) {
-    browser
-        .handle
-        .update(cx, |view, window, cx| view.handle(msg, window, cx))
-        .expect("the window is open");
 }
 
 fn toggle_site_controls(browser: &Browser, cx: &mut TestAppContext) {

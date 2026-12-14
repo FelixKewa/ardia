@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::coordinator::AppCoordinator;
 use crate::premain::Premain;
+pub use crate::premain::process_start_ms;
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -112,17 +113,6 @@ pub fn resource_usage() -> Option<Usage> {
         }
     }
     None
-}
-
-pub fn process_start_ms() -> Option<i64> {
-    #[cfg(target_os = "macos")]
-    {
-        crate::premain::process_start_us().map(|us| us / 1000)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
 }
 
 pub fn mark_main_entry() {
@@ -367,9 +357,13 @@ fn thermal_state() -> Option<&'static str> {
     None
 }
 
-pub fn freeze_context(fields: &mut Map<String, Value>) {
-    if let Some(coordinator) = coordinator() {
-        let state = coordinator.store().snapshot();
+pub const FREEZE_CONTEXT_LOCK_WAIT: Duration = Duration::from_millis(50);
+
+fn coordinator_context(coordinator: &AppCoordinator, fields: &mut Map<String, Value>) {
+    if let Some(state) = coordinator
+        .store()
+        .try_snapshot_for(FREEZE_CONTEXT_LOCK_WAIT)
+    {
         fields.insert("tabs_floor".into(), json!(tabs_floor(state.tabs.len())));
         fields.insert("windows".into(), json!(state.windows.len()));
         fields.insert(
@@ -382,10 +376,19 @@ pub fn freeze_context(fields: &mut Map<String, Value>) {
                 }
             ),
         );
-        fields.insert(
-            "sync_on".into(),
-            json!(coordinator.bridge.lock().sync_status.enabled),
-        );
+    }
+    if let Some(sync_on) = coordinator
+        .bridge
+        .try_lock_for(FREEZE_CONTEXT_LOCK_WAIT)
+        .map(|bridge| bridge.sync_status.enabled)
+    {
+        fields.insert("sync_on".into(), json!(sync_on));
+    }
+}
+
+pub fn freeze_context(fields: &mut Map<String, Value>) {
+    if let Some(coordinator) = coordinator() {
+        coordinator_context(&coordinator, fields);
     }
     fields.insert("memory_pressure".into(), json!(memory_pressure()));
     fields.insert("thermal".into(), json!(thermal_state()));
@@ -848,22 +851,7 @@ pub fn note_toolbar_hidden(tab: &str) {
     }
 }
 
-pub fn top_apps_counts(state: &BrowserState) -> Map<String, Value> {
-    Map::from_iter([
-        ("profile_count".to_owned(), json!(state.profiles.len())),
-        (
-            "sharing_profiles".to_owned(),
-            json!(
-                state
-                    .profiles
-                    .values()
-                    .filter(|profile| profile.share_top_apps)
-                    .count()
-            ),
-        ),
-    ])
-}
-
+pub use ardia_sync::telemetry_events::{note_top_apps_sharing_synced, top_apps_counts};
 pub fn top_apps_at_launch(
     state: &BrowserState,
     saved: &str,
@@ -882,13 +870,6 @@ pub fn top_apps_at_launch(
     );
     props.insert("from_version".into(), json!(updated_from));
     props
-}
-
-pub fn note_top_apps_sharing_synced(state: &BrowserState, path: &'static str, on: bool) {
-    let mut props = top_apps_counts(state);
-    props.insert("path".into(), json!(path));
-    props.insert("on".into(), json!(on));
-    ardia_telemetry::capture("top_apps_sharing_synced", props);
 }
 
 fn send_top_apps_at_launch(coordinator: &AppCoordinator) {
@@ -1007,7 +988,7 @@ pub fn tasks_of(reply: &Value) -> Vec<Task> {
     let list = reply
         .as_array()
         .or_else(|| reply["tasks"].as_array())
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     list.iter()
         .map(|task| Task {
@@ -1024,71 +1005,8 @@ fn mb(bytes: f64) -> i64 {
     (bytes / 1_048_576.0).round() as i64
 }
 
-fn percent_of_core(percent: f64) -> f64 {
-    (percent.min(10_000.0) * 10.0).round() / 10.0
-}
-
-pub fn process_cpu_fields(tasks: &[Task]) -> Map<String, Value> {
-    let mut processes: Vec<(String, &'static str, f64)> = Vec::new();
-    for task in tasks {
-        let used = if task.cpu.is_finite() {
-            task.cpu.max(0.0)
-        } else {
-            0.0
-        };
-        let key = match task.pid.filter(|p| *p > 0) {
-            Some(pid) => format!("pid:{pid}"),
-            None => format!("task:{}", task.id),
-        };
-        let kind = match task.kind.as_str() {
-            "browser" => "browser",
-            "gpu" => "gpu",
-            "renderer" => "renderer",
-            _ => "helper",
-        };
-        match processes.iter_mut().find(|(k, _, _)| *k == key) {
-            Some(seen) => seen.2 = seen.2.max(used),
-            None => processes.push((key, kind, used)),
-        }
-    }
-    if !processes.iter().any(|(_, _, cpu)| *cpu > 0.0) {
-        return Map::new();
-    }
-    let sum = |kind: &str| {
-        processes
-            .iter()
-            .filter(|(_, k, _)| *k == kind)
-            .map(|(_, _, c)| c)
-            .sum::<f64>()
-    };
-    let renderer_max = processes
-        .iter()
-        .filter(|(_, k, _)| *k == "renderer")
-        .map(|(_, _, c)| *c)
-        .fold(0.0, f64::max);
-    Map::from_iter([
-        (
-            "browser_cpu_now_pct".to_owned(),
-            json!(percent_of_core(sum("browser"))),
-        ),
-        (
-            "gpu_cpu_now_pct".to_owned(),
-            json!(percent_of_core(sum("gpu"))),
-        ),
-        (
-            "renderer_cpu_now_pct".to_owned(),
-            json!(percent_of_core(sum("renderer"))),
-        ),
-        (
-            "renderer_cpu_now_max_pct".to_owned(),
-            json!(percent_of_core(renderer_max)),
-        ),
-        (
-            "helper_cpu_now_pct".to_owned(),
-            json!(percent_of_core(sum("helper"))),
-        ),
-    ])
-}
+mod process_cpu;
+pub use process_cpu::process_cpu_fields;
 
 pub fn memory_fields(tasks: &[Task]) -> Option<Map<String, Value>> {
     let (mut total, mut browser, mut gpu, mut renderers) = (0.0, 0.0, 0.0, 0);
@@ -1751,6 +1669,20 @@ mod tests {
     }
 
     #[test]
+    fn cpu_sampling_distinguishes_task_ids_from_pids_and_keeps_the_first_kind() {
+        let tasks = tasks_of(&json!({"tasks": [
+            {"id": 1, "pid": 7, "cpu": 2, "type": "renderer"},
+            {"id": 2, "pid": 7, "cpu": 5, "type": "utility"},
+            {"id": 7, "pid": 0, "cpu": 8, "type": "utility"},
+            {"id": 7, "cpu": 12, "type": "utility"}
+        ]}));
+        let fields = process_cpu_fields(&tasks);
+        assert_eq!(fields["renderer_cpu_now_pct"], 5.0);
+        assert_eq!(fields["helper_cpu_now_pct"], 12.0);
+        assert!(tasks_of(&Value::Null).is_empty());
+    }
+
+    #[test]
     fn memory_sums_tasks_and_counts_cpu_per_process() {
         let tasks = tasks_of(&json!([
             {"type": "browser", "memory": 200.0 * 1_048_576.0, "cpu": 12.34, "pid": 1, "id": 1},
@@ -1850,6 +1782,43 @@ mod tests {
         let mut unsampled = Map::from_iter([("freeze_thread".to_owned(), json!("main"))]);
         freeze_context(&mut unsampled);
         assert_eq!(unsampled["signature"], "none_main");
+    }
+
+    #[test]
+    fn an_ended_freeze_ahead_of_a_live_one_never_holds_it_behind_the_main_threads_lock() {
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("live-freeze-context"),
+        ));
+        let engine: Arc<dyn ardia_engine::BrowserEngine> =
+            Arc::new(ardia_engine::MockBrowserEngine::started());
+        let coordinator = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
+        let held = coordinator.bridge.lock();
+        let (done, gathered) = std::sync::mpsc::channel();
+        let reporter = Arc::clone(&coordinator);
+        std::thread::spawn(move || {
+            for _ended_then_live in 0..2 {
+                let mut fields = Map::new();
+                coordinator_context(&reporter, &mut fields);
+                let _ = done.send(fields);
+            }
+        });
+        for report in ["the ended report", "the live report behind it"] {
+            let fields = gathered
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("{report} waited on the stuck main thread's lock"));
+            assert!(fields.contains_key("tabs_floor"));
+            assert!(!fields.contains_key("sync_on"));
+        }
+        drop(held);
+        let mut free = Map::new();
+        coordinator_context(&coordinator, &mut free);
+        assert_eq!(free["sync_on"], json!(false));
     }
 
     #[test]

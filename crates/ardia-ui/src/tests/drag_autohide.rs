@@ -1,12 +1,8 @@
 use ardia_state::TabId;
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, row_selector};
 use crate::msg::Msg;
-
-fn row_selector(tab: &TabId) -> &'static str {
-    Box::leak(format!("tab-row:{}", tab.as_str()).into_boxed_str())
-}
 
 fn peeking_sidebar(cx: &mut TestAppContext) -> (Browser, Vec<TabId>) {
     let browser = Browser::open(cx);

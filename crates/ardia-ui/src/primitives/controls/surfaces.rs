@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use crate::scale::px;
+use crate::sidebar::motion_clock;
 use ardia_theme::layout::panel;
 use ardia_theme::tokens::concentric;
 use gpui::{
@@ -59,6 +60,7 @@ pub const NATIVE_TOOLTIP_TEXT_LIGHT: u32 = 0x464645;
 
 thread_local! {
     static LAST_TOOLTIP_SHOWN: Cell<Option<Instant>> = const { Cell::new(None) };
+    static ACTIVE_TOOLTIPS: Cell<usize> = const { Cell::new(0) };
 }
 
 pub fn tooltip_reveal_after(last_shown: Option<Instant>, now: Instant) -> Duration {
@@ -94,11 +96,8 @@ pub struct TooltipView {
     glass_tint: Hsla,
     reveal_at: Instant,
     waiting: bool,
-    beating: bool,
     was_shown: bool,
 }
-
-pub const TOOLTIP_HEARTBEAT: Duration = Duration::from_millis(200);
 
 impl TooltipView {
     pub fn new(text: SharedString, dark: bool) -> Self {
@@ -110,9 +109,14 @@ impl TooltipView {
     }
 
     pub fn with_glass_raw(text: SharedString, dark: bool, glass: bool, glass_tint: Hsla) -> Self {
-        let now = Instant::now();
+        let now = motion_clock::now();
         let (fill, color) = native_tooltip_colors(dark);
-        let wait = tooltip_reveal_after(LAST_TOOLTIP_SHOWN.with(Cell::get), now);
+        let warm_stamp = if ACTIVE_TOOLTIPS.with(Cell::get) > 0 {
+            Some(now)
+        } else {
+            LAST_TOOLTIP_SHOWN.with(Cell::get)
+        };
+        let wait = tooltip_reveal_after(warm_stamp, now);
         TooltipView {
             text,
             fill,
@@ -121,7 +125,6 @@ impl TooltipView {
             glass_tint,
             reveal_at: now + wait,
             waiting: false,
-            beating: false,
             was_shown: false,
         }
     }
@@ -130,36 +133,27 @@ impl TooltipView {
 impl Drop for TooltipView {
     fn drop(&mut self) {
         if self.was_shown {
-            let _ = LAST_TOOLTIP_SHOWN.try_with(|last| last.set(Some(Instant::now())));
+            let _ = ACTIVE_TOOLTIPS.try_with(|active| active.set(active.get().saturating_sub(1)));
+            let _ = LAST_TOOLTIP_SHOWN.try_with(|last| last.set(Some(motion_clock::now())));
         }
     }
 }
 
 impl Render for TooltipView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = Instant::now();
+        let now = motion_clock::now();
         let shown = now >= self.reveal_at;
         if shown {
-            self.was_shown = true;
-            LAST_TOOLTIP_SHOWN.with(|last| last.set(Some(now)));
-            if !self.beating {
-                self.beating = true;
-                cx.spawn(async move |this, cx| {
-                    loop {
-                        cx.background_executor().timer(TOOLTIP_HEARTBEAT).await;
-                        if this.update(cx, |_, _| ()).is_err() {
-                            break;
-                        }
-                        LAST_TOOLTIP_SHOWN.with(|last| last.set(Some(Instant::now())));
-                    }
-                })
-                .detach();
+            if !self.was_shown {
+                self.was_shown = true;
+                ACTIVE_TOOLTIPS.with(|active| active.set(active.get().saturating_add(1)));
             }
+            LAST_TOOLTIP_SHOWN.with(|last| last.set(Some(now)));
         } else if !self.waiting {
             self.waiting = true;
-            let wait = self.reveal_at.saturating_duration_since(now);
+            let reveal_at = self.reveal_at;
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(wait).await;
+                motion_clock::sleep_until(cx.background_executor().clone(), reveal_at).await;
                 this.update(cx, |_, cx| cx.notify()).ok();
             })
             .detach();
@@ -244,6 +238,12 @@ pub fn material_layer(
         .absolute()
         .inset_0()
         .rounded(px(concentric(radius, border)))
+}
+
+pub fn sheet_effect(dark: bool) -> VisualEffect {
+    visual_effect(VisualEffectMaterial::Sheet)
+        .blending(VisualEffectBlending::WithinWindow)
+        .appearance(crate::primitives::theme_bridge::backdrop_appearance(dark))
 }
 
 pub fn popover_tint(dark: bool) -> Hsla {
@@ -361,12 +361,6 @@ pub fn tooltip_text() -> f32 {
 }
 pub const TOOLTIP_SHADOW_Y: f32 = 1.;
 pub const TOOLTIP_SHADOW_RADIUS: f32 = 4.;
-pub const TOOLTIP_SHOW_DELAY_MS: u64 = 500;
-pub const TOOLTIP_FADE_MS: u64 = 100;
-
-pub fn tooltip_above_plate(text: impl Into<SharedString>, p: &Palette) -> gpui::Div {
-    tooltip_above_plate_raw(crate::i18n::shared(text.into()), p)
-}
 
 pub fn tooltip_above_plate_raw(text: impl Into<SharedString>, p: &Palette) -> gpui::Div {
     let radius = ardia_theme::tokens::radius::control();
@@ -440,6 +434,7 @@ mod tests {
 
     #[test]
     fn tooltip_drop_stamps_warm_window_only_when_previously_shown() {
+        ACTIVE_TOOLTIPS.with(|active| active.set(0));
         LAST_TOOLTIP_SHOWN.with(|last| last.set(None));
         {
             let _unshown = TooltipView {
@@ -450,7 +445,6 @@ mod tests {
                 glass_tint: gpui::transparent_black(),
                 reveal_at: Instant::now() + Duration::from_secs(1),
                 waiting: false,
-                beating: false,
                 was_shown: false,
             };
         }
@@ -464,11 +458,28 @@ mod tests {
                 glass_tint: gpui::transparent_black(),
                 reveal_at: Instant::now(),
                 waiting: false,
-                beating: false,
                 was_shown: true,
             };
         }
         assert!(LAST_TOOLTIP_SHOWN.with(Cell::get).is_some());
+        LAST_TOOLTIP_SHOWN.with(|last| last.set(None));
+        ACTIVE_TOOLTIPS.with(|active| active.set(0));
+    }
+
+    #[test]
+    fn active_tooltip_keeps_next_tooltip_warm_without_a_heartbeat_timer() {
+        ACTIVE_TOOLTIPS.with(|active| active.set(1));
+        LAST_TOOLTIP_SHOWN
+            .with(|last| last.set(Some(motion_clock::now() - Duration::from_secs(10))));
+        let next = TooltipView::new("Next".into(), true);
+        let cold_wait = tooltip_reveal_after(None, motion_clock::now());
+        assert!(
+            next.reveal_at
+                .saturating_duration_since(motion_clock::now())
+                < cold_wait
+        );
+        drop(next);
+        ACTIVE_TOOLTIPS.with(|active| active.set(0));
         LAST_TOOLTIP_SHOWN.with(|last| last.set(None));
     }
 

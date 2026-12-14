@@ -1,7 +1,8 @@
 import { flatText, isCleanId, isCleanUrl, LONGEST_QUERY } from "../../lib/inputLimits.ts";
 
 export type IncomingLink = (
-  | { kind: "open"; url: string }
+  | { kind: "open"; url: string; shareOpenId?: string }
+  | { kind: "add"; url: string; title: string; key: string; space?: string }
   | { kind: "search"; query: string | null }
   | { kind: "voiceSearch" }
   | { kind: "incognito" }
@@ -20,6 +21,7 @@ export type LinkState = { onboarding: boolean; syncEnabled: boolean; canSearchBy
 export type LinkAction =
   | { kind: "hold" }
   | { kind: "openUrl"; url: string; origin: "link" | "share"; fromAnotherApp: boolean }
+  | { kind: "addTab"; url: string; title: string; key: string; space: string | null }
   | { kind: "searchNow"; query: string }
   | { kind: "tray"; query: string; incognito?: boolean }
   | { kind: "voice" }
@@ -52,6 +54,11 @@ export function linkAction(link: IncomingLink, state: LinkState): LinkAction {
         origin: state.sharesAsShare && link.source === "share" ? "share" : "link",
         fromAnotherApp: !link.replayed && link.source !== undefined && FROM_ANOTHER_APP.has(link.source),
       };
+    case "add": {
+      const url = link.url.trim();
+      if (!WEB.test(url) || !isCleanUrl(url) || !isCleanId(link.key)) return { kind: "none" };
+      return { kind: "addTab", url, title: flatText(link.title, 300), key: link.key, space: link.space ?? null };
+    }
     case "search": {
       const query = flatText(link.query ?? "", LONGEST_QUERY).trim();
       if (!query) return { kind: "tray", query: "" };
@@ -89,6 +96,7 @@ export function coversToClose(action: LinkAction): readonly Cover[] {
     case "hold":
     case "none":
     case "inbox":
+    case "addTab":
       return [];
     case "tray":
       return ALL_COVERS.filter((cover) => cover !== "tray");
@@ -99,9 +107,20 @@ export function coversToClose(action: LinkAction): readonly Cover[] {
   }
 }
 
+export const HELD_ADDS_LIMIT = 100;
+
+export function queueHeldLink(held: readonly IncomingLink[], next: IncomingLink): IncomingLink[] {
+  const adds = held.filter((link) => link.kind === "add");
+  if (next.kind !== "add") return [...adds, next];
+  if (adds.length >= HELD_ADDS_LIMIT || adds.some((link) => link.key === next.key)) return [...held];
+  const last = held.find((link) => link.kind !== "add");
+  return last ? [...adds, next, last] : [...adds, next];
+}
+
 export function heldAfterOnboarding(held: readonly IncomingLink[]): IncomingLink[] {
-  const last = held.filter((link) => link.kind !== "inbox").at(-1);
-  return last ? [last] : [];
+  const adds = held.filter((link) => link.kind === "add");
+  const last = held.filter((link) => link.kind !== "add" && link.kind !== "inbox").at(-1);
+  return last ? [...adds, last] : adds;
 }
 
 export const opensLaunchTray = (autoOpensKeyboard: boolean, held: readonly IncomingLink[]) => autoOpensKeyboard && heldAfterOnboarding(held).length === 0;
@@ -117,6 +136,10 @@ function keptLink(value: unknown): IncomingLink | null {
   switch (link.kind) {
     case "open":
       return isText(link.url) ? { kind: "open", url: link.url, ...source } : null;
+    case "add":
+      return isText(link.url) && isText(link.title) && isText(link.key)
+        ? { kind: "add", url: link.url, title: link.title, key: link.key, ...(isText(link.space) ? { space: link.space } : {}), ...source }
+        : null;
     case "search":
       return link.query === null || isText(link.query) ? ({ kind: "search", query: link.query, ...source } as IncomingLink) : null;
     case "tab":

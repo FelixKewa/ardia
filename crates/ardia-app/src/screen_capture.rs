@@ -7,6 +7,9 @@ use parking_lot::Mutex;
 
 pub const SOURCES_REFRESH: Duration = Duration::from_millis(2500);
 pub const PREVIEW_REFRESH: Duration = Duration::from_millis(5000);
+pub const MAX_CACHED_THUMBS: usize = 64;
+pub const MAX_CAPTURE_SOURCES: usize = 256;
+pub const THUMB_TTL: Duration = Duration::from_secs(60);
 pub const SCREEN_RECORDING_SETTINGS: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 
@@ -14,15 +17,23 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct Cache {
+    #[cfg(target_os = "macos")]
     windows: Vec<DisplaySource>,
+    #[cfg(target_os = "macos")]
     windows_at: Option<Instant>,
+    #[cfg(target_os = "macos")]
     windows_loading: bool,
     thumbs: HashMap<String, (Arc<gpui::Image>, Instant)>,
     thumbs_loading: bool,
+    active_limit: usize,
+    generation: u64,
+    #[cfg(any(test, target_os = "macos"))]
     preview_picker: String,
+    #[cfg(any(test, target_os = "macos"))]
     previews_counted: std::collections::HashSet<String>,
 }
 
+#[cfg(any(test, target_os = "macos"))]
 #[derive(Clone)]
 struct PreviewBatch {
     consent: crate::counted::Token,
@@ -30,6 +41,7 @@ struct PreviewBatch {
     started: Instant,
 }
 
+#[cfg(any(test, target_os = "macos"))]
 impl PreviewBatch {
     fn first_of(cache: &mut Cache, picker: &str, ids: &[String]) -> Option<Self> {
         if cache.preview_picker != picker {
@@ -47,6 +59,7 @@ impl PreviewBatch {
             })
     }
 
+    #[cfg(any(test, target_os = "macos"))]
     fn found(&self, missing: usize, flat: FlatPreviews) {
         let consent = self.consent.as_ref();
         let took = (self.started.elapsed().as_secs_f64() * 1000.0).round() as u64;
@@ -60,6 +73,7 @@ impl PreviewBatch {
         ardia_telemetry::counts::add_for(consent, "share_preview_batches", 1);
     }
 
+    #[cfg(any(test, target_os = "macos"))]
     fn failed(&self) {
         ardia_telemetry::counts::add_for(self.consent.as_ref(), "share_preview_failures", 1);
     }
@@ -73,12 +87,14 @@ pub enum Flatness {
     Black,
 }
 
+#[cfg(any(test, target_os = "macos"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FlatPreviews {
     blank: u64,
     black: u64,
 }
 
+#[cfg(any(test, target_os = "macos"))]
 impl FlatPreviews {
     fn note(&mut self, flatness: Flatness) {
         match flatness {
@@ -152,6 +168,46 @@ fn span(cell: usize, length: usize) -> (usize, usize) {
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
+fn prune_thumbs(cache: &mut Cache, now: Instant) {
+    cache
+        .thumbs
+        .retain(|_, (_, at)| now.saturating_duration_since(*at) < THUMB_TTL);
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn store_thumb(cache: &mut Cache, id: String, image: Arc<gpui::Image>, now: Instant) {
+    prune_thumbs(cache, now);
+    if let Some((existing, at)) = cache.thumbs.get_mut(&id)
+        && existing.id() == image.id()
+        && existing.bytes == image.bytes
+    {
+        *at = now;
+        return;
+    }
+    cache.thumbs.insert(id, (image, now));
+    let limit = cache.active_limit.max(MAX_CACHED_THUMBS);
+    while cache.thumbs.len() > limit {
+        let Some(oldest) = cache
+            .thumbs
+            .iter()
+            .min_by_key(|(_, (_, at))| *at)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        cache.thumbs.remove(&oldest);
+    }
+}
+
+pub fn clear_thumbs() {
+    with_cache(|cache| {
+        cache.thumbs.clear();
+        cache.active_limit = 0;
+        cache.thumbs_loading = false;
+        cache.generation = cache.generation.wrapping_add(1);
+    });
+}
+
 fn with_cache<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
     let mut guard = CACHE.lock();
     f(guard.get_or_insert_with(Cache::default))
@@ -195,6 +251,7 @@ pub fn screen_title(name: &str, index: usize) -> String {
     }
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn rgba_png(width: usize, height: usize, bytes_per_row: usize, bgra: &[u8]) -> Option<Vec<u8>> {
     let mut rgba = Vec::with_capacity(width * height * 4);
     for row in 0..height {
@@ -216,6 +273,7 @@ fn rgba_png(width: usize, height: usize, bytes_per_row: usize, bgra: &[u8]) -> O
     Some(out)
 }
 
+#[cfg(any(test, target_os = "macos"))]
 use image::ImageEncoder;
 
 #[cfg(target_os = "macos")]
@@ -393,12 +451,17 @@ mod mac {
     pub(super) fn capture(
         ids: Vec<String>,
         width: f64,
+        generation: u64,
         batch: Option<PreviewBatch>,
         notify: Notify,
     ) {
         with_content(move |content| {
             let Some(content) = content else {
-                with_cache(|cache| cache.thumbs_loading = false);
+                with_cache(|cache| {
+                    if cache.generation == generation {
+                        cache.thumbs_loading = false;
+                    }
+                });
                 if let Some(batch) = &batch {
                     batch.failed();
                 }
@@ -419,14 +482,23 @@ mod mac {
                         }
                     }
                     if pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
-                        with_cache(|cache| cache.thumbs_loading = false);
-                        if let Some(batch) = &batch {
-                            batch.found(
-                                missing.load(std::sync::atomic::Ordering::Acquire),
-                                *flat.lock(),
-                            );
+                        let current = with_cache(|cache| {
+                            if cache.generation == generation {
+                                cache.thumbs_loading = false;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if current {
+                            if let Some(batch) = &batch {
+                                batch.found(
+                                    missing.load(std::sync::atomic::Ordering::Acquire),
+                                    *flat.lock(),
+                                );
+                            }
+                            notify();
                         }
-                        notify();
                     }
                 }
             };
@@ -458,7 +530,9 @@ mod mac {
                     let got = found.as_ref().map(|(_, flatness)| *flatness);
                     if let Some((found, _)) = found {
                         with_cache(|cache| {
-                            cache.thumbs.insert(id.clone(), (found, Instant::now()));
+                            if cache.generation == generation {
+                                store_thumb(cache, id.clone(), found, Instant::now());
+                            }
                         });
                     }
                     finish(got);
@@ -538,8 +612,11 @@ pub fn thumbnails(
     if background() || ids.is_empty() || width < 1.0 {
         return HashMap::new();
     }
-    let (found, stale, batch) = with_cache(|cache| {
-        let found: HashMap<String, Arc<gpui::Image>> = ids
+    let active_ids = &ids[..ids.len().min(MAX_CAPTURE_SOURCES)];
+    let (found, stale, generation, batch) = with_cache(|cache| {
+        prune_thumbs(cache, Instant::now());
+        cache.active_limit = MAX_CACHED_THUMBS.max(active_ids.len());
+        let found: HashMap<String, Arc<gpui::Image>> = active_ids
             .iter()
             .filter_map(|id| {
                 cache
@@ -549,25 +626,28 @@ pub fn thumbnails(
             })
             .collect();
         let stale = !cache.thumbs_loading
-            && ids.iter().any(|id| {
+            && active_ids.iter().any(|id| {
                 cache
                     .thumbs
                     .get(id)
                     .is_none_or(|(_, at)| at.elapsed() >= PREVIEW_REFRESH)
             });
+        #[cfg(target_os = "macos")]
         let batch = stale
-            .then(|| PreviewBatch::first_of(cache, picker, ids))
+            .then(|| PreviewBatch::first_of(cache, picker, active_ids))
             .flatten();
+        #[cfg(not(target_os = "macos"))]
+        let batch = None::<()>;
         if stale {
             cache.thumbs_loading = true;
         }
-        (found, stale, batch)
+        (found, stale, cache.generation, batch)
     });
     if stale {
         #[cfg(target_os = "macos")]
-        mac::capture(ids.to_vec(), width, batch, notify);
+        mac::capture(active_ids.to_vec(), width, generation, batch, notify);
         #[cfg(not(target_os = "macos"))]
-        let _ = (notify, batch);
+        let _ = (notify, generation, batch, picker);
     }
     found
 }
@@ -761,5 +841,55 @@ mod tests {
         let png = rgba_png(1, 1, 4, &[1, 2, 3, 255]).unwrap();
         assert!(png.starts_with(b"\x89PNG"));
         assert!(rgba_png(2, 1, 8, &[0; 4]).is_none());
+    }
+
+    #[test]
+    fn thumbnail_cache_evicts_expired_and_excess_entries() {
+        let mut cache = Cache::default();
+        let start = Instant::now();
+        let make = || {
+            Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                vec![1, 2, 3],
+            ))
+        };
+        for i in 0..(MAX_CACHED_THUMBS + 10) {
+            store_thumb(
+                &mut cache,
+                format!("window:{i}:0"),
+                make(),
+                start + Duration::from_millis(i as u64),
+            );
+        }
+        assert_eq!(cache.thumbs.len(), MAX_CACHED_THUMBS);
+        assert!(!cache.thumbs.contains_key("window:0:0"));
+
+        let kept_key = format!("window:{}:0", MAX_CACHED_THUMBS + 5);
+        let before = Arc::clone(&cache.thumbs.get(&kept_key).expect("kept").0);
+        store_thumb(
+            &mut cache,
+            kept_key.clone(),
+            make(),
+            start + Duration::from_secs(6),
+        );
+        let after = Arc::clone(&cache.thumbs.get(&kept_key).expect("still kept").0);
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "unchanged thumbnail bytes must reuse the existing Arc"
+        );
+
+        cache.active_limit = 80;
+        for i in 0..80 {
+            store_thumb(
+                &mut cache,
+                format!("window:many:{i}"),
+                make(),
+                start + Duration::from_secs(10) + Duration::from_millis(i as u64),
+            );
+        }
+        assert_eq!(cache.thumbs.len(), 80);
+
+        prune_thumbs(&mut cache, start + THUMB_TTL + Duration::from_secs(20));
+        assert!(cache.thumbs.is_empty());
     }
 }

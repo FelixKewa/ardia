@@ -63,8 +63,8 @@ struct Cover {
 }
 
 pub struct PinGuard {
-    saved: Arc<BrowserState>,
-    census_saved: Option<PinCensus>,
+    census_saved: PinCensus,
+    pins_saved: IndexMap<String, ParkedPins>,
     cover: Option<Cover>,
 }
 
@@ -522,19 +522,13 @@ fn serialize_bounded(mut backups: Vec<Value>, max_bytes: usize) -> Result<Vec<u8
     }
 }
 
-fn pin_sources_unchanged(saved: &BrowserState, next: &BrowserState) -> bool {
-    Arc::ptr_eq(&saved.windows, &next.windows)
-        && Arc::ptr_eq(&saved.tabs, &next.tabs)
-        && Arc::ptr_eq(&saved.groups, &next.groups)
-        && Arc::ptr_eq(&saved.splits, &next.splits)
-        && Arc::ptr_eq(&saved.persisted, &next.persisted)
-}
-
 impl PinGuard {
     pub fn new(initial: Arc<BrowserState>) -> Self {
+        let census_saved = pin_census(&initial);
+        let profiles = census_saved.keys().cloned().collect::<Vec<_>>();
         PinGuard {
-            saved: initial,
-            census_saved: None,
+            census_saved,
+            pins_saved: pins_of(&initial, &profiles),
             cover: None,
         }
     }
@@ -555,14 +549,10 @@ impl PinGuard {
         now: Millis,
         max_bytes: usize,
     ) -> Result<PinBackupOutcome, PersistError> {
-        if Arc::ptr_eq(&self.saved, next) || pin_sources_unchanged(&self.saved, next) {
+        if self.census_saved.is_empty() {
             return Ok(PinBackupOutcome::None);
         }
-        let after = pin_census(next);
-        let before = self
-            .census_saved
-            .get_or_insert_with(|| pin_census(&self.saved));
-        let dropped = dropped_pins(before, &after, &next.profiles);
+        let dropped = dropped_pins(&self.census_saved, &pin_census(next), &next.profiles);
         if let Some(cover) = &mut self.cover {
             cover
                 .dropped
@@ -596,7 +586,6 @@ impl PinGuard {
         for (profile, count) in &missing {
             cover.dropped.insert(profile.clone(), *count);
         }
-        let all_profiles: Vec<ProfileId> = cover.dropped.keys().cloned().collect();
         let entry = PinBackup {
             at: cover.at,
             dropped: cover
@@ -604,7 +593,12 @@ impl PinGuard {
                 .iter()
                 .map(|(p, n)| (p.as_str().to_owned(), *n))
                 .collect(),
-            pins: pins_of(&self.saved, &all_profiles),
+            pins: cover
+                .dropped
+                .keys()
+                .filter_map(|profile| self.pins_saved.get_key_value(profile.as_str()))
+                .map(|(profile, pins)| (profile.clone(), pins.clone()))
+                .collect(),
         };
         let entry_value =
             serde_json::to_value(&entry).map_err(|_| PersistError::Json(JsonProblem::Invalid))?;
@@ -647,9 +641,7 @@ impl PinGuard {
     }
 
     pub fn commit(&mut self, next: Arc<BrowserState>) {
-        self.saved = next;
-        self.census_saved = None;
-        self.cover = None;
+        *self = Self::new(next);
     }
 }
 
@@ -725,6 +717,34 @@ mod tests {
             )
             .unwrap();
         (state, ids, win, default_profile, work)
+    }
+
+    #[test]
+    fn pin_guard_releases_cleared_history() {
+        let (state, ids, _, profile, _) = base_state();
+        let store = crate::BrowserStore::in_memory_with_clock(state, ids, || 42);
+        let visit = Action::RecordVisit {
+            profile: profile.clone(),
+            url: "https://example.test/".into(),
+            title: "Example".into(),
+            favicon: None,
+        };
+        store.dispatch(visit.clone()).unwrap();
+        let history = || Arc::downgrade(store.snapshot().history_of(&profile).unwrap());
+        let initial = history();
+        let mut guard = PinGuard::new(store.snapshot());
+        store.dispatch(visit).unwrap();
+        let retained_at_start = initial.strong_count();
+        guard.commit(store.snapshot());
+        let saved = history();
+        store
+            .dispatch(Action::ClearHistory {
+                profile,
+                since: None,
+                until: Millis::MAX,
+            })
+            .unwrap();
+        assert_eq!([retained_at_start, saved.strong_count()], [0, 0]);
     }
 
     #[test]
@@ -937,7 +957,7 @@ mod tests {
                     profile: default_profile.clone(),
                     url: "https://a.example/".into(),
                     title: "Home Title".into(),
-                    favicon: None,
+                    favicon: Some("home-icon".into()),
                 },
                 now,
                 &ids,
@@ -959,6 +979,17 @@ mod tests {
             )
             .unwrap();
         let mut guard = PinGuard::new(Arc::new(state.clone()));
+        let (state, _) = state
+            .reduce(
+                Action::ClearHistory {
+                    profile: default_profile.clone(),
+                    since: None,
+                    until: now,
+                },
+                now,
+                &ids,
+            )
+            .unwrap();
         let (dropped, _) = state
             .reduce(
                 Action::SetPin {
@@ -974,6 +1005,7 @@ mod tests {
         let backed = &backups[0].pins[default_profile.as_str()].tabs[0];
         assert_eq!(backed.snapshot.url, "https://a.example/");
         assert_eq!(backed.snapshot.title, "Home Title");
+        assert_eq!(backed.snapshot.favicon.as_deref(), Some("home-icon"));
         assert!(backed.restore_from.is_none());
     }
 

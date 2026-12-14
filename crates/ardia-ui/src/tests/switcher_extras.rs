@@ -530,6 +530,44 @@ fn a_tab_kept_in_front_for_a_moment_gets_its_picture_taken(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn non_thumbnail_views_cancel_pending_pictures_and_skip_new_pages(cx: &mut TestAppContext) {
+    for view in ["compactList", "none"] {
+        let browser = Browser::open(cx);
+        browser.new_tab(cx, "https://pending.example/");
+        setting(&browser, cx, "tabSwitcherView", view);
+        cx.executor().advance_clock(tab_switcher::PICTURE_SETTLE);
+        cx.run_until_parked();
+        assert!(browser.host.remembered_pictures().is_empty(), "{view}");
+
+        browser.new_tab(cx, "https://disabled.example/");
+        cx.executor().advance_clock(tab_switcher::PICTURE_SETTLE);
+        cx.run_until_parked();
+        assert!(browser.host.remembered_pictures().is_empty(), "{view}");
+    }
+}
+
+#[gpui::test]
+fn reenabling_thumbnails_restarts_the_settle_delay_for_the_same_page(cx: &mut TestAppContext) {
+    for view in ["compactList", "none"] {
+        let browser = switching(cx, "recent", view);
+        let tab = browser.active();
+        setting(&browser, cx, "tabSwitcherView", "thumbnails");
+        let half = tab_switcher::PICTURE_SETTLE / 2;
+        cx.executor().advance_clock(half);
+        cx.run_until_parked();
+        setting(&browser, cx, "tabSwitcherView", view);
+        setting(&browser, cx, "tabSwitcherView", "thumbnails");
+
+        cx.executor().advance_clock(half);
+        cx.run_until_parked();
+        assert!(browser.host.remembered_pictures().is_empty(), "{view}");
+        cx.executor().advance_clock(half);
+        cx.run_until_parked();
+        assert_eq!(browser.host.remembered_pictures(), [tab], "{view}");
+    }
+}
+
+#[gpui::test]
 #[cfg(target_os = "macos")]
 fn the_arrow_keys_move_the_focus_like_the_old_switcher(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);

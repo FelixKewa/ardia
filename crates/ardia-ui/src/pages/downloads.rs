@@ -19,7 +19,7 @@ use gpui::{
 use super::history_model::{host_label, matches_query};
 use super::links::{OpenMode, open_url};
 use super::shell::{PAGE_WIDTH, empty_state, page_frame_with, page_header};
-use crate::host::{NativeMenuItem, UiHost};
+use crate::host::{HostCommand, NativeMenuItem, UiHost};
 use crate::look::Palette;
 
 use crate::primitives::controls::{
@@ -72,7 +72,7 @@ pub fn format_bytes(bytes: f64) -> String {
     }
 }
 
-fn format_duration(seconds: f64) -> String {
+pub(crate) fn format_duration(seconds: f64) -> String {
     if seconds < 60.0 {
         format!("{} sec left", seconds.round().max(1.0))
     } else if seconds < 3600.0 {
@@ -162,22 +162,13 @@ struct ShownMemo {
     shown: ShownDownloads,
 }
 
+crate::window::forget::window_state! {
+    static SHOWN: HashMap<WindowId, ShownMemo>;
+}
+
 thread_local! {
-    static SHOWN: RefCell<HashMap<WindowId, ShownMemo>> = RefCell::new(HashMap::new());
     static EXISTS: RefCell<HashMap<String, Option<FileIdentity>>> = RefCell::new(HashMap::new());
     static FINISHED: RefCell<Vec<(DownloadId, String)>> = const { RefCell::new(Vec::new()) };
-}
-
-pub(crate) fn forget_window(window: &WindowId) {
-    SHOWN.with(|cell| cell.borrow_mut().remove(window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &WindowId) -> Vec<(&'static str, usize)> {
-    vec![(
-        "pages::downloads::SHOWN",
-        SHOWN.with(|cell| usize::from(cell.borrow().contains_key(window))),
-    )]
 }
 
 pub fn shown_downloads(state: &BrowserState, window: &WindowId) -> ShownDownloads {
@@ -227,10 +218,6 @@ pub fn shown_downloads(state: &BrowserState, window: &WindowId) -> ShownDownload
         );
         shown
     })
-}
-
-pub fn downloads_in(state: &BrowserState, window: &WindowId) -> Rc<[Download]> {
-    shown_downloads(state, window).items
 }
 
 pub fn newest_draggable_download(state: &BrowserState, window: &WindowId) -> Option<Download> {
@@ -459,7 +446,8 @@ struct Ctx {
 
 impl Ctx {
     fn command(&self, id: &str, command: DownloadCommand) {
-        self.host.download_command(id.to_owned(), command);
+        self.host
+            .send(HostCommand::Download(id.to_owned(), command));
     }
 
     fn remove(&self, id: &str) {
@@ -478,7 +466,9 @@ impl Ctx {
         self.close_menu(cx);
         let id = download.id.as_str();
         match item {
-            DownloadMenuItem::WhenDone => self.host.toggle_open_when_done(id.to_owned()),
+            DownloadMenuItem::WhenDone => self
+                .host
+                .send(HostCommand::ToggleOpenWhenDone(id.to_owned())),
             DownloadMenuItem::Trash => {
                 if let Some(request) = trash_request(download) {
                     trash_download(self.host.as_ref(), request, cx);
@@ -490,8 +480,12 @@ impl Ctx {
             }
             DownloadMenuItem::Pause => self.command(id, DownloadCommand::Pause),
             DownloadMenuItem::Resume => self.command(id, DownloadCommand::Resume),
-            DownloadMenuItem::Open => self.host.open_download(download.path.clone()),
-            DownloadMenuItem::Reveal => self.host.reveal_path(download.path.clone()),
+            DownloadMenuItem::Open => self
+                .host
+                .send(HostCommand::OpenDownload(download.path.clone())),
+            DownloadMenuItem::Reveal => self
+                .host
+                .send(HostCommand::RevealPath(download.path.clone())),
             DownloadMenuItem::CopyLink => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(download.url.clone()));
                 ardia_telemetry::counts::count("url_copies_uncleaned");
@@ -533,14 +527,7 @@ impl RenderOnce for DownloadsPage {
             move |_, cx| {
                 virtual_list::forget(&forget_key);
                 recheck_files();
-                let style = InputStyle {
-                    text: p.text,
-                    placeholder: p.placeholder,
-                    caret: p.caret,
-                    selection: p.selection,
-                    font_size: crate::primitives::tokens::type_size::body(),
-                    weight: FontWeight::NORMAL,
-                };
+                let style = InputStyle::palette(&p);
                 let search = cx.new(|cx| {
                     let mut input = TextInput::new("Search downloads", cx);
                     input.set_style(style, cx);
@@ -740,7 +727,11 @@ fn download_card(ctx: &Ctx, download: &Download) -> AnyElement {
                 format!("Show in {FILE_MANAGER}"),
                 &p,
             )
-            .on_click(move |_, _, _| reveal.host.reveal_path(reveal_path.clone()))
+            .on_click(move |_, _, _| {
+                reveal
+                    .host
+                    .send(HostCommand::RevealPath(reveal_path.clone()))
+            })
             .into_any_element(),
         );
     }
@@ -817,8 +808,9 @@ fn download_card(ctx: &Ctx, download: &Download) -> AnyElement {
                         .when(done, |this| {
                             let path = path.clone();
                             let opener = opener_ctx.clone();
-                            this.cursor_pointer()
-                                .on_click(move |_, _, _| opener.host.open_download(path.clone()))
+                            this.cursor_pointer().on_click(move |_, _, _| {
+                                opener.host.send(HostCommand::OpenDownload(path.clone()))
+                            })
                         })
                         .child(SharedString::from(name)),
                 )

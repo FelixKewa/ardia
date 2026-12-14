@@ -1183,6 +1183,47 @@ impl Scene {
                 _ => false,
             })
     }
+
+    pub(super) fn rests_glass_on_its_own_material(&self, region: &LiquidGlassRegion) -> bool {
+        let visible = region.visible_bounds();
+        if visible.is_empty() {
+            return false;
+        }
+        let glass = GlassShape::of(region);
+        for operation in self.paint_operations.iter().rev() {
+            match operation {
+                PaintOperation::VisualEffect(effect)
+                    if effect.visible_bounds().intersects(&visible) =>
+                {
+                    return !(effect.alpha < 1.) && effect.shape_encloses(visible);
+                }
+                PaintOperation::LiquidGlass(other)
+                    if other.visible_bounds().intersects(&visible) =>
+                {
+                    return false;
+                }
+                PaintOperation::Primitive(Primitive::NativeView(view))
+                    if view.id != crate::NativeViewId::LIQUID_GLASS
+                        && clipped(view.bounds, view.content_mask.bounds).intersects(&visible) =>
+                {
+                    return false;
+                }
+                PaintOperation::Primitive(Primitive::Group(group))
+                    if group
+                        .natives
+                        .iter()
+                        .any(|native| native.visible_bounds().intersects(&visible)) =>
+                {
+                    return false;
+                }
+                PaintOperation::Primitive(primitive) if shows_on(primitive, &glass) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
 }
 
 fn shows_on(primitive: &Primitive, glass: &GlassShape) -> bool {

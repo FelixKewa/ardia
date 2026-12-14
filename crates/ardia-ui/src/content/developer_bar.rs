@@ -173,19 +173,6 @@ pub fn without_user_info(url: &str) -> String {
     }
 }
 
-pub fn middle_ellipsis(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars || max_chars < 3 {
-        return text.to_owned();
-    }
-    let keep = max_chars - 1;
-    let head = keep.div_ceil(2);
-    let tail = keep - head;
-    let start: String = text.chars().take(head).collect();
-    let end: String = text.chars().skip(count - tail).collect();
-    format!("{start}…{end}")
-}
-
 pub struct DevButton {
     pub id: ElementId,
     pub icon: DevIcon,
@@ -407,32 +394,23 @@ pub fn developer_bar(c: &Chrome, tab: &Tab, width: f32) -> AnyElement {
                         .font_family(crate::look::mono_font())
                         .text_size(px(url_size()))
                         .text_color(ink.text)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click({
+                        .map(|field| {
                             let emit = c.emit.clone();
-                            move |_, window, cx| {
-                                emit.send(Msg::Count("developer_bar_address_opens"), window, cx);
-                                emit.send(
-                                    Msg::OpenCommandPanel {
-                                        new_tab: false,
-                                        text: None,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }
+                            c.ui.address_press
+                                .drags_window(field, move |_, window, cx| {
+                                    emit.send(
+                                        Msg::Count("developer_bar_address_opens"),
+                                        window,
+                                        cx,
+                                    );
+                                    emit.send(Msg::OPEN_COMMAND_BAR, window, cx);
+                                })
                         })
                         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                             cx.stop_propagation();
-                            let paste = cx
-                                .read_from_clipboard()
-                                .and_then(|item| item.text())
-                                .and_then(|text| ardia_state::omnibox::classify_paste(&text));
-                            menu_emit.send(
-                                Msg::Menu(Some((
-                                    crate::msg::MenuTarget::UrlBar(menu_tab.clone(), paste),
-                                    event.position,
-                                ))),
+                            menu_emit.open_url_bar_menu(
+                                menu_tab.clone(),
+                                event.position,
                                 window,
                                 cx,
                             );
@@ -640,8 +618,6 @@ mod tests {
             without_user_info("https://site.test/"),
             "https://site.test/"
         );
-        assert_eq!(middle_ellipsis("abcdefghij", 5), "ab…ij");
-        assert_eq!(middle_ellipsis("abc", 5), "abc");
     }
 
     #[test]

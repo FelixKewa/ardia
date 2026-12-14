@@ -38,21 +38,6 @@ fn source_groups(kind: LiveFolderKind) -> &'static [LiveSourceId] {
     }
 }
 
-fn color_name(color: GroupColor) -> &'static str {
-    match color {
-        GroupColor::Grey => "Grey",
-        GroupColor::Blue => "Blue",
-        GroupColor::Red => "Red",
-        GroupColor::Yellow => "Yellow",
-        GroupColor::Green => "Green",
-        GroupColor::Pink => "Pink",
-        GroupColor::Purple => "Purple",
-        GroupColor::Cyan => "Cyan",
-        GroupColor::Orange => "Orange",
-        GroupColor::NoColor => "None",
-    }
-}
-
 fn set_color(folder: &str, color: Option<GroupColor>) -> Msg {
     live(LiveCommand::SetColor {
         folder: folder.to_owned(),
@@ -79,7 +64,7 @@ fn color_items(folder: &str, current: Option<GroupColor>, dark: bool) -> Vec<Men
     out.extend(COLOR_ORDER.iter().map(|color| {
         MenuItem::new(
             SharedString::from(format!("live-color:{}", color.key())),
-            color_name(*color),
+            crate::popovers::menu_items::color_name(*color),
         )
         .swatch(crate::sidebar::group_list::group_tint(Some(*color)).map(hsla))
         .checked(current == Some(*color))

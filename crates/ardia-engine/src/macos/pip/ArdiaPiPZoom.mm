@@ -69,7 +69,7 @@ static CALayer *CopyGeometry(CALayer *source) {
 + (BOOL)zooms:(NSWindow *)window {
   if (!window.visible || !(window.styleMask & NSWindowStyleMaskResizable)) return NO;
   ArdiaPiPController *controller = [ArdiaPiPController forWindow:window];
-  if (controller) return controller.stashedEdge == ArdiaPiPEdgeNone;
+  if (controller) return controller.acceptsInput && controller.stashedEdge == ArdiaPiPEdgeNone;
   return IsChromeDocumentPictureInPicture(window) && IsChromeFloatingWindow(window);
 }
 
@@ -135,7 +135,7 @@ static __weak ArdiaPiPZoom *gEdgeResizing;
 
 + (BOOL)beginEdgeResize:(NSWindow *)window event:(NSEvent *)event {
   ArdiaPiPController *controller = window ? [ArdiaPiPController forWindow:window] : nil;
-  if (!controller || controller.stashedEdge != ArdiaPiPEdgeNone || (event.modifierFlags & NSEventModifierFlagControl) || !window.visible ||
+  if (!controller.acceptsInput || controller.stashedEdge != ArdiaPiPEdgeNone || (event.modifierFlags & NSEventModifierFlagControl) ||
       !(window.styleMask & NSWindowStyleMaskResizable) || ![window respondsToSelector:@selector(_resizeDirectionForMouseLocation:)])
     return NO;
   const NSInteger direction = [window _resizeDirectionForMouseLocation:event.locationInWindow];

@@ -82,6 +82,7 @@ impl AppCoordinator {
                 self.config().background,
                 self.downloads_in_progress(),
             )
+            || self.hold_quit_for_undecided_links()
         {
             return;
         }

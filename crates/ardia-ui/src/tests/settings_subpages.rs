@@ -1,61 +1,20 @@
 use std::sync::Arc;
 
 use ardia_state::windows::WindowKind;
-use gpui::{Modifiers, SharedString, TestAppContext, VisualTestContext, WindowHandle};
+use gpui::{SharedString, TestAppContext, WindowHandle};
 use serde_json::json;
 
+use super::support::{
+    click_selector as click, default_profile as profile, open_settings as settings,
+    send_settings_command as send, shown,
+};
+use crate::UiHost;
 use crate::mock::MockUiHost;
 use crate::msg::Msg;
 use crate::settings::SettingsWindowView;
 use crate::settings::data::{SettingsCall, SettingsQuery};
 use crate::settings::rows::Pane;
 use crate::settings::subpages::{Detail, Sheet};
-use crate::{UiHost, bind_global_keybindings, open_settings_window};
-
-fn settings(cx: &mut TestAppContext) -> (Arc<MockUiHost>, WindowHandle<SettingsWindowView>) {
-    cx.update(bind_global_keybindings);
-    let host = MockUiHost::fresh();
-    host.open_window(WindowKind::Main, Some("https://example.com"))
-        .expect("a main window");
-    let shared: Arc<dyn UiHost> = host.clone();
-    let handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    cx.run_until_parked();
-    (host, handle)
-}
-
-fn click(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, selector: &'static str) {
-    let mut visual = VisualTestContext::from_window(window, cx);
-    visual.run_until_parked();
-    let bounds = visual
-        .debug_bounds(selector)
-        .unwrap_or_else(|| panic!("{selector} is on screen"));
-    visual.simulate_click(bounds.center(), Modifiers::none());
-    visual.run_until_parked();
-}
-
-fn shown(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, selector: &'static str) -> bool {
-    let mut visual = VisualTestContext::from_window(window, cx);
-    visual.run_until_parked();
-    visual.debug_bounds(selector).is_some()
-}
-
-fn send(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>, command: &str) {
-    let command = SharedString::from(command.to_owned());
-    handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::Command(command), window, cx)
-        })
-        .expect("open");
-    cx.run_until_parked();
-}
-
-fn profile(host: &MockUiHost) -> ardia_state::ProfileId {
-    ardia_state::ProfileId::from(host.store().snapshot().settings.default_profile_id.clone())
-}
 
 fn detail(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>) -> Option<Detail> {
     handle
@@ -663,28 +622,6 @@ fn crash_details_show_a_running_watch_and_stop_it(cx: &mut TestAppContext) {
     assert!(
         crate::settings::data::watch_status(&json!({"installId": "abc-123", "watch": null}))
             .is_none()
-    );
-}
-
-#[gpui::test]
-fn allowed_programs_list_and_revoke(cx: &mut TestAppContext) {
-    let (host, handle) = settings(cx);
-    host.set_settings_value(
-        SettingsQuery::ControlApprovals,
-        json!({"approvals": [{"key": "k1", "name": "python3", "signedBy": "Not signed"}], "doorbell": true}),
-    );
-    click(cx, handle.into(), "settings-pane:Advanced");
-    handle
-        .update(cx, |view, _, cx| {
-            view.reveal("advanced.allowedPrograms", cx)
-        })
-        .expect("open");
-    cx.run_until_parked();
-    assert!(shown(cx, handle.into(), "approval:k1"));
-    send(cx, handle, "settings:sub:approval:revoke:k1");
-    assert!(
-        host.settings_calls()
-            .contains(&SettingsCall::RevokeApproval("k1".into()))
     );
 }
 

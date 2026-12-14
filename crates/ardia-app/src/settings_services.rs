@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::coordinator::AppCoordinator;
+use crate::path_picker::PathRequest;
 
 fn shown_error(error: ardia_engine::EngineError) -> String {
     match error {
@@ -58,6 +59,7 @@ impl SettingsValues {
 pub struct SettingsServices {
     values: SettingsValues,
     asked: HashSet<SettingsQuery>,
+    extension_generation: u64,
     unlocked: HashMap<ProfileId, Instant>,
 }
 
@@ -209,6 +211,8 @@ impl AppCoordinator {
             let expected_folder =
                 crate::reconcile::canonical_profile_folder(&me.store().snapshot(), &profile);
             let expected_gen = me.bridge.lock().profile_generation(&profile);
+            let extension_generation = matches!(query, SettingsQuery::Extensions(_))
+                .then(|| me.bridge.lock().settings_services.extension_generation);
             let services = ardia_engine::Services::new(engine.as_ref(), &dir);
             let asked_at = Instant::now();
             let reply = match &query {
@@ -259,6 +263,11 @@ impl AppCoordinator {
                     return;
                 }
                 let services = &mut bridge.settings_services;
+                if extension_generation
+                    .is_some_and(|generation| generation != services.extension_generation)
+                {
+                    return;
+                }
                 match reply {
                     Ok(value) => {
                         if matches!(query, SettingsQuery::Passwords(_)) {
@@ -297,6 +306,11 @@ impl AppCoordinator {
 
     pub(crate) fn refresh_settings_values(&self, queries: Vec<SettingsQuery>) {
         self.bridge.lock().settings_services.forget(&queries);
+        self.refetch_settings_queries(queries);
+        self.signal.emit(HostTopics::SYNC);
+    }
+
+    fn refetch_settings_queries(&self, queries: impl IntoIterator<Item = SettingsQuery>) {
         for query in queries {
             if !matches!(query, SettingsQuery::PasswordsUnlocked(_)) {
                 self.bridge
@@ -307,31 +321,22 @@ impl AppCoordinator {
                 self.fetch_settings_value(query);
             }
         }
-        self.signal.emit(HostTopics::SYNC);
     }
 
     pub(crate) fn refresh_extension_settings(&self) {
-        let known: Vec<SettingsQuery> = {
-            let bridge = self.bridge.lock();
-            let services = &bridge.settings_services;
+        let known: HashSet<_> = {
+            let mut bridge = self.bridge.lock();
+            let services = &mut bridge.settings_services;
+            services.extension_generation = services.extension_generation.wrapping_add(1);
             services
                 .values
                 .keys()
                 .chain(services.asked.iter())
                 .filter(|query| matches!(query, SettingsQuery::Extensions(_)))
                 .cloned()
-                .collect::<HashSet<_>>()
-                .into_iter()
                 .collect()
         };
-        for query in known {
-            self.bridge
-                .lock()
-                .settings_services
-                .asked
-                .insert(query.clone());
-            self.fetch_settings_value(query);
-        }
+        self.refetch_settings_queries(known);
     }
 
     pub(crate) fn extension_grants_changed(&self, grants: &Value) {
@@ -349,14 +354,7 @@ impl AppCoordinator {
                 .cloned()
                 .collect()
         };
-        for query in stale {
-            self.bridge
-                .lock()
-                .settings_services
-                .asked
-                .insert(query.clone());
-            self.fetch_settings_value(query);
-        }
+        self.refetch_settings_queries(stale);
     }
 
     fn fetch_saved_install_id(&self) {
@@ -555,32 +553,30 @@ impl AppCoordinator {
     }
 
     fn choose_unpacked_extension(&self) -> CallReply {
-        #[cfg(target_os = "macos")]
-        {
-            use ardia_engine::macos::dialogs::FilePanel;
-            let chosen = FilePanel::open_folder(None, None).show(None);
-            let (answer, reply) = oneshot::channel();
-            self.spawn(async move {
-                let folder = chosen.await.ok().and_then(|paths| paths.into_iter().next());
-                let Some(folder) = folder else {
+        let chosen = self.choose_path(crate::path_picker::PathRequest::OpenFolder);
+        let (answer, reply) = oneshot::channel();
+        self.spawn(async move {
+            let folder = match chosen.await {
+                Ok(Ok(Some(folder))) => folder,
+                Ok(Err(problem)) => {
+                    let _ = answer.send(Err(problem));
+                    return;
+                }
+                Ok(Ok(None)) | Err(_) => {
                     let _ = answer.send(Ok(json!({})));
                     return;
-                };
-                let (found, read) = oneshot::channel();
-                std::thread::spawn(move || {
-                    let _ = found.send(crate::extension_package::inspect_unpacked(&folder));
-                });
-                let info = read
-                    .await
-                    .unwrap_or_else(|_| json!({ "error": "the folder couldn't be read" }));
-                let _ = answer.send(Ok(info));
+                }
+            };
+            let (found, read) = oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = found.send(crate::extension_package::inspect_unpacked(&folder));
             });
-            reply
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            refused("loading unpacked extensions isn't supported here yet")
-        }
+            let info = read
+                .await
+                .unwrap_or_else(|_| json!({ "error": "the folder couldn't be read" }));
+            let _ = answer.send(Ok(info));
+        });
+        reply
     }
 
     fn fetch_webkit_extensions(&self, profile: ProfileId) {
@@ -918,8 +914,20 @@ impl AppCoordinator {
                     .allow(&origin)
                     .await
                     .map_err(shown_error),
-                SettingsCall::ImportPasswords(_) => import_passwords_csv(services).await,
-                SettingsCall::ExportPasswords(_) => export_passwords_csv(services).await,
+                SettingsCall::ImportPasswords(_) => {
+                    import_passwords_csv(
+                        services,
+                        choose_from(&me, PathRequest::open_file(&["csv"])),
+                    )
+                    .await
+                }
+                SettingsCall::ExportPasswords(_) => {
+                    export_passwords_csv(
+                        services,
+                        choose_from(&me, PathRequest::save(PASSWORDS_FILE_NAME)),
+                    )
+                    .await
+                }
                 SettingsCall::SaveAddress { address, .. } => services
                     .autofill()
                     .save_address(address)
@@ -1063,29 +1071,21 @@ impl AppCoordinator {
         let Some(html) = html else {
             return answered(json!({}));
         };
-        #[cfg(target_os = "macos")]
-        {
-            use ardia_engine::macos::dialogs::FilePanel;
-            let chosen =
-                FilePanel::save(crate::bookmark_actions::EXPORT_FILE_NAME, &["html"]).show(None);
-            let (answer, reply) = oneshot::channel();
-            self.spawn(async move {
-                let path = chosen.await.ok().and_then(|paths| paths.into_iter().next());
-                let result = match path {
-                    None => Ok(json!({})),
-                    Some(path) => std::fs::write(&path, html.as_bytes())
-                        .map(|()| json!({ "path": path.to_string_lossy() }))
-                        .map_err(|problem| problem.to_string()),
-                };
-                let _ = answer.send(result);
-            });
-            reply
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = html;
-            refused("exporting bookmarks isn't supported here yet")
-        }
+        let chosen = self.choose_path(crate::path_picker::PathRequest::save(
+            crate::bookmark_actions::EXPORT_FILE_NAME,
+        ));
+        let (answer, reply) = oneshot::channel();
+        self.spawn(async move {
+            let result = match chosen.await {
+                Ok(Ok(Some(path))) => std::fs::write(&path, html.as_bytes())
+                    .map(|()| json!({ "path": path.to_string_lossy() }))
+                    .map_err(|problem| problem.to_string()),
+                Ok(Err(problem)) => Err(problem),
+                Ok(Ok(None)) | Err(_) => Ok(json!({})),
+            };
+            let _ = answer.send(result);
+        });
+        reply
     }
 }
 
@@ -1185,86 +1185,83 @@ pub fn reset_install_id(data_dir: &std::path::Path) -> Result<Value, String> {
     Ok(json!({ "installId": id }))
 }
 
+fn choose_from(
+    me: &std::sync::Weak<AppCoordinator>,
+    request: PathRequest,
+) -> oneshot::Receiver<crate::path_picker::Picked> {
+    match me.upgrade() {
+        Some(me) => me.choose_path(request),
+        None => {
+            let (answer, reply) = oneshot::channel();
+            let _ = answer.send(Ok(None));
+            reply
+        }
+    }
+}
+
+async fn chosen_csv(
+    chosen: oneshot::Receiver<crate::path_picker::Picked>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    chosen
+        .await
+        .unwrap_or_else(|_| Err("the file picker closed without an answer".to_owned()))
+}
+
 async fn import_passwords_csv<E: ardia_engine::BrowserEngine + ?Sized>(
     services: ardia_engine::Services<'_, E>,
+    chosen: oneshot::Receiver<crate::path_picker::Picked>,
 ) -> Result<Value, String> {
-    #[cfg(target_os = "macos")]
-    {
-        use ardia_engine::macos::dialogs::FilePanel;
-        let panel = FilePanel {
-            extensions: vec!["csv".to_owned()],
-            ..FilePanel::default()
-        };
-        let chosen = panel.show(None).await.map_err(shown_error)?;
-        let Some(path) = chosen.into_iter().next() else {
-            return Ok(json!({ "cancelled": true }));
-        };
-        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let credentials = crate::import_readers::csv::passwords(&text)?;
-        let total = credentials.len();
-        let mut saved = 0usize;
-        for credential in credentials {
-            let origin = origin_of_login(&credential.url);
-            if origin.is_empty() || credential.password.is_empty() {
-                continue;
-            }
-            if services
-                .passwords()
-                .add(&origin, &credential.username, credential.password.clone())
-                .await
-                .is_ok()
-            {
-                saved += 1;
-            }
+    let Some(path) = chosen_csv(chosen).await? else {
+        return Ok(json!({ "cancelled": true }));
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let credentials = crate::import_readers::csv::passwords(&text)?;
+    let total = credentials.len();
+    let mut saved = 0usize;
+    for credential in credentials {
+        let origin = origin_of_login(&credential.url);
+        if origin.is_empty() || credential.password.is_empty() {
+            continue;
         }
-        Ok(json!({ "saved": saved, "skipped": total - saved }))
+        if services
+            .passwords()
+            .add(&origin, &credential.username, credential.password.clone())
+            .await
+            .is_ok()
+        {
+            saved += 1;
+        }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = services;
-        Err("importing passwords isn't supported here yet".to_owned())
-    }
+    Ok(json!({ "saved": saved, "skipped": total - saved }))
 }
 
 async fn export_passwords_csv<E: ardia_engine::BrowserEngine + ?Sized>(
     services: ardia_engine::Services<'_, E>,
+    chosen: oneshot::Receiver<crate::path_picker::Picked>,
 ) -> Result<Value, String> {
-    #[cfg(target_os = "macos")]
-    {
-        use ardia_engine::macos::dialogs::FilePanel;
-        let consent = crate::counted::token();
-        let chosen = FilePanel::save(PASSWORDS_FILE_NAME, &["csv"])
-            .show(None)
-            .await
-            .map_err(shown_error)?;
-        let Some(path) = chosen.into_iter().next() else {
-            return Ok(json!({ "status": "cancelled" }));
-        };
-        let path = path.to_string_lossy().into_owned();
-        let reply = services.passwords().export(&path).await.map_err(|e| {
-            ardia_telemetry::counts::add_for(consent.as_ref(), "password_export_failures", 1);
-            e.to_string()
-        })?;
-        let mut answer = reply.expose().clone();
-        match answer.get("status").and_then(Value::as_str) {
-            Some("succeeded") => {
-                ardia_telemetry::counts::add_for(consent.as_ref(), "password_exports", 1)
-            }
-            Some("writeFailed") => {
-                ardia_telemetry::counts::add_for(consent.as_ref(), "password_export_failures", 1)
-            }
-            _ => {}
+    let consent = crate::counted::token();
+    let Some(path) = chosen_csv(chosen).await? else {
+        return Ok(json!({ "status": "cancelled" }));
+    };
+    let path = path.to_string_lossy().into_owned();
+    let reply = services.passwords().export(&path).await.map_err(|e| {
+        ardia_telemetry::counts::add_for(consent.as_ref(), "password_export_failures", 1);
+        e.to_string()
+    })?;
+    let mut answer = reply.expose().clone();
+    match answer.get("status").and_then(Value::as_str) {
+        Some("succeeded") => {
+            ardia_telemetry::counts::add_for(consent.as_ref(), "password_exports", 1)
         }
-        if answer.get("path").is_none() {
-            answer["path"] = Value::from(path);
+        Some("writeFailed") => {
+            ardia_telemetry::counts::add_for(consent.as_ref(), "password_export_failures", 1)
         }
-        Ok(answer)
+        _ => {}
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = services;
-        Err("exporting passwords isn't supported here yet".to_owned())
+    if answer.get("path").is_none() {
+        answer["path"] = Value::from(path);
     }
+    Ok(answer)
 }
 
 fn note_password_list_shown(value: &Value, took: std::time::Duration) {

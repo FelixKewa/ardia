@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, FadeEdge, FadeMask, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Window, point, size,
+    AnyElement, App, Bounds, Element, FadeEdge, FadeMask, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, Pixels, Window, point, size,
 };
 
 use crate::scale::px;
@@ -27,17 +27,6 @@ impl Default for EdgeFadeLook {
 }
 
 impl EdgeFadeLook {
-    pub fn strengths(&self, offset: f32, viewport: f32, content: f32) -> (f32, f32) {
-        if self.onset <= 0.0 {
-            return (0.0, 0.0);
-        }
-        let last = (content - viewport).max(0.0);
-        (
-            (offset / self.onset).clamp(0.0, 1.0),
-            ((last - offset) / self.onset).clamp(0.0, 1.0),
-        )
-    }
-
     pub fn edge_alpha(&self, strength: f32) -> f32 {
         1.0 - (1.0 - self.floor) * strength.clamp(0.0, 1.0)
     }
@@ -139,14 +128,6 @@ impl Element for EdgeFade {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -212,14 +193,6 @@ mod tests {
 
     fn strip() -> Bounds<Pixels> {
         Bounds::new(point(px(10.), px(0.)), size(px(400.), px(30.)))
-    }
-
-    #[test]
-    fn strengths_ramp_in_over_the_onset_like_the_old_strip() {
-        let look = EdgeFadeLook::default();
-        assert_eq!(look.strengths(0.0, 500.0, 500.0), (0.0, 0.0));
-        assert_eq!(look.strengths(12.0, 500.0, 1000.0), (0.5, 1.0));
-        assert_eq!(look.strengths(500.0, 500.0, 1000.0), (1.0, 0.0));
     }
 
     #[test]

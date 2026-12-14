@@ -1,5 +1,6 @@
 use std::sync::{Arc, Weak};
 
+#[cfg(any(test, target_os = "macos"))]
 use ardia_ui::host_data::HostTopics;
 
 use crate::control_scope::PerScope;
@@ -32,10 +33,12 @@ pub fn is_tracking() -> bool {
     TRACKING.with(|state| !state.open_roots.is_empty())
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn note_begin(root: usize) {
     TRACKING.with(|state| state.open_roots.push(root));
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn note_end(root: usize) -> bool {
     let (ended, coordinators) = TRACKING.with(|state| {
         let Some(matched) = state.open_roots.iter().rposition(|open| *open == root) else {
@@ -87,19 +90,11 @@ fn observe() {
     use std::sync::Once;
 
     use block2::RcBlock;
-    use objc2::rc::Retained;
+    use objc2::msg_send;
     use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_foundation::NSString;
 
     static ONCE: Once = Once::new();
     ONCE.call_once(|| unsafe {
-        let center: Option<Retained<AnyObject>> =
-            msg_send![class!(NSNotificationCenter), defaultCenter];
-        let Some(center) = center else {
-            return;
-        };
-        let nothing: *const AnyObject = std::ptr::null();
         for (notification, began) in [
             ("NSMenuDidBeginTrackingNotification", true),
             ("NSMenuDidEndTrackingNotification", false),
@@ -112,16 +107,12 @@ fn observe() {
                     note_end(root as usize);
                 }
             });
-            let name = NSString::from_str(notification);
-            let observer: Option<Retained<AnyObject>> = msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: nothing,
-                queue: nothing,
-                usingBlock: &*block
-            ];
-            std::mem::forget(observer);
-            std::mem::forget(block);
+            crate::note_center::observe_forever(
+                crate::note_center::Center::App,
+                notification,
+                crate::note_center::Queue::Posting,
+                &block,
+            );
         }
     });
 }

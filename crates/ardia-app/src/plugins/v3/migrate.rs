@@ -30,12 +30,10 @@ pub enum LegacyApproval {
     NotApproved,
     ScopeExpanded,
     Approved,
+    ApprovedWithControl,
 }
 
-fn within_legacy(legacy_text: &str, manifest: &ManifestV3) -> bool {
-    let Ok(legacy) = serde_json::from_str::<Value>(legacy_text) else {
-        return false;
-    };
+fn within_legacy(legacy: &Value, manifest: &ManifestV3) -> bool {
     let Capabilities {
         process: _,
         fs,
@@ -154,10 +152,16 @@ pub fn legacy_approval(
     if !matches_record {
         return LegacyApproval::NotApproved;
     }
-    if within_legacy(&text, manifest) {
-        LegacyApproval::Approved
+    let Ok(legacy) = serde_json::from_str::<Value>(&text) else {
+        return LegacyApproval::NotApproved;
+    };
+    if !within_legacy(&legacy, manifest) {
+        return LegacyApproval::ScopeExpanded;
+    }
+    if name == super::CONTROL_PLUGIN && legacy["permissions"]["control"] == true {
+        LegacyApproval::ApprovedWithControl
     } else {
-        LegacyApproval::ScopeExpanded
+        LegacyApproval::Approved
     }
 }
 
@@ -199,9 +203,9 @@ pub fn carry_over(
         LegacyApproval::ScopeExpanded => {
             return Ok(Migration::NeedsReview(CHANGED_SINCE.to_owned()));
         }
-        LegacyApproval::Approved => {}
+        LegacyApproval::Approved | LegacyApproval::ApprovedWithControl => {}
     }
-    book.migrate_official_grant(manifest)?;
+    book.migrate_official_grant(manifest, legacy == LegacyApproval::ApprovedWithControl)?;
     ardia_telemetry::counts::count("plugin_v3_migrated");
     Ok(Migration::Migrated)
 }

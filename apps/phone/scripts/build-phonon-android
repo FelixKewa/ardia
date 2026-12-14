@@ -98,10 +98,12 @@ if [ -d "$out" ]; then
 fi
 
 export RUSTUP_TOOLCHAIN="$rust"
-rustup toolchain install "$rust" --profile minimal --component rust-src >/dev/null 2>&1 || die "could not install Rust $rust and rust-src"
+retriedRustup="$here/../../../scripts/ci/rustup.sh"
+[ -x "$retriedRustup" ] || retriedRustup=rustup
+"$retriedRustup" toolchain install "$rust" --profile minimal --component rust-src >/dev/null 2>&1 || die "could not install Rust $rust and rust-src"
 targets=()
 for abi in arm64-v8a x86_64; do targets+=("$(triple "$abi")"); done
-rustup target add --toolchain "$rust" "${targets[@]}" >/dev/null 2>&1 || die "could not add the Android targets to Rust $rust"
+"$retriedRustup" target add --toolchain "$rust" "${targets[@]}" >/dev/null 2>&1 || die "could not add the Android targets to Rust $rust"
 
 src="$cache/src/xn-ptts"
 mkdir -p "$cache/src"

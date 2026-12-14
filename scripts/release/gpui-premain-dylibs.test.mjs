@@ -53,6 +53,16 @@ test("the Swift runtime through @rpath is the OS's while the first rpath dyld tr
   assert.deepEqual(premainVerdict(parseLoadCommands(swift)).unexpected.length, 1);
 });
 
+test("a Swift runtime linked below 10.14.4 names @rpath/libswiftCore and fails, though /usr/lib/swift is the first rpath (#8687)", () => {
+  const intel = `${SYSTEM}${load("LC_LOAD_DYLIB", "@rpath/libswiftCore.dylib")}${load("LC_LOAD_WEAK_DYLIB", "@rpath/libswiftDarwin.dylib")}`;
+  assert.deepEqual(premainVerdict(parseLoadCommands(intel)).unexpected, [
+    { command: "LC_LOAD_DYLIB", name: "@rpath/libswiftCore.dylib" },
+    { command: "LC_LOAD_WEAK_DYLIB", name: "@rpath/libswiftDarwin.dylib" },
+  ]);
+  const linkedForTheBundle = `${SYSTEM}${load("LC_LOAD_DYLIB", "/usr/lib/swift/libswiftCore.dylib")}${load("LC_LOAD_WEAK_DYLIB", "/usr/lib/swift/libswiftDarwin.dylib")}`;
+  assert.deepEqual(premainVerdict(parseLoadCommands(linkedForTheBundle)).unexpected, []);
+});
+
 test("each architecture of a universal binary is read, and a load named twice counts once", () => {
   const verdict = premainVerdict(parseLoadCommands(`${SYSTEM}Ardia (architecture x86_64):\n${SYSTEM}${load("LC_LOAD_DYLIB", "@rpath/libextra.dylib")}`));
   assert.deepEqual(verdict.unexpected, [{ command: "LC_LOAD_DYLIB", name: "@rpath/libextra.dylib", arch: "x86_64" }]);

@@ -82,15 +82,17 @@ const PANEL_TILES = { spacing: searchPanel.fieldInset, faceRadius: concentricRad
 
 const knownPanelPins = new Map<string, number>();
 
-export type PanelPinsBlock = { pins: NewTabPinsShown | null; height: number; scrolls: boolean; onMeasured: (contentHeight: number) => void };
+export type PanelPinsBlock = { pins: NewTabPinsShown | null; width: number; height: number; scrolls: boolean; onMeasured: (contentHeight: number) => void };
 
-export function usePanelPins({ closing, room, standby = false }: { closing: boolean; room: number; standby?: boolean }): PanelPinsBlock {
+export function usePanelPins({ closing, room, standby = false, availableWidth }: { closing: boolean; room: number; standby?: boolean; availableWidth?: number }): PanelPinsBlock {
   const live = useNewTabPins(standby);
   const open = useSearchOpen() || standby;
   const kept = useRef<NewTabPinsShown | null>(null);
   if (!closing) kept.current = open ? live : null;
   const pins = closing ? kept.current : open ? live : null;
-  const { width, fontScale } = useWindowDimensions();
+  const window = useWindowDimensions();
+  const width = availableWidth ?? window.width;
+  const { fontScale } = window;
   const sizeKey = pins ? `${pins.tiles.length}:${Math.round(width)}:${fontScale}` : "";
   const [measured, setMeasured] = useState<{ key: string; height: number } | null>(null);
   const natural = pins ? (measured?.key === sizeKey ? measured.height : knownPanelPins.get(sizeKey) ?? PANEL_PINS_TOP + tilesHeight(pins.tiles.length, width, fontScale, PANEL_TILES.spacing)) : 0;
@@ -106,10 +108,10 @@ export function usePanelPins({ closing, room, standby = false }: { closing: bool
   const shownPins = shown ? pins : null;
   const height = shown ? Math.min(natural, room) : 0;
   const scrolls = shown && natural > room;
-  return useMemo(() => ({ pins: shownPins, height, scrolls, onMeasured }), [shownPins, height, scrolls, onMeasured]);
+  return useMemo(() => ({ pins: shownPins, width, height, scrolls, onMeasured }), [shownPins, width, height, scrolls, onMeasured]);
 }
 
-function PinTiles({ pins, closing, standby, anchorShift, onLeave, look }: { pins: NewTabPinsShown; closing: boolean; standby: boolean; anchorShift: number; onLeave: () => void; look?: TileLook }) {
+function PinTiles({ pins, closing, standby, anchorShift, onLeave, look, availableWidth }: { pins: NewTabPinsShown; closing: boolean; standby: boolean; anchorShift: number; onLeave: () => void; look?: TileLook; availableWidth?: number }) {
   countRender("PinTiles");
   const live = useSearchSession();
   const session = standby ? live + 1 : live;
@@ -154,6 +156,7 @@ function PinTiles({ pins, closing, standby, anchorShift, onLeave, look }: { pins
         profileId={pins.profileId}
         open={opener}
         spacing={look}
+        availableWidth={availableWidth}
         onLink={(_url, _title, at, pinnedKey, from) => {
           if (standby) return;
           if (pinnedKey !== null) openMenu({ kind: "link", pinKey: pinnedKey, at, from: from ?? null });
@@ -179,13 +182,13 @@ function PinTiles({ pins, closing, standby, anchorShift, onLeave, look }: { pins
   );
 }
 
-export function NewTabPins({ onLeave = leavesNothing }: { onLeave?: () => void }) {
+export function NewTabPins({ onLeave = leavesNothing, availableWidth }: { onLeave?: () => void; availableWidth?: number }) {
   const pins = useNewTabPins();
   const open = useSearchOpen();
   if (!pins || !open) return null;
   return (
     <Animated.View testID="newTabPins" entering={FadeIn.duration(trayMotion.resultsIn)} pointerEvents="box-none">
-      <PinTiles pins={pins} closing={false} standby={false} anchorShift={0} onLeave={onLeave} />
+      <PinTiles pins={pins} closing={false} standby={false} anchorShift={0} onLeave={onLeave} availableWidth={availableWidth} />
     </Animated.View>
   );
 }
@@ -225,7 +228,7 @@ export const PanelPins = memo(function PanelPins({ block, closing, standby = fal
         keyboardDismissMode="none"
         onContentSizeChange={(_width, height) => block.onMeasured(height)}
       >
-        <PinTiles pins={block.pins} closing={closing} standby={standby} anchorShift={anchorShift} onLeave={onLeave} look={{ ...PANEL_TILES, fill: searchPanelInk(incognito, theme.dark).field }} />
+        <PinTiles pins={block.pins} closing={closing} standby={standby} anchorShift={anchorShift} onLeave={onLeave} availableWidth={block.width} look={{ ...PANEL_TILES, fill: searchPanelInk(incognito, theme.dark).field }} />
       </ScrollView>
     </Animated.View>
   );

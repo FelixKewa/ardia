@@ -8,6 +8,8 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    mod layout_cycle;
+
     use gpui::{
         AppContext as _, BackdropAppearance, BackdropGradient, BackdropGradients,
         BackdropLayerSpec, Bounds, ContentMask, Context, DispatchEventResult, ElementInputHandler,
@@ -84,6 +86,7 @@ mod macos {
         static DRAG_PASTEBOARD: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
         static PAGE_DROPS: Cell<usize> = const { Cell::new(0) };
         static PAGE_GESTURES: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        static SHEET_END_HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
         static TEST_FULLSCREEN: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -92,6 +95,23 @@ mod macos {
         let host_delegate: Retained<AnyObject> = unsafe { msg_send![class!(NSObject), new] };
         unsafe {
             let _: () = msg_send![app, setDelegate: &*host_delegate];
+        }
+        if std::env::args().any(|arg| arg == "--layout-cycle") {
+            layout_cycle::run();
+            a11y_window_teardown_preserves_kvo_observers();
+            windows_keep_key_appearance_while_the_app_is_inactive();
+            appearance_change_defers_callback_and_coalesces_repeated_notices();
+            resize_places_traffic_lights_before_the_pass_commits();
+            traffic_lights_hold_still_while_a_sheet_is_attached();
+            a_hosted_window_dropped_during_a_sheet_gives_the_host_its_buttons_back_after_it();
+            own_window_presents_material_changes_with_the_transaction();
+            own_window_presents_native_view_motion_with_the_transaction();
+            classic_window_glass_pins_its_window_side_until_the_next_frame();
+            own_window_presents_each_layout_with_its_frame_behind_a_stalled_gpu();
+            hosted_window_presents_pinches_over_the_page_beneath_like_its_own();
+            a_deferred_gesture_frame_looks_for_the_pointer_as_it_presents();
+            println!("Resize, pinch, swipe and deferred Metal presentation passed");
+            return;
         }
         if std::env::args().any(|arg| arg == "--fullscreen-backdrop") {
             a_native_fullscreen_window_uses_an_opaque_backdrop();
@@ -122,9 +142,12 @@ mod macos {
         }
         attached_launch_leaves_the_host_application_alone(app, &host_delegate);
         a11y_window_teardown_preserves_kvo_observers();
+        layout_cycle::run();
         appearance_change_defers_traffic_light_layout();
         appearance_change_defers_callback_and_coalesces_repeated_notices();
         resize_places_traffic_lights_before_the_pass_commits();
+        traffic_lights_hold_still_while_a_sheet_is_attached();
+        a_hosted_window_dropped_during_a_sheet_gives_the_host_its_buttons_back_after_it();
         attached_application_runs_embedded();
         windows_keep_key_appearance_while_the_app_is_inactive();
         hosted_window_composites_glass_in_paint_order();
@@ -1408,11 +1431,15 @@ mod macos {
     }
 
     fn mouse_down(window: &AnyObject, x: f64, y: f64) -> Retained<AnyObject> {
+        mouse_event(window, 1, x, y)
+    }
+
+    fn mouse_event(window: &AnyObject, kind: usize, x: f64, y: f64) -> Retained<AnyObject> {
         unsafe {
             let window_number: isize = msg_send![window, windowNumber];
             let event: *mut AnyObject = msg_send![
                 class!(NSEvent),
-                mouseEventWithType: 1usize,
+                mouseEventWithType: kind,
                 location: Point { x, y },
                 modifierFlags: 0usize,
                 timestamp: 0f64,
@@ -1510,6 +1537,22 @@ mod macos {
             ptr::eq(first_responder(), &*page),
             "GPUI's focus gives the page keyboard input through the host window"
         );
+
+        const RIGHT_MOUSE_DOWN: usize = 3;
+        const RIGHT_MOUSE_UP: usize = 4;
+        let mut delivered = Vec::new();
+        for kind in [RIGHT_MOUSE_DOWN, RIGHT_MOUSE_UP] {
+            let event = mouse_event(&host_window, kind, 130., 510.);
+            unsafe {
+                macos_hosted_window::send_event(
+                    window_pointer(&host_window),
+                    NonNull::from(&*event).cast(),
+                    || delivered.push(kind),
+                );
+            }
+            assert!(ptr::eq(first_responder(), &*page));
+        }
+        assert_eq!(delivered, [RIGHT_MOUSE_DOWN, RIGHT_MOUSE_UP]);
 
         unsafe {
             let _: () =
@@ -5930,6 +5973,356 @@ mod macos {
                 let _: () = msg_send![&*host, close];
             }
             run_main_queue(0.1);
+        }
+    }
+
+    fn traffic_lights_hold_still_while_a_sheet_is_attached() {
+        let platform = MacPlatform::new_attached();
+        let mut params = window_params(None);
+        params.titlebar = Some(gpui::TitlebarOptions {
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(22.), px(18.))),
+            ..Default::default()
+        });
+        let own = platform
+            .open_window(
+                WindowHandle::<Blank>::new(WindowId::from(84)).into(),
+                params,
+            )
+            .expect("titled window");
+        let own: Rc<dyn PlatformWindow> = Rc::from(own);
+        let own_window = unsafe { Retained::retain(gpui_ns_window(&*own)) }.expect("an NSWindow");
+        check_traffic_lights_hold_still_during_sheet("own window", &own, &own_window);
+        drop(own);
+        run_main_queue(0.1);
+
+        let host = offscreen_host_window();
+        let (hosted, _) = open_hosted(&platform, 85, &host, None);
+        hosted.set_traffic_light_origin(point(px(22.), px(18.)));
+        let hosted: Rc<dyn PlatformWindow> = Rc::from(hosted);
+        check_traffic_lights_hold_still_during_sheet("hosted window", &hosted, &host);
+        drop(hosted);
+        unsafe {
+            let _: () = msg_send![&*host, close];
+        }
+        run_main_queue(0.1);
+    }
+
+    fn offscreen_host_window() -> Retained<AnyObject> {
+        unsafe {
+            let window: *mut AnyObject = msg_send![class!(NSWindow), alloc];
+            let window: *mut AnyObject = msg_send![
+                window,
+                initWithContentRect: Rect { x: 0., y: 0., width: 800., height: 600. },
+                styleMask: 15usize,
+                backing: 2usize,
+                defer: Bool::NO
+            ];
+            let window = Retained::from_raw(window).expect("an NSWindow");
+            let _: () = msg_send![&*window, setReleasedWhenClosed: Bool::NO];
+            window
+        }
+    }
+
+    fn a_hosted_window_dropped_during_a_sheet_gives_the_host_its_buttons_back_after_it() {
+        let platform = MacPlatform::new_attached();
+        let host = offscreen_host_window();
+        let original = close_button_frame(&host);
+        let (hosted, _) = open_hosted(&platform, 86, &host, None);
+        hosted.set_traffic_light_origin(point(px(22.), px(18.)));
+        let origin = || {
+            let frame = close_button_frame(&host);
+            (frame.x, frame.y)
+        };
+        assert!(
+            run_main_queue_until(|| origin() == (22., 18.)),
+            "the hosted window places the host's buttons, at {:?}",
+            origin()
+        );
+
+        let sheet = host_window(class!(NSPanel));
+        unsafe {
+            let _: () = msg_send![&*host, beginSheet: &*sheet, completionHandler: ptr::null_mut::<AnyObject>()];
+        }
+        assert!(
+            run_main_queue_until(|| {
+                let attached: *mut AnyObject = unsafe { msg_send![&*host, attachedSheet] };
+                !attached.is_null()
+            }),
+            "the sheet attaches to the host"
+        );
+
+        drop(hosted);
+        run_main_queue(0.1);
+        assert_eq!(
+            origin(),
+            (22., 18.),
+            "dropping the hosted window leaves the host's buttons alone while its sheet is up"
+        );
+
+        unsafe {
+            let _: () = msg_send![&*host, endSheet: &*sheet];
+        }
+        assert!(
+            run_main_queue_until(|| close_button_frame(&host) == original),
+            "the host gets its own button frames back once the sheet is gone, at {:?}",
+            close_button_frame(&host)
+        );
+
+        let (first, _) = open_hosted(&platform, 87, &host, None);
+        first.set_traffic_light_origin(point(px(22.), px(18.)));
+        assert!(
+            run_main_queue_until(|| origin() == (22., 18.)),
+            "a new hosted window places the host's buttons, at {:?}",
+            origin()
+        );
+        unsafe {
+            let _: () = msg_send![&*host, beginSheet: &*sheet, completionHandler: ptr::null_mut::<AnyObject>()];
+        }
+        assert!(
+            run_main_queue_until(|| {
+                let attached: *mut AnyObject = unsafe { msg_send![&*host, attachedSheet] };
+                !attached.is_null()
+            }),
+            "the sheet attaches again"
+        );
+        drop(first);
+        let (replacement, _) = open_hosted(&platform, 88, &host, None);
+        replacement.set_traffic_light_origin(point(px(40.), px(30.)));
+        unsafe {
+            let _: () = msg_send![&*host, endSheet: &*sheet];
+        }
+        replacement.set_traffic_light_origin(point(px(44.), px(32.)));
+        assert_eq!(
+            origin(),
+            (44., 32.),
+            "the replacement places the host's buttons as soon as the sheet is gone"
+        );
+        run_main_queue(0.3);
+        assert_eq!(
+            origin(),
+            (44., 32.),
+            "the dropped window's delayed restore leaves the replacement's buttons alone"
+        );
+        drop(replacement);
+        run_main_queue(0.1);
+        assert_eq!(
+            close_button_frame(&host),
+            original,
+            "the replacement hands back the host's own frames, kept across the replacement"
+        );
+
+        let (placing, _) = open_hosted(&platform, 89, &host, None);
+        placing.set_traffic_light_origin(point(px(22.), px(18.)));
+        assert!(
+            run_main_queue_until(|| origin() == (22., 18.)),
+            "another hosted window places the host's buttons, at {:?}",
+            origin()
+        );
+        unsafe {
+            let _: () = msg_send![&*host, beginSheet: &*sheet, completionHandler: ptr::null_mut::<AnyObject>()];
+        }
+        assert!(
+            run_main_queue_until(|| {
+                let attached: *mut AnyObject = unsafe { msg_send![&*host, attachedSheet] };
+                !attached.is_null()
+            }),
+            "the sheet attaches a third time"
+        );
+        drop(placing);
+        let (unplaced, _) = open_hosted(&platform, 90, &host, None);
+        unsafe {
+            let _: () = msg_send![&*host, endSheet: &*sheet];
+        }
+        assert!(
+            run_main_queue_until(|| close_button_frame(&host) == original),
+            "a replacement without its own button position gives the host its frames back once the sheet is gone, at {:?}",
+            close_button_frame(&host)
+        );
+        drop(unplaced);
+        unsafe {
+            let _: () = msg_send![&*sheet, close];
+            let _: () = msg_send![&*host, close];
+        }
+        run_main_queue(0.1);
+    }
+
+    fn run_main_queue_until(done: impl Fn() -> bool) -> bool {
+        for _ in 0..100 {
+            if done() {
+                return true;
+            }
+            run_main_queue(0.02);
+        }
+        done()
+    }
+
+    fn check_traffic_lights_hold_still_during_sheet(
+        label: &str,
+        window: &Rc<dyn PlatformWindow>,
+        parent: &Retained<AnyObject>,
+    ) {
+        let attached_sheet = || -> *mut AnyObject { unsafe { msg_send![parent, attachedSheet] } };
+        let origin = || {
+            let frame = close_button_frame(parent);
+            (frame.x, frame.y)
+        };
+        assert!(
+            run_main_queue_until(|| origin() == (22., 18.)),
+            "{label}: traffic lights start placed, at {:?}",
+            origin()
+        );
+
+        let sheet = host_window(class!(NSPanel));
+        unsafe {
+            let _: () = msg_send![parent, beginSheet: &*sheet, completionHandler: ptr::null_mut::<AnyObject>()];
+        }
+        assert!(
+            run_main_queue_until(|| !attached_sheet().is_null()),
+            "{label}: the sheet attaches to its parent"
+        );
+
+        let titlebar_hidden = || -> bool {
+            unsafe {
+                let button: *mut AnyObject = msg_send![&**parent, standardWindowButton: 0usize];
+                let buttons: *mut AnyObject = msg_send![button, superview];
+                let container: *mut AnyObject = msg_send![buttons, superview];
+                let hidden: Bool = msg_send![container, isHidden];
+                hidden.as_bool()
+            }
+        };
+        window.set_native_titlebar_visibility(false);
+        assert!(
+            !titlebar_hidden(),
+            "{label}: the titlebar keeps its visibility while a sheet is attached"
+        );
+        window.set_traffic_light_origin(point(px(40.), px(30.)));
+        run_main_queue(0.05);
+        assert_eq!(
+            origin(),
+            (22., 18.),
+            "{label}: traffic lights hold still while a sheet is attached, as AppKit's sheet dimming view crashes rebuilding its mask when they move"
+        );
+
+        let at_sheet_end = Rc::new(Cell::new(None));
+        let hook_window = window.clone();
+        let hook_parent = parent.clone();
+        let recorded = at_sheet_end.clone();
+        SHEET_END_HOOK.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || {
+                hook_window.set_traffic_light_origin(point(px(50.), px(36.)));
+                let frame = close_button_frame(&hook_parent);
+                recorded.set(Some((frame.x, frame.y)));
+            }))
+        });
+        let observer = sheet_end_observer(parent);
+        unsafe {
+            let _: () = msg_send![parent, endSheet: &*sheet];
+        }
+        assert!(
+            run_main_queue_until(|| attached_sheet().is_null()),
+            "{label}: the sheet ends"
+        );
+        unsafe {
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![center, removeObserver: &*observer];
+        }
+        SHEET_END_HOOK.with_borrow_mut(|hook| *hook = None);
+        assert_eq!(
+            at_sheet_end.get(),
+            Some((22., 18.)),
+            "{label}: a move asked for while the sheet ends holds too, as the dimming view outlives attachedSheet until endSheet: returns"
+        );
+        assert!(
+            run_main_queue_until(|| origin() == (50., 36.)),
+            "{label}: traffic lights take the latest position once the sheet is gone, at {:?}",
+            origin()
+        );
+        assert!(
+            run_main_queue_until(titlebar_hidden),
+            "{label}: the titlebar takes the visibility asked for during the sheet once it is gone"
+        );
+        window.set_native_titlebar_visibility(true);
+        assert!(!titlebar_hidden(), "{label}: the titlebar shows again");
+        unsafe {
+            let _: () = msg_send![&*sheet, close];
+        }
+
+        let sheet = host_window(class!(NSPanel));
+        unsafe {
+            let _: () = msg_send![parent, beginSheet: &*sheet, completionHandler: ptr::null_mut::<AnyObject>()];
+        }
+        assert!(
+            run_main_queue_until(|| !attached_sheet().is_null()),
+            "{label}: a second sheet attaches"
+        );
+        let hook_window = window.clone();
+        SHEET_END_HOOK.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || {
+                hook_window.set_traffic_light_origin(point(px(60.), px(40.)));
+                hook_window.set_native_titlebar_visibility(false);
+            }))
+        });
+        let observer = sheet_end_observer(parent);
+        unsafe {
+            let _: () = msg_send![parent, endSheet: &*sheet];
+        }
+        assert!(
+            run_main_queue_until(|| attached_sheet().is_null()),
+            "{label}: the second sheet ends"
+        );
+        unsafe {
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![center, removeObserver: &*observer];
+        }
+        SHEET_END_HOOK.with_borrow_mut(|hook| *hook = None);
+        assert!(
+            run_main_queue_until(|| origin() == (60., 40.) && titlebar_hidden()),
+            "{label}: requests first made while the sheet ends land once it is gone, at {:?}, titlebar hidden {}",
+            origin(),
+            titlebar_hidden()
+        );
+        window.set_native_titlebar_visibility(true);
+        unsafe {
+            let _: () = msg_send![&*sheet, close];
+        }
+    }
+
+    fn sheet_end_observer(parent: &AnyObject) -> Retained<AnyObject> {
+        extern "C" fn sheet_ended(_: &AnyObject, _: Sel, _: *mut AnyObject) {
+            SHEET_END_HOOK.with_borrow_mut(|hook| {
+                if let Some(hook) = hook {
+                    hook();
+                }
+            });
+        }
+        static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+        let class = CLASS.get_or_init(|| {
+            let mut builder = ClassBuilder::new(c"GPUITestSheetEndObserver", class!(NSObject))
+                .expect("a fresh observer class");
+            unsafe {
+                builder.add_method(
+                    sel!(sheetEnded:),
+                    sheet_ended as extern "C" fn(_, Sel, *mut AnyObject),
+                );
+            }
+            builder.register()
+        });
+        unsafe {
+            let observer: Retained<AnyObject> = msg_send![*class, new];
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let name: Retained<AnyObject> = msg_send![
+                class!(NSString),
+                stringWithUTF8String: c"NSWindowDidEndSheetNotification".as_ptr()
+            ];
+            let _: () = msg_send![
+                center,
+                addObserver: &*observer,
+                selector: sel!(sheetEnded:),
+                name: &*name,
+                object: parent
+            ];
+            observer
         }
     }
 

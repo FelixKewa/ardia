@@ -4,18 +4,11 @@ use ardia_state::windows::Popover;
 use ardia_state::{Action, ProfileId};
 use gpui::{TestAppContext, VisualTestContext};
 
-use super::support::Browser;
+use super::support::{Browser, popover};
 use super::usage_sharing::sharing_on;
 use crate::UiHost;
 use crate::msg::Msg;
 use crate::pages::bookmarks::edits;
-
-fn popover(browser: &Browser) -> Option<Popover> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .and_then(|w| w.chrome.popover.clone())
-}
 
 fn toggle(browser: &Browser, cx: &mut TestAppContext, popover: Popover) {
     browser

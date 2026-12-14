@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -596,8 +596,11 @@ impl Search {
     }
 }
 
+crate::window::forget::window_state! {
+    static OPEN: HashMap<String, Search>;
+}
+
 thread_local! {
-    static OPEN: RefCell<HashMap<String, Search>> = RefCell::new(HashMap::new());
     static REVISION: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -608,11 +611,6 @@ pub fn is_open(window: &str) -> bool {
 pub fn close(window: &str) {
     OPEN.with(|o| o.borrow_mut().remove(window));
     virtual_list::forget(&list_key(window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![("search_tabs::OPEN", usize::from(is_open(window)))]
 }
 
 fn chosen_msg(row: &Row, window: &WindowId) -> Msg {

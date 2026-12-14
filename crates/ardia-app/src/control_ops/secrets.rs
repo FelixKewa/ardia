@@ -2,28 +2,18 @@ use ardia_engine::Services;
 use serde_json::{Value, json};
 
 use super::kit::{EngineTarget, didnt, engine_failed, engine_target, failed, later, now};
-use super::old;
+use super::schema;
 use super::table::{Done, Run, SocketMethod};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 
 fn manager_title(c: &AppCoordinator, t: &EngineTarget) -> Option<String> {
-    use ardia_ui::UiHost;
+    use ardia_ui::settings::extras::{choice_plugin, effective_choice, host_manager_plugins};
     let s = now(c);
-    let plugins: Vec<ardia_ui::settings::extras::ManagerPlugin> = c
-        .plugin_rows()
-        .into_iter()
-        .filter_map(|row| c.plugin_detail(&row.name))
-        .filter(|d| d.active && d.password_manager)
-        .map(|d| ardia_ui::settings::extras::ManagerPlugin {
-            name: d.name,
-            title: d.title,
-            built_in: d.official,
-        })
-        .collect();
+    let plugins = host_manager_plugins(c);
     let stored = ardia_ui::settings::extras::stored_choice(&s, &t.profile);
-    let effective = ardia_ui::settings::extras::effective_choice(stored.as_deref(), &plugins);
-    let name = ardia_ui::settings::extras::choice_plugin(&effective)?;
+    let effective = effective_choice(stored.as_deref(), &plugins);
+    let name = choice_plugin(&effective)?;
     plugins
         .into_iter()
         .find(|p| p.name == name)
@@ -179,7 +169,7 @@ pub const METHODS: &[SocketMethod] = &[
         name: "passwords.list",
         mutates: false,
         description: "Saved logins: origin and username only, never the password",
-        params: || old::params("passwords.list"),
+        params: schema::optional_profile,
         result: "[{origin, username, created, modified}]",
         run: Run::Later(passwords_list),
         wait: None,
@@ -188,7 +178,16 @@ pub const METHODS: &[SocketMethod] = &[
         name: "passwords.remove",
         mutates: true,
         description: "Delete a saved login",
-        params: || old::params("passwords.remove"),
+        params: || {
+            schema::obj(
+                json!({
+                    "profile": schema::profile(),
+                    "origin": schema::text("Its origin, as passwords.list gives it"),
+                    "username": schema::text("Its username")
+                }),
+                &["origin", "username"],
+            )
+        },
         result: "{ok}",
         run: Run::Later(passwords_remove),
         wait: None,
@@ -197,7 +196,7 @@ pub const METHODS: &[SocketMethod] = &[
         name: "autofill.list",
         mutates: false,
         description: "Saved addresses, and cards by network, last four digits and expiry, never the number",
-        params: || old::params("autofill.list"),
+        params: schema::optional_profile,
         result: "{addresses, cards}",
         run: Run::Later(autofill_list),
         wait: None,

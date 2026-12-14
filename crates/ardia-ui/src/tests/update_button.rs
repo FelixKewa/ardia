@@ -2,7 +2,7 @@ use ardia_state::Action;
 use ardia_state::settings::SettingsPatch;
 use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, px};
 
-use super::support::Browser;
+use super::support::{Browser, apply_settings as settings};
 use crate::host::PendingUpdate;
 use crate::mock::HostCall;
 
@@ -15,16 +15,6 @@ fn ready() -> Option<PendingUpdate> {
         version: "0.2.51 Nightly 2".into(),
         downloaded: true,
     })
-}
-
-fn settings(browser: &Browser, cx: &mut TestAppContext, patch: SettingsPatch) {
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch,
-            from_sync: false,
-        },
-    );
 }
 
 fn with_download(browser: &Browser, cx: &mut TestAppContext) {
@@ -127,6 +117,10 @@ fn chrome_hidden(browser: &Browser, cx: &mut TestAppContext) -> bool {
 }
 
 fn check(browser: &Browser, cx: &mut TestAppContext, label: &str) {
+    browser
+        .handle
+        .update(cx, |view, _, _| view.dock.snap(view.dock.target()))
+        .expect("open");
     browser.redraw(cx);
     browser.settle_rows(cx);
     let at_rest = browser.bounds(cx, "update-button");

@@ -477,7 +477,7 @@ fn reply(cx: &mut TestAppContext, ask: SuggestionAsk, body: Option<&str>) {
     cx.run_until_parked();
 }
 
-fn answer_engine(browser: &Browser, cx: &mut TestAppContext, body: &str) {
+pub(super) fn answer_engine(browser: &Browser, cx: &mut TestAppContext, body: &str) {
     reply(cx, last_engine_ask(browser), Some(body));
 }
 
@@ -713,4 +713,90 @@ fn engine_suggestions_never_come_back_after_a_keyword_scope(cx: &mut TestAppCont
         rows(cx).is_empty(),
         "rows asked before the scope never come back after leaving it"
     );
+}
+
+const ATLAS: &str = "https://docs.example/reference";
+
+fn type_atlas_title_match(cx: &mut TestAppContext, prepare: impl FnOnce(&MockUiHost)) -> Browser {
+    let browser = Browser::open_with(cx, prepare);
+    let profile = browser
+        .state()
+        .window(browser.window.as_str())
+        .expect("window")
+        .profile_id
+        .clone();
+    browser.act(
+        cx,
+        Action::RecordVisit {
+            profile,
+            url: ATLAS.into(),
+            title: "Atlas reference".into(),
+            favicon: None,
+        },
+    );
+    browser.keys(cx, "cmd-l");
+    for letter in ["a", "t", "l", "a", "s"] {
+        browser.typed(cx, letter);
+    }
+    browser.host.take_calls();
+    assert_eq!(
+        browser.view(cx, |view| view.panel.shown_completion().to_owned()),
+        "",
+        "a title match completes nothing inline"
+    );
+    assert_eq!(first_row_url(&browser, cx).as_deref(), Some(ATLAS));
+    browser
+}
+
+fn first_row_url(browser: &Browser, cx: &mut TestAppContext) -> Option<String> {
+    browser.view(cx, |view| {
+        let panel = &view.panel;
+        panel
+            .result
+            .items
+            .get(panel.selected_index())
+            .and_then(Suggestion::url)
+            .map(str::to_owned)
+    })
+}
+
+fn navigated_to(browser: &Browser) -> Option<String> {
+    browser
+        .host
+        .calls()
+        .into_iter()
+        .find_map(|call| match call {
+            HostCall::Navigate { input, .. } => Some(input),
+            _ => None,
+        })
+}
+
+#[gpui::test]
+fn a_late_engine_reply_keeps_a_title_match_as_the_enter_target(cx: &mut TestAppContext) {
+    let browser = type_atlas_title_match(cx, |_| {});
+    answer_engine(&browser, cx, r#"["atlas",["atlas obscura"]]"#);
+    assert_eq!(
+        browser.view(cx, |view| engine_rows(&view.panel.result.items)),
+        ["atlas obscura"]
+    );
+    assert_eq!(first_row_url(&browser, cx).as_deref(), Some(ATLAS));
+    browser.keys(cx, "enter");
+    assert_eq!(navigated_to(&browser).as_deref(), Some(ATLAS));
+}
+
+#[gpui::test]
+fn a_late_provider_reply_keeps_a_title_match_as_the_enter_target(cx: &mut TestAppContext) {
+    let browser = type_atlas_title_match(cx, |host| {
+        host.set_hook_providers(vec![hook("Notes", None, true)])
+    });
+    let ask = ask_for(browser.host.take_hook_asks(), "atlas");
+    let _ = ask.answer.send(vec![row("atlas-notes")]);
+    cx.run_until_parked();
+    assert_eq!(
+        browser.view(cx, |view| provider_titles(&view.panel.result.items)),
+        ["atlas-notes"]
+    );
+    assert_eq!(first_row_url(&browser, cx).as_deref(), Some(ATLAS));
+    browser.keys(cx, "enter");
+    assert_eq!(navigated_to(&browser).as_deref(), Some(ATLAS));
 }

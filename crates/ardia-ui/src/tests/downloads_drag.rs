@@ -8,6 +8,7 @@ use gpui::{
     Point, TestAppContext, VisualTestContext,
 };
 
+use super::support::popover;
 use crate::mock::HostCall;
 use crate::primitives::file_drag::PrivateFileDrag;
 use crate::tests::support::Browser;
@@ -53,13 +54,6 @@ fn add(browser: &Browser, cx: &mut TestAppContext, download: Download) {
     );
     crate::pages::downloads::recheck_files();
     browser.redraw(cx);
-}
-
-fn popover(browser: &Browser) -> Option<Popover> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .and_then(|w| w.chrome.popover.clone())
 }
 
 fn button(browser: &Browser, cx: &mut TestAppContext) -> Point<Pixels> {

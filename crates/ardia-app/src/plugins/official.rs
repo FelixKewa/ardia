@@ -1094,15 +1094,6 @@ pub fn unpack_pinned(
     })
 }
 
-pub fn archive_payload_digest(
-    archive: &mut File,
-    top: &str,
-    scratch: &Path,
-    limits: &Limits,
-) -> Option<String> {
-    archive_payload(archive, top, scratch, limits).map(|pinned| pinned.payload)
-}
-
 fn archive_payload(
     archive: &mut File,
     top: &str,

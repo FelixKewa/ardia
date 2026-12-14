@@ -10,6 +10,7 @@ data class SyncState(
     val folderName: String? = null,
     val deviceName: String = SyncMeta.DEFAULT_DEVICE_NAME,
     val selectedProfileId: String? = null,
+    val selectionSequence: Int = 0,
     val isSyncing: Boolean = false,
     val usesGoogleDrive: Boolean = false,
     val skippedOversized: Map<String, Int> = emptyMap(),
@@ -21,6 +22,7 @@ internal fun SyncDevice.toSyncState(
     selectedProfileId: String?,
     skippedOversized: Map<String, Int>,
     timers: SyncTimers,
+    selectionSequence: Int,
 ): SyncState = SyncState(
     phase = phase,
     statusText = SyncStatusText.of(phase, lastSynced, pendingDownloads, timers.now(), skippedOversized, usesGoogleDrive),
@@ -33,6 +35,7 @@ internal fun SyncDevice.toSyncState(
     usesGoogleDrive = usesGoogleDrive,
     deviceName = deviceName,
     selectedProfileId = selectedProfileId,
+    selectionSequence = selectionSequence,
 )
 
 internal fun SyncState.forDisplay(updatingShown: Boolean, cycling: Boolean, timers: SyncTimers): SyncState {

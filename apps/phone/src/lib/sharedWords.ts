@@ -81,5 +81,5 @@ export const incognitoWords = {
 } as const;
 
 export const blockingWords = {
-  blockAdsAndTrackers: "Block Ads and Trackers",
+  contentBlockers: "Content Blockers",
 } as const;

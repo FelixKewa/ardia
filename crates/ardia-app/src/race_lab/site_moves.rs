@@ -1270,7 +1270,10 @@ fn site_moves_a_switch_waiting_on_its_prompt_stands_down_when_the_page_reloads()
         .state()
         .tab(run.tab.as_str())
         .and_then(|t| t.page.navigation_seq());
-    ardia_ui::UiHost::reload(&*lab.app, run.tab.clone(), false);
+    ardia_ui::UiHost::send(
+        &*lab.app,
+        ardia_ui::HostCommand::Reload(run.tab.clone(), false),
+    );
     lab.settle();
     assert_ne!(
         lab.state()

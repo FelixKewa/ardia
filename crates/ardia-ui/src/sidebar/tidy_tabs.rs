@@ -99,7 +99,7 @@ fn scoped_messages(
         message,
         ToastKind::Undo,
         Some(&undo),
-        ardia_state::store::now_ms(),
+        crate::sidebar::motion_clock::now_ms(),
     );
     toast.icon = Some(TIDY_SYMBOL.to_owned());
     vec![

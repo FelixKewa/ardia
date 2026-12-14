@@ -1,32 +1,16 @@
 use std::time::Duration;
 
 use ardia_state::{Action, GroupId, TabId};
-use gpui::{
-    EntityInputHandler, Modifiers, Pixels, Point, TestAppContext, VisualTestContext, point, px,
-};
+use gpui::EntityInputHandler;
+use gpui::{Modifiers, Pixels, Point, TestAppContext, VisualTestContext, point, px};
 
 use super::nested_fold::set_folded;
-use super::support::Browser;
+use super::support::{Browser, SteppedClock};
 use crate::sidebar::group_list::{
     group_panel_input_focused, group_panel_key, group_panel_palette, group_panel_query,
     group_panel_rows, group_panel_search_input, group_panel_selected_row,
 };
 use crate::sidebar::hover_card::{holds_card, shown_tab};
-
-struct SteppedClock;
-
-impl SteppedClock {
-    fn start() -> SteppedClock {
-        crate::sidebar::motion_clock::step_by_hand();
-        SteppedClock
-    }
-}
-
-impl Drop for SteppedClock {
-    fn drop(&mut self) {
-        crate::sidebar::motion_clock::run_freely();
-    }
-}
 
 struct Folded {
     browser: Browser,

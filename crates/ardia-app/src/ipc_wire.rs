@@ -62,6 +62,7 @@ pub fn answer_wire_line(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Peer {
     Here,
+    #[cfg(unix)]
     DoneWriting,
     Gone,
 }

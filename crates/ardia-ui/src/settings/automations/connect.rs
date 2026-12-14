@@ -506,9 +506,8 @@ fn body(view: &SettingsWindowView, sheet: &ConnectSheet, cx: &gpui::App) -> Vec<
 
 pub fn sheet(view: &SettingsWindowView, sheet: &ConnectSheet, cx: &gpui::App) -> AnyElement {
     let p = view.look.p;
-    let cancel = view.emit.clone();
     Dialog::sheet("connect-sheet", SheetSize::L, &p)
-        .on_dismiss(move |window, cx| cancel.send(command("connectCancel", ""), window, cx))
+        .on_dismiss(view.emit.dismiss(command("connectCancel", "")))
         .child(dialog_title(
             format!("Connect {}", sheet.source.name()),
             None,
@@ -524,11 +523,8 @@ pub fn sheet(view: &SettingsWindowView, sheet: &ConnectSheet, cx: &gpui::App) ->
         )
         .when_some(sheet.error.clone(), |this, error| {
             this.child(
-                div()
+                crate::primitives::sheets::sheet_note(p.destructive)
                     .debug_selector(|| "connect-error".into())
-                    .mt(px(10.))
-                    .text_size(px(crate::primitives::tokens::type_size::caption()))
-                    .text_color(p.destructive)
                     .child(error),
             )
         })

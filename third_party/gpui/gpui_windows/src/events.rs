@@ -334,6 +334,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+        self.state.window_icon.forget_taskbar(handle);
         self.native_views.detach_all(handle);
         crate::fast::teardown::on_destroy(&self.state.fast_teardown, handle);
         let callback = { self.state.callbacks.close.take() };

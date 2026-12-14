@@ -6,7 +6,7 @@ use gpui::AppContext as _;
 use gpui::{Bounds, Pixels, TestAppContext};
 
 use super::support::MacGlass;
-
+use super::support::leaked;
 use crate::UiHost;
 use crate::media::mini_player::now_ms;
 use crate::media::session::NowPlaying;
@@ -75,10 +75,6 @@ fn playing_in_background(
     browser.act(cx, Action::ActivateTab { tab: first });
     browser.redraw(cx);
     tabs
-}
-
-fn leaked(text: String) -> &'static str {
-    Box::leak(text.into_boxed_str())
 }
 
 fn near(a: f32, b: f32) -> bool {
@@ -932,6 +928,18 @@ fn at_level(track: Bounds<Pixels>, level: f32) -> gpui::Point<Pixels> {
     gpui::point(track.left() + track.size.width * level, track.center().y)
 }
 
+fn volume_pill(browser: &Browser, cx: &mut TestAppContext) -> Bounds<Pixels> {
+    browser
+        .bounds(cx, "sidebar-player-volume-pill")
+        .expect("the volume pill")
+}
+
+fn open_volume(browser: &Browser, cx: &mut TestAppContext) {
+    let speaker = volume_pill(browser, cx);
+    let at = gpui::point(speaker.left() + gpui::px(12.0), speaker.center().y);
+    hover(browser, cx, at);
+}
+
 #[gpui::test]
 fn the_open_card_drags_the_page_volume_live_and_zero_mutes_then_unmute_restores(
     cx: &mut TestAppContext,
@@ -950,6 +958,7 @@ fn the_open_card_drags_the_page_volume_live_and_zero_mutes_then_unmute_restores(
         "the resting pill stays one row"
     );
     hover(&browser, cx, rest.center());
+    open_volume(&browser, cx);
 
     let card = browser.bounds(cx, "sidebar-player").expect("card");
     let slider = browser.bounds(cx, "sidebar-player-volume").expect("slider");
@@ -1039,6 +1048,7 @@ fn a_page_volume_change_moves_the_slider_and_dragging_up_from_muted_unmutes(
         .set_now_playing(&tab, Some(voiced(0.8)), now_ms());
     let rest = browser.bounds(cx, "sidebar-player").expect("card");
     hover(&browser, cx, rest.center());
+    open_volume(&browser, cx);
     assert!((filled(&browser, cx) - 0.8).abs() < 0.02);
 
     browser
@@ -1198,6 +1208,7 @@ fn a_drag_to_zero_let_go_outside_the_window_still_keeps_the_level_to_come_back_t
         .set_now_playing(&tab, Some(voiced(0.7)), now_ms());
     let rest = browser.bounds(cx, "sidebar-player").expect("card");
     hover(&browser, cx, rest.center());
+    open_volume(&browser, cx);
     let track = browser
         .bounds(cx, "sidebar-player-volume-track")
         .expect("track");
@@ -1260,6 +1271,7 @@ fn a_shared_card_that_goes_away_mid_drag_drops_the_drag(cx: &mut TestAppContext)
         .set_now_playing(&tab, Some(voiced(0.6)), now_ms());
     let rest = browser.bounds(cx, "sidebar-player").expect("card");
     hover(&browser, cx, rest.center());
+    open_volume(&browser, cx);
     let track = browser
         .bounds(cx, "sidebar-player-volume-track")
         .expect("track");
@@ -1281,4 +1293,364 @@ fn a_shared_card_that_goes_away_mid_drag_drops_the_drag(cx: &mut TestAppContext)
         "the drag ends with the card"
     );
     crate::sidebar::motion_clock::run_freely();
+}
+
+fn player_key(browser: &Browser) -> String {
+    format!(
+        "sidebar-player:{}:{}",
+        browser.window.as_str(),
+        profile(browser)
+    )
+}
+
+fn step_frames(browser: &Browser, cx: &mut TestAppContext, frames: usize) {
+    for _ in 0..frames {
+        crate::sidebar::motion_clock::advance(Duration::from_millis(16));
+        browser.redraw(cx);
+    }
+}
+
+fn move_pointer(browser: &Browser, cx: &mut TestAppContext, at: gpui::Point<Pixels>) {
+    let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    visual.run_until_parked();
+}
+
+#[gpui::test]
+fn the_cards_speaker_grows_into_a_volume_pill_over_the_transport_and_folds_back(
+    cx: &mut TestAppContext,
+) {
+    let _clock = super::support::SteppedClock::start();
+    let browser = Browser::open(cx);
+    let tab = playing_in_background(cx, &browser, 1, |_| None).remove(0);
+    browser
+        .host
+        .set_now_playing(&tab, Some(voiced(0.5)), now_ms());
+    let rest = browser.bounds(cx, "sidebar-player").expect("card");
+    hover(&browser, cx, rest.center());
+    let card = browser.bounds(cx, "sidebar-player").expect("card");
+    assert!(
+        near(height(card), EXPANDED_HEIGHT),
+        "no volume row below the controls"
+    );
+    let key = player_key(&browser);
+    let play = leaked(format!("{key}:play:true"));
+    let play_at = browser.bounds(cx, play).expect("play");
+    let speaker = volume_pill(&browser, cx);
+    assert!(near(width(speaker), 24.0), "a lone speaker at rest");
+    assert_eq!(
+        crate::media::volume::pill_openness(&key, &tab, crate::sidebar::motion_clock::now()),
+        0.0
+    );
+
+    move_pointer(&browser, cx, speaker.center());
+    step_frames(&browser, cx, 4);
+    let midway = width(volume_pill(&browser, cx));
+    step_frames(&browser, cx, 12);
+    let open = volume_pill(&browser, cx);
+    assert!(
+        midway > 24.0 && midway < width(open),
+        "the pill grows over frames: {midway} then {}",
+        width(open)
+    );
+    assert!(
+        open.right() <= card.right(),
+        "the pill stays inside the card"
+    );
+    let track = browser
+        .bounds(cx, "sidebar-player-volume-track")
+        .expect("track");
+    assert!(width(track) > 40.0, "the slider shows in the pill");
+    assert!(track.right() <= open.right());
+    assert_eq!(
+        browser.bounds(cx, play),
+        Some(play_at),
+        "the transport never moves under the pill"
+    );
+    assert!(
+        (filled(&browser, cx) - 0.5).abs() < 0.02,
+        "the pill shows the page's volume"
+    );
+
+    move_pointer(
+        &browser,
+        cx,
+        gpui::point(card.center().x, card.top() + gpui::px(12.0)),
+    );
+    step_frames(&browser, cx, 3);
+    let closing = width(volume_pill(&browser, cx));
+    assert!(
+        closing < width(open) && closing > 24.0,
+        "it folds back smoothly"
+    );
+    step_frames(&browser, cx, 12);
+    assert!(
+        near(width(volume_pill(&browser, cx)), 24.0),
+        "back to the speaker"
+    );
+    assert!(
+        near(
+            height(browser.bounds(cx, "sidebar-player").expect("card")),
+            EXPANDED_HEIGHT
+        ),
+        "folding the pill keeps the card open"
+    );
+}
+
+#[gpui::test]
+fn dragging_the_pills_slider_keeps_it_open_past_its_edge_and_the_speaker_mutes_in_place(
+    cx: &mut TestAppContext,
+) {
+    let _clock = super::support::SteppedClock::start();
+    let browser = Browser::open(cx);
+    let tab = playing_in_background(cx, &browser, 1, |_| None).remove(0);
+    browser
+        .host
+        .set_now_playing(&tab, Some(voiced(0.5)), now_ms());
+    let rest = browser.bounds(cx, "sidebar-player").expect("card");
+    hover(&browser, cx, rest.center());
+    open_volume(&browser, cx);
+    let open = volume_pill(&browser, cx);
+    let track = browser
+        .bounds(cx, "sidebar-player-volume-track")
+        .expect("track");
+
+    let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(
+        at_level(track, 0.3),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let above = gpui::point(at_level(track, 0.7).x, open.top() - gpui::px(14.0));
+    visual.simulate_mouse_move(above, gpui::MouseButton::Left, gpui::Modifiers::none());
+    visual.run_until_parked();
+    step_frames(&browser, cx, 16);
+    assert_eq!(volumes_sent(&browser, &tab), vec![0.3, 0.7]);
+    assert!(
+        near(width(volume_pill(&browser, cx)), width(open)),
+        "a drag holds the pill open off its edge"
+    );
+    let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_up(above, gpui::MouseButton::Left, gpui::Modifiers::none());
+    visual.run_until_parked();
+    step_frames(&browser, cx, 16);
+    assert!(
+        near(width(volume_pill(&browser, cx)), 24.0),
+        "letting go off the pill folds it"
+    );
+
+    open_volume(&browser, cx);
+    let key = player_key(&browser);
+    let mute = leaked(format!("{key}:mute"));
+    browser.click(cx, mute);
+    assert!(
+        tab_muted(&browser, &tab),
+        "the speaker mutes while the pill is open"
+    );
+    step_frames(&browser, cx, 4);
+    assert!(
+        near(width(volume_pill(&browser, cx)), width(open)),
+        "and the pill stays"
+    );
+    assert!(filled(&browser, cx) < 0.02);
+    browser.click(cx, mute);
+    assert!(!tab_muted(&browser, &tab), "a second press unmutes");
+    assert!(
+        !volumes_sent(&browser, &tab).contains(&0.0),
+        "muting never sends 0 to the page"
+    );
+}
+
+#[gpui::test]
+fn each_sessions_pill_opens_alone_and_a_closed_tab_drops_its_pill(cx: &mut TestAppContext) {
+    let _clock = super::support::SteppedClock::start();
+    let browser = Browser::open(cx);
+    let tabs = playing_in_background(cx, &browser, 2, |_| None);
+    for tab in &tabs {
+        browser
+            .host
+            .set_now_playing(tab, Some(voiced(0.5)), now_ms());
+    }
+    browser.redraw(cx);
+    let key = player_key(&browser);
+    let lead = primary(&browser)[0].clone();
+    let other = tabs.iter().find(|tab| **tab != lead).expect("two").clone();
+    let rest = browser.bounds(cx, "sidebar-player").expect("card");
+    hover(&browser, cx, rest.center());
+    open_volume(&browser, cx);
+    let now = crate::sidebar::motion_clock::now;
+    assert_eq!(crate::media::volume::pill_openness(&key, &lead, now()), 1.0);
+    assert_eq!(
+        crate::media::volume::pill_openness(&key, &other, now()),
+        0.0,
+        "the other session's pill stays shut"
+    );
+
+    browser.click(cx, "sidebar-player-stack-0");
+    step_frames(&browser, cx, 2);
+    assert_eq!(primary(&browser)[0], other, "the row's session leads");
+    let leaving = crate::media::volume::pill_openness(&key, &lead, now());
+    assert!(
+        !crate::media::volume::pill_motion(&key, &lead).hovered(),
+        "the old lead lets go of its hover"
+    );
+    assert!(leaving < 1.0, "the old pill folds");
+    assert_eq!(
+        crate::media::volume::pill_openness(&key, &other, now()),
+        0.0,
+        "the new lead opens shut, with nothing carried over"
+    );
+    step_frames(&browser, cx, 16);
+    assert_eq!(crate::media::volume::pill_openness(&key, &lead, now()), 0.0);
+    assert!(near(width(volume_pill(&browser, cx)), 24.0));
+
+    open_volume(&browser, cx);
+    assert_eq!(
+        crate::media::volume::pill_openness(&key, &other, now()),
+        1.0
+    );
+    assert_eq!(crate::media::volume::pill_openness(&key, &lead, now()), 0.0);
+    assert_eq!(crate::media::volume::kept_pills(&key), 2);
+
+    browser.act(
+        cx,
+        Action::CloseTabs {
+            tabs: vec![lead],
+            last_closes_window: false,
+        },
+    );
+    step_frames(&browser, cx, 2);
+    assert_eq!(
+        crate::media::volume::kept_pills(&key),
+        1,
+        "a closed tab's pill state goes with it"
+    );
+    browser.host.set_now_playing(&other, None, now_ms());
+    step_frames(&browser, cx, 2);
+    assert_eq!(crate::media::volume::kept_pills(&key), 0);
+}
+
+#[gpui::test]
+fn a_pointer_resting_where_the_hidden_pill_sits_never_opens_it_as_the_card_grows(
+    cx: &mut TestAppContext,
+) {
+    let _clock = super::support::SteppedClock::start();
+    let sharing = super::page_chrome_counts::sharing_on("pill-rest");
+    let browser = Browser::open(cx);
+    let tab = playing_in_background(cx, &browser, 1, |_| None).remove(0);
+    browser
+        .host
+        .set_now_playing(&tab, Some(voiced(0.5)), now_ms());
+    browser.redraw(cx);
+    let hidden = volume_pill(&browser, cx);
+    let card = browser.bounds(cx, "sidebar-player").expect("card");
+    assert!(
+        hidden.top() >= card.top() && hidden.bottom() <= card.bottom(),
+        "the resting pill sits under the resting card"
+    );
+    hover(&browser, cx, hidden.center());
+    step_frames(&browser, cx, 20);
+    assert!(
+        near(
+            height(browser.bounds(cx, "sidebar-player").expect("card")),
+            EXPANDED_HEIGHT
+        ),
+        "the card opens under the pointer"
+    );
+    let key = player_key(&browser);
+    assert_eq!(
+        crate::media::volume::pill_openness(&key, &tab, crate::sidebar::motion_clock::now()),
+        0.0,
+        "a hover that began on the closed card never opens the pill"
+    );
+    assert!(near(width(volume_pill(&browser, cx)), 24.0));
+    let taken = super::page_chrome_counts::taken(&sharing);
+    assert_eq!(taken("media_volume_pill_opens"), 0);
+    open_volume(&browser, cx);
+    let taken = super::page_chrome_counts::taken(&sharing);
+    assert_eq!(
+        taken("media_volume_pill_opens"),
+        1,
+        "a real hover counts once"
+    );
+}
+
+#[gpui::test]
+fn the_transport_takes_presses_again_as_soon_as_the_pill_starts_folding(cx: &mut TestAppContext) {
+    let _clock = super::support::SteppedClock::start();
+    let browser = Browser::open(cx);
+    let tab = playing_in_background(cx, &browser, 1, |_| None).remove(0);
+    browser
+        .host
+        .set_now_playing(&tab, Some(voiced(0.5)), now_ms());
+    let rest = browser.bounds(cx, "sidebar-player").expect("card");
+    hover(&browser, cx, rest.center());
+    open_volume(&browser, cx);
+    let key = player_key(&browser);
+    let play = browser
+        .bounds(cx, leaked(format!("{key}:play:true")))
+        .expect("play");
+    let card = browser.bounds(cx, "sidebar-player").expect("card");
+    move_pointer(
+        &browser,
+        cx,
+        gpui::point(card.center().x, card.top() + gpui::px(12.0)),
+    );
+    let mut frames = 0;
+    while volume_pill(&browser, cx).right() > play.left() {
+        step_frames(&browser, cx, 1);
+        frames += 1;
+        assert!(frames < 20, "the pill folds off the play button");
+    }
+    assert!(
+        crate::media::volume::pill_openness(&key, &tab, crate::sidebar::motion_clock::now()) > 0.0,
+        "still folding"
+    );
+    browser.click_at(cx, play.center());
+    assert!(
+        browser.host.calls().iter().any(|call| matches!(
+            call,
+            HostCall::MediaAction {
+                action: crate::media::session::MediaAction::Toggle,
+                ..
+            }
+        )),
+        "an uncovered play button works while the pill is still folding"
+    );
+}
+
+#[gpui::test]
+fn a_keyboard_opened_pill_leaves_the_transport_enabled_for_assistive_tech(cx: &mut TestAppContext) {
+    let _clock = super::support::SteppedClock::start();
+    let browser = Browser::open(cx);
+    let tab = playing_in_background(cx, &browser, 1, |_| None).remove(0);
+    browser
+        .host
+        .set_now_playing(&tab, Some(voiced(0.5)), now_ms());
+    browser.redraw(cx);
+    browser
+        .handle
+        .update(cx, |view, window, cx| window.focus(&view.focus, cx))
+        .expect("the window is open");
+    cx.run_until_parked();
+    assert!(tab_to(&browser, cx, "sidebar-player-volume"));
+    step_frames(&browser, cx, 40);
+    let key = player_key(&browser);
+    assert_eq!(
+        crate::media::volume::pill_openness(&key, &tab, crate::sidebar::motion_clock::now()),
+        1.0,
+        "focus opens the pill"
+    );
+    assert!(
+        !crate::media::volume::pill_held(&key, &tab),
+        "only a pointer on the pill or a drag holds the transport"
+    );
+    let nodes = super::a11y_scenes::tree(cx, browser.handle.into());
+    assert!(
+        nodes
+            .iter()
+            .any(|node| node.label == "Pause" && node.presses),
+        "Pause stays pressable for assistive tech while the slider has focus"
+    );
 }

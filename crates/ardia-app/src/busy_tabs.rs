@@ -269,10 +269,10 @@ pub struct BusyBook {
     quiet_until: HashMap<TabId, Millis>,
     kept_tabs: HashSet<TabId>,
     warnings: HashMap<u64, Warning>,
-    ticking: bool,
+    pub(crate) ticking: bool,
     unsupported: bool,
     generation: u64,
-    last_tick_at: Option<Millis>,
+    pub(crate) last_tick_at: Option<Millis>,
     watching: Option<bool>,
     sites: Option<Vec<String>>,
 }
@@ -343,12 +343,7 @@ impl AppCoordinator {
 
     fn can_sleep_tab(&self, state: &BrowserState, tab: &Tab, shown: &HashSet<TabId>) -> bool {
         let asleep = matches!(tab.page.kind, PageKind::Asleep | PageKind::Frozen { .. })
-            || self
-                .bridge
-                .lock()
-                .applied
-                .get(&tab.id)
-                .is_some_and(|applied| applied.asleep);
+            || self.bridge.lock().runtime(&tab.id).asleep();
         !tab.url.is_empty()
             && !asleep
             && self.engine_tab(&tab.id).is_some()
@@ -543,14 +538,22 @@ impl AppCoordinator {
         Some(generation)
     }
 
-    pub(crate) fn finish_busy_tick(
+    pub(crate) fn settle_busy_tick(
         &self,
         readings: Option<Vec<CpuReading>>,
         now: Millis,
         generation: u64,
-    ) {
+    ) -> Option<Vec<i32>> {
         ardia_telemetry::counts::count("busy_tab_watch_ticks");
-        self.busy_tick_read(readings, now, generation);
+        self.apply_busy_readings(readings, now, generation)
+    }
+
+    pub(crate) fn finish_busy_warning(&self, pids: Vec<i32>, now: Millis, generation: u64) {
+        if !self.busy_still_wanted(generation) {
+            self.end_busy_tick();
+            return;
+        }
+        self.warn_for_busy(pids, now, generation);
     }
 
     #[cfg(test)]
@@ -585,22 +588,24 @@ impl AppCoordinator {
             && self.bridge.lock().lifecycle.busy.generation == generation
     }
 
-    fn busy_tick_read(&self, readings: Option<Vec<CpuReading>>, now: Millis, generation: u64) {
+    fn apply_busy_readings(
+        &self,
+        readings: Option<Vec<CpuReading>>,
+        now: Millis,
+        generation: u64,
+    ) -> Option<Vec<i32>> {
         let wanted = self.busy_still_wanted(generation);
         let Some(readings) = readings else {
-            {
-                let mut bridge = self.bridge.lock();
-                bridge.lifecycle.busy.ticking = false;
-                if wanted {
-                    bridge.lifecycle.busy.unsupported = true;
-                }
+            let mut bridge = self.bridge.lock();
+            bridge.lifecycle.busy.ticking = false;
+            if wanted {
+                bridge.lifecycle.busy.unsupported = true;
             }
-            self.wake_lifecycle();
-            return;
+            return None;
         };
         if !wanted {
-            self.end_busy_tick();
-            return;
+            self.bridge.lock().lifecycle.busy.ticking = false;
+            return None;
         }
         let state = self.store().snapshot();
         let busy_pids = {
@@ -619,10 +624,18 @@ impl AppCoordinator {
             sustained_busy(&busy.heat)
         };
         if busy_pids.is_empty() {
-            self.end_busy_tick();
-            return;
+            self.bridge.lock().lifecycle.busy.ticking = false;
+            return None;
         }
-        self.warn_for_busy(busy_pids, now, generation);
+        Some(busy_pids)
+    }
+
+    #[cfg(test)]
+    fn busy_tick_read(&self, readings: Option<Vec<CpuReading>>, now: Millis, generation: u64) {
+        match self.apply_busy_readings(readings, now, generation) {
+            Some(busy_pids) => self.warn_for_busy(busy_pids, now, generation),
+            None => self.wake_lifecycle(),
+        }
     }
 
     fn focused_tab_window(state: &BrowserState) -> Option<WindowId> {

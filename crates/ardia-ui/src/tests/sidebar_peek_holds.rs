@@ -4,19 +4,10 @@ use ardia_state::windows::Popover;
 use ardia_state::{Action, NewTab};
 use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, SteppedClock, peeking};
 use super::usage_sharing::sharing_on;
 use crate::UiHost;
 use crate::msg::Msg;
-
-fn peeking(browser: &Browser) -> bool {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .expect("window")
-        .chrome
-        .sidebar_peeking
-}
 
 fn hide_sidebar(browser: &Browser, cx: &mut TestAppContext) {
     browser.keys(cx, "cmd-s");
@@ -238,6 +229,7 @@ fn double_click_the_edge(browser: &Browser, cx: &mut TestAppContext) {
         .bounds(cx, "sidebar-resize")
         .expect("the sidebar has a resize edge");
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_click(handle.center(), Modifiers::none());
     visual.simulate_event(gpui::MouseDownEvent {
         button: MouseButton::Left,
         position: handle.center(),
@@ -726,21 +718,6 @@ fn the_floating_sidebar_leaves_a_peek_page_and_the_page_it_replaces_where_they_w
     }
 }
 
-struct HandClock;
-
-impl HandClock {
-    fn start() -> Self {
-        crate::sidebar::motion_clock::step_by_hand();
-        HandClock
-    }
-}
-
-impl Drop for HandClock {
-    fn drop(&mut self) {
-        crate::sidebar::motion_clock::run_freely();
-    }
-}
-
 type NativeFrame = (
     gpui::Bounds<gpui::ScaledPixels>,
     gpui::Bounds<gpui::ScaledPixels>,
@@ -837,7 +814,7 @@ fn floating_page(cx: &mut TestAppContext, side: &str) -> (Browser, Drawn) {
 
 #[gpui::test]
 fn peeking_the_floating_sidebar_never_moves_or_crops_the_page(cx: &mut TestAppContext) {
-    let _clock = HandClock::start();
+    let _clock = SteppedClock::start();
     for side in ["left", "right"] {
         let (browser, whole) = floating_page(cx, side);
         let whole_frames = native_frames(&browser, cx);

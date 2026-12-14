@@ -5,16 +5,15 @@ use std::time::{Duration, Instant};
 use ardia_app::sync_engine::ui_bridge;
 use ardia_app::{AppCoordinator, CoordinatorConfig};
 use ardia_engine::{BrowserEngine, MockBrowserEngine};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
-use ardia_state::{BrowserState, BrowserStore};
 use ardia_ui::UiHost;
 use ardia_ui::sync_api::{SyncAction, SyncAnswer};
 use serde_json::json;
 
+use crate::common::{fresh_store, pump_until};
+
 const HELD: Duration = Duration::from_millis(1500);
 
-fn blocked_sync_doc(dir: &Path) -> (PathBuf, std::sync::mpsc::Sender<()>) {
+pub(super) fn blocked_sync_doc(dir: &Path) -> (PathBuf, std::sync::mpsc::Sender<()>) {
     blocked_doc(dir, json!({"v": 1, "enabled": false, "deviceId": "dev"}))
 }
 
@@ -56,14 +55,8 @@ fn serve_every_reader(fifo: &Path, text: &[u8]) {
     }
 }
 
-fn coordinator(dir: &Path) -> Arc<AppCoordinator> {
-    let store = Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
-        IdGen::with_launch("syncinit"),
-    ));
+pub(super) fn coordinator(dir: &Path) -> Arc<AppCoordinator> {
+    let store = Arc::new(fresh_store("syncinit"));
     let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
     let app = AppCoordinator::new(
         store,
@@ -77,15 +70,6 @@ fn coordinator(dir: &Path) -> Arc<AppCoordinator> {
     app.start();
     app.pump();
     app
-}
-
-fn pump_until(app: &AppCoordinator, done: impl Fn(&AppCoordinator) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !done(app) {
-        assert!(Instant::now() < deadline, "timed out waiting");
-        app.pump();
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 #[test]

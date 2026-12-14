@@ -117,8 +117,6 @@ mod tests {
     fn the_selected_web_tab_of_the_focused_window_is_named_to_the_engine_while_control_is_on() {
         let _scope = crate::control_scope::ControlScope::isolated();
         let world = World::new(1);
-        world.engine.take_calls();
-        control(&world, true);
         let front = chrome_tab(&world, &world.front);
         assert!(front >= 0);
         assert_eq!(
@@ -176,8 +174,6 @@ mod tests {
         let _scope = crate::control_scope::ControlScope::isolated();
         let world = World::new(0);
         let first = world.app.store().snapshot().window_order[0].clone();
-        world.engine.take_calls();
-        control(&world, true);
         assert_eq!(reported(&world), [json!(chrome_tab(&world, &world.front))]);
         let second = open_window(&world, WindowKind::Main, "https://second.example/");
         assert_eq!(
@@ -201,13 +197,11 @@ mod tests {
     fn a_tab_chosen_while_control_was_off_is_named_when_it_comes_back_on() {
         let _scope = crate::control_scope::ControlScope::isolated();
         let world = World::new(1);
-        world.engine.take_calls();
+        assert_eq!(reported(&world), [json!(chrome_tab(&world, &world.front))]);
+        control(&world, false);
         world.app.report_cli_active_tab();
         world.pump();
         assert!(reported(&world).is_empty(), "control is off");
-        control(&world, true);
-        assert_eq!(reported(&world), [json!(chrome_tab(&world, &world.front))]);
-        control(&world, false);
         control(&world, true);
         assert!(
             reported(&world).is_empty(),
@@ -237,11 +231,12 @@ mod tests {
             tab: NewTab::default(),
         });
         world.pump();
+        control(&world, false);
         world.engine.take_calls();
         control(&world, true);
         assert!(
             reported(&world).is_empty(),
-            "the engine starts with no tab, so a New Tab needs no report"
+            "the engine already knows there is no page"
         );
     }
 }

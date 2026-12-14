@@ -4,12 +4,13 @@ use ardia_state::Action;
 use ardia_state::model::PageEngine;
 use ardia_state::settings::{EngineMode, SettingsPatch};
 use ardia_state::windows::WindowKind;
-use gpui::{Modifiers, SharedString, TestAppContext, VisualTestContext, WindowHandle};
+use gpui::{TestAppContext, WindowHandle};
 use serde_json::json;
 
-use super::support::Browser;
+use super::support::{
+    Browser, click_selector as click, send_settings_command as send, sheet, shown,
+};
 use crate::mock::{HostCall, MockUiHost};
-use crate::msg::Msg;
 use crate::settings::SettingsWindowView;
 use crate::settings::engines::{RULE_ERROR, blocking_off};
 use crate::settings::rows::Pane;
@@ -36,44 +37,12 @@ fn settings_with(
     (host, handle)
 }
 
-fn shown(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, selector: &'static str) -> bool {
-    let mut visual = VisualTestContext::from_window(window, cx);
-    visual.run_until_parked();
-    visual.debug_bounds(selector).is_some()
-}
-
-fn click(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, selector: &'static str) {
-    let mut visual = VisualTestContext::from_window(window, cx);
-    visual.run_until_parked();
-    let bounds = visual
-        .debug_bounds(selector)
-        .unwrap_or_else(|| panic!("{selector} is on screen"));
-    visual.simulate_click(bounds.center(), Modifiers::none());
-    visual.run_until_parked();
-}
-
-fn send(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>, command: &str) {
-    let command = SharedString::from(command.to_owned());
-    handle
-        .update(cx, |view, window, cx| {
-            view.handle(Msg::Command(command), window, cx)
-        })
-        .expect("open");
-    cx.run_until_parked();
-}
-
 fn set(host: &MockUiHost, cx: &mut TestAppContext, key: &str, value: serde_json::Value) {
     host.dispatch(Action::UpdateSettings {
         patch: SettingsPatch::new().set(key, value),
         from_sync: false,
     });
     cx.run_until_parked();
-}
-
-fn sheet(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>) -> Option<Sheet> {
-    handle
-        .read_with(cx, |view, _| view.sub.sheet.clone())
-        .expect("open")
 }
 
 fn type_into_sheet(cx: &mut TestAppContext, handle: WindowHandle<SettingsWindowView>, text: &str) {

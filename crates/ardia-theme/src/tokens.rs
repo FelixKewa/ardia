@@ -432,15 +432,6 @@ pub const fn dia(dark: bool) -> &'static DiaTokens {
     if dark { &DIA_DARK } else { &DIA_LIGHT }
 }
 
-pub const BRAND_SPECTRUM: [RgbaColor; 6] = [
-    hex(0x0358F7),
-    hex(0x5092C7),
-    hex(0xE1E1FE),
-    hex(0xFFD400),
-    hex(0xFA3D1D),
-    hex(0xFD02F5),
-];
-
 pub const NEUTRAL_GREY: RgbaColor = hexa(0x808080A6);
 pub const INCOGNITO_TINT: RgbaColor = hex(0x3A3A3C);
 
@@ -538,60 +529,6 @@ impl AreaLightPalette {
         }
     }
 
-    pub const fn area_light(self) -> [RgbaColor; 5] {
-        match self {
-            AreaLightPalette::Blue => [
-                hex(0x4691C3),
-                hex(0x4BA5B9),
-                hex(0x418CBE),
-                hex(0x48B6DA),
-                hex(0x55A2E4),
-            ],
-            AreaLightPalette::Red => [
-                hex(0xC1575C),
-                hex(0xC35F4B),
-                hex(0xB95058),
-                hex(0xDB463C),
-                hex(0xE16070),
-            ],
-            AreaLightPalette::Pink => [
-                hex(0xD37B8B),
-                hex(0xC387A0),
-                hex(0xC3738C),
-                hex(0xD27DA8),
-                hex(0xE37C94),
-            ],
-            AreaLightPalette::Orange => [
-                hex(0xD87249),
-                hex(0xD08C64),
-                hex(0xD26941),
-                hex(0xDA965A),
-                hex(0xDE7034),
-            ],
-            AreaLightPalette::Yellow => [
-                hex(0xE3AC38),
-                hex(0xF0BE55),
-                hex(0xEBB441),
-                hex(0xEEBB26),
-                hex(0xF3C93B),
-            ],
-            AreaLightPalette::Green => [
-                hex(0x3EB489),
-                hex(0x73B982),
-                hex(0x4BAA82),
-                hex(0x84C978),
-                hex(0x45BE74),
-            ],
-            AreaLightPalette::Purple => [
-                hex(0x7873AF),
-                hex(0x8C69AF),
-                hex(0x7D78B4),
-                hex(0x877ECB),
-                hex(0x856BD0),
-            ],
-        }
-    }
-
     pub const fn power_up(self) -> [RgbaColor; 5] {
         match self {
             AreaLightPalette::Pink => [
@@ -646,16 +583,6 @@ impl AreaLightPalette {
         }
     }
 }
-
-pub const DEFAULT_POWER_UP: [RgbaColor; 7] = [
-    hex(0x7E1731),
-    hex(0x334CB4),
-    hex(0x2D81FF),
-    hex(0x2D81FF),
-    hex(0xFFF268),
-    hex(0xF70305),
-    hex(0xFE64CD),
-];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProfileColorSpec {
@@ -845,6 +772,8 @@ pub fn site_toolbar_roles(site_color: RgbaColor) -> SiteToolbarRoles {
     }
 }
 
+pub const COMMAND_BAR_POWER_UP_ALPHA_DARK: f32 = 0.56;
+pub const COMMAND_BAR_POWER_UP_ALPHA_LIGHT: f32 = 0.3;
 pub const CARET_DARK: RgbaColor = RgbaColor::WHITE;
 pub const CARET_LIGHT: RgbaColor = hex(0x787D86);
 pub const QUIET_GLYPH_LIGHT: RgbaColor = hexa(0x0000007A);
@@ -1027,12 +956,6 @@ pub mod shadow {
         }
     }
 
-    pub const TOOLTIP: ShadowLevel = ShadowLevel {
-        opacity_dark: 0.15,
-        opacity_light: 0.08,
-        radius: 4.0,
-        offset: [0.0, 1.0],
-    };
     pub const POPOVER: ShadowLevel = ShadowLevel {
         opacity_dark: 0.45,
         opacity_light: 0.16,
@@ -1042,19 +965,6 @@ pub mod shadow {
     pub const DIALOG: ShadowLevel = panel_share(1.0, 24.0, [0.0, 10.0]);
     pub const CARD: ShadowLevel = panel_share(0.8, 16.0, [0.0, 6.0]);
     pub const SHEET: ShadowLevel = panel_share(1.0, 20.0, [0.0, 8.0]);
-    pub const PEEK: ShadowLevel = panel_share(1.0, 20.0, [0.0, 6.0]);
-    pub const COMMAND_BAR_NEAR: ShadowLevel = ShadowLevel {
-        opacity_dark: 0.08,
-        opacity_light: 0.08,
-        radius: 2.0,
-        offset: [0.0, 0.5],
-    };
-    pub const COMMAND_BAR_FAR: ShadowLevel = ShadowLevel {
-        opacity_dark: 0.04,
-        opacity_light: 0.04,
-        radius: 1.0,
-        offset: [0.0, 2.0],
-    };
 }
 
 pub mod hairline {
@@ -1135,7 +1045,6 @@ pub mod toast_layout {
 
 pub mod tooltip {
     pub const PAD_X: f32 = 6.5;
-    pub const PAD_Y: f32 = 5.0;
     pub const RADIUS: f32 = super::radius::CONTROL;
 }
 

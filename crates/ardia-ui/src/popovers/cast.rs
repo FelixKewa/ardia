@@ -8,7 +8,9 @@ use gpui::{
 
 use crate::host_data::{CastDevice, CastDeviceKind, CastPanel};
 use crate::msg::{MenuTarget, Msg};
-use crate::popovers::panel::{header, icon_tile, pill, surface, value_button};
+use crate::popovers::panel::{
+    PILL_HEIGHT, VALUE_HEIGHT, header, icon_tile, pill, surface, value_button,
+};
 use crate::primitives::controls::spinner;
 use crate::primitives::icons::{Icon, icon};
 use crate::scale::px;
@@ -49,12 +51,20 @@ pub fn width_in(page_width: f32) -> f32 {
 pub fn placement(c: &Chrome) -> Rect {
     let page = c.layout.page();
     let width = width_in(page.w);
-    Rect::new(
-        page.right() - width - panel::POPOVER_MARGIN,
-        page.y + panel::POPOVER_MARGIN,
-        width,
-        0.0,
-    )
+    let left = page.right() - width - panel::POPOVER_MARGIN;
+    let edge =
+        crate::window::caption_buttons::page_top_clear_of_corner(c.layout, left, width, page.y);
+    Rect::new(left, edge + panel::POPOVER_MARGIN, width, 0.0)
+}
+
+pub fn list_max_height(top: f32, bottom: f32) -> f32 {
+    let header = panel::ICON_SLOT
+        .max(VALUE_HEIGHT)
+        .max(TypeSize::Body.line_height());
+    let frame = 2.0 * panel::INSET + header + panel::HEADER_GAP + space::ML + PILL_HEIGHT;
+    LIST_MAX_HEIGHT
+        .min(bottom - top - frame)
+        .max(ROW_MIN_HEIGHT)
 }
 
 fn device_row(c: &Chrome, tab: &TabId, device: &CastDevice) -> AnyElement {
@@ -238,7 +248,10 @@ pub fn cast_popover(c: &Chrome, tab: &TabId, data: Option<&CastPanel>) -> Option
     } else {
         div()
             .id("cast-devices")
-            .max_h(px(LIST_MAX_HEIGHT))
+            .max_h(px(list_max_height(
+                at.y,
+                c.layout.page().bottom() - panel::POPOVER_MARGIN,
+            )))
             .overflow_y_scroll()
             .px(px(panel::ROW_INSET))
             .flex()
@@ -309,6 +322,21 @@ mod tests {
         assert_eq!(device_icon(CastDeviceKind::from_icon(6)), Icon::Display);
         assert_eq!(device_icon(CastDeviceKind::from_icon(7)), Icon::Tv);
         assert_eq!(device_icon(CastDeviceKind::from_icon(99)), Icon::Tv);
+    }
+
+    #[test]
+    fn the_device_list_shrinks_to_keep_done_inside_a_short_page_below_the_corner_plate() {
+        assert_eq!(list_max_height(17.0, 792.0), LIST_MAX_HEIGHT);
+        let bottom = 400.0 - 9.0 - panel::POPOVER_MARGIN;
+        let lowered = list_max_height(55.2, bottom);
+        assert!(lowered < LIST_MAX_HEIGHT);
+        let header = panel::ICON_SLOT
+            .max(VALUE_HEIGHT)
+            .max(TypeSize::Body.line_height());
+        let card =
+            2.0 * panel::INSET + header + panel::HEADER_GAP + lowered + space::ML + PILL_HEIGHT;
+        assert!(55.2 + card <= bottom + 0.01, "Done stays inside: {card}");
+        assert_eq!(list_max_height(300.0, 320.0), ROW_MIN_HEIGHT);
     }
 
     #[test]

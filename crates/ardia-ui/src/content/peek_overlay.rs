@@ -80,7 +80,7 @@ pub fn peek_geometry(
 }
 
 pub fn peek_label(tab: &Tab) -> String {
-    let host = crate::little_ardia::small_chrome::page_host_label(&tab.url);
+    let host = crate::content::toolbar::page_host_label(&tab.url);
     if tab.url.is_empty() || host.is_empty() {
         "Peek".to_owned()
     } else {
@@ -349,9 +349,7 @@ pub fn peek_overlay(
                             div()
                                 .id("peek-label")
                                 .a11y(crate::primitives::a11y::Role::Group, {
-                                    let host = crate::little_ardia::small_chrome::page_host_label(
-                                        &tab.url,
-                                    );
+                                    let host = crate::content::toolbar::page_host_label(&tab.url);
                                     if host.is_empty() {
                                         "Peek".to_owned()
                                     } else {

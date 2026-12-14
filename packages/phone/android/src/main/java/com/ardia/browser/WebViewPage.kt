@@ -140,7 +140,9 @@ internal class WebViewPage(
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.NAVIGATION_LISTENER)) return false
         WebViewCompat.addNavigationListener(web, object : NavigationListener {
             override fun onNavigationStarted(navigation: Navigation) {
-                if (web === webView) coverNavigation.navigationStarted(navigation, navigation.url, navigation.isSameDocument)
+                if (web !== webView) return
+                if (!navigation.isSameDocument) update(PageState::nextNavigation)
+                coverNavigation.navigationStarted(navigation, navigation.url, navigation.isSameDocument)
             }
 
             override fun onNavigationRedirected(navigation: Navigation) {
@@ -316,7 +318,32 @@ internal class WebViewPage(
     override fun stop() {
         coverNavigation.stopped()
         webView?.stopLoading()
-        update { it.copy(isLoading = false, progress = 0f) }
+        finishStoppedNavigation()
+    }
+
+    internal fun navigationAborted(web: WebView, url: String) {
+        val current = mutableState.value
+        if (web === webView && current.isLoading && current.url == url && filterPageUrl == url && url != lastCommittedUrl) {
+            finishStoppedNavigation()
+        }
+    }
+
+    private fun finishStoppedNavigation() {
+        val committedUrl = lastCommittedUrl
+        if (committedUrl != null && committedUrl != mutableState.value.url) {
+            filterPageUrl = committedUrl
+            val zoom = engine.sitePreferences.pageZoom(BrowserUrl.host(committedUrl), isPrivate) ?: 1.0
+            webView?.settings?.textZoom = (zoom * 100).roundToInt()
+            viewMoved()
+            update {
+                it.copy(
+                    url = committedUrl, isLoading = false, progress = 0f, pageZoom = zoom,
+                    security = PageSecurity.of(committedUrl, sawInsecureContent),
+                )
+            }
+        } else {
+            update { it.copy(isLoading = false, progress = 0f) }
+        }
     }
 
     override fun goBack(): Boolean = goBy(-1)
@@ -859,10 +886,11 @@ internal class WebViewPage(
         progressThrottle.reset()
         scrollTracker.reset()
         scrollSource = ROOT_SCROLLER
-        update { it.copy(isLive = false, isLoading = false, progress = 0f) }
+        update { it.nextNavigation().copy(isLive = false, isLoading = false, progress = 0f) }
     }
 
     private fun prepareAppNavigation(web: WebView, url: String) {
+        update(PageState::nextNavigation)
         coverNavigation.prepareAppNavigation(web.url, url)
         prepareNavigation(web, url)
     }
@@ -988,7 +1016,7 @@ internal class WebViewPage(
         val keepsFailure = failedUrl != null && BrowserUrl.withoutFragment(failedUrl!!) == BrowserUrl.withoutFragment(url)
         if (!keepsFailure) failedUrl = null
         update {
-            it.copy(
+            it.nextNavigation().copy(
                 url = url,
                 isLoading = true,
                 failure = if (keepsFailure) it.failure else null,
@@ -1494,7 +1522,8 @@ internal class WebViewPage(
     }
 
     private inline fun update(transform: (PageState) -> PageState) = mutableState.update { previous ->
-        val next = transform(previous)
+        val changed = transform(previous)
+        val next = if (previous.url != changed.url && previous.navigationGeneration == changed.navigationGeneration) changed.nextNavigation() else changed
         if (previous.isLoading && !next.isLoading) next.copy(loadCompletions = previous.loadCompletions + 1) else next
     }
 

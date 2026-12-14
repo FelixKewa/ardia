@@ -2,12 +2,8 @@ use ardia_state::model::TabPin;
 use ardia_state::{Action, GroupId, TabId};
 use gpui::{Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, id_selector as selector};
 use crate::sidebar::drag::{DropSpot, snapshot_into, with_drag};
-
-fn selector(prefix: &str, id: &str) -> &'static str {
-    Box::leak(format!("{prefix}:{id}").into_boxed_str())
-}
 
 struct Scene {
     browser: Browser,
@@ -136,7 +132,7 @@ fn a_tile_carried_down_onto_a_folder_header_opens_a_row_gap_and_turns_into_a_row
         visual.simulate_mouse_move(aim, MouseButton::Left, Modifiers::none());
         frame(&mut visual);
     }
-    let (spot, gap) = with_drag(&window, |s| (s.spot.clone(), s.gap.clone()));
+    let (spot, gap) = with_drag(&window, |s| (s.aim.spot.clone(), s.aim.gap.clone()));
     let into = snapshot_into(&window);
     let moved = visual
         .debug_bounds("group-header")

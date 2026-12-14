@@ -12,12 +12,12 @@ use gpui::{
     TestAppContext, VisualTestContext, point, px, size,
 };
 
-use super::support::{Browser, MacGlass};
+use super::support::MacGlass;
+use super::support::{Browser, FRAME};
 use crate::msg::Msg;
 use crate::sidebar::paint_log::{self, Mark, Painted};
 use crate::sidebar::{drag, group_list, list_motion, motion_clock};
 
-const FRAME: Duration = Duration::from_micros(16_667);
 const SLOP: f32 = 0.5;
 const SETTLE_FRAMES: usize = 15;
 const GLASS_SLACK: f32 = 1e-4;
@@ -1675,8 +1675,7 @@ pub fn film_of(cx: &mut Cx, name: &str) -> Film {
 pub fn paced_film_of(cx: &mut Cx, name: &str) -> Film {
     let c = case(name);
     let stage = c.stage.build(cx);
-    let wait = crate::window::browser_window::PAGE_FOCUS_RESTORE_WINDOW + Duration::from_millis(50);
-    std::thread::sleep(wait);
+    super::support::outlast_page_focus_wait(cx);
     cx.run_until_parked();
     let spec = (c.timing, c.frames);
     record_film(c.name, &stage, cx, spec, None, Pace::OnRequest, |s, cx| {

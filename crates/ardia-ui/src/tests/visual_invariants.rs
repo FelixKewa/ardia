@@ -1,6 +1,5 @@
 use std::io::Cursor;
 use std::sync::Arc;
-use std::time::Duration;
 
 use ardia_state::actions::ProfilePatch;
 use ardia_state::downloads::{Download, DownloadState};
@@ -16,11 +15,13 @@ use gpui::{
     Size, TestAppContext, VisualTestContext, WindowAppearance, WindowHandle, point, px, size,
 };
 
-use super::support::{Browser, tab_row_selector};
+use super::a11y_scenes_onboarding as onboarding_scenes;
+use super::support::{Browser, FRAME, tab_row_selector};
 use crate::host::{AppIconChoice, LoginItemState, UpdateChannel, UpdaterState};
 use crate::host_data::{SyncStatus, SyncedProfile};
 use crate::look::Look;
 use crate::mock::MockUiHost;
+use crate::onboarding::flow::QuestionId;
 use crate::settings::SettingsWindowView;
 use crate::settings::panes as settings_panes;
 use crate::settings::rows::Pane;
@@ -29,7 +30,6 @@ use crate::{UiHost, bind_global_keybindings, open_settings_window};
 const NORMAL_TEXT_CONTRAST: f32 = 4.5;
 const LARGE_UI_CONTRAST: f32 = 3.0;
 const BOUNDS_TOLERANCE: f32 = 1.5;
-const FRAME: Duration = Duration::from_micros(16_667);
 
 const SATURATED_THEMES: [(&str, u32, &str); 10] = [
     ("bright-green-dark", 0x5BD982, "dark"),
@@ -1194,6 +1194,56 @@ fn the_app_icon_picker_says_so_when_the_desktop_keeps_its_own_window_icon(cx: &m
         staged.app_icon_note = Some("Ardia can't change its window icon on this desktop yet.");
     });
     assert_eq!(note_shown(cx), (true, true, true));
+}
+
+#[gpui::test]
+fn onboarding_app_icon_row_keeps_its_title_and_every_icon_inside_the_card(cx: &mut TestAppContext) {
+    let (host, handle) = onboarding_scenes::onboarding_window(cx);
+    let icons = stage_rich_app_icons(&host, 14);
+    onboarding_scenes::show_question(cx, handle, QuestionId::LookMore);
+    let _ = draw_and_measure_primitives(cx, handle.into());
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let bounds = |visual: &mut VisualTestContext, selector: &str| {
+        visual
+            .update(|window, _| window.debug_bounds(selector))
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+    };
+    let card = bounds(&mut visual, "onboarding-app-icon");
+    let title = bounds(&mut visual, "onboarding-app-icon:title");
+    let bar_title = bounds(&mut visual, "onboarding-bookmarks-bar:title");
+    let bar_choice = bounds(&mut visual, "onboarding-bookmarks-bar:0");
+    let mut violations = Vec::new();
+    if title.size.height > bar_title.size.height + px(BOUNDS_TOLERANCE) {
+        violations.push(format!(
+            "App icon title wraps: {:?} tall against one line of {:?}",
+            title.size, bar_title.size
+        ));
+    }
+    if let Err(err) = check_horizontal_containment("App icon title", title, card) {
+        violations.push(err);
+    }
+    for index in 0..icons.len() {
+        let label = format!("onboarding-app-icon:{index}");
+        let icon = bounds(&mut visual, &label);
+        if let Err(err) = check_horizontal_containment(&label, icon, card) {
+            violations.push(err);
+        }
+        if icon.top() < card.top() - px(BOUNDS_TOLERANCE)
+            || icon.bottom() > card.bottom() + px(BOUNDS_TOLERANCE)
+        {
+            violations.push(format!("{label}: {icon:?} spills out of the card {card:?}"));
+        }
+    }
+    let bar_title_middle = f32::from(bar_title.center().y);
+    let bar_choice_middle = f32::from(bar_choice.center().y);
+    if (bar_title_middle - bar_choice_middle).abs() > BOUNDS_TOLERANCE
+        || bar_choice.left() < bar_title.right()
+    {
+        violations.push(format!(
+            "Bookmarks bar title {bar_title:?} and choices {bar_choice:?} left one shared line"
+        ));
+    }
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
 }
 
 #[gpui::test]

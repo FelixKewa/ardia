@@ -1,41 +1,16 @@
-use std::collections::HashMap;
+use crate::events_pump::security_state;
+pub use ardia_webkit::page_events::*;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
-use ardia_engine::{BlockedPopup, DownloadItem, SecurityInfo, SecurityLevel, Services};
+use ardia_engine::{BlockedPopup, DownloadItem, SecurityInfo, Services};
 use ardia_state::actions::PageUpdate;
-use ardia_state::tabs::{SecurityState, Tab};
+use ardia_state::tabs::Tab;
 use ardia_state::{Action, TabId};
 use serde_json::Value;
 
 use super::{certs, downloads, page};
 use crate::coordinator::AppCoordinator;
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum PageEvent {
-    ExternalApp(Value),
-    PopupBlocked {
-        id: String,
-        url: String,
-        origin: String,
-    },
-    Security(Value),
-}
-
-fn securities() -> &'static Mutex<HashMap<TabId, Value>> {
-    static MAP: OnceLock<Mutex<HashMap<TabId, Value>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub fn security_state(level: SecurityLevel) -> SecurityState {
-    match level {
-        SecurityLevel::Secure => SecurityState::Secure,
-        SecurityLevel::Insecure | SecurityLevel::Mixed => SecurityState::Insecure,
-        SecurityLevel::CertificateError => SecurityState::Dangerous,
-        SecurityLevel::Local => SecurityState::Internal,
-        SecurityLevel::None | SecurityLevel::Unknown => SecurityState::Unknown,
-    }
-}
 
 fn resources_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -150,7 +125,7 @@ impl AppCoordinator {
         if !page::has(tab) {
             return None;
         }
-        let value = securities().lock().ok()?.get(tab).cloned()?;
+        let value = security(tab)?;
         serde_json::from_value(value).ok()
     }
 
@@ -189,9 +164,7 @@ impl AppCoordinator {
                 let level = serde_json::from_value::<SecurityInfo>(value.clone())
                     .map(|info| info.level)
                     .unwrap_or_default();
-                if let Ok(mut map) = securities().lock() {
-                    map.insert(tab.clone(), value);
-                }
+                remember_security(tab, value);
                 self.dispatch_quietly(Action::UpdatePage {
                     tab: tab.clone(),
                     update: PageUpdate {
@@ -233,15 +206,11 @@ impl AppCoordinator {
     }
 }
 
-pub fn forget_security(tab: &TabId) {
-    if let Ok(mut map) = securities().lock() {
-        map.remove(tab);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ardia_engine::SecurityLevel;
+    use ardia_state::tabs::SecurityState;
 
     #[test]
     fn security_levels_map_to_tab_states() {

@@ -1,16 +1,13 @@
-use std::time::Duration;
-
 use ardia_state::Action;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::Popover;
 use gpui::AppContext as _;
 use gpui::{TestAppContext, VisualTestContext};
 
-use super::support::Browser;
 use super::support::MacGlass;
+use super::support::{Browser, FRAME};
 use crate::msg::Msg;
 
-const FRAME: Duration = Duration::from_micros(16_667);
 const FRAMES: usize = 24;
 
 #[derive(Clone, Debug)]

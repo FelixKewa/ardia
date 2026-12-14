@@ -4,13 +4,9 @@ use ardia_state::settings::SettingsPatch;
 use ardia_state::{Action, TabId};
 use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, tab_selector as selector};
 use crate::UiHost;
 use crate::msg::{MenuTarget, Msg};
-
-fn selector(prefix: &str, tab: &TabId) -> &'static str {
-    Box::leak(format!("{prefix}:{}", tab.as_str()).into_boxed_str())
-}
 
 fn field(counts: &serde_json::Map<String, serde_json::Value>, name: &str) -> u64 {
     counts

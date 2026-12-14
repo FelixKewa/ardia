@@ -8,7 +8,6 @@ use crate::air_traffic::parse_match_pattern;
 pub const HOOKS_FILE: &str = "hooks.json";
 pub const APPROVALS_DOC: &str = "automation-approvals.json";
 pub const APPROVALS_VERSION: u64 = 1;
-pub const CONFIG_SOURCE: &str = "config.json";
 const MAX_HOOKS: usize = 200;
 const MAX_REWRITES: usize = 50;
 const MAX_DISMISSED: usize = 500;

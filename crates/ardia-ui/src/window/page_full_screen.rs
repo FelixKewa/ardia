@@ -2,6 +2,8 @@ use std::time::{Duration, Instant};
 
 use ardia_state::TabId;
 
+use crate::sidebar::motion_clock;
+
 const ASK_LIMIT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,7 +218,7 @@ pub struct CoverTurns {
 
 impl CoverTurns {
     pub fn note_page(&mut self, page: Option<&TabId>) {
-        self.note_page_at(page, Instant::now(), ardia_telemetry::consent_now());
+        self.note_page_at(page, motion_clock::now(), ardia_telemetry::consent_now());
     }
 
     pub fn note_page_at(

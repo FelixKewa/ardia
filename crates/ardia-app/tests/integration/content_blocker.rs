@@ -4,32 +4,29 @@ use std::time::{Duration, Instant};
 use ardia_app::{AppCoordinator, CoordinatorConfig};
 use ardia_engine::mock::MockCall;
 use ardia_engine::{BrowserEngine, MockBrowserEngine};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
-use ardia_state::{BrowserState, BrowserStore};
 use ardia_ui::UiHost;
 use ardia_ui::site::model::{ContentBlockerCommand, ReloadBlocker};
 use serde_json::{Value, json};
 
-fn fresh_store() -> Arc<BrowserStore> {
-    Arc::new(BrowserStore::in_memory(
-        BrowserState::from_session(
-            SessionData::fresh(LoadOptions::default()),
-            1_795_000_000_000,
-        ),
-        IdGen::with_launch("blocker"),
-    ))
-}
+use crate::common::{fresh_store, pump_until};
 
-fn scratch_extension() -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!("ardia-blocker-it-{}", std::process::id()));
-    let ext = root.join("Extensions").join("ublock");
+fn scratch_extension() -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("extension directory");
+    let ext = extension_path(&root);
     std::fs::create_dir_all(&ext).expect("scratch dir");
     std::fs::write(ext.join("manifest.json"), r#"{"version": "1.77.0"}"#).expect("manifest");
-    ext
+    root
 }
 
-fn harness() -> (Arc<MockBrowserEngine>, Arc<AppCoordinator>) {
+fn extension_path(root: &tempfile::TempDir) -> std::path::PathBuf {
+    root.path().join("Extensions").join("ublock")
+}
+
+fn harness() -> (
+    Arc<MockBrowserEngine>,
+    Arc<AppCoordinator>,
+    tempfile::TempDir,
+) {
     let engine = Arc::new(MockBrowserEngine::started());
     let allowed = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
     let seen = Arc::clone(&allowed);
@@ -50,25 +47,21 @@ fn harness() -> (Arc<MockBrowserEngine>, Arc<AppCoordinator>) {
         Ok(Some(json!({"value": Value::Null})))
     });
     let shared: Arc<dyn BrowserEngine> = engine.clone();
-    let app = AppCoordinator::new(fresh_store(), shared, CoordinatorConfig::default());
-    app.set_content_blocker_extension(Some(scratch_extension()));
+    let app = AppCoordinator::new(
+        Arc::new(fresh_store("blocker")),
+        shared,
+        CoordinatorConfig::default(),
+    );
+    let extension = scratch_extension();
+    app.set_content_blocker_extension(Some(extension_path(&extension)));
     app.start();
     app.pump();
-    (engine, app)
-}
-
-fn pump_until(app: &AppCoordinator, done: impl Fn(&AppCoordinator) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !done(app) {
-        assert!(Instant::now() < deadline, "timed out waiting");
-        app.pump();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    (engine, app, extension)
 }
 
 #[test]
 fn the_blocker_reads_state_through_its_hidden_extension_page() {
-    let (engine, app) = harness();
+    let (engine, app, _extension) = harness();
     app.refresh_content_blocker();
     pump_until(&app, |app| app.content_blocker().is_some());
     let view = app.content_blocker().expect("a state");
@@ -83,7 +76,7 @@ fn the_blocker_reads_state_through_its_hidden_extension_page() {
 
 #[test]
 fn allowing_a_site_writes_the_whitelist_and_refreshes_the_state() {
-    let (_engine, app) = harness();
+    let (_engine, app, _extension) = harness();
     let asked = app.content_blocker_command(ContentBlockerCommand::SetAllowed {
         host: "News.Example".into(),
         allowed: true,
@@ -106,7 +99,7 @@ fn allowing_a_site_writes_the_whitelist_and_refreshes_the_state() {
 
 #[test]
 fn the_hidden_blocker_window_closes_once_its_page_goes_idle() {
-    let (engine, app) = harness();
+    let (engine, app, _extension) = harness();
     app.set_content_blocker_idle(Duration::from_millis(20));
     app.refresh_content_blocker();
     pump_until(&app, |app| app.content_blocker().is_some());
@@ -172,8 +165,13 @@ fn settings_reads_my_filters_and_saves_them_only_over_what_it_read() {
         Ok(Some(json!({"value": Value::Null})))
     });
     let shared: Arc<dyn BrowserEngine> = engine;
-    let app = AppCoordinator::new(fresh_store(), shared, CoordinatorConfig::default());
-    app.set_content_blocker_extension(Some(scratch_extension()));
+    let app = AppCoordinator::new(
+        Arc::new(fresh_store("blocker")),
+        shared,
+        CoordinatorConfig::default(),
+    );
+    let extension = scratch_extension();
+    app.set_content_blocker_extension(Some(extension_path(&extension)));
     app.start();
     let profile =
         ardia_state::ProfileId::from(app.store().snapshot().settings.default_profile_id.clone());
@@ -206,13 +204,16 @@ fn settings_reads_my_filters_and_saves_them_only_over_what_it_read() {
     assert!(saves[0].contains("const savedHidingRule"));
 }
 
-const LAUNCH_READS: usize = ardia_app::content_blocker::LAUNCH_READS as usize;
+use ardia_app::content_blocker::{LAUNCH_READ_FOR, LAUNCH_READ_LONGEST_WAIT};
 
 struct SlowLaunch {
+    extension: Option<tempfile::TempDir>,
     app: Arc<AppCoordinator>,
     reads: Arc<std::sync::atomic::AtomicUsize>,
     answers_from: Arc<std::sync::atomic::AtomicUsize>,
     now: Arc<parking_lot::Mutex<Instant>>,
+    started: Instant,
+    ready_at: Arc<parking_lot::Mutex<Option<Instant>>>,
 }
 
 impl SlowLaunch {
@@ -220,12 +221,16 @@ impl SlowLaunch {
         SlowLaunch::with_extension(answers_from, Some(scratch_extension()))
     }
 
-    fn with_extension(answers_from: usize, extension: Option<std::path::PathBuf>) -> SlowLaunch {
+    fn with_extension(answers_from: usize, extension: Option<tempfile::TempDir>) -> SlowLaunch {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let engine = Arc::new(MockBrowserEngine::started());
         let reads = Arc::new(AtomicUsize::new(0));
         let answers_from = Arc::new(AtomicUsize::new(answers_from));
         let (counted, threshold) = (Arc::clone(&reads), Arc::clone(&answers_from));
+        let started = Instant::now();
+        let now = Arc::new(parking_lot::Mutex::new(started));
+        let ready_at = Arc::new(parking_lot::Mutex::new(None::<Instant>));
+        let (clock, wakes) = (Arc::clone(&now), Arc::clone(&ready_at));
         engine.set_evaluator(move |_, code| {
             if !code.contains("chrome-extension://") {
                 return Ok(None);
@@ -234,7 +239,8 @@ impl SlowLaunch {
                 return Ok(Some(json!({"value": Value::Null})));
             }
             let read = counted.fetch_add(1, Ordering::SeqCst) + 1;
-            if read < threshold.load(Ordering::SeqCst) {
+            let asleep = wakes.lock().is_some_and(|at| *clock.lock() < at);
+            if read < threshold.load(Ordering::SeqCst) || asleep {
                 return Ok(Some(
                     json!({"error": format!("uBlock Origin: timed out ({read})")}),
                 ));
@@ -245,16 +251,24 @@ impl SlowLaunch {
             }})))
         });
         let shared: Arc<dyn BrowserEngine> = engine;
-        let app = AppCoordinator::new(fresh_store(), shared, CoordinatorConfig::default());
-        let now = Arc::new(parking_lot::Mutex::new(Instant::now()));
+        let app = AppCoordinator::new(
+            Arc::new(fresh_store("blocker")),
+            shared,
+            CoordinatorConfig::default(),
+        );
         let launch = SlowLaunch {
+            extension,
             app,
             reads,
             answers_from,
             now,
+            started,
+            ready_at,
         };
         launch.hold_clock();
-        launch.app.set_content_blocker_extension(extension);
+        launch
+            .app
+            .set_content_blocker_extension(launch.extension.as_ref().map(extension_path));
         launch.app.start();
         launch
     }
@@ -267,6 +281,67 @@ impl SlowLaunch {
     fn advance(&self, by: Duration) {
         *self.now.lock() += by;
         self.hold_clock();
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.now.lock().saturating_duration_since(self.started)
+    }
+
+    fn wakes_after(&self, after: Duration) {
+        *self.ready_at.lock() = Some(self.started + after);
+    }
+
+    fn wait_for_next_launch_read(&self) -> Option<Instant> {
+        pump_until(&self.app, |app| {
+            app.poll_parked();
+            self.next_launch_read().is_some() || !app.content_blocker_launch_reading()
+        });
+        self.next_launch_read()
+    }
+
+    fn next_launch_read(&self) -> Option<Instant> {
+        let now = *self.now.lock();
+        self.app
+            .content_blocker_launch_read_due()
+            .filter(|due| *due > now)
+    }
+
+    fn run_launch_read(&self) -> Vec<(Duration, bool)> {
+        let mut timeline = Vec::new();
+        self.wait(|view| view.stats.error.is_some() || view.stats.ready);
+        loop {
+            let ready = self
+                .app
+                .content_blocker()
+                .is_some_and(|view| view.stats.ready && view.stats.error.is_none());
+            timeline.push((self.elapsed(), ready));
+            let Some(due) = self.wait_for_next_launch_read() else {
+                return timeline;
+            };
+            let read = self.reads();
+            *self.now.lock() = due;
+            self.hold_clock();
+            pump_until(&self.app, |app| {
+                app.poll_parked();
+                self.reads() > read || !app.content_blocker_launch_reading()
+            });
+            self.wait(|view| {
+                view.stats.ready
+                    || view.stats.error.as_deref()
+                        == Some(format!("uBlock Origin: timed out ({})", self.reads()).as_str())
+            });
+        }
+    }
+
+    fn settings_available(&self) -> bool {
+        let view = self.app.content_blocker();
+        ardia_app::control_ops::features::blocker_row(view.as_ref())["settingsAvailable"] == true
+    }
+
+    fn features_status(&self) -> Value {
+        let method = ardia_app::control_ops::table::find("features.status").expect("listed");
+        ardia_app::control_ops::table::answer_now(&self.app, 0, method, &json!({}))
+            .expect("features.status answers")
     }
 
     fn reads(&self) -> usize {
@@ -310,22 +385,67 @@ fn settings_shows_a_blocker_that_answers_only_after_the_launch_read_timed_out() 
 }
 
 #[test]
+fn a_blocker_that_wakes_after_a_rosetta_cold_start_reaches_settings_from_the_launch_read() {
+    let launch = SlowLaunch::start(0);
+    launch.wakes_after(Duration::from_secs(60));
+    let timeline = launch.run_launch_read();
+    let reads: Vec<String> = timeline
+        .iter()
+        .map(|(at, ready)| {
+            format!(
+                "{}s:{}",
+                at.as_secs(),
+                if *ready { "ready" } else { "unavailable" }
+            )
+        })
+        .collect();
+    eprintln!("launch read timeline: {}", reads.join(" "));
+    let (last, ready) = *timeline.last().expect("read at least once");
+    assert!(
+        ready,
+        "the launch read gave up at {}s with uBlock Origin ready at 60s: {reads:?}",
+        last.as_secs()
+    );
+    assert!(
+        last >= Duration::from_secs(60) && last <= Duration::from_secs(68),
+        "{reads:?}"
+    );
+    assert!(launch.settings_available());
+    assert_eq!(
+        launch.features_status()["adBlocker"]["settingsAvailable"],
+        true
+    );
+    launch.wait_for_launch_read_to_end();
+}
+
+#[test]
 fn the_launch_read_stops_asking_a_blocker_that_never_answers() {
     let launch = SlowLaunch::start(usize::MAX);
-    for read in 1..=LAUNCH_READS {
-        launch.wait_for_failed_read(read);
-        assert_eq!(launch.reads(), read);
-        launch.advance(Duration::from_secs(60));
-    }
+    let timeline = launch.run_launch_read();
+    let (last, ready) = *timeline.last().expect("read at least once");
+    assert!(!ready);
+    assert!(last >= LAUNCH_READ_FOR, "gave up at {}s", last.as_secs());
+    assert!(
+        last < LAUNCH_READ_FOR + LAUNCH_READ_LONGEST_WAIT,
+        "gave up at {}s",
+        last.as_secs()
+    );
     launch.wait_for_launch_read_to_end();
-    assert_eq!(launch.reads(), LAUNCH_READS);
+    let reads = launch.reads();
+    assert_eq!(reads, timeline.len());
+    assert!(reads <= 30, "{reads} reads in {}s", last.as_secs());
+    assert_eq!(
+        launch.features_status()["adBlocker"]["error"],
+        "unavailable"
+    );
+    assert_eq!(launch.reads(), reads, "features.status only reports");
 
     launch
         .answers_from
         .store(0, std::sync::atomic::Ordering::SeqCst);
     launch.app.refresh_content_blocker();
     launch.wait_until_ready();
-    assert_eq!(launch.reads(), LAUNCH_READS + 1);
+    assert_eq!(launch.reads(), reads + 1);
 }
 
 #[test]

@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import * as barNavLayout from "../../lib/barNavLayout.ts";
 import { contrastBetween, parseColor, toHex } from "../../lib/color.ts";
 import { menuTint } from "../../lib/menuTint.ts";
 import { compositeOver, inkContrastOverGray, PLATE_INK, READABLE_GLYPH, READABLE_TEXT } from "../../lib/readableInk.ts";
@@ -322,6 +323,8 @@ test("FloatingBar separates collapse merge travel and search return travel onto 
         useAnimatedProps: (fn: () => unknown) => fn(),
         useAnimatedStyle: (fn: () => unknown) => fn(),
         useSharedValue: <T,>(value: T) => ({ value }),
+        withSpring: <T,>(value: T) => value,
+        withTiming: <T,>(value: T) => value,
       },
       "react-native-gesture-handler": {
         Gesture: { LongPress: gestureChain, Tap: gestureChain, Manual: gestureChain, Race: () => ({}) },
@@ -379,11 +382,12 @@ test("FloatingBar separates collapse merge travel and search return travel onto 
         BarPlusGlyph: Stub("BarPlusGlyph"),
         capsule: (size: number) => size / 2,
         chromeLayout: { barCastsShadow: true, barSideInset: 16 },
-        floatingBarLayout: { control: 48, gap: 12, menuSymbol: 18, siteIcon: 14, addressSpacing: 8, addressLead: 14 },
+        floatingBarLayout: { control: 48, gap: 12, glyph: 19, menuSymbol: 18, siteIcon: 14, addressSpacing: 8, addressLead: 14 },
         LoadWash: Stub("LoadWash"),
         PlateInk: Stub("PlateInk"),
         PressInPlace: Stub("PressInPlace"),
         Symbol: Stub("Symbol"),
+        tabsMotion: { barCollapse: {}, barCollapseReduced: 150 },
         useReduceMotion: () => options.reduceMotion,
         useWashTint: () => "rgba(0,0,0,0.08)",
       },
@@ -402,6 +406,7 @@ test("FloatingBar separates collapse merge travel and search return travel onto 
       "./PagePull": { PullGhost: Stub("PullGhost"), PullGlyphs: Stub("PullGlyphs") },
       "../tabs/DeckBarGlyphs": { DeckLeadingGlyph: Stub("DeckLeadingGlyph"), PlusGlyph: Stub("PlusGlyph"), SearchTabsGlyph: Stub("SearchTabsGlyph"), SearchTabsGlyphs: Stub("SearchTabsGlyphs") },
       "../../lib/bottomBarSpan": { DUO_PLUS_ABOVE: 54 },
+      "../../lib/barNavLayout": barNavLayout,
       "../../lib/sharedWords": { pageWords: { untitledTab: "Untitled" } },
       "./BarGlass": {
         BarGlass: Stub("BarGlass"),
@@ -420,13 +425,15 @@ test("FloatingBar separates collapse merge travel and search return travel onto 
       order: [tab],
       roles: {},
       dark: false,
-      showsPlus: true,
+      canGoBack: false,
+      canGoForward: false,
       fold: { progress: { value: options.foldProgress }, glass: true },
       onTabs: () => undefined,
       onTabsMenu: () => undefined,
       onStep: () => undefined,
       onAddress: () => undefined,
-      onPlus: () => undefined,
+      onBack: () => undefined,
+      onForward: () => undefined,
       onMore: () => undefined,
     });
   };
@@ -698,7 +705,6 @@ test("ChromeSurface solid fallback composites glassTint cleanly with distinct re
     },
     "react-native": {
       Platform: { OS: "ios" },
-      Pressable: Stub("Pressable"),
       StyleSheet: { absoluteFill: { position: "absolute" }, create: <T,>(s: T) => s },
       View,
     },
@@ -714,7 +720,7 @@ test("ChromeSurface solid fallback composites glassTint cleanly with distinct re
       useProfileLook: () => ({ preset: "purple", swatch: "#B059EE", tint: "#B059EE", isNeutral: false, theme: [], darkTheme: null, custom: null }),
       useTheme: () => currentTheme,
     },
-    "./pressFeedback": { usePressStyle: () => ({}) },
+    "./Press": { Press: Stub("Press") },
     "./PlateGlyphs": { PlateSymbol: Stub("PlateSymbol") },
     "./tokens": {
       capsule: (n: number) => n / 2,

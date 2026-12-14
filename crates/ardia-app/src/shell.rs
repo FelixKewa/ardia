@@ -6,13 +6,14 @@ use std::sync::Arc;
 use ardia_state::WindowId;
 use ardia_state::windows::WindowKind;
 use ardia_ui::{OpenWindowTarget, UiHost, UtilityWindowKind};
-use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
+use futures::{AsyncReadExt as _, FutureExt as _, StreamExt, future::BoxFuture};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, ExternalWindowHandle,
     IntoElement, ParentElement, Render, SharedString, Styled, TitlebarOptions, Window,
     WindowBounds, WindowOptions, div, px, rgb, size,
 };
+use http_client::{AsyncBody, Request, Response};
 
 use crate::coordinator::{AppCoordinator, HostedWindow, Presentation, ShellEffect};
 
@@ -85,7 +86,6 @@ pub fn open_placeholder(
     title: &str,
     host: Option<ExternalWindowHandle>,
 ) -> anyhow::Result<AnyWindowHandle> {
-    let background = coordinator.config().background;
     let bounds = host
         .is_none()
         .then(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1100.), px(740.)), cx)));
@@ -95,9 +95,10 @@ pub fn open_placeholder(
             title: Some(SharedString::from(title.to_owned())),
             ..TitlebarOptions::default()
         }),
-        focus: !background,
+        focus: !coordinator.config().background,
         show: true,
         host_window: host,
+        app_id: Some(ardia_ui::window::WindowClass::Main.app_id()),
         ..WindowOptions::default()
     };
     let view = PlaceholderView {
@@ -161,15 +162,7 @@ pub struct Shell {
     interface_scale: f32,
 }
 
-fn utility_title(kind: UtilityWindowKind) -> &'static str {
-    ardia_ui::i18n::t(match kind {
-        UtilityWindowKind::Settings => "Settings",
-        UtilityWindowKind::Import => "Import",
-        UtilityWindowKind::Onboarding => "Welcome to Ardia",
-        UtilityWindowKind::Intro => "Ardia",
-        UtilityWindowKind::PluginInspector => ardia_ui::plugins::inspector::TITLE,
-    })
-}
+mod utility;
 
 impl Shell {
     pub fn new(coordinator: Arc<AppCoordinator>, mode: ShellMode) -> Self {
@@ -325,6 +318,9 @@ impl Shell {
                 self.onboarding_waits = Some(kind);
             }
             ShellEffect::OpenUtility(kind) => self.open_utility(kind, cx),
+            ShellEffect::OpenOnboardingPicker => {
+                self.show_utility(UtilityWindowKind::Onboarding, cx)
+            }
             ShellEffect::UtilityCommand { kind, command } => {
                 if let Some(handle) = self.utility.get(&kind).copied() {
                     let ran = handle.update(cx, |_, window, cx| {
@@ -360,6 +356,34 @@ impl Shell {
                         });
                 }
             }
+            ShellEffect::ChoosePath { id, request } => {
+                if self.coordinator.pending_path_picker(id) {
+                    let picker = request.picker();
+                    let picked: futures::future::LocalBoxFuture<
+                        'static,
+                        crate::path_picker::Picked,
+                    > = match request.open_options() {
+                        Some(options) => Box::pin(ardia_ui::file_prompt::picked_path(
+                            cx.prompt_for_paths(options),
+                        )),
+                        None => Box::pin(ardia_ui::file_prompt::picked_new_path(
+                            cx.prompt_for_new_path(
+                                &crate::path_picker::save_folder(),
+                                request.suggested_name(),
+                            ),
+                        )),
+                    };
+                    let coordinator = self.coordinator.clone();
+                    self.coordinator
+                        .spawn_under(crate::counted::token(), async move {
+                            let picked = picked.await;
+                            if let Err(problem) = &picked {
+                                log::error!("the {picker} picker {problem}");
+                            }
+                            coordinator.answer_path_picker(id, picked);
+                        });
+                }
+            }
             ShellEffect::OpenPluginSettings(name) => {
                 ardia_ui::settings::request_plugin_page(&name, cx);
                 self.open_utility(UtilityWindowKind::Settings, cx);
@@ -378,13 +402,7 @@ impl Shell {
                 let prompt = shown.and_then(|handle| {
                     handle
                         .update(cx, |_, window, cx| {
-                            window.prompt(
-                                gpui::PromptLevel::Warning,
-                                &request.title,
-                                Some(&request.message),
-                                &[request.confirm.as_str(), request.cancel.as_str()],
-                                cx,
-                            )
+                            request.prompt().show(window, cx, &request.title)
                         })
                         .ok()
                 });
@@ -393,12 +411,15 @@ impl Shell {
                 match prompt {
                     Some(prompt) => cx
                         .spawn(async move |_| {
-                            let chose = prompt.await.is_ok_and(|choice| choice == 0);
+                            let answered = prompt.await;
                             let _counting = carried.enter();
-                            coordinator.answer_confirm(id, chose)
+                            match answered {
+                                Ok(choice) => coordinator.answer_confirm(id, choice == 0),
+                                Err(_) => coordinator.unanswered_confirm(id),
+                            }
                         })
                         .detach(),
-                    None => coordinator.answer_confirm(id, false),
+                    None => coordinator.unanswered_confirm(id),
                 }
             }
             ShellEffect::ConfirmCloseWithDownloads {
@@ -926,7 +947,7 @@ impl Shell {
         }
     }
 
-    fn open_utility(&mut self, kind: UtilityWindowKind, cx: &mut App) {
+    fn show_utility(&mut self, kind: UtilityWindowKind, cx: &mut App) {
         if let Some(handle) = self.utility.get(&kind).copied() {
             let background = self.coordinator.config().background;
             if ardia_ui::bring_forward_utility(handle, !background, cx) {
@@ -952,7 +973,7 @@ impl Shell {
             }
             UtilityWindowKind::Settings => ardia_ui::open_settings_window(ui, cx),
             UtilityWindowKind::Import => ardia_ui::open_import_window(ui, cx),
-            UtilityWindowKind::Onboarding => ardia_ui::open_onboarding_window(ui, cx),
+            UtilityWindowKind::Onboarding => ardia_ui::open_onboarding_picker(ui, cx),
             UtilityWindowKind::Intro => ardia_ui::open_intro_window(ui, cx),
             UtilityWindowKind::PluginInspector => ardia_ui::open_plugin_inspector_window(cx),
         };
@@ -979,7 +1000,7 @@ impl Shell {
             }
             Err(problem) => {
                 log::info!("ardia-ui didn't open {kind:?} ({problem}), so a placeholder stands in");
-                match open_placeholder(cx, &self.coordinator, None, utility_title(kind), None) {
+                match open_placeholder(cx, &self.coordinator, None, utility::title(kind), None) {
                     Ok(handle) => {
                         let _ = handle.update(cx, |_, window, _| float_utility(window, kind));
                         handle
@@ -1368,8 +1389,7 @@ impl ImageFetchLimiter {
         })
     }
 
-    pub(crate) fn acquire(self: &Arc<Self>) -> futures::future::BoxFuture<'static, ImageFetchSlot> {
-        use futures::FutureExt as _;
+    pub(crate) fn acquire(self: &Arc<Self>) -> BoxFuture<'static, ImageFetchSlot> {
         let mut state = self.state.lock();
         if state.active < self.max {
             state.active += 1;
@@ -1420,43 +1440,42 @@ impl ImageFetchLimiter {
     }
 }
 
+type ImageClient = Arc<dyn http_client::HttpClient>;
+
 struct BoundedImageHttpClient {
-    inner: Arc<dyn http_client::HttpClient>,
+    inner: futures::future::Shared<BoxFuture<'static, ImageClient>>,
     limiter: Arc<ImageFetchLimiter>,
     max_bytes: usize,
     timeout: std::time::Duration,
 }
 
 impl BoundedImageHttpClient {
-    fn new(inner: Arc<dyn http_client::HttpClient>) -> Self {
-        Self::with_limits_and_timeout(
-            inner,
-            MAX_IN_FLIGHT_GPUI_HTTP,
-            MAX_GPUI_IMAGE_BYTES,
-            GPUI_IMAGE_TIMEOUT,
-        )
+    fn new(init: impl Future<Output = ImageClient> + Send + 'static) -> Self {
+        Self {
+            inner: init.boxed().shared(),
+            limiter: ImageFetchLimiter::new(MAX_IN_FLIGHT_GPUI_HTTP),
+            max_bytes: MAX_GPUI_IMAGE_BYTES,
+            timeout: GPUI_IMAGE_TIMEOUT,
+        }
     }
 
     #[cfg(test)]
-    fn with_limits(
-        inner: Arc<dyn http_client::HttpClient>,
-        max_in_flight: usize,
-        max_bytes: usize,
-    ) -> Self {
+    fn with_limits(inner: ImageClient, max_in_flight: usize, max_bytes: usize) -> Self {
         Self::with_limits_and_timeout(inner, max_in_flight, max_bytes, GPUI_IMAGE_TIMEOUT)
     }
 
+    #[cfg(test)]
     fn with_limits_and_timeout(
-        inner: Arc<dyn http_client::HttpClient>,
+        inner: ImageClient,
         max_in_flight: usize,
         max_bytes: usize,
         timeout: std::time::Duration,
     ) -> Self {
         Self {
-            inner,
             limiter: ImageFetchLimiter::new(max_in_flight),
             max_bytes,
             timeout,
+            ..Self::new(std::future::ready(inner))
         }
     }
 }
@@ -1511,16 +1530,12 @@ fn validate_redirect_target(
 impl http_client::HttpClient for BoundedImageHttpClient {
     fn send(
         &self,
-        mut req: http_client::Request<http_client::AsyncBody>,
-    ) -> futures::future::BoxFuture<
-        'static,
-        anyhow::Result<http_client::Response<http_client::AsyncBody>>,
-    > {
-        use futures::{AsyncReadExt as _, FutureExt as _};
+        mut req: Request<AsyncBody>,
+    ) -> BoxFuture<'static, anyhow::Result<Response<AsyncBody>>> {
         use http_client::{HttpRequestExt as _, RedirectPolicy};
 
         let limiter = Arc::clone(&self.limiter);
-        let inner = Arc::clone(&self.inner);
+        let inner = self.inner.clone();
         let max_bytes = self.max_bytes;
         let requested_policy = req
             .extensions()
@@ -1554,6 +1569,7 @@ impl http_client::HttpClient for BoundedImageHttpClient {
                     .host_str()
                     .ok_or_else(|| anyhow::anyhow!("image url missing host"))?
                     .to_ascii_lowercase();
+                let inner = inner.await;
                 let mut current_req = req;
                 let response = {
                     let mut hop = 0usize;
@@ -1579,7 +1595,7 @@ impl http_client::HttpClient for BoundedImageHttpClient {
                             if matches!(status.as_u16(), 301..=303) {
                                 method = http_client::Method::GET;
                             }
-                            let mut builder = http_client::Request::builder()
+                            let mut builder = Request::builder()
                                 .method(method.clone())
                                 .uri(next_url.as_str())
                                 .follow_redirects(RedirectPolicy::NoFollow)
@@ -1589,7 +1605,7 @@ impl http_client::HttpClient for BoundedImageHttpClient {
                                     headers.append(name.clone(), value.clone());
                                 }
                             }
-                            current_req = builder.body(http_client::AsyncBody::empty())?;
+                            current_req = builder.body(AsyncBody::empty())?;
                             current_url = next_url;
                             hop += 1;
                             continue;
@@ -1617,10 +1633,7 @@ impl http_client::HttpClient for BoundedImageHttpClient {
                 if parts.status.is_success() {
                     check_decoded_image_dimensions(&bytes)?;
                 }
-                Ok(http_client::Response::from_parts(
-                    parts,
-                    http_client::AsyncBody::from(bytes),
-                ))
+                Ok(Response::from_parts(parts, AsyncBody::from(bytes)))
             };
             let deadline = crate::counted::sleep_under("image-fetch-timeout", effective_timeout);
             futures::select! {
@@ -1632,13 +1645,16 @@ impl http_client::HttpClient for BoundedImageHttpClient {
     }
 
     fn user_agent(&self) -> Option<&http_client::http::HeaderValue> {
-        self.inner.user_agent()
+        self.inner.peek().and_then(|client| client.user_agent())
     }
 
     fn proxy(&self) -> Option<&http_client::Url> {
-        self.inner.proxy()
+        self.inner.peek().and_then(|client| client.proxy())
     }
 }
+
+pub const WINDOWS_APP_ID: &str = "Ardia.Browser";
+pub const WINDOWS_APP_NAME: &str = "Ardia";
 
 pub fn install(
     cx: &mut App,
@@ -1646,10 +1662,20 @@ pub fn install(
     mut wakes: UnboundedReceiver<()>,
     mode: ShellMode,
 ) {
+    #[cfg(target_os = "windows")]
+    cx.set_app_identity(WINDOWS_APP_ID, WINDOWS_APP_NAME);
     let agent = format!("Ardia/{}", crate::cli::current_app_version());
-    if let Ok(client) = reqwest_client::ReqwestClient::user_agent(&agent) {
-        cx.set_http_client(Arc::new(BoundedImageHttpClient::new(Arc::new(client))));
-    }
+    let executor = cx.background_executor().clone();
+    let fallback = cx.http_client();
+    cx.set_http_client(Arc::new(BoundedImageHttpClient::new(async move {
+        executor
+            .spawn(async move {
+                reqwest_client::ReqwestClient::user_agent(&agent)
+                    .map(|client| Arc::new(client) as ImageClient)
+                    .unwrap_or(fallback)
+            })
+            .await
+    })));
     prewarm_ui_fonts(cx);
     if let Some(dir) = coordinator.config().data_dir.as_deref() {
         crate::symbols::warm_from_last_launch(dir);
@@ -2127,6 +2153,26 @@ fn app_window_surface(
 #[cfg(test)]
 mod tests {
     use super::DownloadsQuestion;
+
+    #[test]
+    fn windows_claims_its_app_id_before_any_window_opens() {
+        assert_eq!(super::WINDOWS_APP_ID, "Ardia.Browser");
+        let shell = include_str!("shell.rs");
+        let install = &shell[shell.find(concat!("pub fn ", "install(")).expect("install")..];
+        let claim = install
+            .find(concat!(
+                "cx.set_app_identity(",
+                "WINDOWS_APP_ID, WINDOWS_APP_NAME)"
+            ))
+            .expect("install claims the Windows app id");
+        let first_line = install.find(") {\n").expect("the body") + 4;
+        assert!(
+            install[first_line..claim]
+                .trim()
+                .starts_with(concat!("#[cfg(target_os = ", "\"windows\")]")),
+            "the app id is the first thing install sets, before any window or icon"
+        );
+    }
 
     #[test]
     fn only_a_shown_floating_window_that_is_not_ardias_own_counts_as_floating() {
@@ -2778,6 +2824,50 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[gpui::test]
+    fn a_pump_coalesces_tab_switches_into_the_final_tabs_menu(cx: &mut gpui::TestAppContext) {
+        use ardia_state::actions::{Action, PageUpdate};
+
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let world = crate::tab_lifecycle::tests::World::new(2);
+        let app = &world.app;
+        let mut shell = super::Shell::new(app.clone(), super::ShellMode::Standalone);
+        app.dispatch_quietly(Action::UpdatePage {
+            tab: world.hidden[1].clone(),
+            update: PageUpdate {
+                loading: Some(true),
+                ..PageUpdate::default()
+            },
+        });
+        cx.update(|cx| shell.run_pump(cx));
+        cx.update(|cx| shell.run_pump(cx));
+        let before = shell.menu_rebuilds();
+        let signature = shell.menu_signature;
+        for tab in world.hidden {
+            app.post(move |app| {
+                app.dispatch_action(Action::ActivateTab { tab }).unwrap();
+            });
+        }
+        cx.update(|cx| shell.run_pump(cx));
+        assert_eq!(shell.menu_rebuilds(), before + 1);
+        assert_ne!(shell.menu_signature, signature);
+        let menus = cx.update(|cx| cx.get_menus().expect("installed menu bar"));
+        let stop_disabled = menus.iter().flat_map(|menu| &menu.items).find_map(|item| {
+            let gpui::OwnedMenuItem::Action {
+                action, disabled, ..
+            } = item
+            else {
+                return None;
+            };
+            let command = action.as_any().downcast_ref::<super::MenuCommand>()?;
+            (command.command == "stop").then_some(*disabled)
+        });
+        assert_eq!(stop_disabled, Some(false));
+        cx.update(|cx| shell.run_pump(cx));
+        assert_eq!(shell.menu_rebuilds(), before + 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
     fn sync_menu_skips_scroll_progress_ticks_and_updates_on_real_changes(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -3340,6 +3430,43 @@ mod tests {
             );
         });
         assert!(!shell.menu_sync_deferred());
+    }
+
+    #[test]
+    fn launch_image_client_waits_for_a_valid_request_and_shares_initialization() {
+        use futures::FutureExt as _;
+        use http_client::{AsyncBody, HttpClient as _};
+        use std::sync::Arc;
+
+        let (started, mut starting) = futures::channel::oneshot::channel();
+        let (ready, wait) = futures::channel::oneshot::channel();
+        let client = super::BoundedImageHttpClient::new(async move {
+            started.send(()).unwrap();
+            wait.await.unwrap();
+            Arc::new(http_client::BlockedHttpClient) as super::ImageClient
+        });
+        let request = || client.get("https://example.com/image", AsyncBody::empty(), false);
+        assert!(client.user_agent().is_none());
+        assert!(client.proxy().is_none());
+        let invalid = client.get("file:///image", AsyncBody::empty(), false);
+        assert!(invalid.now_or_never().unwrap().is_err());
+        assert_eq!(starting.try_recv().unwrap(), None);
+
+        let mut first = request();
+        let mut second = request();
+        assert!(first.as_mut().now_or_never().is_none());
+        assert_eq!(starting.try_recv().unwrap(), Some(()));
+        assert!(second.as_mut().now_or_never().is_none());
+        drop(first);
+        ready.send(()).unwrap();
+        for response in [second, request()] {
+            let error = futures::executor::block_on(response).err().unwrap();
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        assert!(client.inner.peek().is_some());
     }
 
     #[test]

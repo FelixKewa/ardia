@@ -10,9 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ContentMask, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
-    LayoutId, Pixels, SharedString, Style, TimedTransformation, Transformation,
-    TransformationMatrix, Window, size,
+    App, Bounds, ContentMask, Element, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels,
+    SharedString, Style, TimedTransformation, Transformation, TransformationMatrix, Window, size,
 };
 
 macro_rules! glyph {
@@ -109,6 +108,8 @@ icons! {
     Clipboard => "clipboard", "<rect x=\"3.25\" y=\"2.75\" width=\"9.5\" height=\"11.5\" rx=\"1.75\"/><path d=\"M6 2.75h4v1.5H6Z\"/>";
     Cast => "airplayvideo", "<path d=\"M3.75 11.25h-.5a1.5 1.5 0 0 1-1.5-1.5v-6a1.5 1.5 0 0 1 1.5-1.5h9.5a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5h-.5\"/><path d=\"M5.5 13.75h5L8 11Z\" fill=\"#000\"/>";
     PictureInPicture => "pip", "<rect x=\"1.75\" y=\"2.75\" width=\"12.5\" height=\"10.5\" rx=\"2\"/><rect x=\"8\" y=\"8\" width=\"4.25\" height=\"3.25\" rx=\".75\" fill=\"#000\"/>";
+    PipEnter => "pip.enter", "<rect x=\"1.75\" y=\"2.75\" width=\"12.5\" height=\"10.5\" rx=\"2\"/><rect x=\"8.75\" y=\"8.25\" width=\"3.5\" height=\"3\" rx=\".75\" fill=\"#000\"/><path d=\"M4.5 5.25 7.25 8M7.25 5.75V8H5\"/>";
+    PipExit => "pip.exit", "<rect x=\"1.75\" y=\"2.75\" width=\"12.5\" height=\"10.5\" rx=\"2\"/><rect x=\"8.75\" y=\"8.25\" width=\"3.5\" height=\"3\" rx=\".75\" fill=\"#000\"/><path d=\"M7.25 8 4.5 5.25M4.5 7.5V5.25h2.25\"/>";
     Eye => "eye", "<path d=\"M1.5 8s2.4-4.75 6.5-4.75S14.5 8 14.5 8s-2.4 4.75-6.5 4.75S1.5 8 1.5 8Z\"/><circle cx=\"8\" cy=\"8\" r=\"2\"/>";
     Sparkles => "sparkles", "<path d=\"M7 2.5l1.1 3.4 3.4 1.1-3.4 1.1L7 11.5 5.9 8.1 2.5 7l3.4-1.1ZM12.5 10.5l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5Z\"/>";
     Undo => "arrow.uturn.backward", "<path d=\"M5.5 3.25 2.75 6l2.75 2.75M2.75 6h7a3.5 3.5 0 0 1 0 7H7\"/>";
@@ -122,6 +123,7 @@ icons! {
     Window => "macwindow", "<rect x=\"1.75\" y=\"2.75\" width=\"12.5\" height=\"10.5\" rx=\"2\"/><path d=\"M1.75 5.75h12.5\"/>";
     Square => "square", "<rect x=\"3.5\" y=\"3.5\" width=\"9\" height=\"9\" rx=\"1.25\"/>";
     Tabs => "square.on.square", "<rect x=\"3.75\" y=\"4.75\" width=\"10.5\" height=\"9\" rx=\"1.75\"/><path d=\"M1.75 11V3.75A1.75 1.75 0 0 1 3.5 2h7.25\"/>";
+    Layers => "square.stack.3d.up", "<path d=\"M8 2.5 13.5 5.25 8 8 2.5 5.25Z\"/><path d=\"M2.5 8 8 10.75 13.5 8\"/><path d=\"M2.5 10.75 8 13.5 13.5 10.75\"/>";
     Wrench => "wrench", "<path d=\"M10.4 2.1a3.5 3.5 0 0 0-4.2 4.6L2.25 10.65a1.6 1.6 0 0 0 2.25 2.25l3.95-3.95a3.5 3.5 0 0 0 4.6-4.2l-2.05 2.05-1.8-.45-.45-1.8Z\"/>";
     Info => "info.circle", "<circle cx=\"8\" cy=\"8\" r=\"6.25\"/><path d=\"M8 7.25v4M8 4.9v.1\"/>";
     Sun => "sun.max", "<circle cx=\"8\" cy=\"8\" r=\"2.75\"/><path d=\"M8 1.5v1.25M8 13.25v1.25M1.5 8h1.25M13.25 8h1.25M3.4 3.4l.9.9M11.7 11.7l.9.9M3.4 12.6l.9-.9M11.7 4.3l.9-.9\"/>";
@@ -224,6 +226,14 @@ icons! {
     StarFill => "star.fill", "<path d=\"M8 1.75l1.9 3.9 4.3.6-3.1 3 .75 4.25L8 11.5l-3.85 2 .75-4.25-3.1-3 4.3-.6Z\" fill=\"#000\"/>";
     PersonFill => "person.fill", "<circle cx=\"8\" cy=\"4.75\" r=\"3\" fill=\"#000\" stroke=\"none\"/><path d=\"M2.5 14.5c0-3.05 2.45-5.1 5.5-5.1s5.5 2.05 5.5 5.1Z\" fill=\"#000\" stroke=\"none\"/>";
     PaintpaletteFill => "paintpalette.fill", "<path fill-rule=\"evenodd\" d=\"M8 1.25a6.75 6.75 0 1 0 0 13.5c.95 0 1.45-.65 1.45-1.4 0-.45-.2-.8-.5-1.1-.25-.3-.4-.6-.4-1 0-.8.65-1.45 1.45-1.45h1.7a3 3 0 0 0 3.05-3C14.75 4.15 11.75 1.25 8 1.25ZM4.75 5.9a1.05 1.05 0 1 0 0 2.1 1.05 1.05 0 1 0 0-2.1ZM7.65 3.5a1.05 1.05 0 1 0 0 2.1 1.05 1.05 0 1 0 0-2.1ZM10.85 4.75a1.05 1.05 0 1 0 0 2.1 1.05 1.05 0 1 0 0-2.1ZM4.6 9.2a1.05 1.05 0 1 0 0 2.1 1.05 1.05 0 1 0 0-2.1Z\" fill=\"#000\" stroke=\"none\"/>";
+    FaceSmiling => "face.smiling", "<circle cx=\"8\" cy=\"8\" r=\"6.25\"/><path d=\"M5.25 9.4c.6 1.3 1.6 1.95 2.75 1.95s2.15-.65 2.75-1.95\" stroke-width=\"1.3\"/><path d=\"M5.9 6.25v.6M10.1 6.25v.6\" stroke-width=\"1.6\"/>";
+    StarSquareOnSquare => "star.square.on.square", "<rect x=\"3.75\" y=\"4.75\" width=\"10.5\" height=\"9\" rx=\"1.75\"/><path d=\"M1.75 11V3.75A1.75 1.75 0 0 1 3.5 2h7.25\"/><path d=\"M9 6.35l.71 1.93 2.05.07-1.62 1.27.56 1.98L9 10.45l-1.7 1.15.56-1.98-1.62-1.27 2.05-.07Z\" fill=\"#000\" stroke-width=\"0.6\"/>";
+    Pawprint => "pawprint", "<ellipse cx=\"3\" cy=\"7.6\" rx=\"1.1\" ry=\"1.45\" transform=\"rotate(-20 3 7.6)\" stroke-width=\"1.1\"/><ellipse cx=\"5.8\" cy=\"4\" rx=\"1.15\" ry=\"1.55\" transform=\"rotate(-8 5.8 4)\" stroke-width=\"1.1\"/><ellipse cx=\"10.2\" cy=\"4\" rx=\"1.15\" ry=\"1.55\" transform=\"rotate(8 10.2 4)\" stroke-width=\"1.1\"/><ellipse cx=\"13\" cy=\"7.6\" rx=\"1.1\" ry=\"1.45\" transform=\"rotate(20 13 7.6)\" stroke-width=\"1.1\"/><path d=\"M8 8.3c-1.9 0-4 2.5-4 4.2 0 .9.7 1.45 1.6 1.45.85 0 1.5-.5 2.4-.5s1.55.5 2.4.5c.9 0 1.6-.55 1.6-1.45 0-1.7-2.1-4.2-4-4.2Z\" stroke-width=\"1.1\"/>";
+    Soccerball => "soccerball", "<circle cx=\"8\" cy=\"8\" r=\"6.25\" stroke-width=\"1.2\"/><path d=\"M8 5.9l2 1.45-.77 2.35H6.77L6 7.35Z\" fill=\"#000\" stroke-width=\"0.8\"/><path d=\"M8 5.9V1.75M10 7.35l3.94-1.28M9.23 9.7l2.44 3.36M6.77 9.7l-2.44 3.36M6 7.35 2.06 6.07\" stroke-width=\"1\"/>";
+    Car => "car", "<path d=\"M2 11.25V8.5a1.5 1.5 0 0 1 .9-1.4l.85-.35 1.1-2.6A1.6 1.6 0 0 1 6.3 3.25h3.4a1.6 1.6 0 0 1 1.45.9l1.1 2.6.85.35a1.5 1.5 0 0 1 .9 1.4v2.75ZM3.75 6.75h8.5\" stroke-width=\"1.3\"/><path d=\"M3.25 11.25v1.5c0 .4.35.75.75.75h.75c.4 0 .75-.35.75-.75v-1.5M10.5 11.25v1.5c0 .4.35.75.75.75H12c.4 0 .75-.35.75-.75v-1.5\" stroke-width=\"1.3\"/><path d=\"M4.6 9h.01M11.4 9h.01\" stroke-width=\"1.7\"/>";
+    Lightbulb => "lightbulb", "<path d=\"M8 1.75A4.25 4.25 0 0 0 5.4 9.35c.45.35.85.95.85 1.55v.35h3.5v-.35c0-.6.4-1.2.85-1.55A4.25 4.25 0 0 0 8 1.75Z\" stroke-width=\"1.3\"/><path d=\"M6.25 13h3.5M6.9 14.6h2.2\" stroke-width=\"1.2\"/>";
+    Heart => "heart", "<path d=\"M8 13.5C4.6 11.35 1.75 9 1.75 6A2.95 2.95 0 0 1 4.7 3c1.4 0 2.6.75 3.3 1.9C8.7 3.75 9.9 3 11.3 3a2.95 2.95 0 0 1 2.95 3c0 3-2.85 5.35-6.25 7.5Z\" stroke-width=\"1.3\"/>";
+    Flag => "flag", "<path d=\"M3.25 14.5V2.25\" stroke-width=\"1.3\"/><path d=\"M3.25 2.75c1.6-.9 3.2-.9 4.75 0s3.15.9 4.75 0v6.5c-1.6.9-3.2.9-4.75 0s-3.15-.9-4.75 0\" stroke-width=\"1.3\"/>";
     TerminalFill => "terminal.fill", "<defs><mask id=\"t\"><rect width=\"16\" height=\"16\" fill=\"#fff\" stroke=\"none\"/><path d=\"M4.25 5.5 6.75 8l-2.5 2.5M8.25 10.5h3.75\" stroke=\"#000\" stroke-width=\"1.3\" fill=\"none\"/></mask></defs><rect x=\"1\" y=\"2.25\" width=\"14\" height=\"11.5\" rx=\"2\" fill=\"#000\" stroke=\"none\" mask=\"url(#t)\"/>";
 }
 
@@ -270,8 +280,6 @@ impl GlyphPiece {
 }
 
 pub type GlyphPieces = Rc<dyn Fn(&PlacedGlyph) -> Vec<GlyphPiece>>;
-
-pub const SPINNER_TURN: Duration = Duration::from_millis(1000);
 
 impl Icon {
     pub fn from_symbol(name: &str) -> Option<Icon> {
@@ -517,14 +525,6 @@ impl Element for IconElement {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -622,19 +622,13 @@ mod tests {
     }
 
     #[test]
-    fn spinning_icons_turn_once_a_second_by_default() {
-        let spinner = icon(Icon::Reload, 13.0, gpui::black()).spinning(SPINNER_TURN);
-        assert_eq!(spinner.spin, Some(Duration::from_millis(1000)));
-    }
-
-    #[test]
     fn any_system_symbol_name_draws_with_a_table_fallback() {
         let known = symbol_icon("doc.plaintext", Icon::Puzzle, 13.0, gpui::black());
         assert_eq!(known.icon, Icon::DocPlaintext);
         assert_eq!(known.symbol.as_deref(), Some("doc.plaintext"));
-        let other = symbol_icon("lightbulb", Icon::Puzzle, 13.0, gpui::black());
+        let other = symbol_icon("no.such.symbol", Icon::Puzzle, 13.0, gpui::black());
         assert_eq!(other.icon, Icon::Puzzle);
-        assert_eq!(other.symbol.as_deref(), Some("lightbulb"));
+        assert_eq!(other.symbol.as_deref(), Some("no.such.symbol"));
     }
 
     #[test]

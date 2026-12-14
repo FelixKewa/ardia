@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -55,32 +54,9 @@ pub struct StripGlide {
     pub in_group: bool,
 }
 
-thread_local! {
-    static VERTICAL: RefCell<HashMap<String, HashMap<String, VerticalState>>> = RefCell::new(HashMap::new());
-    static STRIP: RefCell<HashMap<String, StripState>> = RefCell::new(HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &str) {
-    VERTICAL.with(|m| {
-        m.borrow_mut().remove(window);
-    });
-    STRIP.with(|m| {
-        m.borrow_mut().remove(window);
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![
-        (
-            "active_indicator::VERTICAL",
-            VERTICAL.with(|m| m.borrow().get(window).map_or(0, HashMap::len)),
-        ),
-        (
-            "active_indicator::STRIP",
-            STRIP.with(|m| usize::from(m.borrow().contains_key(window))),
-        ),
-    ]
+crate::window::forget::window_state! {
+    static VERTICAL: HashMap<String, HashMap<String, VerticalState>>;
+    static STRIP: HashMap<String, StripState>;
 }
 
 fn progress(started: Instant, now: Instant) -> Option<f32> {
@@ -457,7 +433,7 @@ mod tests {
         let a = TabId::from("a");
         let b = TabId::from("b");
         let c = TabId::from("c");
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
 
         assert_eq!(
             update_vertical(win, prof, &a, None, Some((100.0, 10.0, 200.0)), true, true),
@@ -548,7 +524,7 @@ mod tests {
         assert!(take_vertical_settled(win, prof, &b));
         assert!(!take_vertical_settled(win, prof, &b));
 
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
         motion_clock::run_freely();
     }
 
@@ -560,7 +536,7 @@ mod tests {
         let b = TabId::from("b");
         let c = TabId::from("c");
         let g = GroupId::new("g1");
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
 
         assert_eq!(update_strip(win, &a, None, Some((20.0, 140.0)), true), None);
         let started =
@@ -588,7 +564,7 @@ mod tests {
         assert_eq!(update_strip(win, &c, Some(g), None, false), None);
         assert_eq!(update_strip(win, &a, None, Some((20.0, 140.0)), true), None);
 
-        forget_window(win);
+        crate::window::forget::forget_registered(win);
         motion_clock::run_freely();
     }
 }

@@ -1,19 +1,10 @@
+use ardia_state::Action;
 use ardia_state::DownloadId;
 use ardia_state::downloads::{Download, DownloadState};
-use ardia_state::{Action, ProfileId};
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
 
-use super::support::Browser;
+use super::support::{Browser, active_profile as profile};
 use crate::mock::HostCall;
-
-fn profile(browser: &Browser) -> ProfileId {
-    browser
-        .state()
-        .tab(browser.active().as_str())
-        .unwrap()
-        .profile_id
-        .clone()
-}
 
 fn visit(browser: &Browser, cx: &mut TestAppContext, url: &str, title: &str) {
     let profile = profile(browser);

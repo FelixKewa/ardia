@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use ardia_state::actions::ProfilePatch;
 use ardia_state::settings::SettingsPatch;
@@ -12,15 +13,11 @@ use gpui::{
 };
 
 use crate::keybindings::RunCommand;
+use super::support::bounds;
 use crate::mock::MockUiHost;
 use crate::settings::SettingsWindowView;
 use crate::tests::support::Browser;
 use crate::{UiHost, bind_global_keybindings, open_settings_window};
-
-fn bounds(v: &mut VisualTestContext, sel: &str) -> Bounds<Pixels> {
-    v.update(|w, _| w.debug_bounds(sel))
-        .unwrap_or_else(|| panic!("{sel}"))
-}
 
 fn click_at(v: &mut VisualTestContext, pos: Point<Pixels>) {
     v.simulate_click(pos, Modifiers::none());
@@ -477,6 +474,16 @@ fn one_gesture(
     position: Point<Pixels>,
     steps: &[(f32, f32)],
 ) {
+    one_paced_gesture(handle, v, position, steps, |_| {});
+}
+
+fn one_paced_gesture(
+    handle: WindowHandle<SettingsWindowView>,
+    v: &mut VisualTestContext,
+    position: Point<Pixels>,
+    steps: &[(f32, f32)],
+    mut between_steps: impl FnMut(&mut VisualTestContext),
+) {
     let last = steps.len();
     for (step, &(across, down)) in steps.iter().chain([(0., 0.)].iter()).enumerate() {
         let touch_phase = match step {
@@ -484,6 +491,9 @@ fn one_gesture(
             step if step == last => TouchPhase::Ended,
             _ => TouchPhase::Moved,
         };
+        if step > 0 && step < last {
+            between_steps(v);
+        }
         v.simulate_event(ScrollEvent {
             position,
             delta: ScrollDelta::Pixels(point(px(across), px(down))),
@@ -527,12 +537,7 @@ fn a_mostly_sideways_swipe_over_the_tray_scrolls_only_the_pills(cx: &mut TestApp
     draw_requested_frames(handle, &mut v);
     let tray = bounds(&mut v, "profile-tray");
     let first = pill_bounds(&mut v, &ids[0]);
-    one_gesture(
-        handle,
-        &mut v,
-        tray.center(),
-        &[(-8., -1.), (-3., -4.), (0., -2.), (-8., -1.)],
-    );
+    one_gesture(handle, &mut v, tray.center(), &MOSTLY_SIDEWAYS);
     let after = bounds(&mut v, "profile-tray");
     assert_eq!(
         after.top(),
@@ -543,6 +548,54 @@ fn a_mostly_sideways_swipe_over_the_tray_scrolls_only_the_pills(cx: &mut TestApp
         pill_bounds(&mut v, &ids[0]).left(),
         first.left() - px(19.),
         "the pills have to follow the whole sideways swipe"
+    );
+}
+
+const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
+
+const MOSTLY_SIDEWAYS: [(f32, f32); 4] = [(-8., -1.), (-3., -4.), (0., -2.), (-8., -1.)];
+
+#[gpui::test]
+fn a_sideways_swipe_keeps_its_axis_while_the_wall_clock_stalls(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |host| add_profiles(host, &MORE_THAN_THE_TRAY_FITS));
+    let ids = host.store().snapshot().profile_order.clone();
+    draw_requested_frames(handle, &mut v);
+    let tray = bounds(&mut v, "profile-tray");
+    let first = pill_bounds(&mut v, &ids[0]);
+    one_paced_gesture(handle, &mut v, tray.center(), &MOSTLY_SIDEWAYS, |_| {
+        std::thread::sleep(SCROLL_EVENT_SEPARATION * 2)
+    });
+    assert_eq!(
+        bounds(&mut v, "profile-tray").top(),
+        tray.top(),
+        "a loaded machine stalling between steps split one sideways swipe into new gestures"
+    );
+    assert_eq!(
+        pill_bounds(&mut v, &ids[0]).left(),
+        first.left() - px(19.),
+        "the pills have to follow the whole sideways swipe however long the test thread stalls"
+    );
+}
+
+#[gpui::test]
+fn a_pause_as_long_as_the_scroll_separation_starts_a_new_gesture(cx: &mut TestAppContext) {
+    let (host, handle, mut v) = settings(cx, |host| add_profiles(host, &MORE_THAN_THE_TRAY_FITS));
+    let ids = host.store().snapshot().profile_order.clone();
+    draw_requested_frames(handle, &mut v);
+    let tray = bounds(&mut v, "profile-tray");
+    let first = pill_bounds(&mut v, &ids[0]);
+    one_paced_gesture(handle, &mut v, tray.center(), &MOSTLY_SIDEWAYS, |v| {
+        v.executor().advance_clock(SCROLL_EVENT_SEPARATION)
+    });
+    assert_eq!(
+        bounds(&mut v, "profile-tray").top(),
+        tray.top() - px(6.),
+        "each step after a full separation is a new gesture, so its downward lean scrolls the page"
+    );
+    assert_eq!(
+        pill_bounds(&mut v, &ids[0]).left(),
+        first.left() - px(16.),
+        "only the sideways-leaning steps reach the pills once the pauses split the swipe"
     );
 }
 

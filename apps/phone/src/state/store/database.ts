@@ -56,7 +56,7 @@ export function browserDatabase(): SqlDatabase {
   opened = store.db;
   const { health, migrated, quarantined } = store;
   status = { health, migrated, quarantined };
-  durable = store.health === "durable" || store.health === "recovered";
+  durable = store.durable;
   return opened;
 }
 
@@ -65,3 +65,5 @@ export function relaxBrowserDatabase() {
 }
 
 export const tabDatabase = (): SqlDatabase => (tabs ??= isDemoSession() ? demoDatabase() : browserDatabase());
+
+export const isDurableTabDatabase = (db: SqlDatabase) => db === opened && durable;

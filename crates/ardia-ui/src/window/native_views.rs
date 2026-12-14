@@ -389,11 +389,11 @@ impl NativeViews {
         released_held_focus
     }
 
-    pub fn release_retired(&mut self, owner: WindowId, cx: &mut App) -> Vec<usize> {
+    pub fn release_retired(&mut self, owner: WindowId, cx: &mut App) {
         let (latest, retired) = retired_since(self.retired_seen);
         self.retired_seen = latest;
         if retired.is_empty() {
-            return Vec::new();
+            return;
         }
         self.refused.retain(|pointer| !retired.contains(pointer));
         let gone: Vec<usize> = self
@@ -413,7 +413,6 @@ impl NativeViews {
                 released as u64,
             );
         }
-        gone
     }
 
     pub fn release_all(&mut self, owner: WindowId, cx: &mut App) {
@@ -422,11 +421,11 @@ impl NativeViews {
         }
     }
 
-    pub fn attached(&self) -> impl Iterator<Item = (&TabId, usize)> {
+    pub fn attached(&self) -> impl Iterator<Item = &TabId> {
         self.slots
             .iter()
             .filter(|((_, devtools), _)| !devtools)
-            .map(|((tab, _), pointer)| (tab, *pointer))
+            .map(|((tab, _), _)| tab)
     }
 
     pub fn len(&self) -> usize {

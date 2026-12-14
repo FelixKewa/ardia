@@ -23,7 +23,9 @@ on:
       - "apps/phone/android/ardia-design/src/main/java/com/ardia/design/FrostedStyle.kt"
       - "packages/phone/android/src/main/java/com/ardia/phone/LiquidGlass.kt"
       - ".github/workflows/ios.yml"
+      - "scripts/ci/rustup.sh"
       - "scripts/ci/ios-changes.sh"
+      - "scripts/ci/pod-install.sh"
   push:
     branches: [main]
     paths: *ios
@@ -102,37 +104,57 @@ jobs:
     env:
       SCRATCH: ${{ github.workspace }}/.ci
     steps:
+      - name: Parallel checkout
+        run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
-          cache: pnpm
-          cache-dependency-path: apps/phone/pnpm-lock.yaml
       - name: Toolchain
         run: |
           xcodebuild -version
           xcrun --sdk iphonesimulator --show-sdk-version
       - id: cas-key
-        run: echo "prefix=xcode-cas-ios-$(xcodebuild -version | awk '/Build version/ { print $3 }')-$(date -u +%Y-%m)-" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "prefix=xcode-cas-ios-$(xcodebuild -version | awk '/Build version/ { print $3 }')-$(date -u +%Y-%m)-" >> "$GITHUB_OUTPUT"
+          echo "day=$(date -u +%d)" >> "$GITHUB_OUTPUT"
       - id: cas
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: .ci/cas
-          key: ${{ steps.cas-key.outputs.prefix }}${{ github.sha }}
+          key: ${{ steps.cas-key.outputs.prefix }}${{ steps.cas-key.outputs.day }}
           restore-keys: ${{ steps.cas-key.outputs.prefix }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - id: pods
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: apps/phone/ios/Pods
           key: phone-pods-${{ hashFiles('apps/phone/ios/Podfile.lock', 'apps/phone/pnpm-lock.yaml') }}
+      - id: rn-key
+        run: echo "key=$(scripts/ci/pod-install.sh --cache-key)" >> "$GITHUB_OUTPUT"
+      - id: rn-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/Library/Caches/ReactNative
+          key: ${{ steps.rn-key.outputs.key }}
       - uses: ./.github/actions/core-rs-xcframework
       - name: The Expo app's dependencies and Pods
         run: |
           set -euo pipefail
           (cd apps/phone && pnpm install --frozen-lockfile)
-          (cd apps/phone/ios && LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 pod install)
+          scripts/ci/pod-install.sh
           git diff --exit-code -- apps/phone/ios/Podfile.lock || { echo "::error::pod install changed apps/phone/ios/Podfile.lock: commit the lockfile pod install writes"; exit 1; }
           git diff --exit-code -- apps/phone/ios ':!apps/phone/ios/Pods' || { echo "::error::pod install rewrote the iPhone project (diff above): run pod install locally and commit what it writes"; exit 1; }
+      - if: github.event_name == 'push' && steps.rn-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/Library/Caches/ReactNative
+          key: ${{ steps.rn-key.outputs.key }}
+      - if: github.event_name == 'push' && steps.pods.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: apps/phone/ios/Pods
+          key: ${{ steps.pods.outputs.cache-primary-key }}
       - name: Build the Expo app for the simulator, unsigned
         run: >-
           xcodebuild -workspace apps/phone/ios/Ardia.xcworkspace -scheme Ardia -configuration Debug
@@ -141,11 +163,11 @@ jobs:
           COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH="$SCRATCH/cas" -quiet build
       - name: Every API the app calls has its purpose string, and none Apple refuses in a default browser
         run: apps/phone/scripts/check-privacy-keys "$SCRATCH/dd/Build/Products/Debug-iphonesimulator/Ardia.app" --default-browser
-      - if: always() && github.event_name == 'push' && steps.cas.outputs.cache-hit != 'true'
+      - if: github.event_name == 'push' && steps.cas.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: .ci/cas
-          key: ${{ steps.cas-key.outputs.prefix }}${{ github.sha }}
+          key: ${{ steps.cas.outputs.cache-primary-key }}
 
   packages:
     needs: changes
@@ -155,6 +177,8 @@ jobs:
     env:
       SCRATCH: ${{ github.workspace }}/.ci
     steps:
+      - name: Parallel checkout
+        run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
@@ -163,14 +187,17 @@ jobs:
         run: |
           swift --version
           node --version
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - id: swiftpm-key
+        run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+      - id: swiftpm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             .ci/ardiakit
             .ci/phonemotion
             .ci/phonesync
             .ci/sync
-          key: swiftpm-xcode-27.1-${{ github.sha }}
+          key: swiftpm-xcode-27.1-${{ steps.swiftpm-key.outputs.day }}
           restore-keys: swiftpm-xcode-27.1-
       - uses: ./.github/actions/core-rs-xcframework
       - name: The JavaScriptCore bundles match their TypeScript
@@ -185,7 +212,7 @@ jobs:
           swift test --package-path packages/phone/ios/PhoneSync --scratch-path "$SCRATCH/phonesync"
       - name: Sync core tests
         run: swift test --package-path packages/sync --scratch-path "$SCRATCH/sync"
-      - if: github.event_name == 'push'
+      - if: github.event_name == 'push' && steps.swiftpm.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
@@ -193,4 +220,4 @@ jobs:
             .ci/phonemotion
             .ci/phonesync
             .ci/sync
-          key: swiftpm-xcode-27.1-${{ github.sha }}
+          key: ${{ steps.swiftpm.outputs.cache-primary-key }}

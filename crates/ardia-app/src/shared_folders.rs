@@ -223,7 +223,7 @@ impl Dir {
     }
 
     fn names(&self, budget: Option<&mut Budget>, stop_after: usize) -> Option<Vec<String>> {
-        let copy = unsafe { libc::dup(self.fd) };
+        let copy = crate::posix::listing_copy(self.fd);
         if copy < 0 {
             return None;
         }
@@ -773,7 +773,7 @@ fn parts(path: &str) -> Option<Vec<String>> {
 #[cfg(unix)]
 fn parent_of(parts: &[String], root: &Dir) -> Result<Option<Dir>, String> {
     let mut current = Dir {
-        fd: unsafe { libc::dup(root.fd) },
+        fd: crate::posix::close_on_exec_copy(root.fd),
         path: root.path.clone(),
     };
     if current.fd < 0 {
@@ -1607,9 +1607,9 @@ impl SharedFolders {
         let saving = self.saving.lock();
         let folders = self.folders.lock().clone();
         #[cfg(test)]
-        if let Some(between) = self.after_save_snapshot.lock().take() {
-            between();
-        }
+        let between = self.after_save_snapshot.lock().take();
+        #[cfg(test)]
+        between.into_iter().for_each(|between| between());
         let saved = save_folders(&self.data_dir, &folders, Some(&self.store));
         self.save_failed
             .store(saved.is_err(), std::sync::atomic::Ordering::Release);
@@ -2291,26 +2291,22 @@ mod tests {
     }
 }
 
+use crate::sync_engine::actions::ActionContext;
 use ardia_ui::sync_api::SyncAnswer;
 
-fn on_main<T: Send + 'static>(
-    engine: &crate::sync_engine::SyncEngine,
-    job: impl FnOnce(&AppCoordinator) -> T + Send + 'static,
-) -> Option<T> {
-    engine.host().on_main(Duration::from_secs(10), job)
-}
-
-fn folders_of(engine: &crate::sync_engine::SyncEngine) -> Option<Arc<SharedFolders>> {
-    on_main(engine, crate::sync_engine::ui_bridge::shared_folders).flatten()
+fn folders_of(engine: &ActionContext) -> Option<Arc<SharedFolders>> {
+    engine
+        .on_main(crate::sync_engine::ui_bridge::shared_folders)
+        .flatten()
 }
 
 fn ask(
-    engine: &crate::sync_engine::SyncEngine,
+    engine: &ActionContext,
     window: &ardia_state::WindowId,
     question: ardia_ui::Confirmation,
 ) -> bool {
     let window = window.clone();
-    let Some(reply) = on_main(engine, move |c| c.ask_in_window(&window, question)) else {
+    let Some(reply) = engine.on_main(move |c| c.ask_in_window(&window, question)) else {
         return false;
     };
     ardia_profile::strict::blocking(ardia_profile::strict::Blocking::Ipc);
@@ -2318,7 +2314,7 @@ fn ask(
 }
 
 fn toast(
-    engine: &crate::sync_engine::SyncEngine,
+    engine: &ActionContext,
     window: &ardia_state::WindowId,
     title: &str,
     message: Option<&str>,
@@ -2345,7 +2341,7 @@ fn toast(
 }
 
 fn choose_parent(
-    engine: &crate::sync_engine::SyncEngine,
+    engine: &ActionContext,
     folders: &SharedFolders,
     window: &ardia_state::WindowId,
 ) -> Option<String> {
@@ -2380,10 +2376,7 @@ fn group_label(s: &BrowserState, group: &GroupId) -> String {
         .unwrap_or_default()
 }
 
-pub fn add_shared_folder(
-    engine: &crate::sync_engine::SyncEngine,
-    window: &ardia_state::WindowId,
-) -> SyncAnswer {
+pub fn add_shared_folder(engine: &ActionContext, window: &ardia_state::WindowId) -> SyncAnswer {
     let Some(folders) = folders_of(engine) else {
         return SyncAnswer::Flag(false);
     };
@@ -2450,20 +2443,21 @@ pub fn add_shared_folder(
     );
     let store = engine.host().store().clone();
     let window_id = window.clone();
-    let made = on_main(engine, move |c| {
-        let s = store.snapshot();
-        let (next, group) = with_shared_group(
-            &s,
-            &window_id,
-            &name,
-            store.ids(),
-            ardia_state::store::now_ms(),
-        )?;
-        c.store.replace(next);
-        let key = c.store.snapshot().groups.get(&group)?.pin_key().to_owned();
-        Some(key)
-    })
-    .flatten();
+    let made = engine
+        .on_main(move |c| {
+            let s = store.snapshot();
+            let (next, group) = with_shared_group(
+                &s,
+                &window_id,
+                &name,
+                store.ids(),
+                ardia_state::store::now_ms(),
+            )?;
+            c.store.replace(next);
+            let key = c.store.snapshot().groups.get(&group)?.pin_key().to_owned();
+            Some(key)
+        })
+        .flatten();
     let Some(key) = made else {
         return SyncAnswer::Flag(false);
     };
@@ -2475,7 +2469,7 @@ pub fn add_shared_folder(
 }
 
 fn share_failed(
-    engine: &crate::sync_engine::SyncEngine,
+    engine: &ActionContext,
     window: &ardia_state::WindowId,
     reason: String,
 ) -> SyncAnswer {
@@ -2490,7 +2484,7 @@ fn share_failed(
 }
 
 pub fn share_folder(
-    engine: &crate::sync_engine::SyncEngine,
+    engine: &ActionContext,
     window: &ardia_state::WindowId,
     group: &GroupId,
 ) -> SyncAnswer {
@@ -2580,16 +2574,15 @@ pub fn share_folder(
     {
         let url = file_url_of(&folder.path);
         let window_id = window.clone();
-        let shown = on_main(engine, move |c| c.share_folder_url(&window_id, &url)).unwrap_or(false);
+        let shown = engine
+            .on_main(move |c| c.share_folder_url(&window_id, &url))
+            .unwrap_or(false);
         SyncAnswer::Flag(shown)
     }
     #[cfg(not(target_os = "macos"))]
     {
         if !engine
-            .host()
-            .on_main(crate::sync_engine::host::MAIN_TIMEOUT, |app| {
-                app.config().background
-            })
+            .on_main(|app| app.config().background)
             .unwrap_or(true)
         {
             crate::sync_engine::actions::platform::reveal(&folder.path);
@@ -2598,7 +2591,7 @@ pub fn share_folder(
     }
 }
 
-pub fn reveal_group_folder(engine: &crate::sync_engine::SyncEngine, group: &GroupId) -> SyncAnswer {
+pub fn reveal_group_folder(engine: &ActionContext, group: &GroupId) -> SyncAnswer {
     let Some(folders) = folders_of(engine) else {
         return SyncAnswer::Flag(false);
     };
@@ -2611,7 +2604,7 @@ pub fn reveal_group_folder(engine: &crate::sync_engine::SyncEngine, group: &Grou
 
 pub const SAVE_FAILED: &str = "Ardia couldn’t save that change to your shared folders. Try again.";
 
-pub fn stop_syncing_group(engine: &crate::sync_engine::SyncEngine, group: &GroupId) -> SyncAnswer {
+pub fn stop_syncing_group(engine: &ActionContext, group: &GroupId) -> SyncAnswer {
     let Some(folders) = folders_of(engine) else {
         return SyncAnswer::Flag(false);
     };
@@ -2756,20 +2749,16 @@ impl AppCoordinator {
         true
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn share_folder_url(&self, window: &ardia_state::WindowId, url: &str) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            use ardia_engine::macos::dialogs::{ShareItem, share};
-            let anchor = self
-                .engine_window(window)
-                .and_then(|w| self.engine()?.window_host_view(w).ok());
-            if let Some(anchor) = anchor {
-                let rect = ardia_engine::Rect::new(0.0, 0.0, 1.0, 1.0);
-                return share(&[ShareItem::Url(url.to_owned())], &anchor, rect).is_ok();
-            }
-        }
-        let _ = (window, url);
-        false
+        use ardia_engine::macos::dialogs::{ShareItem, share};
+        let anchor = self
+            .engine_window(window)
+            .and_then(|w| self.engine()?.window_host_view(w).ok());
+        anchor.is_some_and(|anchor| {
+            let rect = ardia_engine::Rect::new(0.0, 0.0, 1.0, 1.0);
+            share(&[ShareItem::Url(url.to_owned())], &anchor, rect).is_ok()
+        })
     }
 }
 

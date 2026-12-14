@@ -299,3 +299,87 @@ fn the_selected_strip_tab_wears_its_container_on_its_own_surface(cx: &mut TestAp
         }
     }
 }
+
+#[cfg(not(target_os = "windows"))]
+#[gpui::test]
+fn container_swatches_sit_beside_aligned_names_and_keep_their_colour_when_checked(
+    cx: &mut TestAppContext,
+) {
+    use crate::msg::MenuTarget;
+    use crate::primitives::icons::Icon;
+    use ardia_theme::layout::panel;
+    let browser = Browser::open(cx);
+    remove_defaults(&browser, cx);
+    let tab = browser.active();
+    let bank = create(&browser, cx, &tab, "Bank");
+    let shop = create(&browser, cx, &tab, "Shop");
+    let work = create(&browser, cx, &tab, "Work");
+    browser.act(
+        cx,
+        Action::MoveTabToContainer {
+            tab: tab.clone(),
+            container: Some(bank.clone()),
+        },
+    );
+    match find(&tab_menu(&browser, &tab), &["Move to Container"]) {
+        Some(MenuEntry::Submenu(sub)) => assert_eq!(sub.icon, Some(Icon::Layers)),
+        other => panic!("Move to Container: {other:?}"),
+    }
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.handle(
+                Msg::Menu(Some((
+                    MenuTarget::Tab(tab.clone()),
+                    gpui::point(gpui::px(60.), gpui::px(80.)),
+                ))),
+                window,
+                cx,
+            )
+        })
+        .expect("open");
+    browser.redraw(cx);
+    browser.click(cx, "menu-moveToContainer");
+    browser.redraw(cx);
+    let selector = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+    let default = browser
+        .bounds(cx, "menu-container:default:title")
+        .expect("Default");
+    for (id, name) in [(&bank, "Bank"), (&shop, "Shop"), (&work, "Work")] {
+        let row = format!("menu-container:{}", id.as_str());
+        let title = browser
+            .bounds(cx, selector(format!("{row}:title")))
+            .expect("title");
+        assert_eq!(title.left(), default.left(), "{name} lines up with Default");
+        let column = browser
+            .bounds(cx, selector(row.clone()))
+            .expect("row")
+            .left()
+            + gpui::px(panel::ROW_PADDING + panel::ICON_SLOT);
+        assert!(
+            title.left() >= column,
+            "{name}'s title {title:?} starts after the icon column at {column:?}"
+        );
+        let swatch = browser
+            .bounds(cx, selector(format!("{row}:swatch")))
+            .expect("swatch");
+        assert!(
+            swatch.right() < title.left(),
+            "{name}'s swatch {swatch:?} clears its title {title:?}"
+        );
+    }
+    let row = format!("menu-container:{}", bank.as_str());
+    let check = browser
+        .bounds(cx, selector(format!("{row}:check")))
+        .expect("the current container is checked");
+    let swatch = browser
+        .bounds(cx, selector(format!("{row}:swatch")))
+        .expect("the current container keeps its swatch");
+    let gap = crate::primitives::controls::MENU_ROW_CHECK_GAP
+        + (panel::ICON_SLOT - crate::primitives::controls::MENU_ROW_SWATCH) / 2.0;
+    assert_eq!(
+        swatch.left() - check.right(),
+        gpui::px(gap),
+        "the check {check:?} sits just left of the swatch {swatch:?}, as on macOS"
+    );
+}

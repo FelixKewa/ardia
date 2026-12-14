@@ -11,9 +11,10 @@ import {
   type FrostVariant,
   type GlassShape,
 } from "@ardia/phone-native";
+import { Press } from "./Press";
 import { createContext, useContext, useEffect, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
 import Animated, { Easing, runOnJS, useAnimatedStyle, useReducedMotion, useSharedValue, withTiming } from "react-native-reanimated";
-import { Platform, Pressable, StyleSheet, View, type LayoutChangeEvent, type StyleProp, type ViewInstance, type ViewStyle } from "react-native";
+import { Platform, StyleSheet, View, type LayoutChangeEvent, type StyleProp, type ViewInstance, type ViewStyle } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   backdropStops,
@@ -30,7 +31,6 @@ import { useChromeStyle, useGlassClarity } from "../../state/settings/appearance
 import { useBrowsingPrivately } from "../../state/tabs/hooks";
 import { useReduceTransparency } from "./contrast";
 import { useIncognitoLook, useProfileLook, useTheme } from "./theme";
-import { usePressStyle } from "./pressFeedback";
 import { PlateSymbol } from "./PlateGlyphs";
 import { capsule, chromeInk, chromeLayout, nativeClassicChrome, overlayInk, shadowCss, smoothCorners, space, startInk, tabsInk, voiceLayout } from "./tokens";
 import { useReduceMotion } from "./contrast";
@@ -519,13 +519,12 @@ export const overlayInkFor = () => surfaceInkFor(OVERLAY_DARK);
 
 export function OverlayCancelButton({ label, onPress, frostSource, buttonRef, testID }: OverlayFace & { label: string; onPress: () => void; buttonRef?: RefObject<ViewInstance | null>; testID?: string }) {
   const insets = useSafeAreaInsets();
-  const pressStyle = usePressStyle("icon", { scales: false, style: [overlayStyles.cancel, { top: insets.top + space.s, right: insets.right + space.l }] });
   return (
-    <Pressable ref={buttonRef} testID={testID} accessibilityRole="button" accessibilityLabel={label} onPress={onPress} style={pressStyle}>
+    <Press kind="icon" ref={buttonRef} testID={testID} accessibilityRole="button" accessibilityLabel={label} onPress={onPress} style={[overlayStyles.cancel, { top: insets.top + space.s, right: insets.right + space.l }]}>
       <OverlayPlate frostSource={frostSource} cornerRadius={capsule(voiceLayout.cancel)} style={overlayStyles.cancelFace}>
         <PlateSymbol name="xmark" size={voiceLayout.icon} />
       </OverlayPlate>
-    </Pressable>
+    </Press>
   );
 }
 

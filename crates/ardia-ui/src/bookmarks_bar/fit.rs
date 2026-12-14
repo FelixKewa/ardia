@@ -21,7 +21,6 @@ pub const DIVIDER_HEIGHT: f32 = 14.0;
 pub const DROP_LINE: f32 = 2.0;
 pub const DROP_LINE_INSET: f32 = 4.0;
 pub const DROP_RING: f32 = 1.5;
-pub const DRAG_START: f32 = 4.0;
 pub const GHOST_OPACITY: f32 = 0.92;
 pub const MENU_OFFSET_Y: f32 = 4.0;
 pub const CASCADE_OVERLAP: f32 = 4.0;

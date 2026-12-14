@@ -14,24 +14,29 @@ final class OpenInArdiaViewController: UIViewController {
     super.viewDidAppear(animated)
     guard !didStart else { return }
     didStart = true
-    Task { await openPage() }
+    let request = ShareInput.request(from: extensionContext?.inputItems.compactMap { $0 as? NSExtensionItem } ?? [])
+    Task { await openPage(request) }
   }
 
-  private func openPage() async {
-    let page = await SharedPage.read(from: extensionContext)
-    guard let url = page.url else {
+  private func openPage(_ request: sending ShareInput.Request) async {
+    let item = await ShareInput.read(request)
+    guard let url = item.url else {
       show(OpenFallbackView(message: String(localized: "There’s no web page to open."), done: finish))
       return
     }
-    if ContainingApp.open(SystemLink.open(url).url, from: self) {
-      finish()
-      return
+    let queued = SystemInboxItem(action: .open, url: url.absoluteString, title: item.title)
+    ShareOpenHandoff.open(queued, store: SystemStore.shared, using: { url, done in
+      ContainingApp.open(url, from: self, done: done)
+    }) { [weak self] result in
+      guard let self else { return }
+      switch result {
+      case .opened: finish()
+      case .queued:
+        show(OpenFallbackView(message: String(localized: "This page opens the next time you open Ardia."), done: finish))
+      case .failed:
+        show(OpenFallbackView(message: String(localized: "Couldn’t open Ardia."), done: finish))
+      }
     }
-    let queued = SystemStore.shared?.enqueue(SystemInboxItem(action: .open, url: url.absoluteString, title: page.title)) == true
-    let message = queued
-      ? String(localized: "This page opens the next time you open Ardia.")
-      : String(localized: "Couldn’t open this page. Open Ardia and try again.")
-    show(OpenFallbackView(message: message, done: finish))
   }
 
   private func show(_ content: OpenFallbackView) {

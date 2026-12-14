@@ -14,13 +14,13 @@ use ardia_engine::{
     BrowserEngine, EngineError, EngineEvent, EngineTabId, MockBrowserEngine, ServiceEvent,
 };
 use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
+use ardia_state::{TabId, WindowId};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+
+use crate::common::fresh_store;
 
 const POLICY_OFF: &str = "DevTools is turned off for this tab by your administrator";
 
@@ -79,13 +79,7 @@ impl Rig {
         let dir = tempfile::tempdir().expect("dir");
         let engine = Arc::new(MockBrowserEngine::started());
         let shared: Arc<dyn BrowserEngine> = engine.clone();
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("challenge"),
-        ));
+        let store = Arc::new(fresh_store("challenge"));
         let config = CoordinatorConfig {
             data_dir: Some(dir.path().to_path_buf()),
             ..CoordinatorConfig::default()

@@ -21,37 +21,16 @@ import {
 } from "../scripts/conventions/houseRules.mjs";
 import { embeddedToSource, scanHashSimple, scanMarkup, scanPowerShell, scanPython, scanShell, scanYaml } from "../scripts/conventions/scanners.mjs";
 
-const LAYER_FOLDERS = [
-  ["components/ui/", "ui"],
-  ["components/", "components"],
-  ["state/", "state"],
-  ["platform/", "platform"],
-  ["lib/", "lib"],
-];
-const ENTRY_FILES = ["App", "main"];
-const MAY_IMPORT = {
-  app: ["app", "components", "ui", "state", "platform", "lib"],
-  components: ["components", "ui", "state", "lib"],
-  ui: ["ui", "lib"],
-  state: ["state", "platform", "lib"],
-  platform: ["platform", "lib"],
-  lib: ["lib"],
-};
-const MAY_CALL_NATIVE = ["platform", "ui"];
-const HANDS_PLATFORM_TO_SCRIPTS = new Set(["components/dev/devHarness.ts"]);
-
-const RULES = ["layout", "imports", "native-calls", "tokens", "scale", "get-state", "set-state", "store-reads", "store-shape", "native-loops", "size", "env", "naming", "comments", "file-names", "bare-sleep", "expiring-skip"];
+const RULES = ["native-loops", "size", "env", "naming", "comments", "file-names", "bare-sleep", "expiring-skip"];
 const SIZE_CAP = { js: 400, native: 600 };
 const GENERATED = new Set([
-  "packages/core/src/bangList.ts",
   "packages/phone/ios/ArdiaKit/Sources/ArdiaShared/Scripts/ardia-core.js",
   "packages/phone/ios/ArdiaKit/Sources/ArdiaShared/Scripts/ardia-sync.js",
 ]);
 const ONE_INJECTED_SCRIPT = new Set(["packages/ardiacore/ios/page_script.js"]);
 const FROZEN_SPECS = new Set(["packages/core/src/suggest.reference.ts"]);
-const LAUNCH_CONFIG = [/^packages\/ardiacore\/ios\/ArdiaLaunchConfig\.\w+$/, /^apps\/browser\/src\/platform\/launchConfig\.ts$/];
+const LAUNCH_CONFIG = [/^packages\/ardiacore\/ios\/ArdiaLaunchConfig\.\w+$/];
 const MIGRATION_FILE = /(?:^|\/)(?:LegacyMigration\.swift|legacy\.ts|\w*[Mm]igrations?\.(?:ts|swift|mm|m))$/;
-const TOKEN_FILE = /(?:^|\/)(?:tokens|motion)\.ts$/;
 const ENGINE_ENV_READS = {
   "engine/ardiacore/src/ardia/core/ac_main_delegate.cc": [
     "std::string EnvironmentThatOpensTheProfile(base::Environment& env) {",
@@ -318,25 +297,6 @@ function withoutHoles(src, { start, end, holes }) {
   return text + src.slice(at, end);
 }
 
-const HEX_STRING = /^(["'`])([0-9a-f]{3,8})\1$/i;
-const HEX_BINDING = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*(["'`])([0-9a-f]{3,8})\2/gi;
-
-function hexBindings(code) {
-  return new Map([...code.matchAll(HEX_BINDING)].map((match) => [match[1], match[3]]));
-}
-
-function withHexHoles(src, { start, end, holes }, bindings) {
-  let text = "";
-  let at = start;
-  for (const [holeStart, holeEnd] of holes) {
-    const inner = src.slice(holeStart + 2, holeEnd - 1).trim();
-    const hex = inner.match(HEX_STRING)?.[2] ?? bindings.get(inner);
-    text += src.slice(at, holeStart) + (hex ?? src.slice(holeStart, holeEnd).replace(/[^\n]/g, "_"));
-    at = holeEnd;
-  }
-  return text + src.slice(at, end);
-}
-
 function blank(src, ranges) {
   const sorted = ranges.filter(([s, e]) => e > s).sort((a, b) => a[0] - b[0]);
   let out = "";
@@ -398,23 +358,9 @@ function languageOf(path, src = "") {
   return null;
 }
 
-function layerOf(rel) {
-  for (const [prefix, layer] of LAYER_FOLDERS) if (rel.startsWith(prefix) || rel === prefix.slice(0, -1)) return layer;
-  if (ENTRY_FILES.includes(rel.replace(/\.(?:tsx?|mjs|js)$/, ""))) return "app";
-  return null;
-}
-
 const count = (text, pattern) => (text.match(pattern) || []).length;
 
-const COLOR_LITERAL = /#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3,4})(?![\w-])|\b(?:rgba?|hsla?)\s*\(/gi;
-const NAMED_CLEAR = /^\s*transparent\s*$/i;
 const JS_RESTARTED_LOOP = /\bAnimated\s*\.\s*loop\s*\(\s*Animated\s*\.\s*(?:sequence|parallel|stagger)\s*\(/g;
-const MOTION_LITERAL = /\bEasing\s*\.\s*\w|\bduration\s*:\s*-?\.?\d|\bAnimated\s*\.\s*delay\s*\(\s*\d/g;
-const SCALE_PROPERTY =
-  /(?<![\w$.])(?:fontSize|letterSpacing|radius|[a-z]\w*Radius|padding(?:Horizontal|Vertical|Top|Bottom|Left|Right|Start|End)?|margin(?:Horizontal|Vertical|Top|Bottom|Left|Right|Start|End)?|gap|rowGap|columnGap|damping|stiffness|friction|tension|bounciness)\s*(?::|=\s*\{|=(?![=>]))/g;
-const NUMBER = String.raw`-?\s*(?:\d+(?:\.\d+)?|\.\d+)(?![\w.$])`;
-const LEADING_NUMBER = new RegExp(String.raw`^\(?\s*(${NUMBER})`);
-const NUMERIC_BRANCH = new RegExp(String.raw`[?:]\s*(${NUMBER})\s*(?=:|\)|$)`, "g");
 const ENV_READ =
   /\b(?:secure_)?getenv\s*\(|processInfo(?:\]\s*|\s*\.\s*)environment\b|ProcessInfo\s*\(\s*\)\s*\.\s*environment\b|\bprocess\s*\.\s*env\b|\bbase::Environment\b/g;
 const CEF_NAME = /(?<![A-Za-z])(?:[Cc]ef|CEF)(?![a-z])|(?<=[a-z0-9_])(?:Cef|CEF)(?![a-z])/g;
@@ -423,53 +369,8 @@ const LEGACY_PREFIX = /\bNN[A-Z][a-z]\w*/g;
 const APP_SIDE_OBJC_FILE = /^(?:AC[A-Z]|ArdiaCore[A-Z])\w*\.(?:h|m|mm|swift)$/;
 const APP_SIDE_OBJC_CLASS =
   /@(?:interface|implementation|protocol)\s+(?:AC[A-Z]|ArdiaCore[A-Z])\w*\b(?!\s*[(;])|(?<!@)\b(?:class|struct|enum|protocol|actor|typealias)\s+(?:AC[A-Z]|ArdiaCore[A-Z])\w*|@objc\(\s*(?:AC[A-Z]|ArdiaCore[A-Z])\w*\s*\)/g;
-const IMPORT_SPEC =
-  /\b(?:import|export)\b[^;"'`]*?\bfrom\s*(["'])([^"'\n]+)\1|\bimport\s*(?:\(\s*)?(["'])([^"'\n]+)\3|\brequire\s*\(\s*(["'])([^"'\n]+)\5/g;
-const NATIVE_PACKAGE = /^(?:@ardia\/(?:ardiacore|shell|shaders|import|sync)(?:\/.*)?|expo-modules-core)$/;
-const NATIVE_GLOBAL = /\bNativeModules\b(?!\s*[,}])|\brequireNative(?:Module|Component|ViewManager)\s*\(/g;
-const COMPONENT_FILE = /^[A-Z][A-Za-z0-9]*(?:\.(?:web|native|macos|ios|windows|linux|win|mac|desktop))?\.tsx$/;
 const MODULE_FILE = /^[a-z][A-Za-z0-9]*(?:\.(?:web|native|macos|ios|windows|linux|win|mac|desktop))?\.(?:ts|mjs)$/;
 const TEST_NAME = /^[A-Za-z][A-Za-z0-9]*\.test\.mjs$/;
-
-function valueAt(code, at) {
-  let depth = 0;
-  let end = at;
-  for (; end < code.length; end++) {
-    const c = code[end];
-    if (c === "(" || c === "[" || c === "{") depth++;
-    else if (c === ")" || c === "]" || c === "}") {
-      if (depth === 0) break;
-      depth--;
-    } else if (depth === 0 && (c === "," || c === ";" || c === "\n")) break;
-  }
-  return code.slice(at, end).trim();
-}
-
-const nonZero = (literal) => Number(literal.replace(/\s+/g, "")) !== 0;
-
-function scaleLiterals(code) {
-  let found = 0;
-  for (const match of code.matchAll(SCALE_PROPERTY)) {
-    const value = valueAt(code, match.index + match[0].length);
-    const leading = value.match(LEADING_NUMBER);
-    const branches = [...value.matchAll(NUMERIC_BRANCH)].map((branch) => branch[1]);
-    if ((leading && nonZero(leading[1])) || branches.some(nonZero)) found++;
-  }
-  return found;
-}
-
-function unshapedStores(code) {
-  let found = 0;
-  for (const match of code.matchAll(/(?<![.\w$])create\s*(<|\()/g)) {
-    let at = match.index + match[0].length;
-    if (match[1] === "<") {
-      for (let depth = 1; at < code.length && depth; at++) depth += code[at] === "<" ? 1 : code[at] === ">" ? -1 : 0;
-      if (!code.startsWith("()(", at)) found++;
-      else if (/^\(\)\(\s*\(\s*set\b/.test(code.slice(at, at + 40))) found++;
-    } else found++;
-  }
-  return found;
-}
 
 function envReads(path, src, code) {
   const exempt = ENGINE_ENV_READS[path] ?? [];
@@ -595,10 +496,9 @@ function checkFile(path, src, add, markers, helpPrinters = new Set()) {
   const isTest = TEST_FILE.test(path);
   const isDeclaration = path.endsWith(".d.ts");
   const inApp = path.startsWith(APP_SRC);
-  const rel = inApp ? path.slice(APP_SRC.length) : path;
   const base = posix.basename(path);
   const sourced = new Set([...src.matchAll(SOURCES_HELP)].map((match) => match[1]).filter((name) => helpPrinters.has(name)));
-  const { strings, stray, codeAndStrings, code, parts } = scanFile(src, lang, { codeInStrings: structural, helpPrinters: sourced, path });
+  const { stray, codeAndStrings, code, parts } = scanFile(src, lang, { codeInStrings: structural, helpPrinters: sourced, path });
   add("comments", path, stray.length);
   houseRules(path, src, lang, parts, add, markers);
   if (ANDROID_SOURCE.test(path) && !HOUSE_TEST_FILE.test(path) && lineCount(src) > SIZE_CAP.native) add("size", path, 1);
@@ -624,41 +524,7 @@ function checkFile(path, src, add, markers, helpPrinters = new Set()) {
 
   if (!inApp || !/\.(?:tsx?|mjs)$/.test(path)) return;
 
-  if (!(COMPONENT_FILE.test(base) || MODULE_FILE.test(base) || rel === "main.tsx")) add("file-names", path, 1);
-
-  if (!TOKEN_FILE.test(path)) {
-    const bindings = hexBindings(codeAndStrings);
-    const colors = strings.reduce((sum, s) => sum + count(withHexHoles(src, s, bindings), COLOR_LITERAL) + (NAMED_CLEAR.test(src.slice(s.start, s.end)) ? 1 : 0), 0);
-    add("tokens", path, colors + count(code, MOTION_LITERAL));
-    if (rel.startsWith("components/") || rel === "App.tsx") add("scale", path, scaleLiterals(code));
-  }
-
-  if (rel.startsWith("components/")) {
-    add("get-state", path, count(code, /\bgetState\s*\(/g));
-    add("set-state", path, count(code, /\.setState\s*\(/g));
-    add("store-reads", path, count(code, /\buseBrowser\s*\(/g));
-  }
-  if (/\bimport\s*\{[^}]*\bcreate\b[^}]*\}\s*from\s*["']zustand["']/.test(codeAndStrings)) add("store-shape", path, unshapedStores(code));
-
-  const layer = layerOf(rel);
-  let nativeCalls = count(code, NATIVE_GLOBAL);
-  let badImports = 0;
-  for (const match of codeAndStrings.matchAll(IMPORT_SPEC)) {
-    const spec = match[2] ?? match[4] ?? match[6];
-    if (NATIVE_PACKAGE.test(spec)) {
-      nativeCalls++;
-      continue;
-    }
-    if (!layer || !spec.startsWith(".")) continue;
-    const target = posix.normalize(posix.join(posix.dirname(rel), spec));
-    if (target.startsWith("..")) continue;
-    const targetLayer = layerOf(target);
-    const handsPlatformToScripts = targetLayer === "platform" && HANDS_PLATFORM_TO_SCRIPTS.has(rel);
-    if (!targetLayer || !(MAY_IMPORT[layer].includes(targetLayer) || handsPlatformToScripts)) badImports++;
-  }
-  if (!MAY_CALL_NATIVE.includes(layer)) add("native-calls", path, nativeCalls);
-  if (!layer) add("layout", path, 1);
-  else add("imports", path, badImports);
+  if (!MODULE_FILE.test(base)) add("file-names", path, 1);
 }
 
 function git(args, input) {
@@ -864,79 +730,19 @@ if (ARGS.includes("--expired")) {
   });
 
   test("a closing JSX tag doesn't hide a comment after it", () => {
-    assert.deepEqual(violationsOf("apps/browser/src/components/hello/Hello.tsx", "<Text>Hello</Text>; // comment\n"), { comments: 1 });
-  });
-  test("a closing JSX tag doesn't hide a colour after it", () => {
-    assert.deepEqual(violationsOf("apps/browser/src/components/hello/Hello.tsx", '<Text>Hello</Text>; const color = "#ff0000";\n'), { tokens: 1 });
-  });
-  test("a transparent colour name counts as a colour literal, the word in copy doesn't", () => {
-    assert.deepEqual(violationsOf("apps/browser/src/components/hello/Hello.tsx", 'const fill = selected ? theme.card : "transparent";\n'), { tokens: 1 });
-    assert.deepEqual(violationsOf("apps/browser/src/components/hello/Hello.tsx", 'const copy = "A transparent toolbar";\n'), {});
-  });
-  test("scale literals count outside token files, layout geometry and computed values don't", () => {
-    const scale = (path, body) => violationsOf(path, `${body}\n`).scale ?? 0;
-    const component = "apps/browser/src/components/hello/Hello.tsx";
-    assert.equal(scale(component, "<View style={{ padding: 9, gap: space.m, borderRadius: 0 }} />"), 1);
-    assert.equal(scale(component, "<View style={{ width: 30, height: 30, top: 4, left: -2, flex: 1 }} />"), 0);
-    assert.equal(scale(component, "<Text style={{ fontSize: 12.5, letterSpacing: 0.4, lineHeight: 17 }} />"), 2);
-    assert.equal(scale(component, "<Surface cornerRadius={12} shadowRadius={size / 2} />"), 1);
-    assert.equal(scale(component, "<View style={{ borderRadius: 10 * g.s, marginTop: -3.5, paddingHorizontal: PAD * 2 }} />"), 2);
-    assert.equal(scale(component, "<View style={{ marginTop: active ? 4 : 0, gap: wide ? space.l : space.m }} />"), 1);
-    assert.equal(scale(component, "function Plate({ radius = 7, box = 30 }: { radius?: number; box?: number }) {}"), 1);
-    assert.equal(scale(component, "const LIFT = spring({ response: 0.2, damping: 0.5 });"), 1);
-    assert.equal(scale(component, "Animated.spring(v, { toValue: 1, friction: 9, tension: 60 });"), 2);
-    assert.equal(scale(component, "if (gap === 0 || radius !== 4) return;"), 0);
-    assert.equal(scale("apps/browser/src/components/hello/tokens.ts", "export const HELLO = { padding: 9, radius: 7 };"), 0);
-    assert.equal(scale("apps/browser/src/App.tsx", "<View style={{ paddingTop: 6 }} />"), 1);
-    assert.equal(scale("apps/browser/src/lib/hello.ts", "export const ROW = { radius: 7 };"), 0);
-  });
-  test("an import of a layer's own folder maps to that layer", () => {
-    assert.deepEqual(violationsOf("apps/browser/src/components/ui/Button.tsx", 'import { Box } from ".";\n'), {});
-    assert.deepEqual(violationsOf("apps/browser/src/platform/launchConfig.ts", 'import { keys } from "../lib";\n'), {});
-  });
-  test("a store is created curried, with no set/get creator", () => {
-    const store = (body) => violationsOf("apps/browser/src/state/hello/store.ts", `import { create } from "zustand";\n${body}\n`);
-    assert.deepEqual(store("export const useA = create<{ a: number }>()(() => ({ a: 1 }));"), {});
-    assert.deepEqual(store("export const useA = create<Record<string, number>>()(() => ({}));"), {});
-    assert.deepEqual(store("export const useA = create<{ a: number }>(() => ({ a: 1 }));"), { "store-shape": 1 });
-    assert.deepEqual(store("export const useA = create<{ a: number }>()((set) => ({ a: 1 }));"), { "store-shape": 1 });
-    assert.deepEqual(store("export const useA = create((set) => ({ a: 1 }));"), { "store-shape": 1 });
+    assert.deepEqual(violationsOf("packages/phone/src/Hello.tsx", "<Text>Hello</Text>; // comment\n"), { comments: 1 });
   });
   test("a loop around a sequence, parallel or stagger counts; a loop of one timing doesn't", () => {
-    const loop = (body) => violationsOf("apps/browser/src/components/hello/Pulse.tsx", `import { Animated } from "react-native";\n${body}\n`);
+    const loop = (body) => violationsOf("packages/phone/src/Pulse.tsx", `import { Animated } from "react-native";\n${body}\n`);
     assert.deepEqual(loop("Animated.loop(Animated.sequence([a, b])).start();"), { "native-loops": 1 });
     assert.deepEqual(loop("Animated.loop(\n  Animated.parallel([a, b]),\n).start();"), { "native-loops": 1 });
     assert.deepEqual(loop("Animated.loop(Animated.stagger(9, [a, b]));"), { "native-loops": 1 });
     assert.deepEqual(loop("Animated.loop(a).start();"), {});
     assert.deepEqual(loop("Animated.sequence([a, b]).start();"), {});
   });
-  test("an interpolation after # in a string isn't a colour", () => {
-    assert.deepEqual(violationsOf("apps/browser/src/state/hello/ids.ts", "export const id = (repo: string, n: number) => `${repo}#${n}`;\n"), {});
-    assert.deepEqual(violationsOf("apps/browser/src/state/hello/ids.ts", 'export const plum = "#C07A98";\n'), { tokens: 1 });
-    assert.deepEqual(violationsOf("apps/browser/src/state/hello/ids.ts", "export const anchor = (id: string) => `#${id}`;\n"), {});
-  });
-  test("a hex string interpolated after # is still a colour", () => {
-    assert.deepEqual(violationsOf("apps/browser/src/state/hello/colors.ts", 'export const white = `#${"fff"}`;\n'), { tokens: 1 });
-    assert.deepEqual(violationsOf("apps/browser/src/state/hello/colors.ts", 'const hex = "fff";\nexport const color = `#${hex}`;\n'), { tokens: 1 });
-  });
   test("a forward declaration of the engine's ArdiaCore classes isn't an app-side class", () => {
     assert.deepEqual(violationsOf("packages/hello/ios/HelloWindow.h", "@class ArdiaCoreTab;\n"), {});
     assert.deepEqual(violationsOf("packages/hello/ios/HelloWindow.h", "@interface ArdiaCoreHello : NSObject\n@end\n"), { naming: 1 });
-  });
-  test("components neither write a store nor subscribe to the workspace store directly", () => {
-    const component = (body) => violationsOf("apps/browser/src/components/hello/Hello.tsx", `${body}\n`);
-    assert.deepEqual(component("useSidebarUi.setState({ hover: null });"), { "set-state": 1 });
-    assert.deepEqual(component("const tab = useBrowser((s) => s.tabs[id]);"), { "store-reads": 1 });
-    assert.deepEqual(component("const tab = useTab(id, (t) => t?.title);"), {});
-  });
-  test("components reach platform/ only through state, except the dev harness", () => {
-    const imports = (path, spec) => violationsOf(path, `import { webviews } from "${spec}";\n`);
-    assert.deepEqual(imports("apps/browser/src/components/find/FindBar.tsx", "../../platform/webviews"), { imports: 1 });
-    assert.deepEqual(imports("apps/browser/src/components/settings/panes/Passwords.tsx", "../../../platform/importModule"), { imports: 1 });
-    assert.deepEqual(imports("apps/browser/src/components/find/FindBar.tsx", "../../state/tabs/webviewHandles"), {});
-    assert.deepEqual(imports("apps/browser/src/components/dev/devHarness.ts", "../../platform/webviews"), {});
-    assert.deepEqual(imports("apps/browser/src/components/dev/DevPanel.tsx", "../../platform/webviews"), { imports: 1 });
-    assert.deepEqual(imports("apps/browser/src/state/tabs/webviewHandles.ts", "../../platform/webviews"), {});
   });
   test("only the engine's named environment reads are exempt", () => {
     const delegate = "engine/ardiacore/src/ardia/core/ac_main_delegate.cc";

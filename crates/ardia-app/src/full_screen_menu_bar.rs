@@ -156,30 +156,13 @@ mod platform {
     }
 
     fn observe_space_changes() {
-        unsafe {
-            let workspace: Option<Retained<AnyObject>> =
-                msg_send![class!(NSWorkspace), sharedWorkspace];
-            let Some(workspace) = workspace else {
-                return;
-            };
-            let center: Option<Retained<AnyObject>> = msg_send![&*workspace, notificationCenter];
-            let queue: Option<Retained<AnyObject>> = msg_send![class!(NSOperationQueue), mainQueue];
-            let (Some(center), Some(queue)) = (center, queue) else {
-                return;
-            };
-            let block = RcBlock::new(|_: NonNull<AnyObject>| changed_without_unwinding());
-            let name = NSString::from_str("NSWorkspaceActiveSpaceDidChangeNotification");
-            let nothing: *const AnyObject = std::ptr::null();
-            let observer: Option<Retained<AnyObject>> = msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: nothing,
-                queue: &*queue,
-                usingBlock: &*block
-            ];
-            std::mem::forget(observer);
-            std::mem::forget(block);
-        }
+        let block = RcBlock::new(|_: NonNull<AnyObject>| changed_without_unwinding());
+        crate::note_center::observe_forever(
+            crate::note_center::Center::Workspace,
+            "NSWorkspaceActiveSpaceDidChangeNotification",
+            crate::note_center::Queue::Main,
+            &block,
+        );
     }
 
     fn always_visible_in_full_screen() -> bool {

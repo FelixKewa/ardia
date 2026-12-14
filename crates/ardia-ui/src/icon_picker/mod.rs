@@ -1,5 +1,4 @@
 pub mod emoji;
-mod emoji_data;
 pub mod symbols;
 
 use std::sync::Arc;
@@ -111,6 +110,11 @@ impl GridRow {
         }
     }
 }
+
+const PICKER_TABS: [(PickerTab, &str, &str); 2] = [
+    (PickerTab::Emoji, "face.smiling", "Emoji"),
+    (PickerTab::Symbols, "star.square.on.square", "Symbols"),
+];
 
 fn section_symbol(title: &str) -> Option<&'static str> {
     Some(match title {
@@ -338,7 +342,7 @@ impl IconPickerView {
             PickerTab::Emoji
         };
         let search = cx.new(|cx| TextInput::new(placeholder(tab), cx));
-        search.update(cx, |input, cx| input.set_style(input_style(&p), cx));
+        search.update(cx, |input, cx| input.set_style(InputStyle::palette(&p), cx));
         let input = cx.subscribe_in(&search, window, Self::on_input);
         focus_input(&search, window, cx);
         let mut view = IconPickerView {
@@ -377,7 +381,7 @@ impl IconPickerView {
         if self.p != p {
             self.p = p;
             self.search
-                .update(cx, |input, cx| input.set_style(input_style(&p), cx));
+                .update(cx, |input, cx| input.set_style(InputStyle::palette(&p), cx));
             cx.notify();
         }
     }
@@ -686,17 +690,6 @@ fn placeholder(tab: PickerTab) -> &'static str {
     }
 }
 
-fn input_style(p: &Palette) -> InputStyle {
-    InputStyle {
-        text: p.text,
-        placeholder: p.placeholder,
-        caret: p.caret,
-        selection: p.selection,
-        font_size: crate::primitives::tokens::type_size::body(),
-        weight: FontWeight::NORMAL,
-    }
-}
-
 pub fn cell_hover(dark: bool) -> Hsla {
     rgba(if dark {
         tokens::CELL_HOVER_DARK
@@ -710,10 +703,6 @@ impl Render for IconPickerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
         let place = self.place;
-        let tabs = [
-            (PickerTab::Emoji, "face.smiling", "Emoji"),
-            (PickerTab::Symbols, "star.square.on.square", "Symbols"),
-        ];
         let grid = self.grid(cx);
         let jumps = self.jumps(cx);
         let actions = self.action_row(cx);
@@ -749,7 +738,7 @@ impl Render for IconPickerView {
                             .child(icon(Icon::Search, 12., p.text_secondary))
                             .child(div().flex_1().child(self.search.clone())),
                     )
-                    .children(tabs.into_iter().map(|(tab, name, title)| {
+                    .children(PICKER_TABS.into_iter().map(|(tab, name, title)| {
                         let active = self.tab == tab;
                         div()
                             .id(SharedString::from(format!("icon-tab:{title}")))
@@ -817,6 +806,15 @@ mod tests {
         assert_eq!(work[0].icons[0].label, "Work");
         let none = picker_sections(PickerTab::Symbols, &search_terms("qqq"), symbols());
         assert!(grid_rows(&none).is_empty());
+    }
+
+    #[test]
+    fn every_tab_and_section_jump_draws_its_own_bundled_glyph_without_system_symbols() {
+        let sections = picker_sections(PickerTab::Emoji, &[], symbols());
+        let jumps = sections.iter().map(|section| section.symbol.unwrap());
+        for name in PICKER_TABS.iter().map(|(_, name, _)| *name).chain(jumps) {
+            symbols::assert_draws_own_bundled_glyph(name);
+        }
     }
 
     #[test]

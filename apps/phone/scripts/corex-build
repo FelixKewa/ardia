@@ -98,6 +98,7 @@ git -C "$src" clean -ffdq
 rm -rf "$tools"
 mkdir -p "$tools"
 toolPaths=(apps/phone/scripts apps/phone/test/r8)
+if git -C "$src" cat-file -e "$head:scripts/ci/rustup.sh" 2>/dev/null; then toolPaths+=(scripts/ci/rustup.sh); fi
 if git -C "$src" cat-file -e "$head:apps/phone/src/lib/androidRelease.ts" 2>/dev/null; then toolPaths+=(apps/phone/src/lib/androidRelease.ts); fi
 git -C "$src" archive "$head" "${toolPaths[@]}" | tar -x -C "$tools"
 sdkView="$base/sdk-view"

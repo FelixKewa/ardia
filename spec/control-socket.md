@@ -3,9 +3,10 @@
 The `ardia` command (github.com/ardia-browser/plugins, `plugins/cli`) drives Ardia through one Unix socket,
 `<data dir>/ArdiaControl.sock`: newline-delimited JSON, one request per line (`{"id", "method", "params"}`), one reply
 per request (`{"id", "result"}` or `{"id", "error": {"code", "message"}}`), and events on subscribed connections
-(`{"event", "time", "data"}`). The socket exists only while **Let the ardia command control Ardia** (`cliControl`) is
-on; with it off every request answers `failed` "Control is off." (`state/automation/controlSocket.ts`). The contract
-with the command (protocol numbers, `hello`) is in `spec/cli.md` › The contract.
+(`{"event", "time", "data"}`). The `cliControl` setting gates the socket and defaults to on. The official **Command Line**
+switch in Settings › Plugins sets it. Where the plugin is not installed, **Let programs control Ardia**
+in Settings › Advanced sets it. The contract with the command (protocol numbers, `hello`) is in
+`spec/cli.md` › The contract.
 
 On macOS a client that isn't the bundled `ardia` (or another hardened program signed with Ardia's Team ID) is held
 before its first line is read until the user allows it in the doorbell; a client that's refused reads one line,
@@ -118,7 +119,9 @@ UI update still happens.
   `asksWhen`. A visible instance runs every command, since the person sees whatever opens. In a background instance
   `downloads.open` is refused too ("opening a download needs the person"), since it launches another app, and so is
   `downloads.reveal` ("revealing a download needs the person"): a background instance only logs a reveal, so it
-  can't claim Finder showed the file. `runCommand` resolves its target in one place, `commandTarget` (`state/commands/commandTarget.ts`). Linux and Windows
+  can't claim Finder showed the file. A visible instance answers `downloads.open` once Launch Services has opened the
+  file, off the main thread (#8820), and waits up to 110 s for it, since a Gatekeeper prompt holds that answer until the
+  person decides; a refused open fails as "opening … failed". `runCommand` resolves its target in one place, `commandTarget` (`state/commands/commandTarget.ts`). Linux and Windows
   ignore `onlyIfShown` for now and ask as before. `littleArdia.close` and `windows.close` on a Little Ardia reply
   only once the window is closed, so a Cancel on its quit prompt answers `refused`, `profiles.update
   {syncTabs: false}` retires the open-tab records as the Settings switch does (`setOpenTabsSynced`), `settings.set

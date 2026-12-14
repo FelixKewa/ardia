@@ -172,7 +172,8 @@ fn lift_to(visual: &mut VisualTestContext, from: Point<Pixels>, on: Point<Pixels
 
 fn offered_split(window: &str) -> Option<TabId> {
     crate::sidebar::drag::with_drag(window, |s| {
-        s.preview
+        s.aim
+            .preview
             .as_ref()
             .filter(|p| p.half == crate::sidebar::drag::SplitHalf::Right)
             .map(|p| p.tab.clone())

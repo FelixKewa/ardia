@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -254,21 +253,8 @@ struct FooterState {
     pressed: Option<ProfileId>,
 }
 
-thread_local! {
-    static FOOTERS: RefCell<HashMap<String, FooterState>> = RefCell::new(HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &str) {
-    FOOTERS
-        .with(|footers| crate::window::forget::drop_window_keys(&mut footers.borrow_mut(), window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![(
-        "footer::FOOTERS",
-        FOOTERS.with(|footers| crate::window::forget::count_window_keys(&footers.borrow(), window)),
-    )]
+crate::window::forget::window_state! {
+    static FOOTERS: HashMap<String, FooterState>;
 }
 
 fn with_footer<R>(window: &str, f: impl FnOnce(&mut FooterState) -> R) -> R {
@@ -440,8 +426,7 @@ fn dots(c: &Chrome, side_room: f32, position: f32) -> AnyElement {
     let Some(widths) = fitted_cells(&icons, dots_row_room(width, side_room), pixel) else {
         with_footer(&key, |s| s.reorder = None);
         crate::sidebar::drag::with_drag(&key, |s| {
-            s.over_profile = None;
-            s.profile_hold = None;
+            s.profiles.dot = None;
         });
         return div().id("profile-switcher").into_any_element();
     };

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
 use ardia_ui::primitives::text_editing::TextServices;
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -89,7 +90,16 @@ pub fn install(cx: &mut App, coordinator: Arc<AppCoordinator>) {
         mac::install_responder_hooks();
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = coordinator;
+    if coordinator.backend() == ardia_engine::EngineBackend::Linux {
+        cx.set_global(ardia_ui::primitives::text_input::EngineClipboard(
+            std::rc::Rc::new(move || {
+                let reply = coordinator
+                    .engine()
+                    .map(|engine| engine.read_clipboard_text());
+                futures::FutureExt::boxed_local(async move { reply?.await.ok() })
+            }),
+        ));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1096,16 +1106,6 @@ pub mod mac {
             }
             added
         });
-    }
-
-    pub fn hooks_installed() -> bool {
-        AnyClass::get(c"GPUIView").is_some_and(|view| {
-            view.instance_method(sel!(supplementalTargetForAction:sender:))
-                .is_some_and(|method| {
-                    let ours: SupplementalTarget = supplemental_target;
-                    method.implementation() as usize == ours as usize
-                })
-        })
     }
 }
 

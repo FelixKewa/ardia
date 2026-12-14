@@ -7,6 +7,7 @@ use ardia_state::actions::{Action, NewTab, PageUpdate};
 use ardia_state::ids::{GroupId, TabId, WindowId};
 use ardia_state::model::{LiveItem, Orientation, PageKind, TabLayout, TabPage, TabPin, TileFolder};
 use ardia_state::settings::{AfterClosingTab, SettingsPatch, TabStripMode};
+use ardia_state::windows::WindowKind;
 use common::{World, check_invariants};
 
 #[derive(Clone, Copy)]
@@ -738,4 +739,37 @@ fn leaves_empty_window_matches_reducer_for_cold_top_app() {
     let landed = w.active(&win);
     assert_eq!(leaves, w.state.is_empty_card_tab(&w.state.tabs[&landed]));
     check_invariants(&w.state);
+}
+
+#[test]
+fn a_private_window_follows_the_normal_window_rule_for_its_last_tab() {
+    for bar in [true, false] {
+        let mut w = World::new();
+        if bar {
+            w.act(Action::UpdateSettings {
+                patch: SettingsPatch::new().set("newTabOpens", "commandBar"),
+                from_sync: false,
+            });
+        }
+        let win = w
+            .act(Action::OpenWindow {
+                kind: WindowKind::Incognito,
+                profile: None,
+                url: Some("https://private.example/".into()),
+                frame: None,
+            })
+            .window
+            .expect("a private window");
+        let page = w.active(&win);
+        let leaves = w.state.leaves_empty_window(&page);
+        assert_eq!(leaves, bar);
+        close_tab(&mut w, &page, !leaves);
+        assert_eq!(w.state.windows.contains_key(&win), bar);
+        if bar {
+            let landed = w.active(&win);
+            assert!(w.state.is_empty_card_tab(&w.state.tabs[&landed]));
+            assert!(!w.state.leaves_empty_window(&landed));
+        }
+        check_invariants(&w.state);
+    }
 }

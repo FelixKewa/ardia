@@ -4,26 +4,14 @@ use std::time::Duration;
 pub const PEEK_IN_MS: u64 = 150;
 pub const ARC_PEEK_OUT_MS: u64 = 150;
 pub const ARC_DOCK_MS: u64 = 100;
-pub const TAB_SLIDE_MS: u64 = 140;
-pub const TAB_FADE_MS: u64 = 100;
-pub const TAB_APPEAR_MS: u64 = 140;
 pub const HOVER_CARD_FADE_MS: u64 = 100;
 pub const HOVER_CARD_DELAY_MS: u64 = 800;
 pub const HOVER_CARD_LEAVE_TOWARD_MS: u64 = 160;
-pub const HOVER_CARD_PEEK_GRACE_MS: u64 = 400;
 pub const HOVER_IN_MS: u64 = 50;
 pub const HOVER_OUT_MS: u64 = 200;
-pub const CLOSE_GLYPH_FADE_MS: u64 = 100;
 pub const SCROLL_EDGE_FADE_MS: u64 = 100;
 pub const PROFILE_SETTLE_MS: u64 = 250;
 pub const SPINNER_PERIOD_MS: u64 = 1880;
-pub const SPLIT_TARGET_SLIDE_MS: u64 = 110;
-pub const DRAG_CARD_GROW_MS: u64 = 200;
-pub const PIP_SCRIM_FADE_MS: u64 = 200;
-pub const PIP_CLOSE_FADE_MS: u64 = 100;
-pub const PIP_BACK_TO_TAB_FADE_MS: u64 = 70;
-pub const HALO_DELAY_MS: u64 = 180;
-pub const POWER_UP_FINISH_MS: u64 = 3750;
 
 pub const fn millis(ms: u64) -> Duration {
     Duration::from_millis(ms)
@@ -40,15 +28,6 @@ pub fn ease_in_out_cubic(progress: f64) -> f64 {
         4.0 * t * t * t
     } else {
         1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-    }
-}
-
-pub fn ease_out_expo(progress: f64) -> f64 {
-    let t = progress.clamp(0.0, 1.0);
-    if t >= 1.0 {
-        1.0
-    } else {
-        1.0 - 2f64.powf(-10.0 * t)
     }
 }
 
@@ -69,7 +48,6 @@ impl CubicBezier {
     pub const LINEAR: Self = Self::new(0.0, 0.0, 1.0, 1.0);
     pub const CORE_ANIMATION_DEFAULT: Self = Self::new(0.25, 0.1, 0.25, 1.0);
     pub const EASE_OUT: Self = Self::new(0.0, 0.0, 0.58, 1.0);
-    pub const EASE_IN: Self = Self::new(0.42, 0.0, 1.0, 1.0);
     pub const EASE_IN_OUT: Self = Self::new(0.42, 0.0, 0.58, 1.0);
     pub const EASE_OUT_CUBIC: Self = Self::new(0.215, 0.61, 0.355, 1.0);
     pub const EMIL_EASE_OUT: Self = Self::new(0.23, 1.0, 0.32, 1.0);
@@ -167,6 +145,8 @@ impl Spring {
     pub const ARC_PEEK: Self = Self::new(0.18, 0.8);
     pub const NEW_TAB_ENTRANCE: Self = Self::new(0.7, 1.0);
     pub const SNAPPY: Self = Self::new(0.18, 1.0);
+    pub const SMOOTH: Self = Self::new(0.4, 0.85);
+    pub const PILL: Self = Self::new(0.27, 0.9);
 
     pub const fn new(response: f64, damping_ratio: f64) -> Self {
         Self {
@@ -312,7 +292,6 @@ mod tests {
         }
         assert_eq!(at(150.0), 1.0);
         assert!((ease_in_out_cubic(0.5) - 0.5).abs() < 1e-12);
-        assert_eq!(ease_out_expo(1.0), 1.0);
     }
 
     #[test]
@@ -353,7 +332,6 @@ mod tests {
         let s = Spring::new(0.25, 0.75);
         assert!((s.stiffness() - (TAU / 0.25).powi(2)).abs() < 1e-9);
         assert!((s.damping() - 4.0 * std::f64::consts::PI * 0.75 / 0.25).abs() < 1e-9);
-        assert_eq!(millis(TAB_SLIDE_MS), Duration::from_millis(140));
     }
 
     #[test]

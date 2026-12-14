@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { barSwipeSpan, besideStrip, bottomBarLayout, DECK_STRIP_SLOTS, deckBarSpan, deckHeaderSides, deckSpacesMenu, deckSpacesSlot, deckStripOf, DUO_PLUS_ABOVE, duoSqueeze, incognitoInHeader, isOpenDuo } from "./bottomBarSpan.ts";
+import { ANDROID_BOTTOM_BAR_MAX_WIDTH, barSwipeSpan, besideStrip, bottomBarLayout, boundedBottomBarSide, DECK_STRIP_SLOTS, deckBarSpan, deckHeaderSides, deckSpacesMenu, deckSpacesSlot, deckStripOf, DUO_PLUS_ABOVE, duoSqueeze, incognitoInHeader, isOpenDuo } from "./bottomBarSpan.ts";
 import { pagerCommitDistance, snapTarget } from "./pagerPhysics.ts";
 
 test("with no hinge every bottom bar pads by the larger side inset plus its own side, on both sides, and nothing goes to a strip", () => {
@@ -191,4 +191,12 @@ test("with sync on a plain iPhone's deck puts Spaces in the bar's left slot and 
   const open = bottomBarLayout(951, { left: 0, right: 84 }, "fullyOpen", 24);
   assert.deepEqual([iphone, landscape, closed, open].map((layout) => incognitoInHeader(true, layout)), [true, true, false, false]);
   assert.deepEqual([iphone, landscape, closed, open].map((layout) => incognitoInHeader(false, layout)), [false, false, false, false]);
+});
+
+test("Android bottom bars keep phone edges and center at Material 3's 720 dp cap on foldables and tablets", () => {
+  assert.equal(boundedBottomBarSide(412, { left: 0, right: 0 }, 16), 16);
+  assert.equal(boundedBottomBarSide(830, { left: 0, right: 0 }, 16), 55);
+  assert.equal(boundedBottomBarSide(1280, { left: 0, right: 0 }, 16), 280);
+  assert.deepEqual(bottomBarLayout(1280, { left: 0, right: 0 }, "none", 24, ANDROID_BOTTOM_BAR_MAX_WIDTH), { span: { left: 280, right: 280 }, strip: null });
+  assert.deepEqual(bottomBarLayout(412, { left: 0, right: 0 }, "none", 24, ANDROID_BOTTOM_BAR_MAX_WIDTH), { span: { left: 24, right: 24 }, strip: null });
 });

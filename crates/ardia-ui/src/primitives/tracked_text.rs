@@ -1,5 +1,5 @@
 use gpui::{
-    App, AvailableSpace, Bounds, Element, ElementId, Font, FontWeight, GlobalElementId, Hsla,
+    App, AvailableSpace, Bounds, Element, Font, FontWeight, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, Pixels, ShapedLine, SharedString, Size, Style, TextRun, Window,
     point, size,
 };
@@ -113,14 +113,6 @@ fn lines_for(shaper: &Shaper, text: &str, max: Option<Pixels>, window: &Window) 
 impl Element for TrackedText {
     type RequestLayoutState = Shaper;
     type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
 
     fn request_layout(
         &mut self,

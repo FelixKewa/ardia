@@ -187,7 +187,7 @@ impl AppCoordinator {
     ) -> bool {
         let bridge = self.bridge.lock();
         !bridge.tabs.iter().any(|(tab, _)| {
-            bridge.tab_homes.get(tab) == Some(window)
+            bridge.tab_home(tab) == Some(window)
                 && state
                     .tab(tab.as_str())
                     .is_some_and(|listed| &listed.profile_id == profile)

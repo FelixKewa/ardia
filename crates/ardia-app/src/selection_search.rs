@@ -9,24 +9,7 @@ use crate::coordinator::AppCoordinator;
 
 pub const SEARCH_ITEM: &str = "search";
 const CHROME_SEARCH: &str = "search";
-const LABEL_LIMIT: usize = 50;
-const LABEL_MIN_WORD_CUT: usize = 25;
-
-pub fn selection_label(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let chars: Vec<char> = collapsed.chars().collect();
-    if chars.len() <= LABEL_LIMIT {
-        return collapsed;
-    }
-    let head: String = chars[..LABEL_LIMIT].iter().collect();
-    let end = head
-        .rfind(' ')
-        .map(|at| head[..at].chars().count())
-        .filter(|&at| at > LABEL_MIN_WORD_CUT)
-        .unwrap_or(LABEL_LIMIT);
-    let cut: String = chars[..end].iter().collect();
-    format!("{cut}…")
-}
+pub use ardia_webkit::context_menu::selection_label;
 
 pub fn selection_items(state: &BrowserState, target: &ContextMenuTarget) -> Vec<ContextMenuItem> {
     match target {
@@ -118,6 +101,7 @@ impl AppCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ardia_webkit::context_menu::LABEL_LIMIT;
 
     #[test]
     fn a_long_selection_is_cut_at_a_word_like_the_old_label() {

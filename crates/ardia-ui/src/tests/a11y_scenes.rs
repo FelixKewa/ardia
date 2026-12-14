@@ -332,7 +332,6 @@ pub fn live_folders(cx: &mut TestAppContext) -> Vec<Node> {
     use crate::sidebar::live_folders::rows::{
         ErrorKind, FetchState, FolderData, FolderKind, LiveSource, Section, Status,
     };
-    use crate::sidebar::live_folders::{LiveFeed, publish};
     let browser = Browser::open(cx);
     let tab = titled(&browser, cx, "https://github.com/o/r/pull/9", "PR 9");
     browser.act(
@@ -370,13 +369,11 @@ pub fn live_folders(cx: &mut TestAppContext) -> Vec<Node> {
         }),
         ..FolderData::default()
     };
-    publish(LiveFeed {
-        folders: vec![(folder(FolderKind::PullRequests), data)],
-    });
+    browser
+        .host
+        .set_live_folder(folder(FolderKind::PullRequests), data);
     browser.redraw(cx);
-    let nodes = tree(cx, browser.handle.into());
-    publish(LiveFeed::default());
-    nodes
+    tree(cx, browser.handle.into())
 }
 
 pub fn shared_folder(cx: &mut TestAppContext) -> Vec<Node> {

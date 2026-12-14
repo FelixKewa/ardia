@@ -292,21 +292,28 @@ pub fn is_archive(path: &str) -> bool {
     ARCHIVE_ENDINGS.iter().any(|ending| lower.ends_with(ending))
 }
 
-pub fn open_download_with(
+pub fn open_download_with<Opening, Open, Reveal>(
     path: &str,
-    open: impl FnOnce(&str) -> bool,
-    reveal: impl FnOnce(&str),
-) -> bool {
-    if !is_archive(path) {
-        return open(path);
+    open: Open,
+    reveal: Reveal,
+) -> impl std::future::Future<Output = bool> + use<Opening, Open, Reveal>
+where
+    Opening: std::future::Future<Output = bool>,
+    Open: FnOnce(&str) -> Opening,
+    Reveal: FnOnce(&str),
+{
+    let archive = is_archive(path).then(|| (path.to_owned(), crate::counted::token()));
+    let opening = open(path);
+    async move {
+        if !opening.await {
+            return false;
+        }
+        if let Some((path, consent)) = archive {
+            ardia_telemetry::counts::add_for(consent.as_ref(), "download_archives_opened", 1);
+            reveal(&path);
+        }
+        true
     }
-    let consent = crate::counted::token();
-    if !open(path) {
-        return false;
-    }
-    ardia_telemetry::counts::add_for(consent.as_ref(), "download_archives_opened", 1);
-    reveal(path);
-    true
 }
 
 pub fn browsing_data_kinds(request: &ClearBrowsingData) -> Vec<BrowsingDataKind> {
@@ -582,15 +589,38 @@ impl AppCoordinator {
     }
 
     pub fn open_file_path(&self, path: &str) -> bool {
-        crate::native_ui::open_file_path(path)
+        self.open_file_path_or(path, |_| log::warn!("a file didn't open"))
     }
 
-    pub fn open_download_file(&self, path: &str) -> bool {
-        open_download_with(
-            path,
-            |path| self.open_file_path(path),
-            |path| ardia_ui::UiHost::reveal_path(self, path.to_owned()),
-        )
+    pub(crate) fn open_file_path_or(
+        &self,
+        path: &str,
+        failed: impl FnOnce(&AppCoordinator) + 'static,
+    ) -> bool {
+        let mut opening = crate::native_ui::open_file_path(path);
+        if let Some(opened) = futures::FutureExt::now_or_never(&mut opening) {
+            return opened;
+        }
+        let me = self.weak();
+        self.spawn_under(crate::counted::token(), async move {
+            if !opening.await
+                && let Some(me) = me.upgrade()
+            {
+                failed(&me);
+            }
+        });
+        true
+    }
+
+    pub fn open_download_file(&self, path: &str) -> oneshot::Receiver<bool> {
+        let opening = open_download_with(path, crate::native_ui::open_file_path, |path| {
+            crate::native_ui::reveal_path(path);
+        });
+        let (answer, reply) = oneshot::channel();
+        self.spawn_under(crate::counted::token(), async move {
+            let _ = answer.send(opening.await);
+        });
+        reply
     }
 
     pub fn trash_download(&self, request: TrashRequest) -> oneshot::Receiver<bool> {
@@ -640,7 +670,7 @@ impl AppCoordinator {
             .open_when_done
             .remove(download.id.as_str());
         if wanted && download.state == DownloadState::Finished && !download.path.is_empty() {
-            self.open_download_file(&download.path);
+            drop(self.open_download_file(&download.path));
         }
     }
 
@@ -853,9 +883,13 @@ impl AppCoordinator {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (window, question, cancel);
-            log::warn!("there's no dialog to ask in on this platform");
-            let _ = answer.send(unshown);
+            let Some(shown) = self.window_prompt(window, question, cancel) else {
+                let _ = answer.send(unshown);
+                return reply;
+            };
+            self.spawn_under(crate::counted::token(), async move {
+                let _ = answer.send(shown.await.unwrap_or(unshown));
+            });
         }
         reply
     }
@@ -894,10 +928,29 @@ impl AppCoordinator {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (window, question);
-            let _ = answer.send(None);
+            let Some(shown) = self.window_prompt(window, question, "Cancel") else {
+                let _ = answer.send(None);
+                return reply;
+            };
+            self.spawn_under(crate::counted::token(), async move {
+                let _ = answer.send(shown.await.ok());
+            });
         }
         reply
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn window_prompt(
+        &self,
+        window: &WindowId,
+        question: Confirmation,
+        cancel: &str,
+    ) -> Option<oneshot::Receiver<bool>> {
+        if !self.a_person_can_see_questions() {
+            log::info!("a hidden instance doesn't show {:?}", question.title);
+            return None;
+        }
+        Some(self.ask_confirmation(Some(window.clone()), question, cancel))
     }
 
     #[cfg(target_os = "macos")]
@@ -1320,14 +1373,14 @@ mod tests {
         let calls = std::cell::RefCell::new(Vec::new());
         let present = ["/d/Report.zip", "/d/a.pdf"];
         let run = |path: &str| {
-            open_download_with(
+            futures::executor::block_on(open_download_with(
                 path,
                 |path| {
                     calls.borrow_mut().push(("open", path.to_owned()));
-                    present.contains(&path)
+                    std::future::ready(present.contains(&path))
                 },
                 |path| calls.borrow_mut().push(("reveal", path.to_owned())),
-            )
+            ))
         };
         assert!(run("/d/Report.zip"));
         assert!(run("/d/a.pdf"));
@@ -1348,6 +1401,29 @@ mod tests {
                 .and_then(|v| v.as_u64()),
             Some(1)
         );
+    }
+
+    #[test]
+    fn an_archive_is_revealed_only_after_its_open_answers_yes() {
+        let _sharing = crate::telemetry::test_client::start(true);
+        for answer in [true, false] {
+            let reveals = std::cell::Cell::new(0);
+            let (answered, waiting) = futures::channel::oneshot::channel::<bool>();
+            let mut opening = Box::pin(open_download_with(
+                "/d/Report.zip",
+                |_| async move { waiting.await.unwrap_or(false) },
+                |_| reveals.set(reveals.get() + 1),
+            ));
+            assert_eq!(futures::FutureExt::now_or_never(&mut opening), None);
+            assert_eq!(reveals.get(), 0, "Finder waits while the open is pending");
+            answered.send(answer).expect("the open is still waiting");
+            assert_eq!(futures::executor::block_on(opening), answer);
+            assert_eq!(
+                reveals.get(),
+                usize::from(answer),
+                "revealed once after a yes, never after a no"
+            );
+        }
     }
 
     use super::*;
@@ -1439,7 +1515,11 @@ mod tests {
                 },
             });
             app.pump();
-            app.resolve_permission(id.into(), PermissionResult::Accept, false);
+            app.send(ardia_ui::HostCommand::ResolvePermission {
+                request: id.into(),
+                result: PermissionResult::Accept,
+                remember: false,
+            });
             app.pump();
         };
         let later = || ardia_state::store::now_ms() as f64 + FOLLOW_UP_MS + 1.0;

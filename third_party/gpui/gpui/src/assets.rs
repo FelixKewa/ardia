@@ -72,6 +72,18 @@ fn half_to_f32(bits: u16) -> f32 {
     }
 }
 
+static RENDER_IMAGE_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn render_image_drop_count() -> u64 {
+    RENDER_IMAGE_DROPS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+impl Drop for RenderImage {
+    fn drop(&mut self) {
+        RENDER_IMAGE_DROPS.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl PartialEq for RenderImage {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id

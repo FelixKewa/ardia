@@ -31,23 +31,45 @@ use crate::window::layout::Rect;
 pub struct PromptPlace {
     pub page: Rect,
     pub anchor: PageAnchor,
+    pub corner_plate: Option<Rect>,
     pub new_tab_shown: bool,
 }
 
 impl PromptPlace {
-    fn at(&self, surface: PageSurface, width: f32) -> (f32, f32) {
-        (
-            self.page.x + page_surface_left(self.anchor, surface, self.page.w, width),
-            self.page.y + panel::POPOVER_MARGIN,
-        )
+    fn top_for(&self, left: f32, width: f32) -> f32 {
+        crate::window::caption_buttons::top_below_corner_plate(
+            self.corner_plate,
+            left,
+            width,
+            self.page.y,
+        ) + panel::POPOVER_MARGIN
+    }
+
+    pub(crate) fn at(&self, surface: PageSurface, width: f32) -> (f32, f32) {
+        let left = self.page.x + page_surface_left(self.anchor, surface, self.page.w, width);
+        (left, self.top_for(left, width))
+    }
+
+    fn fit(&self, width: f32) -> f32 {
+        width.min((self.page.w - 2.0 * crate::site::PAGE_MARGIN).max(0.0))
+    }
+
+    fn room_below(&self, top: f32) -> f32 {
+        (self.page.bottom() - top - panel::POPOVER_MARGIN).max(0.0)
     }
 
     fn right(&self, width: f32) -> (f32, f32) {
-        (
-            self.page.right() - width - panel::POPOVER_MARGIN,
-            self.page.y + panel::POPOVER_MARGIN,
-        )
+        let left = self.page.right() - width - panel::POPOVER_MARGIN;
+        (left, self.top_for(left, width))
     }
+}
+
+fn bounded(
+    panel: crate::primitives::controls::PagePanel,
+    place: &PromptPlace,
+    top: f32,
+) -> crate::primitives::controls::PagePanel {
+    panel.flex().flex_col().max_h(px(place.room_below(top)))
 }
 
 fn guarded(c: &Chrome, key: &str, then: Vec<Msg>) -> Click {
@@ -119,17 +141,23 @@ pub fn permission_prompt(
             ],
         },
     );
-    let popover = prompt_popover(
-        c,
-        "permission-prompt",
-        PERMISSION_WIDTH,
-        body,
-        Some(guarded(c, &key, vec![resolve(PermissionResult::Dismiss)])),
+    let width = place.fit(PERMISSION_WIDTH);
+    let at = place.at(PageSurface::Prompt, width);
+    let popover = bounded(
+        prompt_popover(
+            c,
+            "permission-prompt",
+            width,
+            body,
+            Some(guarded(c, &key, vec![resolve(PermissionResult::Dismiss)])),
+        ),
+        place,
+        at.1,
     );
     placed(
         "site-permission-prompt",
         key,
-        place.at(PageSurface::Prompt, PERMISSION_WIDTH),
+        at,
         popover.into_any_element(),
     )
 }
@@ -174,7 +202,6 @@ pub fn password_prompt(
                             name.clone()
                         },
                     )
-                    .on_surface()
                     .leading(if selected {
                         sym_weight(c, "checkmark", 10., 14., SymbolWeight::Semibold, p.text)
                     } else {
@@ -255,11 +282,11 @@ pub fn password_prompt(
             })],
         ),
     ));
-    let width = if ask.update {
+    let width = place.fit(if ask.update {
         popover_width::S
     } else {
         popover_width::M
-    };
+    });
     let body = prompt_body(
         c,
         PromptBody {
@@ -271,23 +298,23 @@ pub fn password_prompt(
             buttons,
         },
     );
-    let popover = prompt_popover(
-        c,
-        "password-prompt",
-        width,
-        body,
-        Some(guarded(
+    let at = place.right(width);
+    let popover = bounded(
+        prompt_popover(
             c,
-            &key,
-            vec![resolve(PasswordPromptAction::Dismiss)],
-        )),
+            "password-prompt",
+            width,
+            body,
+            Some(guarded(
+                c,
+                &key,
+                vec![resolve(PasswordPromptAction::Dismiss)],
+            )),
+        ),
+        place,
+        at.1,
     );
-    placed(
-        "site-password-prompt",
-        key,
-        place.right(width),
-        popover.into_any_element(),
-    )
+    placed("site-password-prompt", key, at, popover.into_any_element())
 }
 
 pub fn autofill_prompt(
@@ -380,23 +407,24 @@ pub fn autofill_prompt(
             ],
         },
     );
-    let popover = prompt_popover(
-        c,
-        "autofill-prompt",
-        popover_width::M,
-        body,
-        Some(guarded(
+    let width = place.fit(popover_width::M);
+    let at = place.right(width);
+    let popover = bounded(
+        prompt_popover(
             c,
-            &key,
-            vec![resolve(AutofillPromptAction::Dismiss)],
-        )),
+            "autofill-prompt",
+            width,
+            body,
+            Some(guarded(
+                c,
+                &key,
+                vec![resolve(AutofillPromptAction::Dismiss)],
+            )),
+        ),
+        place,
+        at.1,
     );
-    placed(
-        "site-autofill-prompt",
-        key,
-        place.right(popover_width::M),
-        popover.into_any_element(),
-    )
+    placed("site-autofill-prompt", key, at, popover.into_any_element())
 }
 
 pub fn verification_prompt(
@@ -438,17 +466,17 @@ pub fn verification_prompt(
             ],
         },
     );
-    let popover = prompt_popover(
-        c,
-        "verification-prompt",
-        popover_width::S,
-        body,
-        Some(close),
+    let width = place.fit(popover_width::S);
+    let at = place.right(width);
+    let popover = bounded(
+        prompt_popover(c, "verification-prompt", width, body, Some(close)),
+        place,
+        at.1,
     );
     placed(
         "site-verification-prompt",
         key,
-        place.right(popover_width::S),
+        at,
         popover.into_any_element(),
     )
 }
@@ -525,17 +553,23 @@ pub fn external_app_prompt(
             ],
         },
     );
-    let popover = prompt_popover(
-        c,
-        "external-app-prompt",
-        EXTERNAL_APP_WIDTH,
-        body,
-        Some(guarded(c, &key, vec![resolve(false)])),
+    let width = place.fit(EXTERNAL_APP_WIDTH);
+    let at = place.at(PageSurface::Prompt, width);
+    let popover = bounded(
+        prompt_popover(
+            c,
+            "external-app-prompt",
+            width,
+            body,
+            Some(guarded(c, &key, vec![resolve(false)])),
+        ),
+        place,
+        at.1,
     );
     placed(
         "site-external-app-prompt",
         key,
-        place.at(PageSurface::Prompt, EXTERNAL_APP_WIDTH),
+        at,
         popover.into_any_element(),
     )
 }
@@ -611,26 +645,32 @@ pub fn engine_offer_prompt(
             ],
         },
     );
-    let popover = prompt_popover(
-        c,
-        "engine-offer-prompt",
-        ENGINE_OFFER_WIDTH,
-        body,
-        Some(parts::emit_click(
+    let width = place.fit(ENGINE_OFFER_WIDTH);
+    let at = place.at(PageSurface::Prompt, width);
+    let popover = bounded(
+        prompt_popover(
             c,
-            vec![answer(
-                tab,
-                SiteAnswer::EngineOffer {
-                    accept: false,
-                    remember: false,
-                },
-            )],
-        )),
+            "engine-offer-prompt",
+            width,
+            body,
+            Some(parts::emit_click(
+                c,
+                vec![answer(
+                    tab,
+                    SiteAnswer::EngineOffer {
+                        accept: false,
+                        remember: false,
+                    },
+                )],
+            )),
+        ),
+        place,
+        at.1,
     );
     placed(
         "site-engine-offer-prompt",
         key,
-        place.at(PageSurface::Prompt, ENGINE_OFFER_WIDTH),
+        at,
         popover.into_any_element(),
     )
 }
@@ -671,7 +711,6 @@ pub fn blocked_popups_prompt(
         .iter()
         .map(|item| {
             PanelRow::new(format!("popup:{}", item.id), model::popup_title(&item.url))
-                .on_surface()
                 .icon("arrow.up.forward.app")
                 .on_click(parts::emit_click(
                     c,
@@ -833,7 +872,6 @@ pub fn device_chooser(
                     None
                 };
                 let mut row = PanelRow::new(format!("device:{index}"), option.name.clone())
-                    .on_surface()
                     .selected(is_selected)
                     .on_click(parts::emit_click(
                         c,
@@ -917,6 +955,7 @@ pub fn device_chooser(
                 .id("device-options")
                 .a11y(Role::ListBox, "Devices")
                 .max_h(px(200.))
+                .min_h(px(0.))
                 .mx(px(-panel::INSET))
                 .overflow_y_scroll()
                 .flex()
@@ -984,28 +1023,29 @@ pub fn device_chooser(
     } else {
         Vec::new()
     };
-    let popover = prompt_popover(c, "device-chooser", DEVICE_CHOOSER_WIDTH, body, None)
-        .on_key_down(
-            move |event, window, cx| match event.keystroke.key.as_str() {
-                "escape" => {
-                    cx.stop_propagation();
-                    escape.send(cancel.clone(), window, cx)
-                }
-                "enter" => {
-                    cx.stop_propagation();
-                    for msg in enter_msgs.iter().cloned() {
-                        enter.send(msg, window, cx)
-                    }
-                }
-                _ => {}
-            },
-        );
-    placed(
-        "site-device-chooser",
-        key,
-        place.at(PageSurface::Prompt, DEVICE_CHOOSER_WIDTH),
-        popover.into_any_element(),
+    let width = place.fit(DEVICE_CHOOSER_WIDTH);
+    let at = place.at(PageSurface::Prompt, width);
+    let popover = bounded(
+        prompt_popover(c, "device-chooser", width, body, None),
+        place,
+        at.1,
     )
+    .on_key_down(
+        move |event, window, cx| match event.keystroke.key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                escape.send(cancel.clone(), window, cx)
+            }
+            "enter" => {
+                cx.stop_propagation();
+                for msg in enter_msgs.iter().cloned() {
+                    enter.send(msg, window, cx)
+                }
+            }
+            _ => {}
+        },
+    );
+    placed("site-device-chooser", key, at, popover.into_any_element())
 }
 
 pub fn asks_to_open_an_app(tab: &Tab) -> bool {
@@ -1020,6 +1060,17 @@ pub fn asks_to_open_an_app(tab: &Tab) -> bool {
     })
 }
 
+pub fn prompt_waits_on_screen(host: &dyn crate::host::UiHost, tab: &Tab) -> bool {
+    let page = host
+        .site_page(&tab.id)
+        .unwrap_or_else(|| SitePage::from_prompts(tab));
+    let new_tab_page = crate::content::toolbar::is_new_tab_page(Some(tab));
+    let new_tab_over_page =
+        new_tab_page && page.external_app.is_some() && host.new_tab_shown(&tab.id);
+    page.on_screen(new_tab_page, new_tab_over_page)
+        .waits_for_answer()
+}
+
 pub fn page_prompts(
     c: &Chrome,
     ui: &SiteUi,
@@ -1027,10 +1078,11 @@ pub fn page_prompts(
     tab: &Tab,
     page: &SitePage,
 ) -> Option<AnyElement> {
+    let new_tab_over_page =
+        place.new_tab_shown && page.external_app.is_some() && c.host.new_tab_shown(&tab.id);
+    let page = &page.on_screen(place.new_tab_shown, new_tab_over_page);
     let mut layers: Vec<AnyElement> = Vec::new();
-    if !place.new_tab_shown
-        && let Some(ask) = &page.permission
-    {
+    if let Some(ask) = &page.permission {
         layers.push(permission_prompt(c, ui, place, ask));
     }
     if let Some(ask) = &page.password {
@@ -1042,18 +1094,14 @@ pub fn page_prompts(
     if let Some(ask) = &page.verification {
         layers.push(verification_prompt(c, ui, place, &tab.id, ask));
     }
-    if let Some(ask) = &page.external_app
-        && (!place.new_tab_shown || !c.host.new_tab_shown(&tab.id))
-    {
+    if let Some(ask) = &page.external_app {
         layers.push(external_app_prompt(c, ui, place, &tab.id, ask));
     }
-    if !place.new_tab_shown {
-        if let Some(offer) = &page.engine_offer {
-            layers.push(engine_offer_prompt(c, ui, place, &tab.id, offer));
-        }
-        if let Some(chooser) = &page.device {
-            layers.push(device_chooser(c, ui, place, &tab.id, chooser));
-        }
+    if let Some(offer) = &page.engine_offer {
+        layers.push(engine_offer_prompt(c, ui, place, &tab.id, offer));
+    }
+    if let Some(chooser) = &page.device {
+        layers.push(device_chooser(c, ui, place, &tab.id, chooser));
     }
     if layers.is_empty() {
         return None;

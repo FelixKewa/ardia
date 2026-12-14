@@ -8,10 +8,7 @@ use serde_json::Value;
 
 use crate::coordinator::AppCoordinator;
 
-pub fn is_web_page_url(url: &str) -> bool {
-    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
-    lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("file:")
-}
+pub use ardia_sync::adapters::history::is_web_page_url;
 
 fn text(row: &Value, key: &str) -> String {
     row.get(key)

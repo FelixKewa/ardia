@@ -799,6 +799,7 @@
   "readerFont": "serif",
   "readerTextSize": "medium",
   "restoreSession": true,
+  "restoreTabsUnloaded": false,
   "searchEngine": "google",
   "searchSuggestions": true,
   "selectedTabGlow": "off",

@@ -111,17 +111,6 @@ pub struct ReportSheetView {
     player: Option<(String, gpui::NativeView)>,
 }
 
-fn style(p: &Palette) -> InputStyle {
-    InputStyle {
-        text: p.text,
-        placeholder: p.placeholder,
-        caret: p.caret,
-        selection: p.selection,
-        font_size: crate::primitives::tokens::type_size::body(),
-        weight: gpui::FontWeight::NORMAL,
-    }
-}
-
 impl ReportSheetView {
     fn sync_player(&mut self, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.player.as_ref().map(|(p, _)| p) == path.as_ref() {
@@ -209,7 +198,7 @@ impl ReportSheetView {
         cx: &mut Context<Self>,
     ) {
         for input in [&self.title, &self.description, &self.contact] {
-            input.update(cx, |i, cx| i.set_style(style(p), cx));
+            input.update(cx, |i, cx| i.set_style(InputStyle::palette(p), cx));
         }
         if self.synced {
             return;

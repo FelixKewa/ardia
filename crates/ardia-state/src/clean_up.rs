@@ -23,10 +23,6 @@ pub fn clean_up_candidates(
     crate::auto_clean_up::candidates(state, &WindowId::new(window), inactive_for, now, None)
 }
 
-pub fn clean_up_candidate_count(state: &BrowserState, window: &str, now: Millis) -> usize {
-    clean_up_candidates(state, window, inactive_after_ms(state), now).len()
-}
-
 pub fn upsell_wanted(state: &BrowserState) -> bool {
     state.settings.suggest_clean_up
         && state

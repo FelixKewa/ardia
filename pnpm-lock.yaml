@@ -197,8 +197,6 @@ importers:
         specifier: ^24.13.6
         version: 24.13.6
 
-  packages/plugin-sdk: {}
-
   packages/sync:
     devDependencies:
       '@types/node':

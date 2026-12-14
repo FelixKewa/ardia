@@ -14,7 +14,7 @@ use gpui::{
 use http_client::AsyncBody;
 use parking_lot::Mutex;
 
-use super::host::{PluginCtx, fs_guard};
+use super::host::PluginCtx;
 use crate::shell::{ImageFetchLimiter, MAX_GPUI_IMAGE_BYTES, check_decoded_image_dimensions};
 
 pub const MAX_PLUGIN_IMAGE_DECODED_BYTES: u64 = 128 * 1024 * 1024;
@@ -170,11 +170,6 @@ impl PluginImageBudget {
 }
 
 struct PluginImageContext {
-    storage_dir: PathBuf,
-    plugin_dir: PathBuf,
-    config_dir: PathBuf,
-    allow_ardia_data: bool,
-    allow_arbitrary_fs: bool,
     budget: Arc<PluginImageBudget>,
     file_limiter: Arc<ImageFetchLimiter>,
 }
@@ -379,14 +374,7 @@ impl Asset for PluginImageAsset {
             let bytes = match source.request {
                 PluginImageRequest::File(path) => {
                     let _slot = source.context.file_limiter.acquire().await;
-                    let roots = fs_guard::ProtectedRoots {
-                        storage_dir: &source.context.storage_dir,
-                        plugin_dir: &source.context.plugin_dir,
-                        config_dir: &source.context.config_dir,
-                        allow_ardia_data: source.context.allow_ardia_data,
-                        allow_arbitrary_fs: source.context.allow_arbitrary_fs,
-                    };
-                    load_bounded_file_bytes(&path, &roots, MAX_LOCAL_IMAGE_BYTES)
+                    load_bounded_file_bytes(&path, MAX_LOCAL_IMAGE_BYTES)
                         .map_err(|error| ImageCacheError::Other(Arc::new(error)))?
                 }
                 PluginImageRequest::Uri(uri) => {
@@ -457,13 +445,12 @@ fn render_image_bytes(render: &RenderImage) -> u64 {
         .sum()
 }
 
-pub(crate) fn load_bounded_file_bytes(
-    path: &Path,
-    roots: &fs_guard::ProtectedRoots<'_>,
-    max_bytes: usize,
-) -> anyhow::Result<Vec<u8>> {
-    let real = fs_guard::path_refusal(path, roots).map_err(|why| anyhow::anyhow!("{why}"))?;
-    let file = fs_guard::open_read(&real, roots).map_err(|why| anyhow::anyhow!("{why}"))?;
+pub(crate) fn load_bounded_file_bytes(path: &Path, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
+    use crate::fs_modes::OpenFlags as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .open_flags(crate::fs_modes::NO_WAIT)
+        .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         anyhow::bail!("image path is not a regular file");
@@ -508,42 +495,6 @@ fn decode_bounded_image(
     Ok(render)
 }
 
-fn net_host_matches(host: &str, declared: &str) -> bool {
-    let trimmed = declared.trim();
-    if trimmed == "*" {
-        return true;
-    }
-    let pattern = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let authority = pattern.split('/').next().unwrap_or("");
-    let host_part = if authority.starts_with('[') {
-        authority
-            .split_once(']')
-            .map_or(authority, |(bracketed, _)| {
-                bracketed.trim_start_matches('[')
-            })
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    if host_part.is_empty() {
-        return false;
-    }
-    if let Some(suffix) = host_part.strip_prefix("*.") {
-        let lower_host = host.to_ascii_lowercase();
-        let lower_suffix = suffix.to_ascii_lowercase();
-        lower_host == lower_suffix
-            || (lower_host.ends_with(&lower_suffix)
-                && lower_host
-                    .as_bytes()
-                    .get(lower_host.len().saturating_sub(lower_suffix.len() + 1))
-                    == Some(&b'.'))
-    } else {
-        host.eq_ignore_ascii_case(host_part)
-    }
-}
-
 fn custom_source(owner: String, source: PluginImageSource) -> ImageSource {
     ImageSource::Custom(Arc::new(move |window: &mut Window, cx: &mut App| match cx
         .default_global::<CachedPluginImages>()
@@ -567,17 +518,9 @@ pub(super) fn plugin_image_loader(
     budget: Arc<PluginImageBudget>,
     file_limiter: Arc<ImageFetchLimiter>,
 ) -> ImageLoader {
-    let net_hosts = ctx.manifest.capabilities.net.clone();
-    let allow_arbitrary_fs = ctx.manifest.capabilities.fs.is_some();
-    let allow_fs = allow_arbitrary_fs || ctx.effective.ardia_data;
     let runtime_token = ctx.runtime_token;
     let owner = ctx.owner();
     let context = Arc::new(PluginImageContext {
-        storage_dir: ctx.storage_dir.clone(),
-        plugin_dir: ctx.dir.clone(),
-        config_dir: ctx.config_dir.clone(),
-        allow_ardia_data: ctx.effective.ardia_data,
-        allow_arbitrary_fs,
         budget,
         file_limiter,
     });
@@ -592,16 +535,8 @@ pub(super) fn plugin_image_loader(
             },
         )),
         ImageKind::Uri(uri) => {
-            let allowed = net_hosts.as_ref()?;
             let parsed = url::Url::parse(uri.as_ref()).ok()?;
             if !matches!(parsed.scheme(), "http" | "https") {
-                return None;
-            }
-            if !allowed.is_empty()
-                && !parsed
-                    .host_str()
-                    .is_some_and(|host| allowed.iter().any(|entry| net_host_matches(host, entry)))
-            {
                 return None;
             }
             Some(custom_source(
@@ -613,19 +548,14 @@ pub(super) fn plugin_image_loader(
                 },
             ))
         }
-        ImageKind::File(path) => {
-            if !allow_fs {
-                return None;
-            }
-            Some(custom_source(
-                owner.clone(),
-                PluginImageSource {
-                    runtime_token,
-                    request: PluginImageRequest::File(path),
-                    context: Arc::clone(&context),
-                },
-            ))
-        }
+        ImageKind::File(path) => Some(custom_source(
+            owner.clone(),
+            PluginImageSource {
+                runtime_token,
+                request: PluginImageRequest::File(path),
+                context: Arc::clone(&context),
+            },
+        )),
     })
 }
 
@@ -642,55 +572,20 @@ mod tests {
     }
 
     #[test]
-    fn net_host_matcher_honors_exact_wildcard_and_origin_entries() {
-        assert!(net_host_matches("cdn.example.com", "cdn.example.com"));
-        assert!(net_host_matches(
-            "CDN.EXAMPLE.COM",
-            "https://cdn.example.com/assets"
-        ));
-        assert!(net_host_matches("img.cdn.example.com", "*.cdn.example.com"));
-        assert!(net_host_matches("cdn.example.com", "*.cdn.example.com"));
-        assert!(!net_host_matches(
-            "evilcdn.example.com",
-            "*.cdn.example.com"
-        ));
-        assert!(!net_host_matches("127.0.0.1", "cdn.example.com"));
-        assert!(net_host_matches("anything.example", "*"));
-    }
-
-    #[test]
-    fn bounded_file_loader_enforces_guard_regular_file_and_byte_cap() {
+    fn bounded_file_loader_enforces_regular_file_and_byte_cap() {
         let dir = tempfile::tempdir().unwrap();
-        let data_dir = dir.path().join("data");
-        let storage_dir = data_dir.join("PluginStorage").join("demo");
-        let plugin_dir = data_dir.join("Plugins").join("demo");
-        let config_dir = dir.path().join("config");
         let allowed_dir = dir.path().join("pictures");
-        for path in [&storage_dir, &plugin_dir, &config_dir, &allowed_dir] {
-            std::fs::create_dir_all(path).unwrap();
-        }
+        std::fs::create_dir_all(&allowed_dir).unwrap();
         let png = sample_png(8, 8);
         let ok_file = allowed_dir.join("ok.png");
         std::fs::write(&ok_file, &png).unwrap();
         let big_file = allowed_dir.join("big.bin");
         std::fs::write(&big_file, vec![0u8; 256]).unwrap();
 
-        let roots = fs_guard::ProtectedRoots {
-            storage_dir: &storage_dir,
-            plugin_dir: &plugin_dir,
-            config_dir: &config_dir,
-            allow_ardia_data: false,
-            allow_arbitrary_fs: true,
-        };
-        let loaded = load_bounded_file_bytes(&ok_file, &roots, 4096).unwrap();
+        let loaded = load_bounded_file_bytes(&ok_file, 4096).unwrap();
         assert_eq!(loaded, png);
-        assert!(load_bounded_file_bytes(&big_file, &roots, 128).is_err());
-        assert!(load_bounded_file_bytes(&allowed_dir, &roots, 4096).is_err());
-
-        let grants_file = data_dir.join("PluginsV3").join("grants.json");
-        std::fs::create_dir_all(grants_file.parent().unwrap()).unwrap();
-        std::fs::write(&grants_file, b"{}").unwrap();
-        assert!(load_bounded_file_bytes(&grants_file, &roots, 4096).is_err());
+        assert!(load_bounded_file_bytes(&big_file, 128).is_err());
+        assert!(load_bounded_file_bytes(&allowed_dir, 4096).is_err());
     }
 
     #[test]
@@ -724,11 +619,6 @@ mod tests {
     fn owner_image_cache_drops_inline_bytes_and_evicts_oldest_over_cap() {
         let budget = PluginImageBudget::new(4096);
         let context = Arc::new(PluginImageContext {
-            storage_dir: PathBuf::from("/tmp"),
-            plugin_dir: PathBuf::from("/tmp"),
-            config_dir: PathBuf::from("/tmp"),
-            allow_ardia_data: false,
-            allow_arbitrary_fs: false,
             budget,
             file_limiter: ImageFetchLimiter::new(1),
         });

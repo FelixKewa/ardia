@@ -2,6 +2,7 @@ pub mod choice;
 pub mod client;
 pub mod consent;
 pub mod context;
+pub mod counted;
 pub mod counts;
 pub mod crash;
 pub mod daily;
@@ -16,6 +17,8 @@ pub mod sanitize;
 pub mod schema;
 pub mod scope;
 pub mod store;
+#[cfg(feature = "test-hooks")]
+pub mod test_client;
 pub mod wire;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -159,6 +162,27 @@ pub fn capture_raw_for(
             &props,
             consent,
             CaptureOptions {
+                raw: Some(raw),
+                ..CaptureOptions::default()
+            },
+        )
+    })
+}
+
+pub fn capture_raw_now_for(
+    event: &'static str,
+    props: Map<String, Value>,
+    raw: Map<String, Value>,
+    consent: Option<&Consent>,
+) -> bool {
+    client().is_some_and(|client| {
+        client.capture(
+            event,
+            &props,
+            consent,
+            CaptureOptions {
+                urgent: true,
+                persist: true,
                 raw: Some(raw),
                 ..CaptureOptions::default()
             },

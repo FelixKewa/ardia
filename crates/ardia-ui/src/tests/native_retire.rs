@@ -1,12 +1,8 @@
 use ardia_state::Action;
 use gpui::TestAppContext;
 
-use super::support::Browser;
+use super::support::{Browser, handle_of};
 use crate::window::native_views::{NativeViews, page_retired};
-
-fn handle_of(raw: usize) -> ardia_engine::NativeViewHandle {
-    ardia_engine::NativeViewHandle(raw as *mut std::ffi::c_void)
-}
 
 fn owner(cx: &mut TestAppContext, raw: usize) -> Option<gpui::WindowId> {
     cx.read(|cx| NativeViews::owner_of(handle_of(raw), cx))

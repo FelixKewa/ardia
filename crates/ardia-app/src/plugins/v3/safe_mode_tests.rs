@@ -111,7 +111,7 @@ fn a_deleted_plugin_folder_never_counts_as_plugins_on_for_the_crash_guard() {
 }
 
 #[test]
-fn a_plugin_waiting_for_reapproval_never_counts_as_plugins_on_for_the_crash_guard() {
+fn a_broken_plugin_manifest_never_counts_as_plugins_on_for_the_crash_guard() {
     let data = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     plugin(data.path(), json!({}));
@@ -119,11 +119,15 @@ fn a_plugin_waiting_for_reapproval_never_counts_as_plugins_on_for_the_crash_guar
     let first = manager(data.path(), config.path(), &engine, true);
     started(&first);
     first.shutdown();
-    plugin(data.path(), json!({ "privateWindows": true }));
+    std::fs::write(
+        data.path().join("Plugins").join(PLUGIN).join("plugin.json"),
+        json!({ "manifest": 3, "id": PLUGIN, "name": "", "main": "main.ts" }).to_string(),
+    )
+    .unwrap();
     let next = manager(data.path(), config.path(), &engine, true);
     assert!(
         !next.plugins_would_run(),
-        "new capabilities wait for a fresh review"
+        "a manifest that does not parse never runs"
     );
     assert_eq!(launches_until_safe_mode(&next, data.path()), None);
 }

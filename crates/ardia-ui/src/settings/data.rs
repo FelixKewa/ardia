@@ -1006,7 +1006,7 @@ pub fn exported_lines(lines: u64) -> String {
     )
 }
 
-fn grouped_thousands(n: u64) -> String {
+pub(crate) fn grouped_thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (index, c) in digits.chars().enumerate() {

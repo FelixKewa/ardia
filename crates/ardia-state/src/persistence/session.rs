@@ -3,7 +3,9 @@ use crate::groups::{FOLDER_LOOKS, TabGroup, bounded_folder_looks};
 use crate::ids::{ContainerId, GroupId, ProfileId, SplitId, TabId, WindowId};
 use crate::json::Fields;
 use crate::model::Millis;
-use crate::persistence::migrations::{ROW_KEYS, SESSION_VERSION, listed_rows, migrate_session};
+use crate::persistence::migrations::{
+    ROW_KEYS, SESSION_VERSION, WRITTEN_SESSION_VERSION, listed_rows, migrate_session,
+};
 use crate::persistence::{DataDir, JsonProblem, Limits, PersistError, guard, version_field};
 use crate::profiles::Profile;
 use crate::settings::{Settings, SettingsMeta, with_retired_defaults};
@@ -115,7 +117,19 @@ pub struct LoadReport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoadOptions {
     pub restore_session: Option<bool>,
+    pub restore_tabs_unloaded: Option<bool>,
     pub retired_defaults_wait_for_sync: bool,
+}
+
+impl LoadOptions {
+    fn apply_launch_choice(self, data: &mut SessionData) {
+        if let Some(restore) = self.restore_session {
+            data.settings.restore_session = restore;
+        }
+        if let Some(unloaded) = self.restore_tabs_unloaded {
+            data.settings.restore_tabs_unloaded = unloaded;
+        }
+    }
 }
 
 fn whole_session(doc: &Map<String, Value>) -> bool {
@@ -556,9 +570,7 @@ pub fn load<T>(
     };
     let prepared = |doc: Map<String, Value>| {
         let (mut data, dropped) = session_from_doc(doc, options);
-        if let Some(restore) = options.restore_session {
-            data.settings.restore_session = restore;
-        }
+        options.apply_launch_choice(&mut data);
         let realigned = if data.settings.restore_session {
             data.windows_against_auto_hide_tabs
         } else {
@@ -602,7 +614,7 @@ pub fn load<T>(
         report.dropped_rows = lost;
         report.windows_realigned_to_auto_hide_tabs = realigned;
         files.keep_aside |= lost > 0;
-        if from < SESSION_VERSION {
+        if from < WRITTEN_SESSION_VERSION {
             files.premigration = Some(original_text(&bytes)).filter(|t| !t.is_empty());
         }
         return Loaded {
@@ -666,7 +678,9 @@ pub fn load<T>(
             };
         }
     }
-    let (value, _) = hydrate(SessionData::fresh(options));
+    let mut data = SessionData::fresh(options);
+    options.apply_launch_choice(&mut data);
+    let (value, _) = hydrate(data);
     Loaded {
         value,
         report,

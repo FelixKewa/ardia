@@ -244,6 +244,7 @@ void FadeOutArdiaPictureInPicture(gfx::NativeWindow window,
   if (!window || !window->layer()) {
     return;
   }
+  window->SetEventTargetingPolicy(aura::EventTargetingPolicy::kNone);
   ui::Layer* layer = window->layer();
   ui::ScopedLayerAnimationSettings animation(layer->GetAnimator());
   animation.SetTransitionDuration(duration);
@@ -258,6 +259,8 @@ void ResetArdiaPictureInPictureFade(gfx::NativeWindow window) {
   if (!window || !window->layer()) {
     return;
   }
+  window->SetEventTargetingPolicy(
+      aura::EventTargetingPolicy::kTargetAndDescendants);
   window->layer()->GetAnimator()->StopAnimatingProperty(
       ui::LayerAnimationElement::OPACITY);
   window->layer()->SetOpacity(1.0f);

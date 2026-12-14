@@ -12,6 +12,7 @@ use gpui::{
 use crate::host::UiHost;
 use crate::look::{Look, Palette};
 use crate::msg::{Emit, MenuTarget, RenameTarget};
+use crate::primitives::a11y::Accessible;
 use crate::primitives::favicon::{Favicon, FaviconInker, render_favicon, resolve_favicon};
 use crate::primitives::text_input::TextInput;
 use crate::sidebar::model::Sections;
@@ -19,6 +20,7 @@ use crate::window::layout::ChromeLayout;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChromeUi {
+    pub live_feed: Option<Arc<crate::sidebar::live_folders::LiveFeed>>,
     pub menu: Option<(MenuTarget, Point<Pixels>)>,
     pub rename: Option<RenameTarget>,
     pub url_hover: bool,
@@ -36,6 +38,14 @@ pub struct ChromeUi {
     pub snapshot_epoch: (u64, u64),
     pub a11y_active: bool,
     pub middle_tab: Option<TabId>,
+    pub address_press: crate::sidebar::header::PressToDrag,
+}
+
+impl ChromeUi {
+    pub fn with_scale(mut self, window: &Window) -> Self {
+        self.scale_bits = window.scale_factor().to_bits();
+        self
+    }
 }
 
 pub struct Chrome<'a> {
@@ -104,6 +114,24 @@ impl<'a> Chrome<'a> {
             self.host.as_ref(),
             &tab.profile_id,
         );
+        self.classic_dark(resolved)
+    }
+
+    pub fn tile_favicon(&self, tab: &Tab) -> Favicon {
+        let Some(face) = crate::primitives::favicon::pinned_tile_face(tab) else {
+            return self.favicon(tab);
+        };
+        let resolved = crate::primitives::favicon::resolve_tab_favicon(
+            face.favicon,
+            &face.page,
+            true,
+            self.host.as_ref(),
+            &tab.profile_id,
+        );
+        self.classic_dark(resolved)
+    }
+
+    fn classic_dark(&self, resolved: Favicon) -> Favicon {
         if !self.look.glass
             && self.p.dark
             && let Favicon::Template {
@@ -227,11 +255,23 @@ pub struct TabHoverCard {
     title: SharedString,
     away: Option<crate::sidebar::away_title::AwayTitle>,
     address: String,
+    pinned_line: Option<String>,
     full_url: bool,
     sleeping: bool,
     favicon: Favicon,
     icon_side: f32,
     p: Palette,
+}
+
+pub struct CardPage<'a> {
+    pub url: &'a str,
+    pub title: SharedString,
+    pub home_url: Option<&'a str>,
+    pub sleeping: bool,
+}
+
+fn pinned_line(url: &str) -> String {
+    format!("Pinned: {}", ardia_state::omnibox::url::display_url(url))
 }
 
 impl TabHoverCard {
@@ -240,8 +280,39 @@ impl TabHoverCard {
             title: tab_title(tab),
             away: crate::sidebar::away_title::away_title(tab),
             address: crate::sidebar::hover_card::card_address(&tab.url, full_url),
+            pinned_line: crate::sidebar::hover_card::away_from_pin(tab)
+                .then_some(tab.pinned_url.as_deref())
+                .flatten()
+                .map(pinned_line),
             full_url,
             sleeping: tab.page.is_asleep(),
+            favicon,
+            icon_side,
+            p: *p,
+        }
+    }
+
+    pub fn of_page(
+        page: CardPage<'_>,
+        favicon: Favicon,
+        icon_side: f32,
+        full_url: bool,
+        p: &Palette,
+    ) -> Self {
+        let home = page
+            .home_url
+            .filter(|home| crate::sidebar::away_title::away_from_url(page.url, home));
+        TabHoverCard {
+            away: home.map(|_| crate::sidebar::away_title::AwayTitle {
+                pinned: None,
+                page: page.title.to_string(),
+                renamed: false,
+            }),
+            address: crate::sidebar::hover_card::card_address(page.url, full_url),
+            pinned_line: home.map(pinned_line),
+            title: page.title,
+            full_url,
+            sleeping: page.sleeping,
             favicon,
             icon_side,
             p: *p,
@@ -251,12 +322,16 @@ impl TabHoverCard {
 
 impl TabHoverCard {
     pub fn body(&self) -> gpui::Div {
+        self.body_with(render_favicon(&self.favicon, self.icon_side, &self.p))
+    }
+
+    pub fn body_with(&self, favicon: gpui::AnyElement) -> gpui::Div {
         use crate::sidebar::hover_card::{HEADER, PAD, WIDTH};
         use crate::sidebar::row_look::SPACE_XS;
         let p = &self.p;
         let full_url = self.full_url;
-        crate::primitives::controls::hover_card(WIDTH, p)
-            .debug_selector(|| "strip-hover-card".into())
+        div()
+            .w(px(WIDTH))
             .p(px(PAD))
             .flex()
             .flex_col()
@@ -266,7 +341,7 @@ impl TabHoverCard {
                     .flex()
                     .items_center()
                     .gap(px(crate::sidebar::tab_row::TITLE_GAP))
-                    .child(render_favicon(&self.favicon, self.icon_side, p))
+                    .child(favicon)
                     .child(match &self.away {
                         Some(away) => crate::sidebar::away_title::away_label(
                             away,
@@ -301,9 +376,24 @@ impl TabHoverCard {
                         .child(self.address.clone()),
                 )
             })
+            .when_some(self.pinned_line.clone(), |this, line| {
+                this.child(
+                    div()
+                        .mt(px(crate::sidebar::row_look::SPACE_XXS))
+                        .text_size(px(crate::primitives::tokens::type_size::caption()))
+                        .text_color(p.text_tertiary)
+                        .truncate()
+                        .child(line),
+                )
+            })
             .when(self.sleeping, |this| {
                 this.child(
                     div()
+                        .id("discarded")
+                        .a11y(
+                            crate::primitives::a11y::Role::Group,
+                            "Web content has been discarded",
+                        )
                         .mt(px(SPACE_XS))
                         .flex()
                         .items_center()
@@ -328,5 +418,78 @@ impl TabHoverCard {
                         ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ardia_state::{ProfileId, WindowId};
+
+    fn palette() -> Palette {
+        let state = BrowserState::from_session(
+            ardia_state::persistence::session::SessionData::fresh(
+                ardia_state::persistence::session::LoadOptions::default(),
+            ),
+            0,
+        );
+        Look::new(&state, "missing", gpui::WindowAppearance::Light).p
+    }
+
+    fn read(
+        card: &TabHoverCard,
+    ) -> (
+        String,
+        Option<crate::sidebar::away_title::AwayTitle>,
+        String,
+        Option<String>,
+        bool,
+    ) {
+        (
+            card.title.to_string(),
+            card.away.clone(),
+            card.address.clone(),
+            card.pinned_line.clone(),
+            card.sleeping,
+        )
+    }
+
+    #[test]
+    fn a_card_from_plain_page_data_reads_like_the_card_for_the_same_tab() {
+        let p = palette();
+        for (url, home, asleep) in [
+            ("https://a.test/y", Some("https://a.test/x"), false),
+            ("https://a.test/x/#top", Some("https://a.test/x"), true),
+            ("https://a.test/y", None, false),
+        ] {
+            let mut tab = Tab::new(
+                TabId::new("t"),
+                WindowId::new("w"),
+                ProfileId::default_profile(),
+                url,
+                0,
+            );
+            tab.title = "Page".into();
+            tab.pinned_url = home.map(str::to_owned);
+            if asleep {
+                tab.page.kind = ardia_state::model::PageKind::Asleep;
+            }
+            for full_url in [false, true] {
+                let stock = TabHoverCard::new(&tab, Favicon::NewTab, 16.0, full_url, &p);
+                let plain = TabHoverCard::of_page(
+                    CardPage {
+                        url,
+                        title: tab_title(&tab),
+                        home_url: home,
+                        sleeping: tab.page.is_asleep(),
+                    },
+                    Favicon::NewTab,
+                    16.0,
+                    full_url,
+                    &p,
+                );
+                assert_eq!(read(&plain), read(&stock), "{url} from {home:?}");
+            }
+        }
     }
 }

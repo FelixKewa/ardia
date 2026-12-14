@@ -18,6 +18,19 @@ fn press_left(browser: &Browser, cx: &mut TestAppContext, at: gpui::Point<gpui::
     visual.run_until_parked();
 }
 
+fn past_the_resize_edge(
+    selector: &str,
+    bounds: gpui::Bounds<gpui::Pixels>,
+) -> gpui::Point<gpui::Pixels> {
+    let inner = px(1.);
+    match selector {
+        "window-frame-drag-top" => point(bounds.center().x, bounds.bottom() - inner),
+        "window-frame-drag-bottom" => point(bounds.center().x, bounds.top() + inner),
+        "window-frame-drag-left" => point(bounds.right() - inner, bounds.center().y),
+        _ => point(bounds.left() + inner, bounds.center().y),
+    }
+}
+
 fn configure(browser: &Browser, cx: &mut TestAppContext, patch: SettingsPatch) {
     browser.act(
         cx,
@@ -59,7 +72,7 @@ fn pressing_any_eight_px_frame_edge_with_collapsed_sidebar_starts_a_window_drag(
         let bounds = browser
             .bounds(cx, selector)
             .unwrap_or_else(|| panic!("{selector} should be present with an 8px frame"));
-        press_left(&browser, cx, bounds.center());
+        press_left(&browser, cx, past_the_resize_edge(selector, bounds));
         assert_eq!(
             sharing.taken("window_drags_native"),
             1,
@@ -102,7 +115,7 @@ fn docked_sidebar_header_outer_edge_drags_while_buttons_and_resize_handle_do_not
     press_left(
         &browser,
         cx,
-        point(header.origin.x + px(4.0), header.origin.y + px(4.0)),
+        point(header.origin.x + px(12.0), header.origin.y + px(8.0)),
     );
     assert_eq!(
         sharing.taken("window_drags_native"),
@@ -113,7 +126,11 @@ fn docked_sidebar_header_outer_edge_drags_while_buttons_and_resize_handle_do_not
     let top_frame = browser
         .bounds(cx, "window-frame-drag-top")
         .expect("top frame strip above card is present");
-    press_left(&browser, cx, top_frame.center());
+    press_left(
+        &browser,
+        cx,
+        past_the_resize_edge("window-frame-drag-top", top_frame),
+    );
     assert_eq!(sharing.taken("window_drags_native"), 1);
 
     let resize = browser
@@ -185,15 +202,16 @@ fn double_clicking_any_frame_edge_moves_the_window_and_never_zooms(cx: &mut Test
         let bounds = browser
             .bounds(cx, selector)
             .unwrap_or_else(|| panic!("{selector} should be present with an 8px frame"));
+        let at = past_the_resize_edge(selector, bounds);
         let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-        visual.simulate_mouse_move(bounds.center(), None, gpui::Modifiers::none());
+        visual.simulate_mouse_move(at, None, gpui::Modifiers::none());
         assert_eq!(
             visual.window_control_under_mouse(),
             None,
             "{selector} must not be a native caption, whose double-click Windows turns into a zoom"
         );
         let before = zooms();
-        double_click(&browser, cx, bounds.center());
+        double_click(&browser, cx, at);
         assert_eq!(
             zooms() - before,
             0,
@@ -282,8 +300,9 @@ fn little_ardia_side_and_bottom_frame_edges_start_a_window_drag(cx: &mut TestApp
         let bounds = visual
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} should be present in Little Ardia"));
-        visual.simulate_mouse_down(bounds.center(), MouseButton::Left, gpui::Modifiers::none());
-        visual.simulate_mouse_up(bounds.center(), MouseButton::Left, gpui::Modifiers::none());
+        let at = past_the_resize_edge(selector, bounds);
+        visual.simulate_mouse_down(at, MouseButton::Left, gpui::Modifiers::none());
+        visual.simulate_mouse_up(at, MouseButton::Left, gpui::Modifiers::none());
         visual.run_until_parked();
         assert_eq!(
             sharing.taken("window_drags_native"),
@@ -500,5 +519,563 @@ fn a_drag_that_began_off_the_address_or_lost_its_button_never_moves_little_ardia
         sharing.taken("window_drags_native"),
         0,
         "pointer travel after the button came up is not a drag"
+    );
+}
+
+struct DrawnAsLinux;
+
+impl DrawnAsLinux {
+    fn on() -> DrawnAsLinux {
+        crate::window::caption_buttons::draw_as(Some(ardia_state::shortcuts::Platform::Linux));
+        DrawnAsLinux
+    }
+}
+
+impl Drop for DrawnAsLinux {
+    fn drop(&mut self) {
+        crate::window::caption_buttons::draw_as(None);
+    }
+}
+
+const RESIZE_EDGES: [(&str, gpui::ResizeEdge); 8] = [
+    ("resize-edge-top", gpui::ResizeEdge::Top),
+    ("resize-edge-bottom", gpui::ResizeEdge::Bottom),
+    ("resize-edge-left", gpui::ResizeEdge::Left),
+    ("resize-edge-right", gpui::ResizeEdge::Right),
+    ("resize-edge-top-left", gpui::ResizeEdge::TopLeft),
+    ("resize-edge-top-right", gpui::ResizeEdge::TopRight),
+    ("resize-edge-bottom-left", gpui::ResizeEdge::BottomLeft),
+    ("resize-edge-bottom-right", gpui::ResizeEdge::BottomRight),
+];
+
+fn decorate(browser: &Browser, cx: &mut TestAppContext, decorations: gpui::Decorations) {
+    cx.simulate_window_decorations_change(browser.handle.into(), decorations);
+    browser.redraw(cx);
+}
+
+#[gpui::test]
+fn a_linux_window_drawing_its_own_frame_resizes_from_its_open_edges(cx: &mut TestAppContext) {
+    let _linux = DrawnAsLinux::on();
+    let sharing = sharing_on("own-frame-resize-edges");
+    let browser = Browser::open(cx);
+    configure(&browser, cx, SettingsPatch::new().set("pageFrame", 8));
+    let _ = sharing.taken("window_resizes_native");
+    let _ = sharing.taken("window_drags_native");
+    let size = browser
+        .handle
+        .update(cx, |_, window, _| window.viewport_size())
+        .expect("open");
+    for (selector, edge) in RESIZE_EDGES {
+        let grip = browser
+            .bounds(cx, selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn on a window with its own frame"));
+        let name = format!("{edge:?}");
+        let touches = [
+            ("Top", grip.top() == px(0.)),
+            ("Bottom", grip.bottom() == size.height),
+            ("Left", grip.left() == px(0.)),
+            ("Right", grip.right() == size.width),
+        ];
+        for (side, on_it) in touches {
+            assert_eq!(
+                on_it,
+                name.contains(side),
+                "{selector} {grip:?} and the {side} edge"
+            );
+        }
+        press_left(&browser, cx, grip.center());
+        let counts = ardia_telemetry::counts::take(sharing.on.as_ref());
+        let count = |field: &str| counts.get(field).and_then(serde_json::Value::as_u64);
+        assert_eq!(count("window_resizes_native"), Some(1), "{selector}");
+        assert_eq!(count("window_drags_native"), None, "{selector}");
+        let visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        assert_eq!(visual.take_window_resize_edges(), vec![edge], "{selector}");
+    }
+
+    decorate(
+        &browser,
+        cx,
+        gpui::Decorations::Client {
+            tiling: gpui::Tiling {
+                right: true,
+                ..Default::default()
+            },
+        },
+    );
+    for (selector, _) in RESIZE_EDGES {
+        assert_eq!(
+            browser.bounds(cx, selector).is_some(),
+            !selector.contains("right"),
+            "{selector} with the right edge tiled"
+        );
+    }
+    for selector in ["resize-edge-top", "resize-edge-bottom"] {
+        let grip = browser.bounds(cx, selector).expect("drawn");
+        assert_eq!(
+            grip.right(),
+            size.width,
+            "{selector} runs to the tiled right edge, leaving no gap where its corner was"
+        );
+    }
+
+    decorate(&browser, cx, gpui::Decorations::Server);
+    for (selector, _) in RESIZE_EDGES {
+        assert!(
+            browser.bounds(cx, selector).is_none(),
+            "{selector}: the desktop resizes a window it decorates"
+        );
+    }
+
+    decorate(
+        &browser,
+        cx,
+        gpui::Decorations::Client {
+            tiling: gpui::Tiling::default(),
+        },
+    );
+    browser
+        .handle
+        .update(cx, |_, window, _| window.zoom_window())
+        .expect("open");
+    browser.redraw(cx);
+    for (selector, _) in RESIZE_EDGES {
+        assert!(
+            browser.bounds(cx, selector).is_none(),
+            "{selector}: a maximized window has no resize edges"
+        );
+    }
+}
+
+fn presses_below_the_band(browser: &Browser, cx: &mut TestAppContext) -> Vec<(i32, i32, u64, u64)> {
+    let size = browser
+        .handle
+        .update(cx, |_, window, _| window.viewport_size())
+        .expect("open");
+    let edge = crate::window::client_frame::EDGE;
+    let mut outcomes = Vec::new();
+    for y in [edge + 0.5, edge + 2.0, edge + 3.5] {
+        let mut x = crate::window::client_frame::CORNER + 1.0;
+        while x < f32::from(size.width) - crate::window::client_frame::CORNER - 1.0 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(800));
+            let _ = ardia_telemetry::counts::take(sharing_on_now().as_ref());
+            press_left(browser, cx, point(px(x), px(y)));
+            let counts = ardia_telemetry::counts::take(sharing_on_now().as_ref());
+            let count = |field: &str| {
+                counts
+                    .get(field)
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            };
+            outcomes.push((
+                x as i32,
+                (y * 2.0) as i32,
+                count("window_drags_native"),
+                count("window_resizes_native"),
+            ));
+            x += 37.0;
+        }
+    }
+    outcomes
+}
+
+fn sharing_on_now() -> Option<ardia_telemetry::consent::Consent> {
+    ardia_telemetry::consent_now()
+}
+
+fn opened_as(
+    cx: &mut TestAppContext,
+    patch: SettingsPatch,
+    decorations: gpui::Decorations,
+) -> Browser {
+    let browser = Browser::open(cx);
+    let _tab = browser.new_tab(cx, "https://example.com");
+    configure(&browser, cx, patch);
+    decorate(&browser, cx, decorations);
+    browser.settle_strip(cx);
+    browser
+}
+
+#[gpui::test]
+fn the_own_frame_takes_no_press_below_its_resize_band_from_the_window_drag_regions(
+    cx: &mut TestAppContext,
+) {
+    let _linux = DrawnAsLinux::on();
+    let _clock = super::support::SteppedClock::start();
+    let _sharing = sharing_on("own-frame-keeps-top-drags");
+    let own_frame = gpui::Decorations::Client {
+        tiling: gpui::Tiling::default(),
+    };
+    for (layout, address, hidden_tabs) in [
+        ("sidebar", "toolbar", false),
+        ("sidebar", "sidebar", false),
+        ("sidebar", "toolbar", true),
+        ("top", "toolbar", false),
+    ] {
+        let patch = || {
+            SettingsPatch::new()
+                .set("windowButtons", "hidden")
+                .set("tabLayout", layout)
+                .set("addressBar", address)
+                .set("autoHideTabs", hidden_tabs)
+        };
+        let case = format!("{layout} tabs, address in the {address}, hidden tabs {hidden_tabs}");
+        let desktop = opened_as(cx, patch(), gpui::Decorations::Server);
+        let desktop = presses_below_the_band(&desktop, cx);
+        let own = opened_as(cx, patch(), own_frame);
+        assert!(
+            own.bounds(cx, "resize-edge-top").is_some(),
+            "{case}: the own frame has its top edge"
+        );
+        let own = presses_below_the_band(&own, cx);
+        assert!(
+            own.iter().all(|(_, _, _, resizes)| *resizes == 0),
+            "{case}: nothing below the band resizes: {own:?}"
+        );
+        assert_eq!(
+            own, desktop,
+            "{case}: the own frame leaves every press below its band as it was"
+        );
+        assert!(
+            own.iter().any(|(_, _, drags, _)| *drags > 0),
+            "{case}: the top of the window still moves it: {own:?}"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AddressSurface {
+    ToolbarField,
+    HorizontalTabs,
+    CompactToolbar,
+    SidebarField,
+    FloatingSidebar,
+}
+
+impl AddressSurface {
+    const ALL: [AddressSurface; 5] = [
+        AddressSurface::ToolbarField,
+        AddressSurface::HorizontalTabs,
+        AddressSurface::CompactToolbar,
+        AddressSurface::SidebarField,
+        AddressSurface::FloatingSidebar,
+    ];
+
+    fn selector(self) -> &'static str {
+        match self {
+            AddressSurface::ToolbarField
+            | AddressSurface::HorizontalTabs
+            | AddressSurface::CompactToolbar => "url-field",
+            AddressSurface::SidebarField | AddressSurface::FloatingSidebar => "arc-address",
+        }
+    }
+
+    fn open(self, cx: &mut TestAppContext) -> Browser {
+        let browser = Browser::open(cx);
+        let _tab = browser.new_tab(cx, "https://example.com");
+        let patch = match self {
+            AddressSurface::ToolbarField => SettingsPatch::new().set("addressBar", "toolbar"),
+            AddressSurface::HorizontalTabs => {
+                browser.act(
+                    cx,
+                    Action::SetTabLayout {
+                        window: Some(browser.window.clone()),
+                        layout: ardia_state::model::TabLayout::Top,
+                    },
+                );
+                SettingsPatch::new()
+            }
+            AddressSurface::SidebarField | AddressSurface::FloatingSidebar => {
+                SettingsPatch::new().set("addressBar", "sidebar")
+            }
+            AddressSurface::CompactToolbar => SettingsPatch::new()
+                .set("addressBar", "toolbar")
+                .set("compactToolbar", true),
+        };
+        configure(&browser, cx, patch);
+        if matches!(self, AddressSurface::FloatingSidebar) {
+            super::support::float_the_sidebar(&browser, cx);
+        }
+        browser
+    }
+
+    fn field(self, browser: &Browser, cx: &mut TestAppContext) -> gpui::Bounds<gpui::Pixels> {
+        let field = browser
+            .bounds(cx, self.selector())
+            .unwrap_or_else(|| panic!("{self:?}: {} is drawn", self.selector()));
+        assert!(
+            f32::from(field.size.width) > 2.0 * DRAG_TRAVEL,
+            "{self:?}: the field is wide enough to keep the release on it: {field:?}"
+        );
+        field
+    }
+}
+
+fn grab(field: gpui::Bounds<gpui::Pixels>) -> gpui::Point<gpui::Pixels> {
+    point(
+        field.origin.x + field.size.width * 0.4,
+        field.origin.y + field.size.height / 2.0,
+    )
+}
+
+fn main_bar_open(browser: &Browser, cx: &mut TestAppContext) -> bool {
+    browser.view(cx, |view| view.panel().is_open())
+}
+
+#[gpui::test]
+fn dragging_every_main_window_address_field_moves_the_window_without_opening_the_bar(
+    cx: &mut TestAppContext,
+) {
+    let sharing = sharing_on("frame-drag-main-address-drag");
+    for surface in AddressSurface::ALL {
+        let browser = surface.open(cx);
+        let from = grab(surface.field(&browser, cx));
+        let _ = sharing.taken("window_drags_native");
+        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+
+        visual.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+        assert_eq!(
+            sharing.taken("window_drags_native"),
+            0,
+            "{surface:?}: a press alone must wait so a click still reaches the field"
+        );
+        travel(&mut visual, from, DRAG_TRAVEL / 4.0);
+        travel(&mut visual, from, DRAG_TRAVEL / 2.0);
+        travel(&mut visual, from, DRAG_TRAVEL);
+        visual.simulate_mouse_up(
+            from + point(px(DRAG_TRAVEL), px(0.0)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.run_until_parked();
+
+        assert_eq!(
+            sharing.taken("window_drags_native"),
+            1,
+            "{surface:?}: moving past the slop with the button held starts one native window drag"
+        );
+        assert!(
+            !main_bar_open(&browser, cx),
+            "{surface:?}: the release that ends a drag is not a click on the address"
+        );
+    }
+}
+
+#[gpui::test]
+fn a_click_on_every_main_window_address_field_with_jitter_still_opens_the_bar(
+    cx: &mut TestAppContext,
+) {
+    let sharing = sharing_on("frame-drag-main-address-click");
+    for surface in AddressSurface::ALL {
+        let browser = surface.open(cx);
+        let from = grab(surface.field(&browser, cx));
+        let _ = sharing.taken("window_drags_native");
+        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+
+        visual.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+        travel(&mut visual, from, SLOP_JITTER);
+        visual.simulate_mouse_up(
+            from + point(px(SLOP_JITTER), px(0.0)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.run_until_parked();
+
+        assert_eq!(
+            sharing.taken("window_drags_native"),
+            0,
+            "{surface:?}: jitter inside the slop is still a click"
+        );
+        assert!(
+            main_bar_open(&browser, cx),
+            "{surface:?}: a click on the address opens the command bar"
+        );
+    }
+}
+
+#[gpui::test]
+fn dragging_the_address_field_of_a_full_screen_window_still_opens_the_bar_on_release(
+    cx: &mut TestAppContext,
+) {
+    let sharing = sharing_on("frame-drag-main-address-full-screen");
+    for surface in [AddressSurface::ToolbarField, AddressSurface::SidebarField] {
+        let browser = surface.open(cx);
+        browser
+            .handle
+            .update(cx, |_, window, _| window.toggle_fullscreen())
+            .expect("open");
+        browser.redraw(cx);
+        let from = grab(surface.field(&browser, cx));
+        let _ = sharing.taken("window_drags_native");
+        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+
+        visual.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+        travel(&mut visual, from, DRAG_TRAVEL / 2.0);
+        travel(&mut visual, from, DRAG_TRAVEL);
+        visual.simulate_mouse_up(
+            from + point(px(DRAG_TRAVEL), px(0.0)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.run_until_parked();
+
+        assert_eq!(
+            sharing.taken("window_drags_native"),
+            0,
+            "{surface:?}: a full-screen window has nowhere to move"
+        );
+        assert!(
+            main_bar_open(&browser, cx),
+            "{surface:?}: with no window move, a release on the field is a click on it"
+        );
+    }
+}
+
+#[gpui::test]
+fn dragging_from_a_button_inside_the_address_field_never_moves_the_window(cx: &mut TestAppContext) {
+    let sharing = sharing_on("frame-drag-main-address-buttons");
+    let toolbar: &[&'static str] = &["url-bookmark", "url-site-controls", "url-split"];
+    let sidebar: &[&'static str] = &["field-bookmark", "field-site"];
+    for (placement, buttons) in [("toolbar", toolbar), ("sidebar", sidebar)] {
+        let browser = Browser::open(cx);
+        let _tab = browser.new_tab(cx, "https://example.com");
+        configure(
+            &browser,
+            cx,
+            SettingsPatch::new()
+                .set("addressBar", placement)
+                .set("addressBarButtons", "always"),
+        );
+        for &button in buttons {
+            let from = browser
+                .bounds(cx, button)
+                .unwrap_or_else(|| panic!("{placement}: {button} is drawn"))
+                .center();
+            let _ = sharing.taken("window_drags_native");
+            let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+            visual.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+            travel(&mut visual, from, DRAG_TRAVEL / 2.0);
+            travel(&mut visual, from, DRAG_TRAVEL);
+            visual.simulate_mouse_up(
+                from + point(px(DRAG_TRAVEL), px(0.0)),
+                MouseButton::Left,
+                gpui::Modifiers::none(),
+            );
+            visual.run_until_parked();
+            assert_eq!(
+                sharing.taken("window_drags_native"),
+                0,
+                "{placement}: dragging from {button} keeps the window still"
+            );
+            assert!(
+                !main_bar_open(&browser, cx),
+                "{placement}: {button} is not a click on the address"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn a_main_window_address_press_released_off_the_field_does_not_lend_its_origin_to_the_next_press(
+    cx: &mut TestAppContext,
+) {
+    let sharing = sharing_on("frame-drag-main-address-stale");
+    for surface in [AddressSurface::ToolbarField, AddressSurface::SidebarField] {
+        let browser = surface.open(cx);
+        let field = surface.field(&browser, cx);
+        let card = browser
+            .bounds(cx, "content-card")
+            .expect("the page card is drawn");
+        let _ = sharing.taken("window_drags_native");
+        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+
+        let on_edge = point(grab(field).x, field.bottom() - px(1.0));
+        let just_off = on_edge + point(px(0.0), px(SLOP_JITTER));
+        visual.simulate_mouse_down(on_edge, MouseButton::Left, gpui::Modifiers::none());
+        visual.simulate_mouse_move(just_off, MouseButton::Left, gpui::Modifiers::none());
+        visual.simulate_mouse_up(just_off, MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(
+            !main_bar_open(&browser, cx),
+            "{surface:?}: a release outside the field is not a click on it"
+        );
+
+        let on_card = card.center();
+        visual.simulate_mouse_down(on_card, MouseButton::Left, gpui::Modifiers::none());
+        travel(&mut visual, on_card, 1.0);
+        visual.simulate_mouse_up(
+            on_card + point(px(1.0), px(0.0)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.run_until_parked();
+        assert_eq!(
+            sharing.taken("window_drags_native"),
+            0,
+            "{surface:?}: a press on the page measures from where it began"
+        );
+
+        visual.simulate_mouse_down(on_card, MouseButton::Left, gpui::Modifiers::none());
+        visual.simulate_mouse_move(grab(field), MouseButton::Left, gpui::Modifiers::none());
+        visual.simulate_mouse_up(grab(field), MouseButton::Left, gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert_eq!(
+            sharing.taken("window_drags_native"),
+            0,
+            "{surface:?}: a press on the page that crosses the address field is not a field drag"
+        );
+    }
+}
+
+fn press_then_drag_elsewhere_without_a_release(
+    visual: &mut VisualTestContext,
+    field: gpui::Bounds<gpui::Pixels>,
+    elsewhere: gpui::Point<gpui::Pixels>,
+) {
+    visual.simulate_mouse_down(grab(field), MouseButton::Left, gpui::Modifiers::none());
+    visual.simulate_mouse_down(elsewhere, MouseButton::Left, gpui::Modifiers::none());
+    travel(visual, elsewhere, DRAG_TRAVEL / 2.0);
+    travel(visual, elsewhere, DRAG_TRAVEL);
+    visual.simulate_mouse_up(
+        elsewhere + point(px(DRAG_TRAVEL), px(0.0)),
+        MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    visual.run_until_parked();
+}
+
+#[gpui::test]
+fn an_address_press_whose_release_was_lost_never_moves_the_window_from_a_later_press(
+    cx: &mut TestAppContext,
+) {
+    let sharing = sharing_on("frame-drag-address-lost-release");
+    for surface in [AddressSurface::ToolbarField, AddressSurface::SidebarField] {
+        let browser = surface.open(cx);
+        let field = surface.field(&browser, cx);
+        let card = browser
+            .bounds(cx, "content-card")
+            .expect("the page card is drawn");
+        let _ = sharing.taken("window_drags_native");
+        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        press_then_drag_elsewhere_without_a_release(&mut visual, field, card.center());
+        assert_eq!(
+            sharing.taken("window_drags_native"),
+            0,
+            "{surface:?}: a newer press elsewhere retires the address press"
+        );
+    }
+
+    let handle = open_little_ardia(cx);
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let field = address_field(&mut visual);
+    let card = visual
+        .debug_bounds("little-ardia-card")
+        .expect("the page card is drawn");
+    let _ = sharing.taken("window_drags_native");
+    press_then_drag_elsewhere_without_a_release(&mut visual, field, card.center());
+    assert_eq!(
+        sharing.taken("window_drags_native"),
+        0,
+        "Little Ardia: a newer press elsewhere retires the address press"
     );
 }

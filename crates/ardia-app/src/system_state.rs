@@ -112,6 +112,7 @@ impl WatchHub {
         });
     }
 
+    #[cfg(target_os = "macos")]
     fn refresh(&self) {
         self.refresh_with(read);
     }

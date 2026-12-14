@@ -77,7 +77,7 @@ pub fn clean_up_messages(
         cleaned_message(tabs.len()),
         ardia_state::windows::ToastKind::Undo,
         Some(&undo),
-        ardia_state::store::now_ms(),
+        crate::sidebar::motion_clock::now_ms(),
     );
     toast.icon = Some("wand.and.stars".to_owned());
     vec![

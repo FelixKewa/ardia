@@ -58,11 +58,23 @@ pub trait V3Env: Send + Sync {
 
     fn dispatch(&self, action: Action) -> Result<Option<TabId>, String>;
 
+    fn dispatch_outcome(&self, action: Action) -> Result<ardia_state::actions::Outcome, String> {
+        self.dispatch(action)
+            .map(|tab| ardia_state::actions::Outcome {
+                tab,
+                ..Default::default()
+            })
+    }
+
     fn control(&self, method: &str, params: Value, done: Done);
 
     fn devtools(&self, op: DevtoolsOp, done: Done);
 
     fn changed(&self);
+
+    fn restore_migrated_control(&self) -> Result<(), String> {
+        Err("Command Line control is unavailable".into())
+    }
 
     fn theme_stale(&self) {}
 
@@ -262,15 +274,31 @@ impl V3Env for CoordinatorV3Env {
 
     fn watch_updates(&self, changed: UpdateWatcher) -> Option<Guard> {
         self.with(|c| {
-            let subscription = c.store().subscribe(
-                ardia_state::Interest::Topics(ardia_state::Topics::ALL),
-                move |update| {
-                    changed(StateUpdate {
-                        state: Arc::clone(&update.state),
-                        history_deleted_profiles: update.changes.history_deleted_profiles.clone(),
+            let topics = ardia_state::Topics::PROFILES
+                | ardia_state::Topics::WINDOWS
+                | ardia_state::Topics::TABS
+                | ardia_state::Topics::GROUPS
+                | ardia_state::Topics::SPLITS
+                | ardia_state::Topics::CLOSED
+                | ardia_state::Topics::SETTINGS
+                | ardia_state::Topics::FOCUS
+                | ardia_state::Topics::PINS
+                | ardia_state::Topics::DOWNLOADS
+                | ardia_state::Topics::HISTORY
+                | ardia_state::Topics::BOOKMARKS
+                | ardia_state::Topics::LIVE
+                | ardia_state::Topics::CHROME;
+            let subscription =
+                c.store()
+                    .subscribe(ardia_state::Interest::Topics(topics), move |update| {
+                        changed(StateUpdate {
+                            state: Arc::clone(&update.state),
+                            history_deleted_profiles: update
+                                .changes
+                                .history_deleted_profiles
+                                .clone(),
+                        });
                     });
-                },
-            );
             Box::new(subscription) as Guard
         })
     }
@@ -280,6 +308,15 @@ impl V3Env for CoordinatorV3Env {
             c.store()
                 .dispatch(action)
                 .map(|outcome| outcome.tab)
+                .map_err(|error| error.to_string())
+        })
+        .unwrap_or_else(|| Err("Ardia is closing".into()))
+    }
+
+    fn dispatch_outcome(&self, action: Action) -> Result<ardia_state::actions::Outcome, String> {
+        self.with(|c| {
+            c.store()
+                .dispatch(action)
                 .map_err(|error| error.to_string())
         })
         .unwrap_or_else(|| Err("Ardia is closing".into()))
@@ -366,6 +403,11 @@ impl V3Env for CoordinatorV3Env {
                 engine_reply(c, "ac_cli_devtools_close", profile, args, Ok, done);
             }
         });
+    }
+
+    fn restore_migrated_control(&self) -> Result<(), String> {
+        self.with(|c| c.restore_migrated_control())
+            .unwrap_or_else(|| Err("Ardia is closing".into()))
     }
 
     fn changed(&self) {

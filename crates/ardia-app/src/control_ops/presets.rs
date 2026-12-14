@@ -5,7 +5,7 @@ use ardia_ui::onboarding::setup_code::{self, SetupChoices};
 use serde_json::{Value, json};
 
 use super::kit::{NORMAL, bad, didnt, now, window_of};
-use super::old;
+use super::schema;
 use super::table::{Run, SocketMethod};
 use crate::control_methods::eligible_kind;
 use crate::coordinator::AppCoordinator;
@@ -84,12 +84,18 @@ fn apply(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
     }
     Ok(json!({ "ok": true, "window": window, "lines": setup_code::describe(&choices) }))
 }
+
 pub const METHODS: &[SocketMethod] = &[
     SocketMethod {
         name: "presets.describe",
         mutates: false,
         description: "What a setup code would change, without changing anything",
-        params: || old::params("presets.describe"),
+        params: || {
+            schema::obj(
+                json!({ "code": schema::text("A setup code like ardia1-…, from the demo on ardia.dev") }),
+                &["code"],
+            )
+        },
         result: "{preset, settings, color, pins, lines}",
         run: Run::Now(describe),
         wait: None,
@@ -98,7 +104,15 @@ pub const METHODS: &[SocketMethod] = &[
         name: "presets.apply",
         mutates: true,
         description: "Apply a setup code as Settings › Apply a setup code does: layout and look settings, the window's profile colour and its pinned apps",
-        params: || old::params("presets.apply"),
+        params: || {
+            schema::obj(
+                json!({
+                    "code": schema::text("A setup code like ardia1-…, from the demo on ardia.dev"),
+                    "window": schema::text("The window whose profile takes the colour and pinned apps; the focused one when left out")
+                }),
+                &["code"],
+            )
+        },
         result: "{ok, window, lines}",
         run: Run::Now(apply),
         wait: None,

@@ -48,10 +48,7 @@ pub fn on_screen(frame: Rect, screens: &[Rect], target: usize, visible: Rect) ->
     }
 }
 
-pub fn plausible_object(handle: NativeWindowHandle) -> bool {
-    let address = handle.0 as usize;
-    address != 0 && address.is_multiple_of(std::mem::align_of::<usize>() * 2)
-}
+pub use ardia_webkit::media::plausible_object;
 
 pub struct WindowBook<Frame, Token> {
     restore: std::collections::HashMap<usize, Frame>,

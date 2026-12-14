@@ -52,10 +52,22 @@ export function toastBottom(place: ToastPlacement): number {
 
 export const toastSideInset = (barSideInset: number, safeSide: number) => barSideInset + safeSide;
 
-export const TOAST_MOTION = { enterTravel: 24, enterScale: 0.92, exitTravel: 16, flingDistance: 40, dragDistance: 24, projectionSeconds: 0.499 } as const;
+export const TOAST_MOTION = { enterTravel: 24, exitTravel: 16, flingDistance: 40, dragDistance: 24, projectionSeconds: 0.499 } as const;
+
+export function toastMotionStyle(progress: number, drag: number, pressOpacity: number, departing: boolean, reduceMotion: boolean) {
+  "worklet";
+  const travel = reduceMotion ? 0 : (1 - progress) * (departing ? TOAST_MOTION.exitTravel : TOAST_MOTION.enterTravel);
+  return { opacity: progress * pressOpacity, transform: [{ translateY: travel + Math.max(drag, drag / 4) }] };
+}
 
 export function toastDragDismisses(translation: number, velocity: number): boolean {
   "worklet";
   const predicted = translation + velocity * TOAST_MOTION.projectionSeconds;
   return predicted > TOAST_MOTION.flingDistance || translation > TOAST_MOTION.dragDistance;
 }
+
+export function toastCorner(displayCorner: number, side: number, floor: number, height: number): number {
+  return Math.min(height / 2, Math.max(floor, displayCorner - side));
+}
+
+export const toastInnerCorner = (corner: number, inset: number) => Math.max(0, corner - inset);

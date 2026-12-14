@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -129,28 +128,9 @@ pub fn label_fade(p: f32) -> f32 {
     crate::content::load_fill::stop_at(&[(0.0, 0.0), (0.5, 0.0), (1.0, 1.0)], p)
 }
 
-thread_local! {
-    static SHOWN: RefCell<HashMap<WindowId, TabId>> = RefCell::new(HashMap::new());
-    static MOTION: RefCell<HashMap<WindowId, HideMotion>> = RefCell::new(HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &WindowId) {
-    SHOWN.with(|shown| shown.borrow_mut().remove(window));
-    MOTION.with(|motion| motion.borrow_mut().remove(window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &WindowId) -> Vec<(&'static str, usize)> {
-    vec![
-        (
-            "auto_hide::SHOWN",
-            SHOWN.with(|shown| usize::from(shown.borrow().contains_key(window))),
-        ),
-        (
-            "auto_hide::MOTION",
-            MOTION.with(|motion| usize::from(motion.borrow().contains_key(window))),
-        ),
-    ]
+crate::window::forget::window_state! {
+    static SHOWN: HashMap<WindowId, TabId>;
+    static MOTION: HashMap<WindowId, HideMotion>;
 }
 
 pub fn with_motion<R>(window: &WindowId, f: impl FnOnce(&mut HideMotion) -> R) -> R {

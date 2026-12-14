@@ -1,13 +1,12 @@
 use std::time::Duration;
 
-use ardia_state::model::TabLayout;
 use ardia_state::{Action, GroupId, GroupPatch, TabId};
 use gpui::AppContext as _;
 use gpui::{
     Bounds, InputEvent as _, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext,
 };
 
-use super::support::Browser;
+use super::support::{Browser, key, order, top_strip};
 use crate::msg::MenuTarget;
 use crate::popovers::context_menu::{MenuEntry, titles};
 use crate::sidebar::motion_clock;
@@ -16,22 +15,6 @@ use crate::sidebar::strip_motion::{TOGGLE, toggle_ease};
 const FRAME: Duration = Duration::from_micros(8_333);
 const SLOP: f32 = 0.5;
 const EDGES_ON_THE_GRID: f32 = 0.75;
-
-fn key(prefix: &str, id: &str) -> &'static str {
-    Box::leak(format!("{prefix}:{id}").into_boxed_str())
-}
-
-fn top_strip(cx: &mut TestAppContext) -> Browser {
-    let browser = Browser::open(cx);
-    browser.act(
-        cx,
-        Action::SetTabLayout {
-            window: Some(browser.window.clone()),
-            layout: TabLayout::Top,
-        },
-    );
-    browser
-}
 
 fn group(browser: &Browser, cx: &mut TestAppContext, tabs: &[&TabId], name: &str) -> GroupId {
     browser.act(
@@ -589,14 +572,6 @@ fn mouse_drag(browser: &Browser, cx: &mut TestAppContext, from: &'static str, to
     assert!(started, "the drag from {from} starts");
     cx.run_until_parked();
     browser.redraw(cx);
-}
-
-fn order(browser: &Browser) -> Vec<TabId> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .map(|w| w.tab_ids.clone())
-        .unwrap_or_default()
 }
 
 fn before(browser: &Browser, a: &TabId, b: &TabId) -> bool {

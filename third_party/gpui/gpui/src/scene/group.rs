@@ -104,7 +104,7 @@ impl GroupNative {
         }
     }
 
-    fn visible_bounds(&self) -> Bounds<ScaledPixels> {
+    pub(super) fn visible_bounds(&self) -> Bounds<ScaledPixels> {
         match self {
             GroupNative::Glass(region) => region.visible_bounds(),
             GroupNative::Effect(region) => region.visible_bounds(),
@@ -286,11 +286,12 @@ impl Scene {
         let visible = region.visible_bounds();
         match &*self.open_groups {
             [only] => {
-                only.scene.queued_underlay_steps(visible).is_empty()
-                    && only
-                        .scene
-                        .uniform_paint_beneath(DrawOrder::MAX, region)
-                        .is_some()
+                only.scene.rests_glass_on_its_own_material(region)
+                    || only.scene.queued_underlay_steps(visible).is_empty()
+                        && only
+                            .scene
+                            .uniform_paint_beneath(DrawOrder::MAX, region)
+                            .is_some()
             }
             _ => false,
         }
@@ -1196,6 +1197,104 @@ mod tests {
         let content = fading.groups[0].content.borrow();
         assert_eq!(content.quads.len(), 1);
         assert!(content.native_views.is_empty());
+    }
+
+    fn covering_material() -> VisualEffectRegion {
+        VisualEffectRegion {
+            bounds: square(0., 40.),
+            content_mask: square(0., 40.),
+            ..effect(0.)
+        }
+    }
+
+    #[test]
+    fn glass_resting_on_its_groups_own_material_stays_native_while_the_group_fades() {
+        let mut scene = Scene::default();
+        scene.push_group(0.5);
+        scene.insert_primitive(opaque(0., 40.));
+        scene.insert_visual_effect(covering_material());
+        scene.insert_liquid_glass_with_group_frost(
+            glass(5.),
+            vec![Primitive::Quad(opaque(5., 10.))],
+        );
+        scene.pop_group();
+        scene.finish();
+        let lifted = scene
+            .liquid_glass_regions
+            .iter()
+            .find(|region| region.id == 7)
+            .expect("the glass stays native glass");
+        assert!((lifted.alpha - 0.5).abs() < 1e-5, "{lifted:?}");
+        assert!(scene.visual_effect_regions[0].order < lifted.order);
+        assert!(
+            scene.composited_groups().is_empty(),
+            "a group lifting its glass fades its natives one by one"
+        );
+        assert_eq!(
+            scene.groups[0].content.borrow().quads.len(),
+            1,
+            "no frost stands in for the glass"
+        );
+    }
+
+    #[test]
+    fn group_paint_between_its_material_and_a_glass_keeps_the_glass_frosted_while_fading() {
+        let frosted = frost_or_glass(|scene, fading| {
+            if fading {
+                scene.push_group(0.75);
+            }
+            scene.insert_visual_effect(covering_material());
+            scene.insert_primitive(opaque(8., 4.));
+            scene.insert_liquid_glass_with_group_frost(
+                glass(5.),
+                vec![Primitive::Quad(opaque(5., 10.))],
+            );
+            if fading {
+                scene.pop_group();
+            }
+        });
+        assert_eq!(frosted, [false, true]);
+    }
+
+    #[test]
+    fn a_nested_groups_native_between_the_material_and_a_glass_keeps_the_frost_while_fading() {
+        let frosted = frost_or_glass(|scene, fading| {
+            if fading {
+                scene.push_group(0.75);
+            }
+            scene.insert_primitive(opaque(0., 40.));
+            scene.insert_visual_effect(covering_material());
+            scene.push_group(0.5);
+            scene.insert_liquid_glass(LiquidGlassRegion { id: 8, ..glass(5.) });
+            scene.pop_group();
+            scene.insert_liquid_glass_with_group_frost(
+                glass(5.),
+                vec![Primitive::Quad(opaque(5., 10.))],
+            );
+            if fading {
+                scene.pop_group();
+            }
+        });
+        assert_eq!(frosted, [false, true]);
+    }
+
+    #[test]
+    fn glass_reaching_past_its_groups_material_keeps_the_frost_while_fading() {
+        let frosted = frost_or_glass(|scene, fading| {
+            if fading {
+                scene.push_group(0.75);
+            }
+            scene.insert_primitive(opaque(0., 40.));
+            scene.insert_visual_effect(effect(0.));
+            scene.insert_liquid_glass_with_group_frost(
+                glass(5.),
+                vec![Primitive::Quad(opaque(5., 10.))],
+            );
+            if fading {
+                scene.pop_group();
+            }
+        });
+        assert_eq!(frosted, [false, true]);
     }
 
     fn frost_or_glass(paint: impl Fn(&mut Scene, bool)) -> [bool; 2] {

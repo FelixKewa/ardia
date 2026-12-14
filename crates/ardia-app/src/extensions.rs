@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 
 use crate::coordinator::AppCoordinator;
 
+mod changes;
+
 #[derive(Default)]
 pub(crate) struct ActionRefresh {
     state: ActionRefreshState,
@@ -770,6 +772,12 @@ enum ExtensionLoadStage {
 }
 
 impl crate::coordinator::Bridge {
+    fn clear_action_states(&mut self) {
+        for runtime in self.tab_runtime.values_mut() {
+            runtime.action_states = None;
+        }
+    }
+
     fn discard_install_notice(&mut self, folder: &str, id: &str) {
         if let Some(notices) = self.extension_install_notices.get_mut(folder) {
             notices.retain(|notice| notice.get().id != id);
@@ -992,7 +1000,7 @@ impl AppCoordinator {
     }
 
     fn tab_action_states(&self, tab: &TabId, items: &[ExtensionItem]) -> ExtensionActionStates {
-        if let Some(known) = self.bridge.lock().action_states.get(tab) {
+        if let Some(known) = self.bridge.lock().runtime(tab).action_states.as_ref() {
             return known.clone();
         }
         let ids: Vec<String> = items
@@ -1014,10 +1022,7 @@ impl AppCoordinator {
                 log::debug!("{tab} has no extension action states: {problem}");
                 ExtensionActionStates::new()
             });
-        self.bridge
-            .lock()
-            .action_states
-            .insert(tab.clone(), states.clone());
+        self.bridge.lock().runtime_mut(tab).action_states = Some(states.clone());
         states
     }
 
@@ -1130,7 +1135,7 @@ impl AppCoordinator {
                 }
                 bridge.extension_lists.insert(profile.clone(), items);
                 bridge.extension_lists_revision = bridge.extension_lists_revision.wrapping_add(1);
-                bridge.action_states.clear();
+                bridge.clear_action_states();
             }
             me.read_new_tab_list(&profile, listed.ok(), profile_dir, request);
             me.password_app_lists_changed();
@@ -1138,31 +1143,6 @@ impl AppCoordinator {
             #[cfg(target_os = "macos")]
             me.wake();
         });
-    }
-
-    pub(crate) fn refresh_toolbar_extensions(&self) {
-        let profiles = {
-            let mut bridge = self.bridge.lock();
-            bridge.action_states.clear();
-            bridge
-                .action_refresh
-                .mark_refreshed(std::time::Instant::now());
-            let profiles: std::collections::HashSet<_> = bridge
-                .extension_loads
-                .keys()
-                .chain(bridge.extension_lists.keys())
-                .cloned()
-                .collect();
-            if !bridge.extension_lists.is_empty() {
-                bridge.extension_lists.clear();
-                bridge.extension_lists_revision = bridge.extension_lists_revision.wrapping_add(1);
-            }
-            profiles
-        };
-        for profile in profiles {
-            self.reload_extensions(&profile);
-        }
-        self.refresh_snapshots();
     }
 
     pub(crate) fn extension_installed(&self, service: &ardia_engine::ServiceEvent) {
@@ -1187,6 +1167,7 @@ impl AppCoordinator {
         }) {
             return;
         }
+        self.extensions_changed();
         let mut bridge = self.bridge.lock();
         bridge.discard_install_notice(profile, id);
         if let Some((window, _)) = install_notice_window(&state, profile) {
@@ -1357,11 +1338,6 @@ impl AppCoordinator {
         }
     }
 
-    pub(crate) fn extensions_changed(&self) {
-        self.refresh_toolbar_extensions();
-        self.refresh_extension_settings();
-    }
-
     pub(crate) fn extension_actions_changed(&self) {
         self.extension_actions_changed_at(std::time::Instant::now());
     }
@@ -1370,7 +1346,7 @@ impl AppCoordinator {
         let coalesce = std::time::Duration::from_millis(150);
         let plan = {
             let mut bridge = self.bridge.lock();
-            bridge.action_states.clear();
+            bridge.clear_action_states();
             if bridge.toolbar_snapshots.is_empty() {
                 return;
             }
@@ -1404,7 +1380,7 @@ impl AppCoordinator {
             {
                 return;
             }
-            bridge.action_states.clear();
+            bridge.clear_action_states();
             !bridge.toolbar_snapshots.is_empty()
         };
         if should_refresh {
@@ -3248,8 +3224,10 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     type SeenInstalls = Arc<parking_lot::Mutex<Vec<(String, Vec<u8>)>>>;
 
+    #[cfg(not(windows))]
     fn dropping_app(
         root: &std::path::Path,
     ) -> (
@@ -3287,6 +3265,7 @@ mod tests {
         (app, engine, seen)
     }
 
+    #[cfg(not(windows))]
     fn installs(engine: &ardia_engine::MockBrowserEngine) -> usize {
         engine
             .calls()
@@ -3301,6 +3280,7 @@ mod tests {
             .count()
     }
 
+    #[cfg(not(windows))]
     fn pump_until(app: &AppCoordinator, done: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !done() && std::time::Instant::now() < deadline {

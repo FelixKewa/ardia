@@ -5,10 +5,23 @@ import { mkdtempSync, readFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parse, plan, pullNumberOf, sweep } from "./prune-caches.mjs";
+import { GB, parse, plan, pullNumberOf, sweep } from "./prune-caches.mjs";
 
 const cache = (id, key, ref, createdAt) => ({ id, key, ref, size: 100, createdAt });
 const MAIN = "refs/heads/main";
+const REPO = fileURLToPath(new URL("../../", import.meta.url));
+const FREE_CACHE_GB = 10;
+const read = (path) => readFileSync(join(REPO, path), "utf8").replace(/\r\n/g, "\n");
+const cachesWorkflow = read(".github/workflows/caches.yml");
+const cachesOptions = () =>
+  parse(
+    cachesWorkflow
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("--"))
+      .flatMap((line) => line.split(" | ")[0].split(/\s+/)),
+    {},
+  );
 
 test("a pull request ref names its number; a branch names none", () => {
   assert.equal(pullNumberOf("refs/pull/1116/merge"), 1116);
@@ -157,4 +170,101 @@ test("the script still runs when it is started through a symlinked path", () => 
   const link = join(mkdtempSync(join(tmpdir(), "prune-caches-")), "prune.mjs");
   symlinkSync(fileURLToPath(new URL("./prune-caches.mjs", import.meta.url)), link);
   assert.match(execFileSync(process.execPath, [link, "--help"], { encoding: "utf8" }), /Frees GitHub Actions cache space/);
+});
+
+test("over --max-total-gb, the least recently used caches go until the rest fit, and nothing goes under it", () => {
+  const sized = (id, size, lastAccessedAt) => ({ ...cache(id, `k-${id}`, MAIN, "2026-12-01T00:00:00Z"), size, lastAccessedAt });
+  const caches = [sized(1, 4 * GB, "2026-12-11T05:00:00Z"), sized(2, 3 * GB, "2026-12-11T01:00:00Z"), sized(3, 2 * GB, "2026-12-11T03:00:00Z"), sized(4, 2 * GB, "2026-12-11T07:00:00Z")];
+  const doomed = plan({ caches, openPulls: [], newestOnly: [], maxTotalBytes: 6 * GB });
+  assert.deepEqual(doomed.map((item) => item.id), [2, 3]);
+  assert.match(doomed[0].why, /least recently used while caches exceed 6 GB/);
+  assert.deepEqual(plan({ caches, openPulls: [], newestOnly: [], maxTotalBytes: 11 * GB }), []);
+  assert.deepEqual(plan({ caches, openPulls: [], newestOnly: [] }), [], "no budget, no eviction");
+});
+
+test("budget eviction counts only what the other rules keep and falls back to creation time", () => {
+  const caches = [
+    { ...cache(1, "turbo-aaa", MAIN, "2026-12-01T00:00:00Z"), size: 5 * GB },
+    { ...cache(2, "turbo-bbb", MAIN, "2026-12-02T00:00:00Z"), size: 5 * GB },
+    { ...cache(3, "pods-aaa", MAIN, "2026-12-03T00:00:00Z"), size: 3 * GB },
+    { ...cache(4, "pods-bbb", MAIN, "2026-12-04T00:00:00Z"), size: 3 * GB },
+  ];
+  const doomed = plan({ caches, openPulls: [], newestOnly: ["turbo-"], maxTotalBytes: 9 * GB });
+  assert.deepEqual(doomed.map((item) => item.id), [1, 2]);
+});
+
+test("budget eviction takes other branches' caches before main's, which every branch restores", () => {
+  const caches = [
+    { ...cache(1, "gpui-linux-v3-main", MAIN, "2026-12-01T00:00:00Z"), size: 4 * GB, lastAccessedAt: "2026-12-11T01:00:00Z" },
+    { ...cache(2, "gpui-linux-v3-pr", "refs/pull/12/merge", "2026-12-02T00:00:00Z"), size: 4 * GB, lastAccessedAt: "2026-12-11T07:00:00Z" },
+    { ...cache(3, "turbo-main", MAIN, "2026-12-03T00:00:00Z"), size: 4 * GB, lastAccessedAt: "2026-12-11T05:00:00Z" },
+  ];
+  assert.deepEqual(plan({ caches, openPulls: [12], newestOnly: [], maxTotalBytes: 8 * GB }).map((item) => item.id), [2]);
+  assert.deepEqual(plan({ caches, openPulls: [12], newestOnly: [], maxTotalBytes: 4 * GB }).map((item) => item.id), [2, 1]);
+});
+
+test("--max-total-gb takes a positive number of GB", () => {
+  assert.equal(parse(["--max-total-gb", "9"], {}).maxTotalBytes, 9 * GB);
+  assert.equal(parse(["--max-total-gb", "9.5"], {}).maxTotalBytes, 9.5 * GB);
+  assert.equal(parse([], {}).maxTotalBytes, Infinity);
+  for (const bad of ["0", "-1", "ten", "9GB"]) assert.throws(() => parse(["--max-total-gb", bad], {}), /--max-total-gb takes a positive number of GB/, bad);
+});
+
+test("the Caches workflow prunes far enough under GitHub's free 10 GB that the largest cache's next save still fits", () => {
+  const options = cachesOptions();
+  assert.ok(Number.isFinite(options.maxTotalBytes), "caches.yml passes --max-total-gb");
+  const live = [
+    ["node-cache-Linux-x64-pnpm-a5eb133cd78b", MAIN, 78869062, "2026-12-11T05:56:38Z", "2026-12-11T08:01:45Z"],
+    ["apt-v1-ubuntu-24.04-x86_64-checks-17c55de58b90b140-2026-50", MAIN, 63786843, "2026-12-10T22:21:22Z", "2026-12-11T08:00:50Z"],
+    ["robolectric-android-all-2ee15665e07d", MAIN, 867718144, "2026-12-10T22:20:58Z", "2026-12-11T07:55:41Z"],
+    ["gpui-win-verify-v1-arm64-6b1ba116bd2f", MAIN, 12079998, "2026-12-07T10:12:06Z", "2026-12-11T07:55:34Z"],
+    ["gradle-phone-ab70c4b32c24-main-af9365f69036", MAIN, 1995760958, "2026-12-10T22:20:53Z", "2026-12-11T07:55:14Z"],
+    ["node-cache-Linux-x64-pnpm-210233af1215", MAIN, 205176194, "2026-12-10T22:12:10Z", "2026-12-11T07:55:06Z"],
+    ["gpui-win-app-v3-arm64-rust-1.100.0-main-8f2d61033fed-20261210", MAIN, 1061860238, "2026-12-10T00:34:22Z", "2026-12-11T07:54:59Z"],
+    ["gpui-win-verify-v1-x64-6b1ba116bd2f", MAIN, 14220337, "2026-12-06T08:53:46Z", "2026-12-11T07:54:55Z"],
+    ["gpui-lint-windows-v1-rust-1.100.0-main-8f2d61033fed-20261211", MAIN, 629012107, "2026-12-11T00:09:21Z", "2026-12-11T07:54:49Z"],
+    ["gpui-windows-v3-rust-1.100.0-main-8f2d61033fed-20261210", MAIN, 3212351703, "2026-12-10T00:26:35Z", "2026-12-11T07:54:38Z"],
+    ["gpui-win-app-v3-x64-rust-1.100.0-main-8f2d61033fed-20261210", MAIN, 1059942983, "2026-12-10T00:37:00Z", "2026-12-11T07:54:26Z"],
+    ["gpui-lint-linux-v1-rust-1.100.0-main-8f2d61033fed-20261211", MAIN, 512555457, "2026-12-11T06:01:26Z", "2026-12-11T07:54:24Z"],
+    ["gpui-ubo-v1-00c0c0642d08", MAIN, 11705771, "2026-12-09T20:33:18Z", "2026-12-11T07:54:17Z"],
+    ["apt-v1-ubuntu-24.04-x86_64-rust-boringssl-2026-50", MAIN, 88727883, "2026-12-10T22:18:43Z", "2026-12-11T06:12:01Z"],
+    ["bindgen-cli-0.73.2-Linux-X64", MAIN, 2901821, "2026-12-10T22:18:44Z", "2026-12-11T06:11:59Z"],
+    ["apt-v1-ubuntu-24.04-x86_64-rust-update-helper-2026-50", MAIN, 51622677, "2026-12-10T22:11:29Z", "2026-12-11T06:07:37Z"],
+    ["core-rs-Windows-82f3ac3699bc", MAIN, 243453393, "2026-12-10T07:17:54Z", "2026-12-11T06:07:37Z"],
+    ["core-rs-macOS-6b1ba116bd2f", MAIN, 63159818, "2026-12-10T22:12:34Z", "2026-12-11T06:07:32Z"],
+    ["core-rs-Linux-73218705c4b2", MAIN, 494531804, "2026-12-10T22:16:11Z", "2026-12-11T06:07:30Z"],
+    ["update-verify-Linux-6b1ba116bd2f", MAIN, 10389707, "2026-12-10T22:13:51Z", "2026-12-11T06:07:26Z"],
+    ["series-base-6c5f748fbf78", MAIN, 4506741, "2026-12-10T22:11:13Z", "2026-12-11T06:07:23Z"],
+    ["node-cache-Linux-x64-pnpm-a5eb133cd78b", "refs/pull/8555/merge", 78889393, "2026-12-11T05:58:14Z", "2026-12-11T05:58:14Z"],
+    ["phonon-android-v1-arm64-v8a-c57f3d6edf03", MAIN, 10446980, "2026-12-10T22:13:16Z", "2026-12-11T05:50:20Z"],
+    ["node-cache-Linux-x64-pnpm-c03f369a0ff3", MAIN, 78886329, "2026-12-10T22:12:13Z", "2026-12-11T01:20:53Z"],
+  ].map(([key, ref, size, createdAt, lastAccessedAt], index) => ({ id: index + 1, key, ref, size, createdAt, lastAccessedAt }));
+  const total = (list) => list.reduce((sum, item) => sum + item.size, 0);
+  assert.ok(total(live) > FREE_CACHE_GB * GB, "the 2026-12-11 snapshot was over the free tier and read-only");
+  const largest = live.reduce((big, item) => (item.size > big.size ? item : big));
+  assert.ok(
+    options.maxTotalBytes + largest.size < FREE_CACHE_GB * GB,
+    `a prune to ${options.maxTotalBytes / GB} GB plus a new ${largest.key} (${largest.size} bytes) stays under ${FREE_CACHE_GB} GB`,
+  );
+  const doomed = plan({ caches: live, openPulls: [8555], ...options });
+  const gone = new Set(doomed.map((item) => item.id));
+  const left = live.filter((item) => !gone.has(item.id));
+  assert.ok(total(left) <= options.maxTotalBytes, `the prune leaves ${total(left)} bytes`);
+  const evicted = doomed.filter((item) => /least recently used/.test(item.why));
+  assert.ok(evicted.length, "the snapshot needs budget eviction");
+  const evictedMain = evicted.filter((item) => item.ref === MAIN);
+  const newestEvictedMain = evictedMain.map((item) => item.lastAccessedAt).sort().at(-1);
+  assert.ok(left.every((item) => item.ref === MAIN), "other branches' caches go before main's");
+  assert.ok(left.every((item) => !newestEvictedMain || item.lastAccessedAt >= newestEvictedMain), "every main cache kept was used more recently than every main cache evicted for space");
+});
+
+test("the Caches workflow prunes at least every half hour, since a cache over the free tier blocks every save until it runs", () => {
+  const crons = [...cachesWorkflow.matchAll(/- cron: "([^"]+)"/g)].map(([, cron]) => cron);
+  assert.equal(crons.length, 1, "caches.yml has one schedule");
+  const [minute, hour, ...rest] = crons[0].split(/\s+/);
+  assert.deepEqual([hour, ...rest], ["*", "*", "*", "*"], "it runs every hour of every day");
+  const minutes = minute.split(",").map(Number).sort((one, other) => one - other);
+  assert.ok(minutes.every((value) => Number.isInteger(value) && value >= 0 && value < 60), `${minute} lists minutes`);
+  const gaps = minutes.map((value, index) => (index ? value - minutes[index - 1] : value + 60 - minutes.at(-1)));
+  assert.ok(Math.max(...gaps) <= 30, `the longest gap between prunes is ${Math.max(...gaps)} minutes`);
 });

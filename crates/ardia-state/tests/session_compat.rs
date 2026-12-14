@@ -3,6 +3,7 @@ mod common;
 use ardia_state::actions::{Action, NewTab};
 use ardia_state::ids::SplitId;
 use ardia_state::persistence::DataDir;
+use ardia_state::persistence::migrations::WRITTEN_SESSION_VERSION;
 use ardia_state::persistence::session::{LoadOptions, SESSION, SessionSource};
 use ardia_state::store::load_state;
 use common::{World, assert_same_document, check_invariants, data_dir_with};
@@ -34,6 +35,7 @@ fn launch_stamped(doc: &Value, state: &ardia_state::state::BrowserState) -> Valu
         );
     }
     let mut out = doc.clone();
+    out["version"] = json!(WRITTEN_SESSION_VERSION);
     if let Some(settings) = out.get_mut("settings").and_then(Value::as_object_mut) {
         settings
             .entry("tabStripMode")
@@ -171,6 +173,21 @@ fn unknown_fields_from_newer_builds_survive_a_save() {
     let (state, report, _dir) = load(&doc);
     assert_eq!(report.dropped_rows, 0);
     assert_same_document(&launch_stamped(&doc, &state), &state.to_session_value());
+}
+
+#[test]
+fn a_retired_compact_control_pill_setting_loads_and_is_dropped_on_save() {
+    let mut doc = fixture();
+    doc["settings"]["compactCliPill"] = json!(true);
+    let (state, report, _dir) = load(&doc);
+    assert_eq!(report.dropped_rows, 0);
+    let saved = state.to_session_value();
+    assert!(saved["settings"].get("compactCliPill").is_none());
+    doc["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("compactCliPill");
+    assert_same_document(&launch_stamped(&doc, &state), &saved);
 }
 
 #[test]

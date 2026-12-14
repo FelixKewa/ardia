@@ -1,28 +1,8 @@
+use ardia_state::Action;
 use ardia_state::model::Orientation;
-use ardia_state::{Action, PageUpdate, TabId};
 use gpui::TestAppContext;
 
-use super::support::Browser;
-
-fn page_full_screen(browser: &Browser, cx: &mut TestAppContext, tab: &TabId, on: bool) {
-    browser.act(
-        cx,
-        Action::UpdatePage {
-            tab: tab.clone(),
-            update: PageUpdate {
-                fullscreen: Some(on),
-                ..PageUpdate::default()
-            },
-        },
-    );
-    for _ in 0..3 {
-        browser.redraw(cx);
-        cx.executor()
-            .advance_clock(crate::window::page_full_screen::DRAW_WAIT);
-    }
-    cx.run_until_parked();
-    browser.redraw(cx);
-}
+use super::support::{Browser, page_full_screen};
 
 #[gpui::test]
 fn only_the_full_screen_pages_own_cover_keeps_its_shape(cx: &mut TestAppContext) {

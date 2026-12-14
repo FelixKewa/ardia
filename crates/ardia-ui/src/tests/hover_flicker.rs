@@ -1,7 +1,5 @@
 use std::collections::HashMap;
-use std::time::Duration;
 
-use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::Popover;
 use ardia_state::{Action, TabId};
 use gpui::{
@@ -9,8 +7,8 @@ use gpui::{
     ScaledPixels, TestAppContext, VisualTestContext, point, px,
 };
 
-use super::support::Browser;
 use super::support::MacGlass;
+use super::support::{Browser, FRAME, popover, setting};
 use crate::host::UiHost as _;
 use crate::host_data::{
     CastDevice, CastDeviceKind, CastDeviceState, CastPanel, ExtensionItem, ExtensionPopupView,
@@ -20,7 +18,6 @@ use crate::msg::Msg;
 use crate::site::SitePage;
 use crate::site::model::BlockedPopupItem;
 
-const FRAME: Duration = Duration::from_micros(16_667);
 const BOUNDS_SLOP: f32 = 1.5;
 const EXTENSIONS: [&str; 6] = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"];
 
@@ -382,29 +379,6 @@ fn mouse_up(position: Point<Pixels>, button: MouseButton) -> Option<PlatformInpu
         modifiers: Modifiers::none(),
         click_count: 1,
     }))
-}
-
-fn setting(
-    browser: &Browser,
-    cx: &mut TestAppContext,
-    key: &str,
-    value: impl Into<serde_json::Value>,
-) {
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: SettingsPatch::new().set(key, value.into()),
-            from_sync: false,
-        },
-    );
-    browser.redraw(cx);
-}
-
-fn popover(browser: &Browser) -> Option<Popover> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .and_then(|w| w.chrome.popover.clone())
 }
 
 fn hover_field_and_find(

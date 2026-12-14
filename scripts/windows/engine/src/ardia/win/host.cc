@@ -33,6 +33,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
+#include "base/win/windows_version.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_manager.h"
@@ -82,6 +83,7 @@ constexpr base::TimeDelta kOfferDeadline = base::Seconds(30);
 constexpr base::TimeDelta kTestOfferDeadline = base::Seconds(4);
 constexpr UINT_PTR kParentSubclass = 0xA2D1A;
 constexpr UINT_PTR kPageSubclass = 0xA2D1B;
+constexpr int kRoundedWindowCorner = 8;
 
 base::DictValue Ok() {
   base::DictValue result;
@@ -216,9 +218,11 @@ int Scaled(double value, double scale) {
   return static_cast<int>(std::lround(value * scale));
 }
 
-HRGN RoundedRegion(int left, int top, int right, int bottom, int radius) {
-  const std::vector<region_shape::Row> rows =
-      region_shape::RoundedRows(left, top, right, bottom, radius);
+HRGN RegionOf(const std::vector<region_shape::Row>& rows,
+              int left,
+              int top,
+              int right,
+              int bottom) {
   if (rows.empty()) {
     return ::CreateRectRgn(0, 0, 0, 0);
   }
@@ -239,19 +243,74 @@ HRGN RoundedRegion(int left, int top, int right, int bottom, int radius) {
   return made ? made : ::CreateRectRgn(left, top, right, bottom);
 }
 
+HRGN RoundedRegion(int left, int top, int right, int bottom, int radius) {
+  return RegionOf(region_shape::RoundedRows(left, top, right, bottom, radius),
+                  left, top, right, bottom);
+}
+
+bool IsArranged(HWND window) {
+  using IsWindowArrangedFunction = BOOL(WINAPI*)(HWND);
+  static const IsWindowArrangedFunction arranged =
+      reinterpret_cast<IsWindowArrangedFunction>(::GetProcAddress(
+          ::GetModuleHandleW(L"user32.dll"), "IsWindowArranged"));
+  return arranged && arranged(window);
+}
+
+bool FillsItsMonitor(HWND window) {
+  RECT bounds;
+  MONITORINFO monitor = {};
+  monitor.cbSize = sizeof(monitor);
+  return ::GetWindowRect(window, &bounds) &&
+         ::GetMonitorInfoW(
+             ::MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor) &&
+         ::EqualRect(&bounds, &monitor.rcMonitor);
+}
+
+int WindowCornerRadius(HWND parent) {
+  if (base::win::GetVersion() < base::win::Version::WIN11 ||
+      ::IsZoomed(parent) || ::IsIconic(parent) || IsArranged(parent) ||
+      FillsItsMonitor(parent)) {
+    return 0;
+  }
+  DWM_WINDOW_CORNER_PREFERENCE preference = DWMWCP_DEFAULT;
+  if (SUCCEEDED(::DwmGetWindowAttribute(parent, DWMWA_WINDOW_CORNER_PREFERENCE,
+                                        &preference, sizeof(preference))) &&
+      preference == DWMWCP_DONOTROUND) {
+    return 0;
+  }
+  return ::MulDiv(kRoundedWindowCorner, ::GetDpiForWindow(parent),
+                  USER_DEFAULT_SCREEN_DPI);
+}
+
+region_shape::Corners PageCorners(HWND parent,
+                                  int x,
+                                  int y,
+                                  int width,
+                                  int height,
+                                  int radius) {
+  RECT client = {};
+  ::GetClientRect(parent, &client);
+  return region_shape::AtLeast(
+      region_shape::WindowCorners(x, y, width, height, client.right,
+                                  client.bottom, WindowCornerRadius(parent)),
+      radius);
+}
+
 void Shape(HWND window,
            int x,
            int y,
            int width,
            int height,
-           int radius,
+           const region_shape::Corners& corners,
            const base::ListValue* holes,
            double scale) {
-  if (radius <= 0 && (!holes || holes->empty())) {
+  if (corners.IsSquare() && (!holes || holes->empty())) {
     ::SetWindowRgn(window, nullptr, TRUE);
     return;
   }
-  HRGN region = RoundedRegion(0, 0, width, height, radius);
+  HRGN region =
+      RegionOf(region_shape::CorneredRows(0, 0, width, height, corners), 0, 0,
+               width, height);
   if (holes) {
     for (const base::Value& entry : *holes) {
       const base::ListValue* hole = entry.GetIfList();
@@ -722,7 +781,8 @@ base::DictValue Host::ShowTab(const base::DictValue& args, HWND parent) {
   hosted.place = gfx::Rect(x, y, width, height);
   Place(window, hosted);
   Shape(window, x, y, width, height,
-        Scaled(args.FindDouble("radius").value_or(0), scale),
+        PageCorners(parent, x, y, width, height,
+                    Scaled(args.FindDouble("radius").value_or(0), scale)),
         args.FindList("holes"), scale);
   if (!::IsWindowVisible(window)) {
     browser->GetWindow()->ShowInactive();

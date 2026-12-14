@@ -21,6 +21,10 @@ use crate::primitives::favicon::render_favicon;
 use crate::scale::px;
 use crate::window::chrome::Chrome;
 
+mod keys;
+
+pub use keys::picker_key;
+
 pub const WIDTH: f32 = 600.0;
 pub const THUMB_WIDTH: f64 = 320.0;
 pub const ASPECT: f32 = 10.0 / 16.0;
@@ -68,6 +72,8 @@ pub struct DisplayRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabShare {
+    pub id: u64,
+    pub switchable: bool,
     pub captured: TabId,
     pub origin: String,
     pub dismissed: HashSet<TabId>,
@@ -245,6 +251,14 @@ struct Card {
     pid: Option<i32>,
 }
 
+fn selected_first(ids: impl Iterator<Item = String>, selected: Option<&str>) -> Vec<String> {
+    let mut ids: Vec<String> = ids.collect();
+    if let Some(at) = selected.and_then(|selected| ids.iter().position(|id| id == selected)) {
+        ids[..=at].rotate_right(1);
+    }
+    ids
+}
+
 fn card_glyph(c: &Chrome, card: &Card, size: f32, frame: f32) -> AnyElement {
     let app_icon = card.pid.and_then(|pid| c.host.app_icon_for_pid(pid, size));
     match (&card.tab, card.kind, app_icon) {
@@ -326,7 +340,8 @@ fn source_card(
         .when(!selected, |this| this.hover(move |s| s.bg(hover)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |event, window, _| {
-            if event.click_count() >= 2 {
+            let target = share_card_chain(&request_select, &share_id);
+            if crate::click_chain::click(&target, event, window) >= 2 {
                 share(
                     &share_host,
                     &share_tab,
@@ -358,6 +373,7 @@ fn source_card(
                         img(image)
                             .w(px(preview_width))
                             .h(px(preview_height))
+                            .rounded(px(radius::control()))
                             .object_fit(ObjectFit::Cover),
                     ),
                     None => this.child(card_glyph(c, &card, 32.0, 28.0)),
@@ -387,6 +403,10 @@ fn source_card(
         .into_any_element()
 }
 
+pub(crate) fn share_card_chain(request: &str, card: &str) -> String {
+    format!("share-card:{request}:{card}")
+}
+
 fn share(host: &Arc<dyn UiHost>, tab: &TabId, request: &str, picked: Option<(String, SourceKind)>) {
     let Some((id, kind)) = picked else {
         return;
@@ -411,67 +431,17 @@ fn share(host: &Arc<dyn UiHost>, tab: &TabId, request: &str, picked: Option<(Str
     match id.strip_prefix(TAB_PREFIX) {
         Some(shared) => host.screen_share_command(crate::host::ScreenShareCommand::ShareTabWith {
             tab: tab.clone(),
+            request: request.to_owned(),
             shared: TabId::from(shared),
             audio,
         }),
         None => host.screen_share_command(crate::host::ScreenShareCommand::AnswerRequest {
             tab: tab.clone(),
+            request: request.to_owned(),
             source: Some(id),
             audio,
         }),
     }
-}
-
-pub fn picker_key(host: &Arc<dyn UiHost>, tab: &TabId, key: &str) -> bool {
-    let Some(request) = host.display_request(tab) else {
-        return false;
-    };
-    let (order, columns, selected) = with_picker(tab, &request.id, |state| {
-        (
-            state.order.clone(),
-            state.columns.max(1),
-            state.picked.get(&state.segment).cloned(),
-        )
-    });
-    let at = selected
-        .as_ref()
-        .and_then(|id| order.iter().position(|(card, _)| card == id));
-    let step = |delta: isize| -> Option<usize> {
-        if order.is_empty() {
-            return None;
-        }
-        Some(match at {
-            None => 0,
-            Some(at) => (at as isize + delta).clamp(0, order.len() as isize - 1) as usize,
-        })
-    };
-    let next = match key {
-        "escape" => {
-            host.screen_share_command(crate::host::ScreenShareCommand::AnswerRequest {
-                tab: tab.clone(),
-                source: None,
-                audio: false,
-            });
-            return true;
-        }
-        "enter" => {
-            share(host, tab, &request.id, at.map(|i| order[i].clone()));
-            return true;
-        }
-        "left" => step(-1),
-        "right" => step(1),
-        "up" => step(-(columns as isize)),
-        "down" => step(columns as isize),
-        _ => return false,
-    };
-    if let Some(next) = next {
-        let id = order[next].0.clone();
-        with_picker(tab, &request.id, |state| {
-            let segment = state.segment;
-            state.picked.insert(segment, id);
-        });
-    }
-    true
 }
 
 thread_local! {
@@ -593,13 +563,17 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
             && audio_state.get(&k).copied().unwrap_or(false)
     });
     let thumbs = if segment != Segment::Tabs && allowed && !native {
-        let ids: Vec<String> = cards.iter().map(|card| card.id.clone()).collect();
+        let ids = selected_first(
+            cards.iter().map(|card| card.id.clone()),
+            selected.as_deref(),
+        );
         c.host.display_thumbnails(&ids, THUMB_WIDTH, &request.id)
     } else {
         HashMap::new()
     };
     let cancel_host = Arc::clone(c.host);
     let cancel_tab = tab.clone();
+    let cancel_request = request.id.clone();
     let share_host = Arc::clone(c.host);
     let share_tab = tab.clone();
     let share_request = request.id.clone();
@@ -663,11 +637,11 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
             .flex_wrap()
             .gap(px(space::M))
             .children(cards.into_iter().map(|card| {
+                let is = Some(&card.id) == selected.as_ref();
                 let thumb = match &card.tab {
-                    Some(shown) => c.host.tab_preview(&shown.id),
+                    Some(shown) => c.host.tab_preview(&shown.id, is),
                     None => thumbs.get(&card.id).cloned(),
                 };
-                let is = Some(&card.id) == selected.as_ref();
                 source_card(c, tab, &request.id, card, card_w, thumb, is)
             }))
             .into_any_element()
@@ -772,6 +746,7 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                         cancel_host.screen_share_command(
                             crate::host::ScreenShareCommand::AnswerRequest {
                                 tab: cancel_tab.clone(),
+                                request: cancel_request.clone(),
                                 source: None,
                                 audio: false,
                             },
@@ -793,11 +768,14 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
                         )),
                 ),
         );
+    let left = page.x + (page.w - width) / 2.0;
+    let edge =
+        crate::window::caption_buttons::page_top_clear_of_corner(c.layout, left, width, page.y);
     Some(
         div()
             .absolute()
-            .left(px(page.x + (page.w - width) / 2.0))
-            .top(px(page.y + panel::POPOVER_MARGIN))
+            .left(px(left))
+            .top(px(edge + panel::POPOVER_MARGIN))
             .child(crate::primitives::appear::rise(
                 gpui::ElementId::Name(format!("share-picker-in:{}", request.id).into()),
                 card,
@@ -810,8 +788,9 @@ pub fn share_picker(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
     )
 }
 
-thread_local! {
-    static BARS: RefCell<HashMap<String, (bool, std::time::Instant)>> = RefCell::new(HashMap::new());
+crate::window::forget::window_state! {
+    static BARS: HashMap<String, (bool, std::time::Instant)>;
+    static LAST_BAR: HashMap<String, (TabId, TabId, TabShare)>;
 }
 
 pub fn bar_height(window: &str, shown: bool, now: std::time::Instant) -> (f32, bool) {
@@ -830,29 +809,6 @@ pub fn bar_height(window: &str, shown: bool, now: std::time::Instant) -> (f32, b
         let progress = if shown { eased } else { 1.0 - eased };
         (SHARE_BAR_HEIGHT * progress, t < 1.0)
     })
-}
-
-thread_local! {
-    static LAST_BAR: RefCell<HashMap<String, (TabId, TabId, TabShare)>> = RefCell::new(HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &str) {
-    BARS.with(|bars| crate::window::forget::drop_window_keys(&mut bars.borrow_mut(), window));
-    LAST_BAR.with(|last| crate::window::forget::drop_window_keys(&mut last.borrow_mut(), window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![
-        (
-            "share::BARS",
-            BARS.with(|bars| crate::window::forget::count_window_keys(&bars.borrow(), window)),
-        ),
-        (
-            "share::LAST_BAR",
-            LAST_BAR.with(|last| crate::window::forget::count_window_keys(&last.borrow(), window)),
-        ),
-    ]
 }
 
 fn share_bar_label(is_shared: bool, host: &str, strong: Hsla) -> gpui::StyledText {
@@ -895,30 +851,41 @@ pub fn share_bar(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
     let action = {
         let host_ref = Arc::clone(c.host);
         let capturer = capturer.clone();
+        let shown = share.clone();
         let tab = tab.clone();
         if is_shared {
             pill("share-stop", "Stop Sharing", p, move |_, _, _| {
-                host_ref.screen_share_command(crate::host::ScreenShareCommand::StopSharing(
-                    capturer.clone(),
-                ))
+                host_ref.screen_share_command(crate::host::ScreenShareCommand::StopSharing {
+                    capturer: capturer.clone(),
+                    share: shown.clone(),
+                })
             })
+        } else if share.switchable {
+            div()
+                .debug_selector(|| "share-instead".into())
+                .child(pill_with(
+                    true,
+                    "share-instead",
+                    "Share This Tab Instead",
+                    p,
+                    move |_, _, _| {
+                        host_ref.screen_share_command(
+                            crate::host::ScreenShareCommand::ShareInstead {
+                                capturer: capturer.clone(),
+                                share: shown.clone(),
+                                tab: tab.clone(),
+                            },
+                        )
+                    },
+                ))
+                .into_any_element()
         } else {
-            pill_with(
-                true,
-                "share-instead",
-                "Share This Tab Instead",
-                p,
-                move |_, _, _| {
-                    host_ref.screen_share_command(crate::host::ScreenShareCommand::ShareInstead {
-                        capturer: capturer.clone(),
-                        tab: tab.clone(),
-                    })
-                },
-            )
+            div().into_any_element()
         }
     };
     let dismiss_host = Arc::clone(c.host);
     let dismiss_tab = tab.clone();
+    let dismiss_share = share;
     Some(
         div()
             .debug_selector(|| "share-bar".into())
@@ -962,6 +929,7 @@ pub fn share_bar(c: &Chrome, tab: &TabId) -> Option<AnyElement> {
             .child(pill("share-dismiss", "Dismiss", p, move |_, _, _| {
                 dismiss_host.screen_share_command(crate::host::ScreenShareCommand::DismissBar {
                     capturer: capturer.clone(),
+                    share: dismiss_share.clone(),
                     tab: dismiss_tab.clone(),
                 })
             }))
@@ -981,6 +949,22 @@ mod tests {
             audio,
             controller: false,
         }
+    }
+
+    #[test]
+    fn the_selected_source_asks_for_its_thumbnail_first() {
+        let ids = || (0..300).map(|i| format!("window:{i}:0"));
+        let ordered = selected_first(ids(), Some("window:280:0"));
+        assert_eq!(ordered.len(), 300);
+        assert_eq!(ordered[0], "window:280:0");
+        assert_eq!(ordered[1], "window:0:0");
+        assert_eq!(ordered[280], "window:279:0");
+        assert_eq!(ordered[281], "window:281:0");
+        assert_eq!(selected_first(ids(), None), ids().collect::<Vec<_>>());
+        assert_eq!(
+            selected_first(ids(), Some("window:gone:0")),
+            ids().collect::<Vec<_>>()
+        );
     }
 
     #[test]

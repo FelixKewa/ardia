@@ -96,10 +96,6 @@ pub fn dot(size: f32, color: Hsla) -> Div {
         .justify_center()
 }
 
-pub fn ringed_dot(size: f32, color: Hsla, ring: Hsla, ring_width: f32) -> Div {
-    dot(size, color).border(px(ring_width)).border_color(ring)
-}
-
 pub const PROGRESS_TRACK_HEIGHT: f32 = 3.0;
 
 #[derive(IntoElement)]
@@ -135,11 +131,6 @@ impl ProgressTrack {
 
     pub fn color(mut self, color: Hsla) -> Self {
         self.color = color;
-        self
-    }
-
-    pub fn no_track(mut self) -> Self {
-        self.track = None;
         self
     }
 }
@@ -290,11 +281,6 @@ impl HoverSlot {
 
     pub fn content_width(mut self) -> Self {
         self.width = SlotWidth::Content;
-        self
-    }
-
-    pub fn reserve_on_hover(mut self) -> Self {
-        self.reserve_always = false;
         self
     }
 

@@ -87,14 +87,6 @@ impl Selection {
     }
 }
 
-pub fn query_words(query: &str) -> Vec<String> {
-    query
-        .to_lowercase()
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
-}
-
 fn search_text(node: &BookmarkNode) -> String {
     let url = match node {
         BookmarkNode::Url { url, .. } => url.as_str(),
@@ -148,7 +140,7 @@ impl SearchIndex {
     }
 
     pub fn matching(&self, query: &str) -> Vec<BookmarkId> {
-        let words = query_words(query);
+        let words = crate::pages::history_model::query_words(query);
         self.entries
             .iter()
             .filter(|(_, text)| words.iter().all(|word| text.contains(word.as_str())))
@@ -158,7 +150,7 @@ impl SearchIndex {
 }
 
 pub fn matching(tree: &BookmarkTree, query: &str) -> Vec<BookmarkId> {
-    let words = query_words(query);
+    let words = crate::pages::history_model::query_words(query);
     let mut out = Vec::new();
     for root in [tree.bar(), tree.other()] {
         let mut stack: Vec<(BookmarkId, usize)> = tree

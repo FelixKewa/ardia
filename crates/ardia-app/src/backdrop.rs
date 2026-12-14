@@ -930,6 +930,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn golden_fixtures() -> Vec<(RgbaImage, PinnedBackdrop)> {
         let mut ramp = RgbaImage::new(48, 48);
         for (x, y, pixel) in ramp.enumerate_pixels_mut() {
@@ -968,6 +969,7 @@ mod tests {
         cases
     }
 
+    #[cfg(target_os = "macos")]
     fn fnv(bytes: &[u8]) -> u64 {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
             (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)

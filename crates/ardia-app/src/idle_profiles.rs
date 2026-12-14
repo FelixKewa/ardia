@@ -410,20 +410,17 @@ impl AppCoordinator {
             return Some("ownWindow");
         }
         let bridge = self.bridge.lock();
-        if bridge.pending_restores.contains_key(tab) || bridge.closing_rows.contains(tab) {
+        let runtime = bridge.runtime(tab);
+        if runtime.engine.pending_restore.is_some() || runtime.closing {
             return Some("moving");
         }
-        if bridge
-            .media_access
-            .get(tab)
-            .is_some_and(|access| access.camera || access.microphone || access.screen)
-        {
+        if runtime.capturing() {
             return Some("capture");
         }
         if bridge.media.book.pip_open.contains(tab) {
             return Some("pictureInPicture");
         }
-        if bridge.devtools_open.contains(tab) {
+        if runtime.engine.devtools_open {
             return Some("devTools");
         }
         None

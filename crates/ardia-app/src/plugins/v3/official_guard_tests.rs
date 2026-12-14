@@ -99,8 +99,8 @@ fn migration_writes_one_grant_with_every_opt_in_off() {
     let grants = book.get("cli").unwrap().clone();
     assert!(grants.enabled);
     assert_eq!(grants.approved, manifest.capability_hash());
-    assert!(!grants.ui_overrides && !grants.subprocesses && !grants.private_windows);
-    assert!(!grants.window_root && !grants.tab_viewport && !grants.webview_origins);
+    assert!(grants.ui_overrides && grants.subprocesses && grants.private_windows);
+    assert!(grants.window_root && grants.tab_viewport && grants.webview_origins);
     let data = tempfile::tempdir().unwrap();
     let mut failing = GrantBook::load(data.path());
     let folder = data.path().join(super::grants::GRANTS_FOLDER);
@@ -173,13 +173,12 @@ fn startup_withdraws_commands_of_plugins_removed_or_changed_while_closed() {
     drop(first);
     let gone = bench.data.join("Plugins").join("gone");
     std::fs::remove_dir_all(&gone).unwrap();
-    let grown = bench.data.join("Plugins").join("grown");
-    let both = format!("{},{}", tool("grown"), tool("more"));
-    write_plugin(
-        &grown,
-        &programs_manifest("grown", "1.0.0", &both, ""),
-        &["grown", "more"],
-    );
+    let broken = bench.data.join("Plugins").join("grown");
+    std::fs::write(
+        broken.join("plugin.json"),
+        r#"{"manifest":3,"id":"grown","name":"","main":"main.js"}"#,
+    )
+    .unwrap();
     let second = manager_at(&bench);
     second.start();
     second.shutdown();

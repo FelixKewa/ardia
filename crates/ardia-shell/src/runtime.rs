@@ -317,18 +317,6 @@ impl RuntimeStats {
     pub fn commits(&self) -> u64 {
         self.commits.load(Ordering::Acquire)
     }
-
-    pub fn last_invalidation(&self) -> Duration {
-        Duration::from_nanos(self.last_invalidation_ns.load(Ordering::Acquire))
-    }
-
-    pub fn last_js_render(&self) -> Duration {
-        Duration::from_nanos(self.last_js_render_ns.load(Ordering::Acquire))
-    }
-
-    pub fn last_snapshot(&self) -> Duration {
-        Duration::from_nanos(self.last_snapshot_ns.load(Ordering::Acquire))
-    }
 }
 
 pub(crate) enum WorkerMsg {

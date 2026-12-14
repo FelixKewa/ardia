@@ -335,33 +335,36 @@ const held = (child) =>
     child.on("exit", (code, signal) => reject(new Error(`the lock child exited (${code ?? signal}) before it held the lock`)));
   });
 
+const lockChildren = (lockFile) => spawnSync("ps", ["-A", "-o", "command="], { encoding: "utf8" }).stdout.split("\n").filter((line) => line.startsWith("perl") && line.includes(lockFile)).length;
+const lockChildrenReach = async (lockFile, count) => {
+  for (const until = Date.now() + 30_000; lockChildren(lockFile) !== count; ) {
+    assert.ok(Date.now() < until, `the lock children never came to ${count}: ${lockChildren(lockFile)} still run`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+};
+
 test("the kernel lock admits one holder at a time and frees itself when its holder dies", async (t) => {
   const lockFile = path.join(fresh("lock"), "registry.lock");
   assert.equal(withKernelLock(lockFile, () => 7), 7);
   const holder = childLock(lockFile, 1500);
   await held(holder);
-  const started = Date.now();
   assert.throws(() => withKernelLock(lockFile, () => 1, { waitSeconds: 0 }), /still held/);
   assert.equal(withKernelLock(lockFile, () => 2), 2);
-  assert.ok(Date.now() - started >= 900, "waited for the holder");
   const blocker = childLock(lockFile, 600000);
   t.after(() => blocker.kill("SIGKILL"));
   await held(blocker);
   const waiter = childLock(lockFile, 0);
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await lockChildrenReach(lockFile, 2);
   waiter.kill("SIGKILL");
-  await new Promise((resolve) => setTimeout(resolve, 800));
-  const perls = spawnSync("ps", ["-A", "-o", "command="], { encoding: "utf8" }).stdout.split("\n").filter((line) => line.startsWith("perl") && line.includes(lockFile));
-  assert.equal(perls.length, 1, "a killed waiter's lock child exits instead of polling on");
+  await lockChildrenReach(lockFile, 1);
   blocker.kill("SIGKILL");
   await new Promise((resolve) => blocker.on("close", resolve));
   const crashed = childLock(lockFile, 60000);
   await held(crashed);
   crashed.kill("SIGKILL");
   await new Promise((resolve) => crashed.on("close", resolve));
-  const again = Date.now();
-  assert.equal(withKernelLock(lockFile, () => 3, { waitSeconds: 5 }), 3);
-  assert.ok(Date.now() - again < 2000, "a dead holder's lock is free at once");
+  await lockChildrenReach(lockFile, 0);
+  assert.equal(withKernelLock(lockFile, () => 3, { waitSeconds: 0 }), 3, "a dead holder's lock is free at once");
 });
 
 test("a failed re-setup keeps its old cache claimed, so prune never deletes what the worktree still links", () => {

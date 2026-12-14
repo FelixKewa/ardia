@@ -39,8 +39,14 @@ data class PageState(
     val blockedRequests: Int = 0,
     val isLive: Boolean = false,
     val loadCompletions: Long = 0,
+    val navigationGeneration: Long = 0,
 ) {
     val host: String? get() = url?.let(BrowserUrl::host)
+
+    fun nextNavigation(): PageState = copy(navigationGeneration = navigationGeneration + 1)
+
+    fun matchesNavigation(expectedUrl: String?, expectedGeneration: Long?): Boolean =
+        (expectedUrl == null || expectedUrl == url) && (expectedGeneration == null || expectedGeneration == navigationGeneration)
 }
 
 data class FindResult(val query: String, val activeIndex: Int, val total: Int, val isDone: Boolean) {

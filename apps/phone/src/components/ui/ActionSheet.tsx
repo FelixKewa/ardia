@@ -12,6 +12,7 @@ import { FabricCatchUp } from "./FabricCatchUp";
 import { useMaterialBack } from "./MaterialSurfaces";
 import { useMaterialTheme } from "./materialTheme";
 import { materialDuration, materialMotion, materialMove, materialShape, materialSize, materialType } from "./materialTokens";
+import { Press } from "./Press";
 import { screenReaderActions } from "./screenReaderActions";
 import type { Confirmation } from "./Dialog";
 import { countDrawnMenuOpened, MenuMaterial } from "./Menu";
@@ -200,19 +201,19 @@ function SheetCard({ title, message, actions, cancel = dismissWords.cancel, onCa
             ) : null}
             <View style={[styles.buttons, title || message ? styles.afterText : null]}>
               {actions.map((action, index) => (
-                <Pressable
+                <Press kind="row"
                   ref={index === 0 ? firstAction : undefined}
                   key={`${index}:${action.title}`}
                   accessibilityRole="button"
                   accessibilityLabel={action.title}
                   {...(announces ? screenReaderActions([{ name: "activate", run: action.onPress }, { name: "cancel", label: cancel, run: onCancel }]) : {})}
                   onPress={action.onPress}
-                  style={({ pressed }) => [styles.button, { backgroundColor: paint.button }, pressed ? styles.pressed : null]}
+                  style={[styles.button, { backgroundColor: paint.button }]}
                 >
                   <Text style={[actionSheetLook.button, styles.centred, { color: action.destructive ? paint.destructive : paint.title }]}>
                     {action.title}
                   </Text>
-                </Pressable>
+                </Press>
               ))}
             </View>
             </ScrollView>

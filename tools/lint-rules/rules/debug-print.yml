@@ -2,7 +2,7 @@ id: debug-print
 language: rust
 severity: error
 message: "println!/eprintln!/dbg! left in app code; use log::{debug,info,warn} so it reaches the log file"
-note: "Allowed on purpose: the ardia-shell-migration and ardia-plugins command-line mains, boot.rs (--help/--version output) and instance.rs (the second-launch message for the terminal) print for a person at a shell; webkit/native_audit.rs is compiled for tests only (cfg(test) in webkit/mod.rs). Tests, build scripts (cargo directives) and benches are not flagged."
+note: "Allowed on purpose: the ardia-shell-migration and ardia-plugins command-line mains, boot.rs (--help/--version output) and instance.rs (the second-launch message for the terminal) print for a person at a shell; ardia-webkit/src/native_audit.rs is compiled for tests only (cfg(test) in ardia-webkit/src/lib.rs). Tests, build scripts (cargo directives) and benches are not flagged."
 files:
   - crates/**/src/**/*.rs
 ignores:
@@ -15,7 +15,7 @@ ignores:
   - crates/**/build.rs
   - crates/ardia-app/src/boot.rs
   - crates/ardia-app/src/instance.rs
-  - crates/ardia-app/src/webkit/native_audit.rs
+  - crates/ardia-webkit/src/native_audit.rs
 rule:
   all:
     - any:

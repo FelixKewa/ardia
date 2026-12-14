@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::sync::Arc;
 
 use ardia_engine::DownloadItem;
@@ -8,13 +9,17 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
 pub const STORE_FILE: &str = "download-moves.json";
+#[cfg(not(windows))]
 const STAGING_PREFIX: &str = ".ardia-moving-";
 const MAX_MOVED: usize = 200;
 const MAX_RECORDS: usize = 1000;
+#[cfg(not(windows))]
 const MAX_COLLISIONS: u32 = 999;
+#[cfg(not(windows))]
 const MAX_STAGING_TRIES: u32 = 16;
 const MAX_NAME_BYTES: usize = 255;
 const MAX_KEPT_EXTENSION: usize = 24;
+#[cfg(not(windows))]
 const HASH_CHUNK: usize = 1 << 20;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +96,7 @@ struct Identity {
     size: u64,
 }
 
+#[cfg(not(windows))]
 type StepHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 #[derive(Default)]
@@ -133,10 +139,12 @@ impl Inner {
 }
 
 pub struct DownloadMover {
+    #[cfg(not(windows))]
     home: PathBuf,
     store: Option<PathBuf>,
     inner: Mutex<Inner>,
     saving: Mutex<()>,
+    #[cfg(not(windows))]
     step_hook: Mutex<Option<StepHook>>,
 }
 
@@ -148,6 +156,7 @@ fn last_component(path: &str) -> String {
     trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned()
 }
 
+#[cfg(not(windows))]
 fn join_component(directory: &str, name: &str) -> String {
     if name.is_empty() {
         directory.to_owned()
@@ -201,6 +210,7 @@ pub fn folder_components(folder: &str) -> Option<Vec<String>> {
         .then_some(parts)
 }
 
+#[cfg(not(windows))]
 fn has_prefix(components: &[String], prefix: &[String]) -> bool {
     prefix.len() <= components.len() && components.iter().zip(prefix).all(|(a, b)| a == b)
 }
@@ -298,7 +308,10 @@ impl DownloadMover {
 
     pub fn open(home: PathBuf, store: Option<PathBuf>) -> (Self, Map<String, Value>) {
         let (moved, journal) = store.as_deref().map(read_store).unwrap_or_default();
+        #[cfg(windows)]
+        let _ = home;
         let mover = Self {
+            #[cfg(not(windows))]
             home,
             store,
             inner: Mutex::new(Inner {
@@ -307,6 +320,7 @@ impl DownloadMover {
                 ..Inner::default()
             }),
             saving: Mutex::new(()),
+            #[cfg(not(windows))]
             step_hook: Mutex::new(None),
         };
         (mover, journal)
@@ -316,7 +330,7 @@ impl DownloadMover {
         self.reconcile_journal(journal)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     fn set_step_hook(&self, hook: Option<StepHook>) {
         *self.step_hook.lock() = hook;
     }
@@ -351,6 +365,7 @@ impl DownloadMover {
         }
     }
 
+    #[cfg(not(windows))]
     fn journal(&self, id: &str, entry: Option<Value>) {
         {
             let mut inner = self.inner.lock();
@@ -374,6 +389,8 @@ impl DownloadMover {
                 Ok(Some(landed)) => relocated.push((id.clone(), landed)),
                 Ok(None) => {}
             }
+            #[cfg(not(unix))]
+            let _ = (entry, &mut relocated);
             self.inner.lock().journal.remove(id);
         }
         self.save(true);
@@ -913,6 +930,7 @@ fn verified_at(dir: &std::os::fd::OwnedFd, name: &str, identity: &Identity) -> b
         && sha256_of(&mut file).as_deref() == Some(identity.sha256.as_str())
 }
 
+#[cfg(not(windows))]
 fn sha256_of(file: &mut std::fs::File) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Seek, SeekFrom};

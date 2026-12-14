@@ -5,7 +5,7 @@ use ardia_state::model::TabLayout;
 use ardia_state::settings::SettingsPatch;
 use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, SteppedClock};
 use crate::UiHost;
 use crate::content::auto_hide::{GLIDE, PEEK_DELAY, STRIP_HEIGHT, UNPEEK_DELAY, with_motion};
 
@@ -170,14 +170,7 @@ fn the_toolbar_can_shrink_above_a_bookmarks_bar(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn scrolling_down_glides_the_toolbar_shut_on_its_own_frames(cx: &mut TestAppContext) {
-    struct Stepped;
-    impl Drop for Stepped {
-        fn drop(&mut self) {
-            crate::sidebar::motion_clock::run_freely();
-        }
-    }
-    crate::sidebar::motion_clock::step_by_hand();
-    let _stepped = Stepped;
+    let _stepped = SteppedClock::start();
     let browser = Browser::open(cx);
     browser.act(
         cx,
@@ -306,14 +299,7 @@ fn sizes(frames: &[PageFrame], size: impl Fn(&PageFrame) -> f32) -> Vec<f32> {
 
 #[gpui::test]
 fn the_page_keeps_one_size_while_the_toolbar_glides(cx: &mut TestAppContext) {
-    struct Stepped;
-    impl Drop for Stepped {
-        fn drop(&mut self) {
-            crate::sidebar::motion_clock::run_freely();
-        }
-    }
-    crate::sidebar::motion_clock::step_by_hand();
-    let _stepped = Stepped;
+    let _stepped = SteppedClock::start();
     let browser = Browser::open(cx);
     let tab = browser.active();
     browser.host.set_native_views(

@@ -14,7 +14,9 @@ use ardia_state::TabId;
 use ardia_state::windows::Popover;
 use gpui::{Context, Task, Window};
 
+use crate::HostCommand;
 use crate::msg::Msg;
+use crate::sidebar::motion_clock;
 use crate::window::browser_window::BrowserWindowView;
 
 pub use model::{SiteAnswer, SitePage, SitePanel};
@@ -41,6 +43,7 @@ pub enum SiteMsg {
     SelectionChanged,
     OpenIn(TabId, Option<ardia_state::model::PageEngine>),
     TogglePageEngine(TabId),
+    ToggleAdaptiveDarkMode(TabId),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -74,6 +77,7 @@ pub fn page_surface_left(anchor: PageAnchor, surface: PageSurface, pane: f32, wi
 #[derive(Default)]
 pub struct SiteUi {
     expanded: RefCell<Option<(TabId, Expanded)>>,
+    controls_scroll: gpui::ScrollHandle,
     pub chosen_username: Option<(String, String)>,
     pub external_always: Option<(String, bool)>,
     pub device_selected: Option<(i32, usize)>,
@@ -99,7 +103,7 @@ impl SiteUi {
 
     pub fn guarded(guarded: bool) -> Self {
         SiteUi {
-            born: Some(Instant::now()),
+            born: Some(motion_clock::now()),
             guarded,
             ..SiteUi::default()
         }
@@ -111,7 +115,7 @@ impl SiteUi {
             if seen.len() > 64 {
                 seen.clear();
             }
-            seen.insert(key.to_owned(), Instant::now());
+            seen.insert(key.to_owned(), motion_clock::now());
         }
     }
 
@@ -205,45 +209,95 @@ impl SiteUi {
     }
 }
 
+pub enum SiteStep {
+    Done,
+    Then(Vec<Msg>),
+    Window(SiteMsg),
+}
+
+impl SiteUi {
+    pub fn prompt_msg(&mut self, msg: SiteMsg, host: &dyn crate::host::UiHost) -> SiteStep {
+        match msg {
+            SiteMsg::Answer(
+                _,
+                SiteAnswer::SearchSelection { .. }
+                | SiteAnswer::DismissSelection
+                | SiteAnswer::Popups(_),
+            ) => return SiteStep::Window(msg),
+            SiteMsg::Answer(tab, answer) => {
+                match &answer {
+                    SiteAnswer::ExternalApp { .. } => self.external_always = None,
+                    SiteAnswer::ChooseDevice { .. } | SiteAnswer::CancelDevice(_) => {
+                        self.device_selected = None
+                    }
+                    SiteAnswer::EngineOffer { .. } => self.offer_remember = false,
+                    _ => {}
+                }
+                host.send(HostCommand::SiteAnswer(tab, answer));
+            }
+            SiteMsg::Guarded { key, then } => {
+                if self.input_allowed(&key, motion_clock::now()) {
+                    return SiteStep::Then(then);
+                }
+            }
+            SiteMsg::ChooseUsername { key, name } => {
+                self.chosen_username = Some((key, name));
+            }
+            SiteMsg::ExternalAlways { id, on } => {
+                if self.input_allowed(&format!("external:{id}"), motion_clock::now()) {
+                    self.external_always = Some((id, on));
+                }
+            }
+            SiteMsg::SelectDevice { chooser, index } => {
+                self.device_selected = Some((chooser, index));
+            }
+            SiteMsg::OfferRemember(on) => self.offer_remember = on,
+            SiteMsg::OpenIn(tab, Some(engine)) => {
+                host.page_engine_command(crate::host::PageEngineCommand::OpenIn { tab, engine });
+            }
+            SiteMsg::OpenIn(tab, None) => {
+                host.page_engine_command(crate::host::PageEngineCommand::Reset(tab));
+            }
+            SiteMsg::TogglePageEngine(tab) => {
+                host.page_engine_command(crate::host::PageEngineCommand::Toggle(tab));
+            }
+            SiteMsg::ToggleAdaptiveDarkMode(_)
+            | SiteMsg::Expand(_)
+            | SiteMsg::ZoomHover(_)
+            | SiteMsg::ZoomChanged(_)
+            | SiteMsg::SelectionChanged => return SiteStep::Window(msg),
+        }
+        SiteStep::Done
+    }
+}
+
 impl BrowserWindowView {
     pub(crate) fn site_msg(&mut self, msg: SiteMsg, window: &mut Window, cx: &mut Context<Self>) {
+        match self.site.prompt_msg(msg, self.host.as_ref()) {
+            SiteStep::Done => {}
+            SiteStep::Then(then) => {
+                for msg in then {
+                    self.handle(msg, window, cx);
+                }
+            }
+            SiteStep::Window(msg) => self.window_site_msg(msg, window, cx),
+        }
+        cx.notify();
+    }
+
+    fn window_site_msg(&mut self, msg: SiteMsg, window: &mut Window, cx: &mut Context<Self>) {
         match msg {
             SiteMsg::Answer(tab, answer) => {
                 self.site_answer(tab, answer, window, cx);
             }
-            SiteMsg::Guarded { key, then } => {
-                if self.site.input_allowed(&key, Instant::now()) {
-                    for msg in then {
+            SiteMsg::ToggleAdaptiveDarkMode(tab) => {
+                if let Some(tab) = self.state.tab(tab.as_str()).filter(|tab| {
+                    model::adaptive_dark_offered(&self.state, tab, self.look.app_dark(&self.state))
+                }) {
+                    for msg in model::toggle_adaptive_dark(&self.state, tab, &self.window_id) {
                         self.handle(msg, window, cx);
                     }
                 }
-            }
-            SiteMsg::ChooseUsername { key, name } => {
-                self.site.chosen_username = Some((key, name));
-            }
-            SiteMsg::ExternalAlways { id, on } => {
-                if self
-                    .site
-                    .input_allowed(&format!("external:{id}"), Instant::now())
-                {
-                    self.site.external_always = Some((id, on));
-                }
-            }
-            SiteMsg::SelectDevice { chooser, index } => {
-                self.site.device_selected = Some((chooser, index));
-            }
-            SiteMsg::OfferRemember(on) => self.site.offer_remember = on,
-            SiteMsg::OpenIn(tab, Some(engine)) => {
-                self.host
-                    .page_engine_command(crate::host::PageEngineCommand::OpenIn { tab, engine });
-            }
-            SiteMsg::OpenIn(tab, None) => {
-                self.host
-                    .page_engine_command(crate::host::PageEngineCommand::Reset(tab));
-            }
-            SiteMsg::TogglePageEngine(tab) => {
-                self.host
-                    .page_engine_command(crate::host::PageEngineCommand::Toggle(tab));
             }
             SiteMsg::Expand(section) => {
                 let tab = self.active_tab().map(|t| t.id.clone());
@@ -267,8 +321,8 @@ impl BrowserWindowView {
             }
             SiteMsg::ZoomChanged(tab) => self.zoom_changed_by_user(tab, window, cx),
             SiteMsg::SelectionChanged => self.selection_changed(cx),
+            _ => {}
         }
-        cx.notify();
     }
 
     fn site_answer(
@@ -279,11 +333,6 @@ impl BrowserWindowView {
         cx: &mut Context<Self>,
     ) {
         match &answer {
-            SiteAnswer::ExternalApp { .. } => self.site.external_always = None,
-            SiteAnswer::ChooseDevice { .. } | SiteAnswer::CancelDevice(_) => {
-                self.site.device_selected = None
-            }
-            SiteAnswer::EngineOffer { .. } => self.site.offer_remember = false,
             SiteAnswer::SearchSelection {
                 text,
                 platform,
@@ -310,7 +359,7 @@ impl BrowserWindowView {
             SiteAnswer::Popups(_) => self.close_site_popover(&Popover::BlockedPopups, window, cx),
             _ => {}
         }
-        self.host.site_answer(tab, answer);
+        self.host.send(HostCommand::SiteAnswer(tab, answer));
     }
 
     fn close_site_popover(

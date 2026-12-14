@@ -3,18 +3,13 @@ use std::sync::Arc;
 use ardia_state::ProfileId;
 use ardia_state::windows::WindowKind;
 use gpui::{
-    Bounds, Modifiers, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
-    WindowHandle, point, px,
+    Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, WindowHandle, point, px,
 };
 
+use super::support::bounds;
 use crate::mock::MockUiHost;
 use crate::settings::SettingsWindowView;
 use crate::{UiHost, bind_global_keybindings, open_settings_window};
-
-fn bounds(v: &mut VisualTestContext, sel: &str) -> Bounds<Pixels> {
-    v.update(|w, _| w.debug_bounds(sel))
-        .unwrap_or_else(|| panic!("{sel}"))
-}
 
 fn click(v: &mut VisualTestContext, sel: &str) {
     let pos = bounds(v, sel).center();

@@ -14,7 +14,7 @@ use ardia_ui::site::model::{
     SecurityView, SelectionRect, SettingValue, SiteSettings,
 };
 use ardia_ui::site::{SiteAnswer, SitePage, SitePanel};
-use ardia_ui::{Confirmation, UiHost as _};
+use ardia_ui::{Confirmation, HostCommand, UiHost as _};
 use serde_json::Value;
 
 use crate::coordinator::AppCoordinator;
@@ -501,7 +501,11 @@ impl AppCoordinator {
             return false;
         }
         ardia_telemetry::counts::count("notification_requests_auto_denied");
-        self.resolve_permission(request.id.clone(), PermissionResult::Deny, true);
+        self.send(HostCommand::ResolvePermission {
+            request: request.id.clone(),
+            result: PermissionResult::Deny,
+            remember: true,
+        });
         true
     }
 
@@ -651,7 +655,7 @@ impl AppCoordinator {
                 .tab(tab.as_str())
                 .is_some_and(|now| model::site_origin(&now.url).as_deref() == Some(&origin));
             if still_there {
-                me.reload(tab.clone(), false);
+                me.send(HostCommand::Reload(tab.clone(), false));
                 me.note_site_cleared(&tab, note);
             }
         });
@@ -1090,15 +1094,15 @@ impl AppCoordinator {
             }
             return;
         }
-        self.resolve_permission(
-            request_id.to_owned(),
-            if open {
+        self.send(HostCommand::ResolvePermission {
+            request: request_id.to_owned(),
+            result: if open {
                 PermissionResult::Accept
             } else {
                 PermissionResult::Deny
             },
             remember,
-        );
+        });
     }
 }
 

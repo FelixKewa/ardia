@@ -115,6 +115,7 @@ typedef NS_ENUM(NSInteger, ArdiaPiPEdge) { ArdiaPiPEdgeNone = 0, ArdiaPiPEdgeLef
   __weak NSScreen *_swipeHome;
   __weak NSScreen *_stashScreen;
 }
+- (BOOL)acceptsInput;
 - (void)detach;
 - (void)toggleKeepOnTop:(id)sender;
 - (void)backToTabFromMenu:(id)sender;
@@ -219,9 +220,13 @@ namespace ardia_pip {
 
 extern NSString *const kZoomDefault;
 extern const void *const kZoomKey;
+void CancelPressOn(NSWindow *window);
 BOOL IsChromeFloatingWindow(NSWindow *window);
 BOOL IsChromeVideoPictureInPicture(NSWindow *window);
 BOOL IsChromeDocumentPictureInPicture(NSWindow *window);
+BOOL IsPictureInPictureWindow(NSWindow *window);
+BOOL SightWaitsForFocus();
+BOOL PressHeldOverPictureInPicture();
 BOOL JoinsFullScreenSpaces(NSWindow *window);
 void JoinFullScreenSpaces(NSWindow *window);
 void FloatOverActiveSpace(NSWindow *window);

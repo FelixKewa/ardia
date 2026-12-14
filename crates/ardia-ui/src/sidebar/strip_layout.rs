@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use ardia_state::{BrowserState, GroupId, TabId};
 
-pub const STRIP_HEIGHT: f32 = 42.0;
+pub const STRIP_HEIGHT: f32 = ardia_theme::layout::tab_strip::CARD_TOP;
 pub const MID: f32 = 21.0;
-pub const ITEM_HEIGHT: f32 = 32.0;
+pub const ITEM_HEIGHT: f32 = ardia_theme::layout::tab_strip::ITEM_HEIGHT;
 pub const ITEM_TOP: f32 = MID - ITEM_HEIGHT / 2.0;
 pub const TAB_TOP: f32 = 3.0;
 pub const FLARE: f32 = 15.0;
@@ -34,7 +34,6 @@ pub const GROUP_CHIP_PAD_LEFT: f32 = 8.5;
 pub const GROUP_CHIP_PAD_RIGHT: f32 = 7.0;
 pub const GROUP_TITLE_GAP: f32 = 12.5;
 pub const GROUP_TITLE_MAX: f32 = 120.0;
-pub const GROUP_TITLE_TIGHT: f32 = 80.0;
 pub const GROUP_DIVIDER_LENGTH: f32 = 15.0;
 pub const GROUP_TRAY_ALPHA: f32 = 0.18;
 pub const GROUP_TRAY_HOVER_ALPHA: f32 = 0.24;
@@ -783,10 +782,6 @@ pub fn strip_fit(entries: &[Entry], active: &TabId, page_width: f32, measures: &
     }
 }
 
-pub fn under_pressure(fit: Fit) -> bool {
-    fit.selected_min < MAX_CHIP || fit.titled_min < TITLED_CHIP
-}
-
 pub fn new_tab_pinned(
     chip: f32,
     tabs_end: f32,
@@ -982,7 +977,6 @@ mod tests {
             layout.tabs_shrink,
             NEW_TAB_ROOM
         ));
-        assert!(under_pressure(fit));
     }
 
     #[test]

@@ -170,6 +170,8 @@ export function countTabUndo(kind: "close_all" | "move_to_space", incognito: boo
 
 export const usageCountingWindow = (): ((field: Counted) => void) => (isDemoSession() ? () => undefined : gate.countingWindow());
 
+export const publicUsageCountingWindow = (): ((field: Counted) => void) => gate.countingWindow(() => browsingPrivately() || isDemoSession());
+
 type LaunchCapture = ReturnType<ReturnType<typeof createGate>["capturingWindow"]>;
 
 const withPasswordsLaunchFields =

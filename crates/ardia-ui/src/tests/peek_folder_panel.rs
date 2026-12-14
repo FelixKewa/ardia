@@ -4,40 +4,16 @@ use ardia_state::{Action, GroupId, TabId};
 use gpui::{Modifiers, Pixels, Point, TestAppContext, VisualTestContext, point, px};
 
 use super::nested_fold::set_folded;
-use super::support::Browser;
+use super::support::{Browser, SteppedClock, peeking};
 use crate::sidebar::group_list::{group_panel_key, group_panel_query};
 use crate::sidebar::hover_card::shown_tab;
-
-struct HandClock;
-
-impl HandClock {
-    fn start() -> HandClock {
-        crate::sidebar::motion_clock::step_by_hand();
-        HandClock
-    }
-}
-
-impl Drop for HandClock {
-    fn drop(&mut self) {
-        crate::sidebar::motion_clock::run_freely();
-    }
-}
 
 struct PeekedFolder {
     browser: Browser,
     group: GroupId,
     tabs: Vec<TabId>,
     outside: TabId,
-    _clock: HandClock,
-}
-
-fn peeking(browser: &Browser) -> bool {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .expect("window")
-        .chrome
-        .sidebar_peeking
+    _clock: SteppedClock,
 }
 
 fn frames(visual: &mut VisualTestContext, count: usize) {
@@ -60,7 +36,7 @@ fn glide(visual: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>)
 
 impl PeekedFolder {
     fn open(cx: &mut TestAppContext, side: &str) -> PeekedFolder {
-        let clock = HandClock::start();
+        let clock = SteppedClock::start();
         let browser = Browser::open(cx);
         browser.act(
             cx,

@@ -151,6 +151,9 @@
 #include "ui/aura/env.h"
 #include "ui/aura/window.h"
 #include "ui/base/base_window.h"
+#include "ui/base/clipboard/clipboard.h"
+#include "ui/base/clipboard/scoped_clipboard_writer.h"
+#include "ui/base/data_transfer_policy/data_transfer_endpoint.h"
 #include "ui/base/mojom/window_show_state.mojom.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/base/window_open_disposition.h"
@@ -187,7 +190,6 @@ using linux_app::CheckedInt;
 using linux_app::ClearX11WindowShape;
 using linux_app::CreateLinuxHostedFrameView;
 using linux_app::DeviceScaleForBrowser;
-using linux_app::DeviceScaleForNative;
 using linux_app::FocusedX11Window;
 using linux_app::FocusX11PageWindow;
 using linux_app::ClaimWaylandKey;
@@ -902,6 +904,7 @@ class AppTabObserver
   void NavigationListPruned(const content::PrunedDetails& details) override;
   void NavigationEntriesDeleted() override;
   void DidUpdateAudioMutingState(bool muted) override;
+  void MediaPictureInPictureChanged(bool active) override;
   void OnWebContentsFocused(content::RenderWidgetHost* host) override;
   void PrimaryMainFrameRenderProcessGone(base::TerminationStatus status) override;
   void WasDiscarded() override;
@@ -2107,6 +2110,20 @@ class LinuxAppHost : public BrowserCollectionObserver,
     return true;
   }
 
+  bool StaysWhereOpened(content::WebContents* contents, uint64_t parent) {
+    Browser* browser = BrowserOf(contents);
+    auto found = browser ? hosted_.find(browser) : hosted_.end();
+    if (found == hosted_.end() || found->second.parent != parent ||
+        found->second.profile !=
+            Profile::FromBrowserContext(contents->GetBrowserContext())) {
+      return false;
+    }
+    TabStripModel* model = browser->GetTabStripModel();
+    const int index = model->GetIndexOfWebContents(contents);
+    return index != TabStripModel::kNoTab && !model->GetOpenerOfTabAt(index) &&
+           !contents->GetFirstWebContentsInLiveOriginalOpenerChain();
+  }
+
   bool PlaceTabInParent(content::WebContents* contents,
                         uint64_t parent,
                         const std::string& key) {
@@ -2116,20 +2133,26 @@ class LinuxAppHost : public BrowserCollectionObserver,
       return false;
     }
     auto current = hosted_.find(from);
+    const AppTabObserver* bound = AppTabObserver::FromWebContents(contents);
     if (current != hosted_.end() && current->second.profile == profile &&
-        current->second.owner_key == key) {
-      if (current->second.parent != parent) {
-        if (!current->second.shown.empty() &&
-            !current->second.app_owned_placement) {
-          HidePage(from, current->second, true);
-        } else if (current->second.parent != 0) {
-          auto wanted = keyboard_wanted_.find(current->second.parent);
-          if (wanted != keyboard_wanted_.end() && wanted->second == key) {
-            keyboard_wanted_.erase(wanted);
-          }
+        current->second.parent == parent &&
+        (current->second.owner_key == key || (bound && bound->key() == key))) {
+      return true;
+    }
+    const bool owns_browser = current != hosted_.end() &&
+                              current->second.profile == profile &&
+                              current->second.owner_key == key;
+    if (owns_browser && from->GetTabStripModel()->count() == 1) {
+      if (!current->second.shown.empty() &&
+          !current->second.app_owned_placement) {
+        HidePage(from, current->second, true);
+      } else if (current->second.parent != 0) {
+        auto wanted = keyboard_wanted_.find(current->second.parent);
+        if (wanted != keyboard_wanted_.end() && wanted->second == key) {
+          keyboard_wanted_.erase(wanted);
         }
-        current->second.parent = parent;
       }
+      current->second.parent = parent;
       return true;
     }
     Browser* target = NewPage(parent, profile);
@@ -2140,6 +2163,12 @@ class LinuxAppHost : public BrowserCollectionObserver,
       hosted_.erase(target);
       target->GetWindow()->Close();
       return false;
+    }
+    if (owns_browser) {
+      auto left = hosted_.find(from);
+      if (left != hosted_.end() && left->second.owner_key == key) {
+        left->second.owner_key.clear();
+      }
     }
     hosted_[target].owner_key = key;
     return true;
@@ -2183,6 +2212,15 @@ class LinuxAppHost : public BrowserCollectionObserver,
     hosted.shaped = true;
   }
 
+  void NoteShownTabLeft(Browser* browser, content::WebContents* shown) {
+    NoteTabShownByHost(shown, false);
+    shown->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
+    performance_manager::PageLiveStateDecorator::SetIsActiveTab(shown, false);
+    if (ExclusiveAccessManager* manager = ExclusiveAccessManager::From(browser)) {
+      manager->OnTabDeactivated(shown);
+    }
+  }
+
   void HidePage(Browser* browser, HostedBrowser& hosted, bool reparent_to_root) {
     if (hosted.parent != 0) {
       auto wanted = keyboard_wanted_.find(hosted.parent);
@@ -2191,12 +2229,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
       }
     }
     if (content::WebContents* shown = FindTab(hosted.shown)) {
-      NoteTabShownByHost(shown, false);
-      shown->UpdateWebContentsVisibility(content::Visibility::HIDDEN);
-      performance_manager::PageLiveStateDecorator::SetIsActiveTab(shown, false);
-      if (ExclusiveAccessManager* manager = ExclusiveAccessManager::From(browser)) {
-        manager->OnTabDeactivated(shown);
-      }
+      NoteShownTabLeft(browser, shown);
     }
     hosted.shown.clear();
     ++hosted.focus_generation;
@@ -2280,7 +2313,8 @@ class LinuxAppHost : public BrowserCollectionObserver,
         reply.SendError("the offered tab belongs to another container");
         return;
       }
-      if (!PlaceTabInParent(offered, parent, key)) {
+      if (!StaysWhereOpened(offered, parent) &&
+          !PlaceTabInParent(offered, parent, key)) {
         reply.SendError("the offered tab could not move");
         return;
       }
@@ -2495,6 +2529,12 @@ class LinuxAppHost : public BrowserCollectionObserver,
               parent, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
                           WaylandPageSurfaceOf(browser))))) {
         SetWaylandPageKeyboard(browser, true);
+      }
+    }
+    if (!hosted.shown.empty() && hosted.shown != key) {
+      content::WebContents* previous = FindTab(hosted.shown);
+      if (previous && previous != contents && BrowserOf(previous) == browser) {
+        NoteShownTabLeft(browser, previous);
       }
     }
     hosted.shown = key;
@@ -2736,7 +2776,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
         gfx::Rect(anchor_x, anchor_y, placement.width, placement.height),
         gfx::Rect(placement.clip_x, placement.clip_y, placement.clip_width,
                   placement.clip_height),
-        DeviceScaleForBrowser(browser), hosted.placement_seq);
+        hosted.placement_seq);
   }
 
   std::string KeyboardPage(uint64_t window_handle = 0) const {
@@ -3217,6 +3257,56 @@ class LinuxAppHost : public BrowserCollectionObserver,
     reply.SendError("unsupported");
   }
 
+  static void ReadClipboardText(AppReply reply) {
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&LinuxAppHost::ReadClipboardTextOutsideTheCaller,
+                                  std::move(reply)));
+  }
+
+  static void ReadClipboardTextOutsideTheCaller(AppReply reply) {
+    ui::Clipboard* clipboard = ui::Clipboard::GetForCurrentThread();
+    if (!clipboard) {
+      reply.SendError("no clipboard");
+      return;
+    }
+    ui::DataTransferEndpoint reader(ui::EndpointType::kDefault,
+                                    {.notify_if_restricted = false});
+    clipboard->ReadText(
+        ui::ClipboardBuffer::kCopyPaste, reader,
+        base::BindOnce(
+            [](AppReply done, std::u16string text) {
+              base::DictValue result;
+              result.Set("text", base::UTF16ToUTF8(text));
+              done.SendDict(std::move(result));
+            },
+            std::move(reply)));
+  }
+
+  static void WriteClipboardText(const base::DictValue& args, AppReply reply) {
+    const std::string* text = args.FindString("text");
+    if (!text) {
+      reply.SendError("no text");
+      return;
+    }
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&LinuxAppHost::WriteClipboardTextOutsideTheCaller,
+                       base::UTF8ToUTF16(*text), std::move(reply)));
+  }
+
+  static void WriteClipboardTextOutsideTheCaller(std::u16string text,
+                                                 AppReply reply) {
+    if (!ui::Clipboard::GetForCurrentThread()) {
+      reply.SendError("no clipboard");
+      return;
+    }
+    {
+      ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+      writer.WriteText(std::move(text));
+    }
+    reply.SendDict(OkDict());
+  }
+
   void DispatchEngineOp(const base::DictValue& args, AppReply reply) {
     const std::string op = StringArg(args, "op");
     if (op == "chromiumVersion") {
@@ -3227,6 +3317,14 @@ class LinuxAppHost : public BrowserCollectionObserver,
       base::DictValue state;
       state.Set("active", keep_alive_ != nullptr);
       reply.SendDict(std::move(state));
+      return;
+    }
+    if (op == "readClipboardText") {
+      ReadClipboardText(std::move(reply));
+      return;
+    }
+    if (op == "writeClipboardText") {
+      WriteClipboardText(args, std::move(reply));
       return;
     }
     if (op == "askBeforeTerminating") {
@@ -3718,7 +3816,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
             gfx::Rect(anchor_x, anchor_y, placement.width, placement.height),
             gfx::Rect(placement.clip_x, placement.clip_y, placement.clip_width,
                       placement.clip_height),
-            DeviceScaleForNative(native), seq)) {
+            seq)) {
       return ErrorDict("the extension view could not be placed");
     }
     hosted.attached = true;
@@ -4420,6 +4518,23 @@ void AppTabObserver::NavigationEntriesDeleted() {
 
 void AppTabObserver::DidUpdateAudioMutingState(bool) {
   Send("media", MediaStateFor(web_contents()));
+}
+
+void AppTabObserver::MediaPictureInPictureChanged(bool active) {
+  if (key_.empty()) {
+    return;
+  }
+  base::DictValue state;
+  state.Set("active", active);
+  if (active) {
+    const bool document = web_contents()->HasPictureInPictureDocument();
+    state.Set("kind", document ? "document" : "video");
+  }
+  base::DictValue event;
+  event.Set("event", "pip");
+  event.Set("key", key_);
+  event.Set("state", std::move(state));
+  TheHost().Emit("bridge", std::move(event));
 }
 
 void AppTabObserver::OnWebContentsFocused(content::RenderWidgetHost*) {

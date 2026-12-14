@@ -4,7 +4,8 @@ import type { Subscription } from "./pageTypes";
 export type SystemLinkSource = "web" | "system" | "extension" | "spotlight" | "shortcut" | "share" | "handoff" | "intent" | "held" | "notification";
 
 export type SystemLink = (
-  | { kind: "open"; url: string }
+  | { kind: "open"; url: string; shareOpenId?: string }
+  | { kind: "add"; url: string; title: string; key: string; space?: string }
   | { kind: "search"; query: string | null }
   | { kind: "voiceSearch" }
   | { kind: "incognito" }
@@ -26,6 +27,8 @@ type SystemNative = {
   addListener(eventName: "onSystemLink", listener: (link: NativeLink) => void): Subscription;
   addListener(eventName: "onHardwareKeyboardChange", listener: () => void): Subscription;
   initialLink(): Promise<NativeLink | null>;
+  acknowledgeShareAdd?(id: string): boolean;
+  acknowledgeOpen?(id: string): Promise<void>;
   setHidesFromRecents?(hidden: boolean): Promise<boolean>;
   processStartedAt?(): number;
   launchBackdropShownAt?(): number | null;
@@ -60,6 +63,8 @@ const native = requireOptionalNativeModule<SystemNative>("ArdiaPhoneSystem");
 const normalize = (link: NativeLink): SystemLink => (link.kind === "search" ? { ...link, query: link.query ?? null } : link) as SystemLink;
 
 export const system = {
+  acknowledgeShareAdd: (id: string) => native?.acknowledgeShareAdd?.(id),
+  acknowledgeOpen: (id: string) => native?.acknowledgeOpen?.(id),
   initialLink: async (): Promise<SystemLink | null> => {
     const link = native ? await native.initialLink() : null;
     return link ? normalize(link) : null;

@@ -5,11 +5,7 @@ use gpui::{
     TestAppContext, VisualTestContext, point, px,
 };
 
-use super::support::Browser;
-
-fn selector(prefix: &str, tab: &TabId) -> &'static str {
-    Box::leak(format!("{prefix}:{}", tab.as_str()).into_boxed_str())
-}
+use super::support::{Browser, tab_selector as selector};
 
 fn drag_row_and_release_unframed(
     browser: &Browser,

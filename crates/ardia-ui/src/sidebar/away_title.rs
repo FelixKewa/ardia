@@ -21,10 +21,13 @@ pub fn same_page(a: &str, b: &str) -> bool {
 }
 
 pub fn away_from_pin(tab: &Tab) -> bool {
-    match tab.pinned_url.as_deref() {
-        Some(pinned) if !pinned.is_empty() && !tab.url.is_empty() => !same_page(&tab.url, pinned),
-        _ => false,
-    }
+    tab.pinned_url
+        .as_deref()
+        .is_some_and(|pinned| away_from_url(&tab.url, pinned))
+}
+
+pub fn away_from_url(url: &str, pinned: &str) -> bool {
+    !pinned.is_empty() && !url.is_empty() && !same_page(url, pinned)
 }
 
 pub fn page_title(tab: &Tab) -> String {
@@ -51,13 +54,6 @@ pub fn row_away_title(tab: &Tab) -> Option<AwayTitle> {
         })
     } else {
         Some(away)
-    }
-}
-
-pub fn away_title_text(away: &AwayTitle) -> String {
-    match &away.pinned {
-        Some(pinned) => format!("{pinned} / {}", away.page),
-        None => format!("/ {}", away.page),
     }
 }
 
@@ -191,13 +187,14 @@ mod tests {
 
     #[test]
     fn a_renamed_pin_shows_its_name_then_the_page() {
-        let away = away_title(&tab(
-            "https://a.test/y",
-            Some("https://a.test/x"),
-            Some("Docs"),
-        ))
-        .expect("away");
-        assert_eq!(away_title_text(&away), "Docs / Page");
+        assert!(
+            away_title(&tab(
+                "https://a.test/y",
+                Some("https://a.test/x"),
+                Some("Docs"),
+            ))
+            .is_some()
+        );
         let row = row_away_title(&tab(
             "https://a.test/y",
             Some("https://a.test/x"),
@@ -206,12 +203,5 @@ mod tests {
         .expect("away");
         assert!(row.renamed);
         assert_eq!(row.pinned, None);
-        assert_eq!(
-            away_title_text(
-                &away_title(&tab("https://a.test/y", Some("https://a.test/x"), None))
-                    .expect("away")
-            ),
-            "/ Page"
-        );
     }
 }

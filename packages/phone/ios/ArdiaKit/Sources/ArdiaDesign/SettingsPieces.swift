@@ -1,6 +1,13 @@
 import ArdiaBrowser
 import SwiftUI
 
+public enum PageZoomStep {
+  public static func action(_ direction: Int, enabled: Bool, context: String, send: @escaping (Int, String) -> Void) -> (() -> Void)? {
+    guard enabled, !context.isEmpty else { return nil }
+    return { send(direction, context) }
+  }
+}
+
 #if canImport(UIKit)
 import UIKit
 

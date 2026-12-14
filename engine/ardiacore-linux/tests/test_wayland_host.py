@@ -155,9 +155,23 @@ class WaylandHostTests(unittest.TestCase):
         self.assertIn('gfx::Vector2dF(applied_clip_dip_.x(), applied_clip_dip_.y())', shift)
         self.assertIn('applied_state().ui_scale', shift)
         pointer = patched_function(text, cc, 'uint32_t WaylandHostedWindow::DispatchEvent(')
-        self.assertIn('gfx::Vector2dF shift(applied_clip_dip_.x(), applied_clip_dip_.y());', pointer)
+        self.assertIn('located->set_location_f(PointInPage(located->location_f()));', pointer)
         committed = patched_function(text, cc, 'void WaylandHostedWindow::ClipRootSurface(')
         self.assertIn('applied_clip_dip_ = clip;', committed)
+
+    def test_placed_pages_and_extension_views_are_sized_in_logical_units_before_the_surface_knows_its_scale(self):
+        source = (LINUX / 'ac_linux_wayland_host.cc').read_text()
+        for signature in ('bool PlaceWaylandPage(', 'bool PlaceWaylandNative('):
+            body = source[source.index(signature):]
+            body = body[:body.index('\n}\n')]
+            self.assertIn('ui::ArdiaWaylandHostedSetGeometry(widget, frame.size(), clip_in_frame);', body, signature)
+            self.assertNotIn('SetBoundsInPixels(', body, signature)
+            self.assertNotIn('scale', body, signature)
+        geometry = patched_function(PATCH.read_text(), 'ui/ozone/platform/wayland/host/wayland_hosted_window.cc',
+                                    'void ArdiaWaylandHostedSetGeometry(')
+        self.assertIn('hosted->SetBoundsInDIP(', geometry)
+        self.assertIn('1.f / hosted->applied_state().ui_scale', geometry)
+        self.assertNotIn('window_scale', geometry)
 
     def test_a_buffer_that_misses_a_held_resize_keeps_the_crop_it_was_drawn_for(self):
         text = PATCH.read_text()

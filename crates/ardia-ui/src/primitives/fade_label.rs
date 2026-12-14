@@ -2,7 +2,7 @@ use std::sync::{Arc, LazyLock};
 
 use crate::scale::px;
 use gpui::{
-    App, Bounds, ContentMask, Element, ElementId, FadeEdge, FadeMask, FontFeatures, FontWeight,
+    App, Bounds, ContentMask, Element, FadeEdge, FadeMask, FontFeatures, FontWeight,
     GlobalElementId, Hsla, InspectorElementId, LayoutId, Length, Pixels, ShapedLine, SharedString,
     Style, TextAlign, TextRun, Window,
 };
@@ -120,14 +120,6 @@ pub struct ShapedLabel {
 impl Element for FadeLabel {
     type RequestLayoutState = ();
     type PrepaintState = Option<ShapedLabel>;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
 
     fn request_layout(
         &mut self,

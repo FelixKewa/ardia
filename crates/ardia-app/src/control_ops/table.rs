@@ -136,6 +136,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn listed_and_unlisted_methods_match_the_wire_contract() {
+        use sha2::{Digest, Sha256};
+
+        let listed = crate::control_protocol::catalog();
+        let unlisted: Vec<_> = methods()
+            .filter(|method| super::super::menus::UNLISTED.contains(&method.name))
+            .map(SocketMethod::catalog_row)
+            .collect();
+        let mut catalog = json!({ "listed": listed, "unlisted": unlisted });
+        catalog.sort_all_objects();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(catalog.to_string())),
+            "cedf3afd564209e7c7ec829f5fbffe275633eee849ea34ef8a51c3c05c1ba37a",
+            "review changes to the ordered socket catalog and its schemas before updating the digest"
+        );
+    }
+
+    #[test]
     fn every_method_that_asks_the_user_waits_long_enough_for_a_person_to_answer() {
         let asking: Vec<&SocketMethod> = methods()
             .filter(|m| m.description.contains("Ardia asks"))

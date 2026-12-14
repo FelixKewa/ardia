@@ -42,7 +42,11 @@ class NotificationTests(unittest.TestCase):
         self.run_case('limit')
 
     def test_the_reply_and_event_shapes_are_the_macs(self):
-        notifications = (REPO / 'crates/ardia-app/src/notifications.rs').read_text()
+        notifications = (
+            (REPO / 'crates/ardia-app/src/notifications.rs').read_text()
+            + '\n'
+            + (REPO / 'crates/ardia-webkit/src/notification.rs').read_text()
+        )
         for field in ('pub id: String,', 'pub title: String,', 'pub body: String,', 'pub subtitle: Option<String>,', 'pub silent: bool,', 'pub dismissible: bool,', 'pub action: String,'):
             self.assertIn(field, notifications)
         freedesktop = (REPO / 'crates/ardia-app/src/notifications_freedesktop.rs').read_text()

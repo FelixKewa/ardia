@@ -1,17 +1,9 @@
 use ardia_state::windows::Popover;
 use gpui::{TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, popover, send_and_park as send};
 use super::usage_sharing::sharing_on;
 use crate::msg::Msg;
-
-fn send(browser: &Browser, cx: &mut TestAppContext, msg: Msg) {
-    browser
-        .handle
-        .update(cx, |view, window, cx| view.handle(msg, window, cx))
-        .expect("the window is open");
-    cx.run_until_parked();
-}
 
 fn press_far_corner(browser: &Browser, cx: &mut TestAppContext) {
     browser.redraw(cx);
@@ -25,13 +17,6 @@ fn press_far_corner(browser: &Browser, cx: &mut TestAppContext) {
         gpui::Modifiers::none(),
     );
     visual.run_until_parked();
-}
-
-fn popover(browser: &Browser) -> Option<Popover> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .and_then(|w| w.chrome.popover.clone())
 }
 
 #[gpui::test]
@@ -179,16 +164,12 @@ fn open_switcher(browser: &Browser, cx: &mut TestAppContext, tabs: usize) {
 
 #[cfg(target_os = "macos")]
 fn press_first_card(browser: &Browser, cx: &mut TestAppContext) {
-    let panel = browser
-        .bounds(cx, "tab-switcher")
-        .expect("the switcher shows");
-    let pad = px(crate::sidebar::tab_switcher::PAD);
-    let at = point(
-        panel.origin.x + pad + px(crate::sidebar::tab_switcher::CARD / 2.),
-        panel.origin.y + pad + px(30.),
-    );
+    let open = crate::sidebar::tab_switcher::peek(browser.window.as_str()).expect("switcher open");
+    let first_id = open.ids[0].clone();
+    let selector: &'static str = Box::leak(format!("switcher-card:{first_id}").into_boxed_str());
+    let card = browser.bounds(cx, selector).expect("first card shows");
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    visual.simulate_click(at, gpui::Modifiers::none());
+    visual.simulate_click(card.center(), gpui::Modifiers::none());
     visual.run_until_parked();
 }
 

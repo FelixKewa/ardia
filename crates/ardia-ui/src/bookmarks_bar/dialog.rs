@@ -111,7 +111,7 @@ fn active_pane(c: &Chrome) -> Option<PaneBar> {
         .find(|(tab, _)| *tab == active.id)?;
     Some(PaneBar {
         rect,
-        bar: lower_pane_bar(c.state, c.layout.toolbar, rect.y),
+        bar: lower_pane_bar(c, active, rect),
     })
 }
 
@@ -183,14 +183,7 @@ impl Dialog {
 
 fn input(placeholder: &'static str, text: &str, ctx: &BarCtx, cx: &mut App) -> Entity<TextInput> {
     let p = ctx.p;
-    let style = InputStyle {
-        text: p.text,
-        placeholder: p.placeholder,
-        caret: p.caret,
-        selection: p.selection,
-        font_size: crate::primitives::tokens::type_size::body(),
-        weight: FontWeight::NORMAL,
-    };
+    let style = InputStyle::palette(&p);
     let text = text.to_owned();
     cx.new(|cx| {
         let mut field = TextInput::new(placeholder, cx);
@@ -728,7 +721,7 @@ pub fn render_prompt(
         ),
     ];
     let panel = if p.glass {
-        crate::primitives::controls::glass_panel("bookmark-prompt", true, PROMPT_RADIUS, &p)
+        crate::primitives::controls::glass_panel("bookmark-prompt", p.glass, PROMPT_RADIUS, &p)
             .debug_selector(|| "bookmark-prompt".into())
             .occlude()
             .w(px(PROMPT_WIDTH))
@@ -737,11 +730,7 @@ pub fn render_prompt(
             .children(contents)
             .into_any_element()
     } else {
-        gpui::visual_effect(gpui::VisualEffectMaterial::Sheet)
-            .blending(gpui::VisualEffectBlending::WithinWindow)
-            .appearance(crate::primitives::theme_bridge::backdrop_appearance(
-                p.surface_dark,
-            ))
+        crate::primitives::controls::sheet_effect(p.surface_dark)
             .id("bookmark-prompt")
             .debug_selector(|| "bookmark-prompt".into())
             .occlude()

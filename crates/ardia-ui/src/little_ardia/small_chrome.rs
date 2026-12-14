@@ -1,5 +1,5 @@
+use crate::content::toolbar::page_host_label;
 use crate::scale::px;
-use ardia_state::omnibox::url::breadcrumb_host;
 use ardia_state::tabs::{SecurityState, Tab};
 use gpui::{
     AnyElement, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, prelude::*,
@@ -61,14 +61,6 @@ pub const fn small_window_frame(dark: bool) -> SmallWindowFrame {
 
 pub fn buttons_width(count: usize) -> f32 {
     count as f32 * SMALL_BAR_BUTTON + count.saturating_sub(1) as f32 * SMALL_BAR_GAP
-}
-
-pub fn page_host_label(url: &str) -> String {
-    if url.starts_with("file:") {
-        "File".to_owned()
-    } else {
-        breadcrumb_host(url)
-    }
 }
 
 pub struct SmallButton {
@@ -231,7 +223,7 @@ mod tests {
         assert_eq!(page_host_label("file:///Users/me/a.html"), "File");
         assert_eq!(
             page_host_label("https://www.example.com/a"),
-            breadcrumb_host("https://www.example.com/a")
+            ardia_state::omnibox::url::breadcrumb_host("https://www.example.com/a")
         );
     }
 }

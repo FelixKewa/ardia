@@ -5,7 +5,7 @@ use ardia_state::settings::SettingsPatch;
 use ardia_state::{Action, ProfileId, TabId};
 use gpui::TestAppContext;
 
-use super::support::Browser;
+use super::support::{Browser, row_selector};
 use crate::sidebar::motion_clock;
 
 #[derive(Clone, Copy, Debug)]
@@ -125,10 +125,6 @@ fn spaces(
         home_rows,
         work_rows,
     }
-}
-
-fn row_selector(tab: &TabId) -> &'static str {
-    Box::leak(format!("tab-row:{}", tab.as_str()).into_boxed_str())
 }
 
 struct Checked {

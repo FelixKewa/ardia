@@ -4,7 +4,6 @@ use crate::closed::ParkedPins;
 use crate::downloads::{Download, DownloadList};
 use crate::json::{self, Fields};
 use crate::model::Millis;
-use crate::omnibox::bangs::Bangs;
 use crate::omnibox::typed_redirects::{self, TypedRedirects};
 use crate::persistence::{DataDir, Limits, PersistError, version_field, versioned};
 use crate::settings::SettingsPatch;
@@ -662,13 +661,6 @@ pub fn append_pin_backup(dir: &DataDir, backup: PinBackup) -> Result<bool, Persi
         PINS_BACKUP_VERSION,
         serde_json::json!({ "backups": backups }),
     )
-}
-
-pub fn load_bangs(dir: &DataDir) -> Option<Bangs> {
-    let bytes = dir
-        .read(BANGS, crate::omnibox::bangs::MAX_BANG_LIST_BYTES + 1024)
-        .ok()??;
-    Bangs::from_document(std::str::from_utf8(&bytes).ok()?).map(|(_, bangs)| bangs)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -83,17 +83,17 @@ if len(channels) != 1 or len(list(channels[0].iter("item"))) != len(channels[0].
 print(json.dumps({"items": [[item.findtext(SPARKLE + "shortVersionString"), item.findtext(SPARKLE + "version"), item.findtext(SPARKLE + "channel") or "stable"] for item in channels[0].findall("item")]}))
 `;
 
-function parsedItems(xml) {
+export function parsedItems(xml) {
   const run = spawnSync("python3", ["-I", "-c", PARSE_FEED], { input: xml, encoding: "utf8", timeout: PARSE_TIMEOUT_MS });
   if (run.status !== 0) return null;
   const parsed = JSON.parse(run.stdout);
   return parsed.error ? null : parsed.items;
 }
 
-export function feedFacts(xml, version) {
+export function feedFacts(xml, version, { parse = parsedItems } = {}) {
   if (Buffer.byteLength(xml, "utf8") > MAX_FEED_BYTES || !xml.includes("xmlns:sparkle") || /<!(?:DOCTYPE|ENTITY)/i.test(xml)) return null;
   if ((xml.match(/<channel>/g) ?? []).length !== 1 || (xml.match(/<\/channel>/g) ?? []).length !== 1) return null;
-  const parsed = parsedItems(xml);
+  const parsed = parse(xml);
   if (!parsed || parsed.length === 0) return null;
   if ((xml.match(/<item[\s>]/g) ?? []).length !== parsed.length || (xml.match(/<\/item\s*>/g) ?? []).length !== parsed.length) return null;
   const items = [];

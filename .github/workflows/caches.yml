@@ -2,7 +2,7 @@ name: Caches
 
 on:
   schedule:
-    - cron: "17 */3 * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -40,6 +40,7 @@ jobs:
         shell: bash
         run: >-
           node scripts/ci/prune-caches.mjs $DRY_RUN
+          --max-total-gb 6.5
           --drop-prefix ardia-test-tsx-1-of-8-
           --drop-prefix ardia-test-tsx-2-of-8-
           --drop-prefix ardia-test-tsx-3-of-8-
@@ -68,6 +69,21 @@ jobs:
           --newest-only gpui-win-app-v3-arm64-
           --newest-only gpui-win-verify-v1-x64-
           --newest-only gpui-win-verify-v1-arm64-
+          --drop-prefix gpui-lint-linux-v1-
+          --drop-prefix gpui-linux-v3-
+          --main-only gpui-macos-v2-
+          --newest-only gpui-macos-v2-
+          --main-only gpui-macos-clippy-v2-
+          --newest-only gpui-macos-clippy-v2-
+          --main-only gpui-bundle-macos-v2-
+          --newest-only gpui-bundle-macos-v2-
+          --drop-prefix gpui-linux-app-v2-
+          --newest-only linux-tools-v1-main-fast-
+          --newest-only linux-tools-v1-main-full-
+          --newest-only gpui-linux-verify-v1-
+          --newest-only engine-linux-x64-v3-
+          --newest-only gpui-ubuntu-2404-dev-packages-X64-
+          --newest-only apt-v1-ubuntu-24.04-x86_64-linux-gpui-
           --newest-only swiftpm-xcode-
           --newest-only phone-pods-
           --newest-only pods-

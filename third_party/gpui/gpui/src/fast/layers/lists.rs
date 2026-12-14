@@ -132,6 +132,22 @@ impl LayerRows {
         self.frame = None;
     }
 
+    pub(crate) fn collect_live_atlas_tiles(
+        &self,
+        live: &mut collections::FxHashSet<(crate::AtlasTextureId, u32)>,
+        visited: &mut collections::FxHashSet<*const crate::Scene>,
+    ) {
+        for row in self.rows.values() {
+            row.part.scene.collect_live_atlas_tiles(live, visited);
+            for primitive in &*row.overlay {
+                crate::scene::collect_primitive_atlas_tiles(primitive, live, visited);
+            }
+            if let Some(whole) = &row.whole {
+                whole.collect_live_atlas_tiles(live, visited);
+            }
+        }
+    }
+
     fn clear(&mut self) {
         self.rows.clear();
         self.added_since_repaint = 0;

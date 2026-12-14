@@ -1,3 +1,4 @@
+pub use ardia_webkit::logins::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -15,15 +16,6 @@ pub const LISTING_LIFETIME: Duration = Duration::from_secs(30);
 pub const LANDING: Duration = Duration::from_secs(15);
 pub const NAVIGATION_GRACE: Duration = Duration::from_millis(400);
 pub const LANDING_CHECK: Duration = Duration::from_millis(250);
-pub const MISSING_CALL: &str = "the engine has no";
-pub const SECRET_DOTS: &str = "••••••••";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Login {
-    pub username: String,
-    pub realm: String,
-    pub matched: String,
-}
 
 #[derive(Clone, Debug)]
 struct Pending {
@@ -39,7 +31,9 @@ struct Pending {
 #[derive(Clone, Debug)]
 struct Field {
     tab: TabId,
+    #[cfg(target_os = "macos")]
     origin: String,
+    #[cfg(target_os = "macos")]
     url: String,
 }
 
@@ -62,84 +56,6 @@ fn with_book<R>(run: impl FnOnce(&mut Book) -> R) -> R {
     run(slot.get_or_insert_with(Book::default))
 }
 
-pub fn normalized(origin: &str) -> String {
-    origin.strip_suffix('/').unwrap_or(origin).to_lowercase()
-}
-
-pub fn row_id(login: &Login) -> String {
-    format!("{}\n{}", login.realm, login.username)
-}
-
-pub fn row_of(login: &Login) -> Row {
-    let title = if login.username.is_empty() {
-        "No username".to_owned()
-    } else {
-        login.username.clone()
-    };
-    let detail = if login.matched == "exact" {
-        SECRET_DOTS.to_owned()
-    } else {
-        url::Url::parse(&login.realm)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_owned))
-            .unwrap_or_else(|| login.realm.clone())
-    };
-    let mut row = Row::new(&row_id(login), &title, &detail, "key.fill");
-    row.muted = login.username.is_empty();
-    row
-}
-
-pub fn shown_logins(logins: &[Login], typed: &str) -> Vec<Login> {
-    let typed = typed.to_lowercase();
-    logins
-        .iter()
-        .filter(|login| typed.is_empty() || login.username.to_lowercase().starts_with(&typed))
-        .cloned()
-        .collect()
-}
-
-pub fn logins_from(reply: &Value) -> Vec<Login> {
-    reply
-        .get("logins")
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| {
-                    Some(Login {
-                        username: entry.get("username")?.as_str()?.to_owned(),
-                        realm: entry.get("realm")?.as_str()?.to_owned(),
-                        matched: entry
-                            .get("match")
-                            .and_then(Value::as_str)
-                            .unwrap_or("exact")
-                            .to_owned(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub fn submitted_field(raw: Option<&Value>) -> Value {
-    let pick = |key: &str| -> String {
-        raw.and_then(|r| r.get(key))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .chars()
-            .take(200)
-            .collect()
-    };
-    json!({ "name": pick("name"), "id": pick("id"), "autocomplete": pick("autocomplete") })
-}
-
-fn lacks_call(reply: &Value) -> bool {
-    reply
-        .get("error")
-        .and_then(Value::as_str)
-        .is_some_and(|e| e.starts_with(MISSING_CALL))
-}
-
 fn number(data: &Value, key: &str) -> f64 {
     data.get(key).and_then(Value::as_f64).unwrap_or(0.0)
 }
@@ -160,7 +76,7 @@ impl AppCoordinator {
         let Some(listed) = state.tab(tab.as_str()) else {
             return false;
         };
-        if listed.is_incognito() {
+        if listed.is_incognito() || !self.ardia_offers_password_saving(tab) {
             return false;
         }
         self.engine_profile_flags(&listed.profile_id)
@@ -238,6 +154,8 @@ impl AppCoordinator {
         let Some(url) = services::page_url(tab).filter(|_| page.as_deref() == Some(origin)) else {
             return self.webkit_close_logins(tab);
         };
+        #[cfg(not(target_os = "macos"))]
+        let _ = &url;
         let password = data.get("password").and_then(Value::as_bool) == Some(true);
         let typed = if password {
             String::new()
@@ -257,7 +175,9 @@ impl AppCoordinator {
             book.ticket += 1;
             book.field = Some(Field {
                 tab: tab.clone(),
+                #[cfg(target_os = "macos")]
                 origin: origin.to_owned(),
+                #[cfg(target_os = "macos")]
                 url: url.clone(),
             });
             book.ticket
@@ -395,6 +315,7 @@ impl AppCoordinator {
         sync_logins_page(tab);
     }
 
+    #[cfg(target_os = "macos")]
     fn webkit_login_picked(&self, tab: &TabId, id: &str) {
         let Some((field, login)) = with_book(|book| {
             let field = book.field.clone()?;
@@ -445,6 +366,7 @@ impl AppCoordinator {
         );
     }
 
+    #[cfg(target_os = "macos")]
     fn webkit_fill_login(&self, tab: &TabId, origin: &str, username: &str, password: &str) {
         if self
             .webkit_page_origin(tab)
@@ -649,6 +571,16 @@ impl AppCoordinator {
     }
 
     fn webkit_raise_password_prompt(&self, tab: &TabId, pending: &Pending) {
+        if !self.ardia_offers_password_saving(tab) {
+            with_book(|book| book.pending.remove(tab));
+            if self.bridge.lock().prompts.clear_password(tab) {
+                self.publish_prompts(tab);
+            }
+            ardia_telemetry::counts::count(
+                crate::events_pump::PASSWORD_PROMPTS_LEFT_TO_OTHER_MANAGERS,
+            );
+            return;
+        }
         let prompt = PasswordPrompt {
             state: if pending.update { "update" } else { "save" }.into(),
             origin: pending.origin.clone(),
@@ -792,53 +724,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rows_match_the_old_dropdown() {
-        let exact = Login {
-            username: "ann".into(),
-            realm: "https://a.com/".into(),
-            matched: "exact".into(),
-        };
-        let row = row_of(&exact);
-        assert_eq!(row.title, "ann");
-        assert_eq!(row.detail, SECRET_DOTS);
-        assert_eq!(row.symbol, "key.fill");
-        let blank = Login {
-            username: String::new(),
-            realm: "https://login.b.com/".into(),
-            matched: "psl".into(),
-        };
-        let row = row_of(&blank);
-        assert_eq!(row.title, "No username");
-        assert_eq!(row.detail, "login.b.com");
-        assert!(row.muted);
-        assert_eq!(shown_logins(&[exact.clone(), blank], "AN"), vec![exact]);
-    }
-
-    #[test]
-    fn replies_and_fields_are_cleaned() {
-        let reply = json!({ "logins": [{ "username": "u", "realm": "r" }, { "realm": "x" }] });
-        let logins = logins_from(&reply);
-        assert_eq!(logins.len(), 1);
-        assert_eq!(logins[0].matched, "exact");
-        assert_eq!(normalized("HTTPS://A.com/"), "https://a.com");
-        let field = submitted_field(Some(&json!({ "name": "p", "id": 3 })));
-        assert_eq!(field, json!({ "name": "p", "id": "", "autocomplete": "" }));
-        assert!(lacks_call(&json!({ "error": "the engine has no ac_x" })));
-    }
-
-    #[test]
     fn visible_submitted_password_form_reads_boolean_and_suppresses_save_offer() {
         assert!(form_shown_answer(Some(&Value::Bool(true))));
         assert!(!form_shown_answer(Some(&Value::Bool(false))));
         assert!(!form_shown_answer(None));
 
-        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
-            ardia_state::BrowserState::default(),
-            ardia_state::ids::IdGen::new(1),
-        ));
-        let engine = std::sync::Arc::new(ardia_engine::MockBrowserEngine::new());
-        let app = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
-        let tab = TabId::new("login-form-visible-tab");
+        let bench = crate::password_saving_tests::bench(Some("ardia"));
+        let (app, tab) = (bench.app, bench.tab);
         let pending = Pending {
             url: "https://example.test/login".into(),
             origin: "https://example.test".into(),
@@ -889,5 +781,99 @@ mod tests {
             book.pending.remove(&tab);
             book.landings.remove(&tab);
         });
+    }
+
+    #[test]
+    fn webkit_landing_after_another_manager_is_chosen_clears_an_older_save_popover() {
+        let bench = crate::password_saving_tests::bench(Some("ardia"));
+        let (app, tab) = (bench.app.clone(), bench.tab.clone());
+        let login = |username: &str| Pending {
+            url: format!("{}/login", crate::password_saving_tests::LOGIN_ORIGIN),
+            origin: crate::password_saving_tests::LOGIN_ORIGIN.into(),
+            username: username.into(),
+            password: Zeroizing::new("hunter2".into()),
+            usernames: vec![username.into()],
+            update: false,
+            field: json!({ "name": "password", "id": "", "autocomplete": "" }),
+        };
+        let land = |pending: &Pending| {
+            let turn = with_book(|book| {
+                book.turns += 1;
+                book.pending.insert(tab.clone(), pending.clone());
+                book.landings.insert(tab.clone(), book.turns);
+                book.turns
+            });
+            app.webkit_finish_land_save(
+                &tab,
+                turn,
+                Instant::now(),
+                true,
+                pending,
+                Some(&Value::Bool(false)),
+            );
+        };
+        land(&login("ann"));
+        assert!(app.bridge.lock().prompts.shown_password(&tab).is_some());
+        crate::password_saving_tests::choose_manager(&app, &bench.profile, Some("none"));
+        land(&login("bob"));
+        assert!(app.bridge.lock().prompts.shown_password(&tab).is_none());
+        assert!(
+            app.store()
+                .snapshot()
+                .tab(tab.as_str())
+                .is_some_and(|listed| listed.live.prompts.is_empty())
+        );
+        assert!(with_book(|book| !book.pending.contains_key(&tab)));
+    }
+
+    #[test]
+    fn webkit_landed_logins_raise_the_save_popover_only_when_ardia_keeps_passwords() {
+        for (manager, shows) in crate::password_saving_tests::MANAGERS {
+            let bench = crate::password_saving_tests::bench(manager);
+            let (app, tab) = (bench.app, bench.tab);
+            for update in [false, true] {
+                let pending = Pending {
+                    url: format!("{}/login", crate::password_saving_tests::LOGIN_ORIGIN),
+                    origin: crate::password_saving_tests::LOGIN_ORIGIN.into(),
+                    username: "ann".into(),
+                    password: Zeroizing::new("hunter2".into()),
+                    usernames: vec!["ann".into()],
+                    update,
+                    field: json!({ "name": "password", "id": "", "autocomplete": "" }),
+                };
+                let turn = with_book(|book| {
+                    book.turns += 1;
+                    book.pending.insert(tab.clone(), pending.clone());
+                    book.landings.insert(tab.clone(), book.turns);
+                    book.turns
+                });
+                app.webkit_finish_land_save(
+                    &tab,
+                    turn,
+                    Instant::now(),
+                    true,
+                    &pending,
+                    Some(&Value::Bool(false)),
+                );
+                let shown = app.bridge.lock().prompts.shown_password(&tab);
+                assert_eq!(
+                    shown.map(|p| p.state),
+                    shows.then(|| if update { "update" } else { "save" }.to_owned()),
+                    "{manager:?} update={update}"
+                );
+                assert_eq!(
+                    with_book(|book| book.pending.contains_key(&tab)),
+                    shows,
+                    "{manager:?} update={update}: no answer is left waiting for a popover that never opened"
+                );
+                with_book(|book| {
+                    book.pending.remove(&tab);
+                    book.landings.remove(&tab);
+                });
+                if app.bridge.lock().prompts.clear_password(&tab) {
+                    app.publish_prompts(&tab);
+                }
+            }
+        }
     }
 }

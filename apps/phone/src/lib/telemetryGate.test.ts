@@ -285,6 +285,41 @@ test("a send, pin or deck open that began without current consent is never count
   assert.equal(counts.deck_opens_finished_by_touch, 1);
 });
 
+test("spaces_swiped counts only with current consent and outside Incognito and demo", () => {
+  const { gate, stored } = harness();
+  let incognito = false;
+  let demo = false;
+  const window = () => gate.countingWindow(() => incognito || demo);
+  const whileOff = window();
+  gate.setSharing(true, "settings");
+  whileOff("spaces_swiped");
+
+  const beforeConsentChange = window();
+  gate.setSharing(false, "settings");
+  gate.setSharing(true, "settings");
+  beforeConsentChange("spaces_swiped");
+
+  const beforeIncognito = window();
+  incognito = true;
+  const whileIncognito = window();
+  beforeIncognito("spaces_swiped");
+  incognito = false;
+  whileIncognito("spaces_swiped");
+
+  const beforeDemo = window();
+  demo = true;
+  const whileDemo = window();
+  beforeDemo("spaces_swiped");
+  demo = false;
+  whileDemo("spaces_swiped");
+  assert.equal(stored.get(DAILY_KEY), undefined);
+
+  window()("spaces_swiped");
+  const counts = JSON.parse(stored.get(DAILY_KEY)!);
+  assert.equal(counts.spaces_swiped, 1);
+  assert.equal(counts.spaces_picked, 0);
+});
+
 test("a measurement taken while sharing was off, or before sharing was turned off and on again, is never sent", async () => {
   const { gate, runTimers, sent } = harness();
   const measuredWhileOff = gate.capturingWindow();

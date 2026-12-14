@@ -27,7 +27,9 @@ function cacheEngine(cache, name, { key = name.slice(0, 12).padEnd(40, "0"), bin
   return join(dir, framework);
 }
 
-function fakeTree(t, { published = false } = {}) {
+const older = "0123456789abcdef0123456789abcdef01234567";
+
+function fakeTree(t, { published = false, git = true } = {}) {
   const work = mkdtempSync(join(tmpdir(), "gpui-engine-fallback-"));
   t.after(() => rmSync(work, { recursive: true, force: true }));
   const repo = join(work, "repo");
@@ -37,9 +39,11 @@ function fakeTree(t, { published = false } = {}) {
   mkdirSync(join(repo, "packages/ardiacore"), { recursive: true });
   copyFileSync(join(root, "scripts/build-gpui-macos.sh"), join(repo, "scripts/build-gpui-macos.sh"));
   copyFileSync(join(root, "scripts/lib/releases.sh"), join(repo, "scripts/lib/releases.sh"));
-  writeFileSync(join(repo, "packages/ardiacore/prebuilt-engines.tsv"), published ? `${requested}\tengine-${requested.slice(0, 12)}\t${"0".repeat(64)}\n` : "");
-  assert.equal(spawnSync("git", ["init", "-q", repo]).status, 0);
-  writeTool(join(repo, "engine/engine-key.sh"), `[[ " $* " == *" --paths "* ]] && { echo engine; exit 0; }\necho ${requested}`);
+  copyFileSync(join(root, "scripts/lib/runtime-shaders.sh"), join(repo, "scripts/lib/runtime-shaders.sh"));
+  const row = (key) => `${key}\tengine-${key.slice(0, 12)}\t${"0".repeat(64)}\n`;
+  writeFileSync(join(repo, "packages/ardiacore/prebuilt-engines.tsv"), published ? `# key\tversion\tsha256\n${row(older)}${row(requested)}` : "");
+  if (git) assert.equal(spawnSync("git", ["init", "-q", repo]).status, 0);
+  writeTool(join(repo, "engine/engine-key.sh"), `[[ -d ${JSON.stringify(join(repo, ".git"))} ]] || { echo "engine-key: not a git checkout" >&2; exit 1; }\n[[ " $* " == *" --paths "* ]] && { echo engine; exit 0; }\necho ${requested}`);
   writeTool(join(bin, "curl"), `printf '%s\\n' "$*" >> ${JSON.stringify(calls)}\nexit 22`);
   writeTool(join(bin, "gh"), "exit 1");
   writeTool(join(bin, "uname"), `[[ "\${1:-}" == -s ]] && { echo Darwin; exit 0; }\nexec ${JSON.stringify(realUname)} "$@"`);
@@ -151,6 +155,47 @@ test("the engine cached under the exact key is used by every build, strict or no
     assert.doesNotMatch(result.stderr, /WARNING/);
   }
   assert.equal(curlCalls(), "");
+});
+
+test("a dev build in a tree without .git bundles the cached engine of the table's newest key instead of failing (#8790)", (t) => {
+  const { cache, run, curlCalls } = fakeTree(t, { published: true, git: false });
+  seedCache(cache);
+  const newest = cacheEngine(cache, requested.slice(0, 12), { key: requested, age: 0 });
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), newest);
+  assert.match(result.stderr, /has no \.git, so its engine key is unknown; bundling the newest engine in packages\/ardiacore\/prebuilt-engines\.tsv \(abcdef012345\)/);
+  assert.doesNotMatch(result.stderr, /couldn't compute the engine key/);
+  assert.equal(curlCalls(), "");
+});
+
+test("a dev build in a tree without .git falls back to the newest cached engine when the table's newest can't be downloaded", (t) => {
+  const { cache, run, curlCalls } = fakeTree(t, { published: true, git: false });
+  const newest = seedCache(cache);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), newest);
+  assert.match(curlCalls(), /ArdiaCore-abcdef012345\.tar\.xz/);
+  assert.match(result.stderr, /WARNING: bundling the cached engine 222222222222 \(engine-222222222222\)\n/);
+});
+
+test("a dev build in a tree without .git and without a table still falls back to the newest cached engine", (t) => {
+  const { cache, run, curlCalls } = fakeTree(t, { git: false });
+  const newest = seedCache(cache);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), newest);
+  assert.equal(curlCalls(), "");
+});
+
+test("a strict build in a tree without .git fails and asks for --framework, since its engine key is unknown", (t) => {
+  const { cache, run } = fakeTree(t, { published: true, git: false });
+  seedCache(cache);
+  cacheEngine(cache, requested.slice(0, 12), { key: requested, age: 0 });
+  const result = run(["--strict-engine"]);
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /has no \.git, so its engine key can't be computed .* pass --framework <path>/);
 });
 
 test("a dev build with nothing cached still fails and says how to proceed", (t) => {

@@ -1017,7 +1017,7 @@ impl Clipboard {
     ) -> Result<()> {
         let format = self.image_format_atom(image.format);
         let data = vec![ClipboardData {
-            bytes: image.bytes,
+            bytes: image.bytes.clone(),
             format: self.inner.atoms.PNG__MIME,
         }];
         self.inner.write(data, selection, wait)

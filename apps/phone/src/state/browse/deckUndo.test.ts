@@ -22,7 +22,11 @@ import type { ToastCard } from "../toasts/store.ts";
 import { nodeDatabase } from "../../../test/nodeDatabase.ts";
 import { createHistoryLog } from "../history/historyLog.ts";
 import { openStore, STORE_HEALTH_WORDS } from "../store/opening.ts";
-import { migrate } from "../store/schema.ts";
+import { migrate, SCHEMA_VERSION } from "../store/schema.ts";
+import * as browserDatabase from "../store/browserDatabase.ts";
+import * as received from "../tabs/received.ts";
+import * as linkRules from "../links/linkRules.ts";
+import { serialQueue } from "../../lib/serialQueue.ts";
 
 function load<T>(relative: string, modules: Record<string, unknown>): T {
   const path = fileURLToPath(new URL(relative, import.meta.url));
@@ -59,7 +63,7 @@ function harness(os: "ios" | "android", browseModules: Record<string, unknown> =
     "../../lib/sharedWords": words,
     "../telemetry/telemetry": telemetry,
     "../toasts/store": { showToast: (card: ToastCard) => { toast = card; } },
-    "../store/database": { tabDatabase: () => database },
+    "../store/database": { tabDatabase: () => database, isDurableTabDatabase: () => true },
     "../store/browserDatabase": {
       commitTabChanges: (_db: unknown, change: { put: tabsState.TabsData["open"]; remove: string[] }) => {
         for (const tab of change.put) rows.set(tab.id, tab);
@@ -137,6 +141,211 @@ function harness(os: "ios" | "android", browseModules: Record<string, unknown> =
   const visible = () => tabsState.deckOrder(tabs.currentTabs()).filter((tab) => tab.isPrivate === tabs.useTabs.getState().incognito).map((tab) => tab.id);
   return { tabs, browse, counts, search, undo, visible, rows, visits, waitForIdle: () => idle?.(), sendPageEvent: (event: PageEngineEvent) => onPageEvent?.(event) };
 }
+
+function shareAddHarness(t: { after(run: () => void): void }, fallback = false, removeShareAdd: () => boolean = () => true) {
+  const dir = mkdtempSync(join(tmpdir(), "ardia-share-add-"));
+  const file = join(dir, "browser.db");
+  const db = nodeDatabase(fallback ? ":memory:" : file);
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const noop = () => undefined;
+  const database = load<typeof import("../store/database.ts")>("../store/database.ts", {
+    "./opening": { openStore },
+    "../../platform/database": {
+      openSqlDatabase: () => {
+        if (fallback) throw new Error("SQLITE_CANTOPEN");
+        return db;
+      },
+      openExistingSqlDatabase: () => null,
+      openMemoryDatabase: () => db,
+      SYNCED_COMMITS: "PRAGMA synchronous = FULL",
+    },
+    "../app/launchFlags": { isDemoSession: () => false, launchArguments: () => ({ isDemo: false }) },
+  });
+  const acknowledged: string[] = [];
+  let id = 0;
+  const loadTabs = () => load<typeof import("../tabs/store.ts")>("../tabs/store.ts", {
+    "./tabsState": tabsState,
+    "./received": received,
+    "../telemetry/telemetry": { countUsage: noop },
+    "../../lib/ids": { newUuid: () => `tab-${++id}` },
+    "../../platform/links": { acknowledgeShareAdd: (id: string) => {
+      acknowledged.push(id);
+      return removeShareAdd();
+    } },
+    "../../platform/lab": { labTrace: noop },
+    "../store/database": database,
+    "../store/browserDatabase": browserDatabase,
+    "./pictures": { forTheDatabase: (tab: unknown) => tab, forgetPictures: noop },
+    "./warmPictures": { forgetWarmPictures: noop },
+    "../pages/store": { endPages: noop, deletePageSnapshots: noop, snapshotsCommitted: noop, savePageState: async () => null },
+  });
+  const shared = { key: "request", url: "https://example.com/", title: "Example", profileSyncId: null };
+  return { tabs: loadTabs(), reloadTabs: loadTabs, database, acknowledged, shared, file };
+}
+
+test("Share Add stays pending in the native inbox when SQLite falls back to memory", (t) => {
+  const { tabs, database, acknowledged, shared } = shareAddHarness(t, true);
+  assert.equal(database.browserDatabaseStatus().health, "unreadable");
+  assert.ok(tabs.addTabFromShare(shared));
+  const afterInsert = acknowledged.splice(0);
+  assert.equal(tabs.addTabFromShare(shared), null);
+  assert.deepEqual({ afterInsert, afterReplay: acknowledged }, { afterInsert: [], afterReplay: [] });
+});
+
+for (const clearArchive of [false, true]) {
+  test(`Share Add is acknowledged only after a busy SQLite database commits ${clearArchive ? "Delete All Archived Tabs" : "the individual archive deletion"}`, (t) => {
+    const { tabs, database, acknowledged, shared, file } = shareAddHarness(t);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const db = database.tabDatabase();
+    const blocker = nodeDatabase(file);
+    blocker.exec("BEGIN IMMEDIATE");
+    try {
+      const tab = tabs.addTabFromShare(shared);
+      assert.ok(tab);
+      tabs.closeTabById(tab.id);
+      if (clearArchive) tabs.clearArchivedTabs();
+      else assert.equal(tabs.deleteArchivedTabsById([tab.id]), 1);
+      assert.equal(tabs.tabWritesPending(), true);
+      assert.deepEqual(acknowledged, []);
+      assert.equal(tabs.addTabFromShare(shared), null);
+    } finally {
+      blocker.exec("ROLLBACK");
+      blocker.close();
+    }
+    assert.equal(tabs.flushTabWrites(), true);
+    assert.deepEqual(acknowledged, [shared.key]);
+    assert.equal(browserDatabase.readOpenTabs(db).length, 0);
+    assert.equal(browserDatabase.countArchivedTabs(db), 0);
+    assert.equal(tabs.flushTabWrites(), true);
+    assert.deepEqual(acknowledged, [shared.key]);
+  });
+}
+
+test("a committed Share Add deletion survives removal failures and an inbox replay", (t) => {
+  let attempts = 0;
+  let canRemove = false;
+  let inInbox = true;
+  const { tabs, reloadTabs, database, shared } = shareAddHarness(t, false, () => {
+    if (!canRemove) {
+      if (++attempts % 2 === 0) throw new Error("native inbox is unavailable");
+      return false;
+    }
+    inInbox = false;
+    return true;
+  });
+  const tab = tabs.addTabFromShare(shared);
+  assert.ok(tab);
+  tabs.closeTabById(tab.id);
+  assert.equal(tabs.deleteArchivedTabsById([tab.id]), 1);
+  assert.equal(browserDatabase.countArchivedTabs(database.tabDatabase()), 0);
+  assert.equal(inInbox, true);
+
+  assert.ok(attempts >= 2);
+  canRemove = true;
+  const relaunched = reloadTabs();
+  assert.equal(relaunched.addTabFromShare(shared), null);
+  assert.equal(inInbox, false);
+  assert.deepEqual(browserDatabase.pendingShareAddAcknowledgements(database.tabDatabase()), []);
+  assert.equal(browserDatabase.readOpenTabs(database.tabDatabase()).length, 0);
+});
+
+test("a queued Share Add replay cannot recreate a tab after deletion acknowledges the inbox", async (t) => {
+  let inInbox = true;
+  let canRemove = false;
+  const { tabs, database, shared } = shareAddHarness(t, false, () => {
+    if (!canRemove) return false;
+    inInbox = false;
+    return true;
+  });
+  const tab = tabs.addTabFromShare(shared);
+  assert.ok(tab);
+  assert.equal(inInbox, true);
+  const replay = Promise.resolve().then(() => tabs.addTabFromShare(shared));
+  canRemove = true;
+  tabs.closeTabById(tab.id);
+  assert.equal(tabs.deleteArchivedTabsById([tab.id]), 1);
+  assert.equal(inInbox, false);
+  assert.equal(await replay, null);
+  assert.equal(browserDatabase.readOpenTabs(database.tabDatabase()).length, 0);
+});
+
+test("clearing 4097 archived Share Adds keeps the first receipt for a queued replay", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 100_000 });
+  const { tabs, database, acknowledged, shared } = shareAddHarness(t);
+  const db = database.tabDatabase();
+  db.run(`WITH RECURSIVE shares(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM shares WHERE n < 4097)
+    INSERT INTO tabs (id, url, title, created, lastActive, archivedAt, position, origin, receivedKey)
+    SELECT 'tab-' || n, 'https://example.com/', 'Example', 1, 1, 1, n, 'share', 'share-request-' || n FROM shares`);
+  db.run("INSERT INTO share_add_acknowledgements (key) SELECT receivedKey FROM tabs ORDER BY position");
+  const first = { ...shared, key: "request-1" };
+  const replay = Promise.resolve().then(() => tabs.addTabFromShare(first));
+  tabs.clearArchivedTabs();
+  assert.equal(acknowledged.length, 4097);
+  assert.equal(acknowledged[0], first.key);
+  assert.equal(browserDatabase.countArchivedTabs(db), 0);
+  assert.equal(browserDatabase.shareAddAcknowledgement(db, "share-request-1")?.acknowledgedAt, 100_000);
+  assert.equal(await replay, null);
+  assert.equal(browserDatabase.readOpenTabs(db).length, 0);
+
+  browserDatabase.recordShareAddAcknowledgement(db, "share-request-4097", 160_001);
+  assert.equal(browserDatabase.shareAddAcknowledgement(db, "share-request-1"), null);
+});
+
+test("Share Open stays in the inbox through onboarding and a restart until JS opens it", async () => {
+  const link = { kind: "open", source: "share", url: "https://example.com/", shareOpenId: "share-open-id" } as const;
+  let pending: typeof link | null = link;
+  const events: string[] = [];
+  const noop = () => undefined;
+  async function start(showing: boolean, live: boolean) {
+    const held = load("../links/heldLinks.ts", { "./linkRules": linkRules });
+    let onLink: (link: typeof pending) => void = noop;
+    const links = load<typeof import("../links/links.ts")>("../links/links.ts", {
+      "react-native": { Platform: { OS: "ios" }, AppState: { addEventListener: noop } },
+      "../../platform/links": {
+        initialLink: async () => live ? null : pending,
+        addLinkListener: (listen: typeof onLink) => { onLink = listen; },
+        acknowledgeOpen: async (id: string) => { events.push(id); pending = null; },
+      },
+      "../browse/store": {
+        useBrowse: { setState: noop },
+        forgetTabFromAnotherApp: noop,
+        openPageFromAnotherApp: (url: string) => events.push(url),
+      },
+      "../onboarding/store": { useOnboarding: createStore(() => ({ showing })) },
+      "../voice/store": { canSearchByVoice: () => false, closeVoiceSearch: noop },
+      "../tabs/store": { useTabs: { getState: () => ({ incognito: false }) } },
+      "../sync/store": { syncData: () => ({ status: { isEnabled: false } }) },
+      "../search/store": { dismissSearch: noop },
+      "../settings/nav": { closeSettings: noop },
+      "../library/store": { closeLibrary: noop },
+      "../page/actions": { closeFind: noop, closePageMenu: noop, closeReader: noop },
+      "../store/database": { browserDatabase: () => ({}) },
+      "../store/browserDatabase": { readPreferences: () => ({}), writePreference: noop },
+      "../app/bootState": { useBoot: { getState: () => ({ failures: 0 }) } },
+      "../pages/store": { settled: (run: () => unknown) => run() },
+      "../telemetry/telemetry": { countPublicUsage: noop },
+      "../../lib/serialQueue": { serialQueue },
+      "./heldLinks": held,
+      "./linkRules": linkRules,
+    });
+    links.startLinks();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (live && pending) onLink(pending);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+
+  await start(true, false);
+  assert.deepEqual(events, []);
+  assert.equal(pending, link);
+  await start(false, true);
+  assert.deepEqual(events, [link.url, link.shareOpenId]);
+  assert.equal(pending, null);
+  await start(false, false);
+  assert.deepEqual(events, [link.url, link.shareOpenId]);
+});
 
 test("Close All Undo returns the manually restored front tab and persists every member's final rank", () => {
   const h = harness("ios");
@@ -300,7 +509,7 @@ for (const damage of ["a damaged visits index", "a renamed visits column"]) {
     seeded.run("INSERT INTO visits (url, title, visitedAt, transition) VALUES (?, ?, 1, 'link')", ["https://old.example/", "Old"]);
     if (damage === "a renamed visits column") {
       seeded.exec("ALTER TABLE visits RENAME COLUMN visitedAt TO oldVisitedAt");
-      assert.equal(seeded.first<{ user_version: number }>("PRAGMA user_version")?.user_version, 2);
+      assert.equal(seeded.first<{ user_version: number }>("PRAGMA user_version")?.user_version, SCHEMA_VERSION);
       assert.equal(seeded.first<{ integrity_check: string }>("PRAGMA integrity_check(1)")?.integrity_check, "ok");
       seeded.close();
     } else {

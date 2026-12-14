@@ -574,12 +574,6 @@ fn discover_hosts(places: &Places, watched: &BTreeSet<String>) -> DiscoveredHost
     }
 }
 
-pub fn installed_hosts(places: &Places) -> (BTreeMap<String, Vec<u8>>, usize) {
-    let watched = watched_host_names(places);
-    let discovered = discover_hosts(places, &watched);
-    (discovered.hosts, discovered.unusable)
-}
-
 fn parse_managed_bytes(bytes: &[u8]) -> BTreeSet<String> {
     serde_json::from_slice::<Value>(bytes)
         .ok()
@@ -1502,32 +1496,16 @@ mod platform {
     use std::ptr::NonNull;
 
     use block2::RcBlock;
-    use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_foundation::NSString;
 
     pub fn observe_activation(run: fn()) {
-        unsafe {
-            let center: Option<Retained<AnyObject>> =
-                msg_send![class!(NSNotificationCenter), defaultCenter];
-            let queue: Option<Retained<AnyObject>> = msg_send![class!(NSOperationQueue), mainQueue];
-            let (Some(center), Some(queue)) = (center, queue) else {
-                return;
-            };
-            let block = RcBlock::new(move |_: NonNull<AnyObject>| run());
-            let name = NSString::from_str("NSApplicationDidBecomeActiveNotification");
-            let nothing: *const AnyObject = std::ptr::null();
-            let observer: Option<Retained<AnyObject>> = msg_send![
-                &*center,
-                addObserverForName: &*name,
-                object: nothing,
-                queue: &*queue,
-                usingBlock: &*block
-            ];
-            std::mem::forget(observer);
-            std::mem::forget(block);
-        }
+        let block = RcBlock::new(move |_: NonNull<AnyObject>| run());
+        crate::note_center::observe_forever(
+            crate::note_center::Center::App,
+            "NSApplicationDidBecomeActiveNotification",
+            crate::note_center::Queue::Main,
+            &block,
+        );
     }
 }
 

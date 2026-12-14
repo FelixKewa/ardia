@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use futures::channel::{mpsc as async_mpsc, oneshot};
@@ -43,8 +42,7 @@ fn dbus_text(text: &str, max: usize) -> String {
 }
 
 fn desktop_entry() -> String {
-    let id = crate::system_setup::desktop_id(std::env::var("FLATPAK_ID").ok().as_deref());
-    id.strip_suffix(".desktop").unwrap_or(&id).to_owned()
+    ardia_ui::window::WindowClass::Main.app_id()
 }
 
 pub fn cut(text: &str, max: usize) -> String {
@@ -1897,6 +1895,7 @@ mod tests {
     use oo7::zbus::zvariant::OwnedValue;
 
     use super::*;
+    use std::sync::mpsc;
 
     const TIMEOUT_WAIT: Duration = Duration::from_secs(7);
     const SHORT_WAIT: Duration = Duration::from_secs(2);

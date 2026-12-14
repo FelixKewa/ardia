@@ -24,9 +24,11 @@ import {
   restoreArchived,
   runAutoArchive,
   selectTab,
+  spacePreviewOrder,
   tabBefore,
   updateTab,
   withArchive,
+  withSpaces,
   type TabsData,
 } from "./tabsState.ts";
 import { liveOrder, liveTab } from "./tabIndex.ts";
@@ -74,6 +76,31 @@ test("selecting a tab touches both, the tab left behind just before the new one"
   assert.equal(change.data.open.find((t) => t.id === a.id)!.lastActive, 50);
   assert.equal(change.data.open.find((t) => t.id === c.id)!.lastActive, 49);
   assert.equal(change.put.length, 2);
+});
+
+test("a Space preview puts the same tied tab in front as the destination deck", () => {
+  const { data, a, b, c } = threeTabs();
+  const personal = { current: "personal", defaultId: "personal", known: ["personal", "work"] };
+  const work = { ...personal, current: "work" };
+  const open = [{ ...a, profileSyncId: "work", lastActive: 5 }, { ...b, profileSyncId: "work", lastActive: 5 }, c];
+  const preview = spacePreviewOrder({ ...data, open }, work);
+  const destination = withSpaces({ ...data, open, spaces: personal }, work);
+  assert.deepEqual(preview, deckOrder(destination));
+  assert.deepEqual(preview.map((tab) => tab.id), [b.id, a.id]);
+});
+
+test("a public Space preview keeps its order when the private tab stays selected", () => {
+  const { data, a, b, c } = threeTabs();
+  const personal = { current: "personal", defaultId: "personal", known: ["personal", "work"] };
+  const work = { ...personal, current: "work" };
+  const open = [{ ...a, profileSyncId: "work", lastActive: 5 }, { ...b, profileSyncId: "work", lastActive: 5 }, c];
+  const privateTab = opened({ ...data, open, spaces: personal }, "https://private.example/", 10, { isPrivate: true });
+  const publicDeck = { ...privateTab.change.data, incognito: false };
+  const preview = spacePreviewOrder(publicDeck, work);
+  const destination = withSpaces(publicDeck, work);
+  assert.equal(destination.selectedId, privateTab.tab.id);
+  assert.deepEqual(preview, deckOrder(destination).filter((tab) => !tab.isPrivate));
+  assert.deepEqual(preview.map((tab) => tab.id), [a.id, b.id]);
 });
 
 test("closing the selected tab archives it and selects its neighbour", () => {

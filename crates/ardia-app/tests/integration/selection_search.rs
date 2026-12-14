@@ -1,98 +1,30 @@
 use std::sync::Arc;
 
-use ardia_app::{AppCoordinator, CoordinatorConfig};
+use ardia_app::CoordinatorConfig;
 use ardia_engine::{BrowserEngine, ContextMenuTarget, EngineEvent, MockBrowserEngine};
-use ardia_state::actions::{Action, NewTab};
-use ardia_state::ids::IdGen;
-use ardia_state::persistence::session::{LoadOptions, SessionData};
 use ardia_state::settings::SettingsPatch;
-use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, BrowserStore, TabId, WindowId};
 use serde_json::json;
 
-struct Harness {
-    engine: Arc<MockBrowserEngine>,
-    app: Arc<AppCoordinator>,
+use crate::common::{Harness, fresh_store};
+
+fn harness() -> Harness {
+    Harness::prepared(
+        fresh_store("selection-search"),
+        MockBrowserEngine::started(),
+        CoordinatorConfig::default(),
+        |h| {
+            h.engine
+                .set_policy(Arc::new(ardia_app::policy::AppPolicy::new(
+                    h.app.weak(),
+                    Vec::new(),
+                )))
+        },
+    )
 }
 
 impl Harness {
-    fn new() -> Self {
-        let store = Arc::new(BrowserStore::in_memory(
-            BrowserState::from_session(
-                SessionData::fresh(LoadOptions::default()),
-                1_795_000_000_000,
-            ),
-            IdGen::with_launch("selection-search"),
-        ));
-        let engine = Arc::new(MockBrowserEngine::started());
-        let shared: Arc<dyn BrowserEngine> = engine.clone();
-        let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
-        engine.set_policy(Arc::new(ardia_app::policy::AppPolicy::new(
-            app.weak(),
-            Vec::new(),
-        )));
-        app.set_waker(|| {});
-        app.start();
-        let harness = Harness { engine, app };
-        harness.pump();
-        harness
-    }
-
-    fn pump(&self) {
-        for _ in 0..12 {
-            self.app.poll_parked();
-            if self.app.pump().rounds == 0 && self.app.poll_parked() == 0 {
-                break;
-            }
-        }
-    }
-
-    fn state(&self) -> Arc<BrowserState> {
-        self.app.store().snapshot()
-    }
-
-    fn window(&self) -> WindowId {
-        let state = self.state();
-        state
-            .window_order
-            .iter()
-            .find(|id| {
-                state
-                    .window(id.as_str())
-                    .is_some_and(|w| w.kind == WindowKind::Main)
-            })
-            .cloned()
-            .expect("a main window")
-    }
-
-    fn open(&self, url: &str) -> TabId {
-        let tab = self
-            .app
-            .dispatch_action(Action::NewTab {
-                window: self.window(),
-                tab: NewTab {
-                    url: Some(url.into()),
-                    ..NewTab::default()
-                },
-            })
-            .unwrap()
-            .tab
-            .unwrap();
-        self.app
-            .dispatch_action(Action::ActivateTab { tab: tab.clone() })
-            .unwrap();
-        self.pump();
-        tab
-    }
-
     fn engine_choice(&self, id: &str) {
-        self.app
-            .dispatch_action(Action::UpdateSettings {
-                patch: SettingsPatch::new().set("searchEngine", id),
-                from_sync: false,
-            })
-            .unwrap();
-        self.pump();
+        self.settings(SettingsPatch::new().set("searchEngine", id));
     }
 
     fn urls(&self) -> Vec<String> {
@@ -102,8 +34,8 @@ impl Harness {
 
 #[test]
 fn the_page_menu_names_and_searches_with_the_default_engine() {
-    let h = Harness::new();
-    let page = h.open("https://page.example/");
+    let h = harness();
+    let page = h.open_active("https://page.example/");
     let engine_tab = h.app.engine_tab(&page).expect("the page is in the engine");
 
     h.engine_choice("google");

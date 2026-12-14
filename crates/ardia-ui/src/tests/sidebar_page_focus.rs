@@ -1,16 +1,14 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
-use ardia_state::{Action, ProfileId, TabId};
-use gpui::{
-    AppContext as _, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext,
-    point, px,
+use ardia_state::{Action, TabId};
+use gpui::{Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
+
+use super::support::{
+    Browser, CLICK_REACH, FRAME, dot_selector, outlast_page_focus_wait, page_holds_focus,
+    row_selector, sleep_frames as frames,
 };
+use crate::window::browser_window::PAGE_FOCUS_RETRY;
 
-use super::support::{Browser, CLICK_REACH};
-use crate::window::browser_window::{PAGE_FOCUS_RESTORE_WINDOW, PAGE_FOCUS_RETRY};
-
-const FRAME: Duration = Duration::from_micros(16_667);
 static NEXT_PAGE_VIEW: AtomicUsize = AtomicUsize::new(0x2000);
 
 fn attach_page(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) {
@@ -22,33 +20,6 @@ fn attach_page(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) {
     );
     browser.redraw(cx);
     browser.settle_rows(cx);
-}
-
-fn dot_selector(profile: &ProfileId) -> &'static str {
-    Box::leak(format!("profile-dot:{}", profile.as_str()).into_boxed_str())
-}
-
-fn frames(browser: &Browser, cx: &mut TestAppContext, count: usize) {
-    for _ in 0..count {
-        std::thread::sleep(FRAME);
-        cx.executor().advance_clock(FRAME);
-        cx.update_window(browser.handle.into(), |_, window, cx| {
-            window.simulate_next_frame(cx);
-        })
-        .expect("the window is open");
-        cx.run_until_parked();
-    }
-}
-
-fn page_holds_focus(browser: &Browser, cx: &mut TestAppContext, tab: &TabId) -> bool {
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.natives
-                .focus_handle(tab, cx)
-                .is_some_and(|handle| handle.is_focused(window))
-        })
-        .expect("the window is open")
 }
 
 fn focused_page(cx: &mut TestAppContext) -> (Browser, TabId) {
@@ -63,7 +34,7 @@ fn focused_page(cx: &mut TestAppContext) -> (Browser, TabId) {
     );
     browser.redraw(cx);
     browser.settle_rows(cx);
-    std::thread::sleep(PAGE_FOCUS_RESTORE_WINDOW + Duration::from_millis(50));
+    outlast_page_focus_wait(cx);
     let retry = (PAGE_FOCUS_RETRY.as_micros() / FRAME.as_micros()) as usize + 3;
     frames(&browser, cx, retry);
     assert!(
@@ -90,10 +61,6 @@ fn press(
     visual.simulate_mouse_down(at, button, Modifiers::none());
     visual.simulate_mouse_up(at, button, Modifiers::none());
     visual.run_until_parked();
-}
-
-fn row_selector(tab: &TabId) -> &'static str {
-    Box::leak(format!("tab-row:{}", tab.as_str()).into_boxed_str())
 }
 
 #[gpui::test]

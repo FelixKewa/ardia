@@ -1151,6 +1151,11 @@ impl VisualTestContext {
     }
 
     #[allow(missing_docs)]
+    pub fn take_window_resize_edges(&self) -> Vec<crate::ResizeEdge> {
+        self.cx.test_window(self.window).take_resize_edges()
+    }
+
+    #[allow(missing_docs)]
     pub fn titlebar_double_click_counter(&self) -> impl Fn() -> usize + 'static {
         let window = self.cx.test_window(self.window);
         move || window.titlebar_double_clicks()

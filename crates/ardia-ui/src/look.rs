@@ -116,7 +116,6 @@ pub struct Palette {
     pub tab_selected: Hsla,
     pub tab_selected_border: Hsla,
     pub tab_selected_border_bottom: Hsla,
-    pub tab_secondary: Hsla,
     pub pinned_resting: Hsla,
     pub pinned_resting_stroke: Hsla,
     pub pinned_selected_fill: Hsla,
@@ -135,12 +134,9 @@ pub struct Palette {
     pub menu_hover: Hsla,
     pub row_hover: Hsla,
     pub row_selected: Hsla,
-    pub command_panel: Hsla,
-    pub command_border: Hsla,
     pub command_selected: Hsla,
     pub command_hover: Hsla,
     pub command_text: Hsla,
-    pub command_secondary: Hsla,
     pub command_placeholder: Hsla,
     pub selection: Hsla,
     pub caret: Hsla,
@@ -189,8 +185,6 @@ pub struct Palette {
     pub scrim: Hsla,
     pub group_box: Hsla,
     pub group_stroke: Hsla,
-    pub secondary_label: Hsla,
-    pub tertiary_label: Hsla,
     pub downloads_tint: Hsla,
     pub prompt_fill: Hsla,
     pub prompt_fill_hover: Hsla,
@@ -214,6 +208,15 @@ impl Palette {
         let roles: &ColorRoles = &theme.roles;
         let dia: &DiaTokens = tokens::dia(roles.dark);
         let c = hsla;
+        let chosen = ardia_theme::theme_file::base_roles(roles.dark);
+        let stock = tokens::roles(roles.dark);
+        let themed = |role: fn(&ColorRoles) -> RgbaColor, dia_token: RgbaColor| {
+            if role(&chosen) == role(stock) {
+                dia_token
+            } else {
+                role(roles)
+            }
+        };
         Palette {
             page_css: register_page_css(roles),
             text: c(roles.text_primary),
@@ -230,7 +233,6 @@ impl Palette {
             tab_selected: c(roles.tab_selected),
             tab_selected_border: c(roles.tab_selected_border[0]),
             tab_selected_border_bottom: c(roles.tab_selected_border[1]),
-            tab_secondary: c(dia.tab_background_selected_secondary),
             pinned_resting: c(roles.pinned_resting),
             pinned_resting_stroke: c(roles.pinned_resting_stroke),
             pinned_selected_fill: c(roles.pinned_selected_fill),
@@ -242,20 +244,17 @@ impl Palette {
             card: c(treatment.content_fill),
             card_edge: c(roles.card_edge),
             divider: c(theme.pinned_divider),
-            hairline: c(dia.primary_1200),
+            hairline: c(themed(|r| r.divider, dia.primary_1200)),
             popover_fill: c(roles.popover_fill),
             popover_border: c(roles.popover_border),
             popover_row_pressed: c(roles.popover_row_pressed),
-            menu_hover: c(dia.menu_item_background_hovered),
+            menu_hover: c(themed(|r| r.row_hover, dia.menu_item_background_hovered)),
             row_hover: c(roles.row_hover),
             row_selected: c(roles.row_selected),
-            command_panel: c(dia.command_bar_panel_background),
-            command_border: c(dia.command_bar_border),
             command_selected: c(roles.command_bar_selected),
             command_hover: c(roles.command_bar_hover),
-            command_text: c(dia.command_bar_primary_text),
-            command_secondary: c(dia.command_bar_secondary_text),
-            command_placeholder: c(dia.command_bar_placeholder),
+            command_text: c(themed(|r| r.text_primary, dia.command_bar_primary_text)),
+            command_placeholder: c(themed(|r| r.placeholder, dia.command_bar_placeholder)),
             selection: c(roles.selection),
             caret: c(theme.caret_color(FieldSurface::PopoverField)),
             chip_border: c(roles.chip_border),
@@ -305,9 +304,7 @@ impl Palette {
             scrim: c(roles.scrim),
             group_box: c(dia.tab_group_neutral_background),
             group_stroke: c(dia.tab_group_sidebar_stroke),
-            secondary_label: c(dia.secondary_label),
-            tertiary_label: c(dia.tertiary_label),
-            downloads_tint: c(dia.downloads_button_tint),
+            downloads_tint: c(themed(|r| r.icon, dia.downloads_button_tint)),
             prompt_fill: c(roles.prompt_fill),
             prompt_fill_hover: c(roles.prompt_fill_hover),
             prompt_fill_pressed: c(roles.prompt_fill_pressed),
@@ -456,6 +453,7 @@ impl Look {
         };
         PROFILE_LOOKS.with(|cell| {
             let mut looks = cell.borrow_mut();
+            looks.retain(|id, _| state.profile(id.as_str()).is_some());
             if let Some(look) = looks.get(profile).filter(|look| look.key.same(&key)) {
                 return Rc::clone(look);
             }
@@ -634,6 +632,30 @@ mod tests {
     }
 
     #[test]
+    fn a_base_theme_set_and_ended_on_another_thread_leaves_this_threads_look_current() {
+        let state = state();
+        let dark = Look::new(&state, "missing", WindowAppearance::Dark);
+        std::thread::spawn(|| {
+            let _theme = ardia_theme::theme_file::base_theme_here(None);
+        })
+        .join()
+        .expect("the other thread ends its base theme");
+        assert!(dark.is_current(&state, "missing", WindowAppearance::VibrantDark));
+    }
+
+    #[test]
+    fn a_base_theme_set_and_ended_on_this_thread_makes_its_look_stale() {
+        let state = state();
+        let before = Look::new(&state, "missing", WindowAppearance::Dark);
+        let theme = ardia_theme::theme_file::base_theme_here(None);
+        assert!(!before.is_current(&state, "missing", WindowAppearance::Dark));
+        let during = Look::new(&state, "missing", WindowAppearance::Dark);
+        assert!(during.is_current(&state, "missing", WindowAppearance::Dark));
+        drop(theme);
+        assert!(!during.is_current(&state, "missing", WindowAppearance::Dark));
+    }
+
+    #[test]
     fn a_bright_tint_flips_only_the_sidebar_ink_and_keeps_popovers_on_the_window_surfaces() {
         use crate::UiHost as _;
         use ardia_state::Action;
@@ -712,6 +734,117 @@ mod tests {
         );
     }
 
+    fn appearances() -> [(WindowAppearance, bool); 2] {
+        [
+            (WindowAppearance::Dark, true),
+            (WindowAppearance::Light, false),
+        ]
+    }
+
+    fn fixed_dia_inks(p: &Palette) -> [Hsla; 5] {
+        [
+            p.menu_hover,
+            p.command_text,
+            p.command_placeholder,
+            p.hairline,
+            p.downloads_tint,
+        ]
+    }
+
+    fn stock_dia_inks(dark: bool) -> [Hsla; 5] {
+        let dia = tokens::dia(dark);
+        [
+            hsla(dia.menu_item_background_hovered),
+            hsla(dia.command_bar_primary_text),
+            hsla(dia.command_bar_placeholder),
+            hsla(dia.primary_1200),
+            hsla(dia.downloads_button_tint),
+        ]
+    }
+
+    #[test]
+    fn without_a_theme_file_menus_and_command_fields_keep_dias_stock_ink() {
+        let _theme = ardia_theme::theme_file::base_theme_here(None);
+        let state = state();
+        for increase_contrast in [false, true] {
+            SYSTEM_INCREASE_CONTRAST.with(|cell| cell.set(increase_contrast));
+            for (appearance, dark) in appearances() {
+                let look = Look::new(&state, "missing", appearance);
+                assert_eq!(look.dark, dark);
+                assert_eq!(
+                    fixed_dia_inks(&look.p),
+                    stock_dia_inks(dark),
+                    "dark {dark}, increase contrast {increase_contrast}"
+                );
+                let field = crate::primitives::text_input::InputStyle::command(
+                    &look,
+                    FieldSurface::PopoverField,
+                    13.,
+                );
+                assert_eq!(
+                    [field.text, field.placeholder],
+                    [look.p.command_text, look.p.command_placeholder]
+                );
+            }
+        }
+        SYSTEM_INCREASE_CONTRAST.with(|cell| cell.set(false));
+    }
+
+    #[test]
+    fn a_theme_file_moves_menu_hover_and_command_field_ink_with_its_roles() {
+        const DARK: [&str; 5] = ["#4A4FD880", "#1B1B2F", "#1B1B2F99", "#4A4FD8", "#3C3C55"];
+        const LIGHT: [&str; 5] = ["#D84A8F40", "#F5F0E6", "#F5F0E6AA", "#D84A8F", "#E4DCCB"];
+        let layer = |inks: [&str; 5], popover: &str| {
+            serde_json::json!({
+                "rowHover": inks[0], "textPrimary": inks[1], "placeholder": inks[2],
+                "divider": inks[3], "icon": inks[4], "popoverFill": popover
+            })
+        };
+        let text = serde_json::json!({
+            "dark": layer(DARK, "#EDEDF2"),
+            "light": layer(LIGHT, "#202024"),
+        })
+        .to_string();
+        let parsed = ardia_theme::theme_file::parse_theme_file("custom.json", &text);
+        assert!(parsed.problems.is_empty(), "{:?}", parsed.problems);
+        let _theme = ardia_theme::theme_file::base_theme_here(parsed.roles);
+        let state = state();
+        for (appearance, dark) in appearances() {
+            let look = Look::new(&state, "missing", appearance);
+            let roles = &look.theme.roles;
+            assert_eq!(
+                fixed_dia_inks(&look.p),
+                [
+                    roles.row_hover,
+                    roles.text_primary,
+                    roles.placeholder,
+                    roles.divider,
+                    roles.icon,
+                ]
+                .map(hsla),
+                "dark {dark}"
+            );
+            let given = if dark { DARK } else { LIGHT };
+            let given = given.map(|ink| hsla(RgbaColor::parse(ink).expect("a colour")));
+            assert_eq!(
+                [
+                    look.p.menu_hover,
+                    look.p.command_text,
+                    look.p.command_placeholder
+                ],
+                [given[0], given[1], given[2]],
+                "dark {dark}"
+            );
+            assert_ne!(look.p.menu_hover, stock_dia_inks(dark)[0]);
+            let field = crate::primitives::text_input::InputStyle::command(
+                &look,
+                FieldSurface::PopoverField,
+                13.,
+            );
+            assert_eq!([field.text, field.placeholder], [given[1], given[2]]);
+        }
+    }
+
     #[test]
     fn glass_falls_back_to_classic_where_liquid_glass_is_unavailable() {
         let mut settings = Settings::default();
@@ -748,5 +881,49 @@ mod tests {
         let look = Look::new(&state, "missing", WindowAppearance::Dark);
         assert_eq!(look.p.card, hsla(look.treatment.content_fill));
         assert!((look.p.card.a - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn deleted_profile_looks_are_pruned_even_when_other_profiles_remain() {
+        use crate::UiHost as _;
+        use ardia_state::Action;
+        PROFILE_LOOKS.with(|cell| cell.borrow_mut().clear());
+        let host = crate::mock::MockUiHost::fresh();
+        let p_a = host
+            .store()
+            .dispatch(Action::CreateProfile {
+                name: "A".into(),
+                color: None,
+                icon: None,
+            })
+            .expect("profile A")
+            .profile
+            .expect("profile A id");
+        let p_b = host
+            .store()
+            .dispatch(Action::CreateProfile {
+                name: "B".into(),
+                color: None,
+                icon: None,
+            })
+            .expect("profile B")
+            .profile
+            .expect("profile B id");
+        let state_before = host.store().snapshot();
+        let base = Look::new(&state_before, "missing", WindowAppearance::Dark);
+        let _ = base.of_profile(&state_before, &p_a);
+        let _ = base.of_profile(&state_before, &p_b);
+        host.store()
+            .dispatch(Action::DeleteProfile {
+                profile: p_a.clone(),
+            })
+            .expect("delete A");
+        let state_after = host.store().snapshot();
+        let _ = base.of_profile(&state_after, &p_b);
+        PROFILE_LOOKS.with(|cell| {
+            let looks = cell.borrow();
+            assert!(!looks.contains_key(&p_a));
+            assert!(looks.contains_key(&p_b));
+        });
     }
 }

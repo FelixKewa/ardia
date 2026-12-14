@@ -33,7 +33,12 @@ impl Overlay {
     }
 
     pub fn roles_for(&self, dark: bool, roles: ColorRoles) -> ColorRoles {
-        crate::theme_file::layered(roles, dark, &self.roles)
+        crate::theme_file::layered_over(
+            roles,
+            dark,
+            &self.roles,
+            crate::theme_file::base_chooses_bar(dark),
+        )
     }
 }
 

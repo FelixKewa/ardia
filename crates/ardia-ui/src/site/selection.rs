@@ -11,7 +11,7 @@ use crate::primitives::controls::glass_panel;
 use crate::primitives::tokens::type_size;
 use crate::scale::px;
 use crate::site::SiteMsg;
-use crate::site::model::{self, PageSelection, SiteAnswer, selection_place};
+use crate::site::model::{self, PageSelection, SiteAnswer, selection_place_clear_of};
 use crate::site::parts::{self, Chip, chip_button};
 use crate::window::chrome::Chrome;
 use crate::window::layout::Rect;
@@ -51,17 +51,27 @@ pub struct SelectionBar {
     selection: PageSelection,
     zoom: f32,
     page: Rect,
+    corner_plate: Option<Rect>,
     key: SharedString,
 }
 
 impl RenderOnce for SelectionBar {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
         let width = bar_width(search_label_width(window));
-        let Some(place) = selection_place(
+        let plate = self.corner_plate.map(|plate| {
+            Rect::new(
+                plate.x - self.page.x,
+                plate.y - self.page.y,
+                plate.w,
+                plate.h,
+            )
+        });
+        let Some(place) = selection_place_clear_of(
             self.selection.rect,
             self.zoom,
             (self.page.w, self.page.h),
             width,
+            plate,
         ) else {
             return div().into_any_element();
         };
@@ -162,6 +172,7 @@ pub fn selection_popover(
             selection: selection.clone(),
             zoom: zoom as f32,
             page,
+            corner_plate: crate::window::caption_buttons::page_corner_plate(c.layout),
             key: format!("selection-bar:{}:{}", selection.rect.x, selection.rect.y).into(),
         }
         .into_any_element(),

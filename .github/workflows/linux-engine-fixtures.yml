@@ -17,23 +17,29 @@ on:
       - "packages/ardiacore/scripts/**"
       - "crates/ardia-app/src/content_blocker/scripts.rs"
       - "crates/ardia-app/src/control_signals.rs"
+      - "crates/ardia-app/src/ipc.rs"
+      - "crates/ardia-app/src/launch_open.rs"
+      - "crates/ardia-app/src/linux_update_kind.rs"
       - "crates/ardia-app/src/live/**"
       - "crates/ardia-app/src/notifications.rs"
       - "crates/ardia-app/src/notifications_freedesktop.rs"
       - "crates/ardia-app/src/report.rs"
+      - "crates/ardia-app/src/system_setup.rs"
       - "crates/ardia-app/src/telemetry.rs"
       - "crates/ardia-app/src/telemetry_events.rs"
+      - "crates/ardia-engine/include/ardia_engine_api.h"
       - "crates/ardia-engine/src/bridge_event.rs"
       - "crates/ardia-engine/src/macos/bridge.mm"
       - "crates/ardia-state/src/commands.rs"
       - "crates/ardia-state/src/live/**"
-      - "crates/ardia-state/src/omnibox/bangs.rs"
+      - "crates/ardia-omnibox/src/bangs.rs"
       - "crates/ardia-theme/src/layout.rs"
       - "crates/ardia-ui/src/keybindings.rs"
       - "crates/ardia-ui/src/report/state.rs"
       - "crates/ardia-ui/src/sidebar/tab_switcher.rs"
       - "crates/ardia-ui/src/window/browser_window.rs"
       - "crates/ardia-ui/src/window/commands.rs"
+      - "crates/ardia-webkit/src/notification.rs"
       - "packages/ardiacore/ios/page_script.js"
       - "packages/sync/ios/Core/Wordlist.swift"
       - "packages/sync/tests/fixtures/**"
@@ -49,6 +55,7 @@ on:
       - "engine/engine-key.*"
       - "scripts/engine/linux-fixtures.sh"
       - "scripts/ci/tsx-test-loader.mjs"
+      - "scripts/ci/linux-fixture-scope.mjs"
       - "scripts/linux/**"
       - "apps/site/public/rpm/**"
       - "infra/site/nginx.conf"
@@ -77,7 +84,10 @@ on:
       - "packages/core-rs/crates/ardia-update-core/**"
       - "packages/core-rs/crates/ardia-update-verify/**"
       - ".github/workflows/linux-engine-fixtures.yml"
+      - "scripts/ci/rustup.sh"
+      - "scripts/ci/tune-runner.sh"
       - ".github/actions/linux-setup/**"
+      - ".github/actions/tune-runner/**"
   push:
     branches: [main]
     paths: *linux
@@ -123,26 +133,47 @@ jobs:
     if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
+      - name: Parallel checkout
+        run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - uses: ./.github/actions/tune-runner
+      - id: scope
+        name: Fixture modules this change reaches
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          labels=$LABELS
+          if [ "$GITHUB_RUN_ATTEMPT" != 1 ]; then
+            labels=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.labels[].name]') || exit 1
+          fi
+          case "$labels" in *'"full-ci"'*) echo "::notice::full-ci runs every Linux engine fixture"; exit 0 ;; esac
+          node scripts/ci/linux-fixture-scope.mjs --base HEAD^1
       - id: linux-setup
         uses: ./.github/actions/linux-setup
       - name: The Rust sync core the host tests link
         run: |
-          if ! command -v rustup >/dev/null && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
-          fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           cd packages/core-rs
-          PATH="$HOME/.cargo/bin:$PATH" rustup toolchain install
+          ../../scripts/ci/rustup.sh toolchain install
           PATH="$HOME/.cargo/bin:$PATH" cargo build --locked -p ardia-ffi
       - name: Stock Chromium
         run: |
           chromium=/usr/bin/chromium
           echo "$(readlink -f "$chromium") $("$chromium" --version)"
-      - run: scripts/engine/linux-fixtures.sh --logs "$RUNNER_TEMP/checks"
+      - env:
+          ONLY: ${{ steps.scope.outputs.only }}
+        run: scripts/engine/linux-fixtures.sh --logs "$RUNNER_TEMP/checks" ${ONLY:+--only "$ONLY"}
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

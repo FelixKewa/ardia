@@ -8,6 +8,7 @@ use gpui::{
 };
 
 use crate::scale::{points, px};
+use crate::sidebar::motion_clock;
 
 pub const OVERSCAN: f32 = 240.0;
 pub const SMALL_LIST_ROWS: usize = 40;
@@ -697,7 +698,7 @@ impl<'a> VirtualList<'a> {
         m.scroll = Some(scroll.clone());
         m.viewport_hint = viewport_hint;
         m.scope = scope;
-        m.rendered_at = Some(std::time::Instant::now());
+        m.rendered_at = Some(motion_clock::now());
         if m.items.is_empty() {
             m.shown.clear();
             m.painted_all = true;

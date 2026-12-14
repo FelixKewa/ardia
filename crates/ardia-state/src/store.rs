@@ -12,17 +12,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub const SAVE_DELAY: Duration = Duration::from_millis(800);
 pub const COSMETIC_SAVE_DELAY: Duration = Duration::from_secs(10);
 pub const RETRY_DELAY: Duration = Duration::from_secs(5);
 
-pub fn now_ms() -> Millis {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| {
-        Millis::try_from(d.as_millis()).unwrap_or(Millis::MAX)
-    })
-}
+pub use ardia_sync_merge::now_ms;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Interest {
@@ -318,6 +314,13 @@ impl BrowserStore {
 
     pub fn snapshot(&self) -> Arc<BrowserState> {
         Arc::clone(&self.shared.state.read())
+    }
+
+    pub fn try_snapshot_for(&self, wait: Duration) -> Option<Arc<BrowserState>> {
+        self.shared
+            .state
+            .try_read_for(wait)
+            .map(|state| Arc::clone(&state))
     }
 
     pub fn current(&self) -> (u64, Arc<BrowserState>) {
@@ -693,14 +696,6 @@ impl BrowserStore {
         queue.held = false;
         drop(queue);
         self.shared.wake.notify_all();
-    }
-
-    pub fn saves_abandoned(&self) -> bool {
-        self.shared.queue.lock().abandoned
-    }
-
-    pub fn saves_held(&self) -> bool {
-        self.shared.queue.lock().held
     }
 
     pub fn abandon_unsaved(&self, wait: Duration) -> bool {
@@ -1527,5 +1522,25 @@ mod fence_tests {
         assert!(message.contains("session:"), "{message}");
         assert!(message.contains("downloads:"), "{message}");
         assert!(message.contains("; "), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod try_snapshot_tests {
+    use super::*;
+    use crate::persistence::session::{LoadOptions, SessionData};
+
+    #[test]
+    fn a_held_writer_makes_try_snapshot_for_give_up_after_its_wait() {
+        let store = BrowserStore::in_memory(
+            BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 1),
+            IdGen::with_launch("try-snapshot"),
+        );
+        let wait = Duration::from_millis(20);
+        assert!(store.try_snapshot_for(wait).is_some());
+        let writing = store.shared.state.write();
+        assert!(store.try_snapshot_for(wait).is_none());
+        drop(writing);
+        assert!(store.try_snapshot_for(wait).is_some());
     }
 }

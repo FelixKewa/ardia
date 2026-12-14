@@ -4,28 +4,20 @@ use ardia_state::model::TabLayout;
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, ProfileId};
+use gpui::InputEvent;
 use gpui::{
-    InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, NavigationDirection, Pixels,
-    Point, TestAppContext, VisualTestContext,
+    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, NavigationDirection, Pixels, Point,
+    TestAppContext, VisualTestContext,
 };
 
 use super::page_chrome_counts::{sharing_on, taken};
-use super::support::Browser;
+use super::support::{Browser, profile_of};
 use crate::UiHost;
 use crate::mock::MockUiHost;
 use crate::sidebar::mouse_buttons::STEP_COUNT;
 
 const BACK: MouseButton = MouseButton::Navigate(NavigationDirection::Back);
 const FORWARD: MouseButton = MouseButton::Navigate(NavigationDirection::Forward);
-
-fn profile_of(browser: &Browser) -> ProfileId {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .expect("window")
-        .profile_id
-        .clone()
-}
 
 fn add_profiles(host: &MockUiHost) {
     for name in ["Work", "Play"] {

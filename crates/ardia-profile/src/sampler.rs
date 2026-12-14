@@ -305,15 +305,51 @@ mod mac {
         }
     }
 
-    fn watch(main: &mut MainThread) {
+    const FAILED_WAIT_RETRY: Duration = Duration::from_millis(100);
+
+    fn retry_after_failed_wait(wait: Duration) {
+        if !crate::STOPPING.load(Ordering::Acquire) {
+            std::thread::park_timeout(wait.min(FAILED_WAIT_RETRY));
+        }
+    }
+
+    fn watch(main: &mut MainThread, kq: Option<std::sync::Arc<freeze::WatchKq>>) {
         while !crate::STOPPING.load(Ordering::Acquire) {
             match freeze::turn(now_ns(), main) {
                 Wait::Until(at) => {
-                    std::thread::park_timeout(Duration::from_nanos(at.saturating_sub(now_ns())));
+                    let delay = at.saturating_sub(now_ns());
+                    if delay == 0 {
+                        continue;
+                    }
+                    if let Some(kq) = kq.as_deref() {
+                        match freeze::arm_wait(delay, kq) {
+                            freeze::Armed::Waiting => {
+                                if kq.wait().is_none() {
+                                    retry_after_failed_wait(Duration::from_nanos(delay));
+                                }
+                                freeze::on_woken();
+                            }
+                            freeze::Armed::Stale => {}
+                            freeze::Armed::Failed => {
+                                if !crate::STOPPING.load(Ordering::Acquire) {
+                                    std::thread::park_timeout(freeze::fallback_rest(delay));
+                                }
+                            }
+                        }
+                    } else {
+                        std::thread::park_timeout(freeze::fallback_rest(delay));
+                    }
                 }
                 Wait::Idle(done) => {
                     if !freeze::disarm(done) {
-                        std::thread::park();
+                        if let Some(kq) = kq.as_deref() {
+                            if kq.wait().is_none() {
+                                retry_after_failed_wait(FAILED_WAIT_RETRY);
+                            }
+                            freeze::on_woken();
+                        } else {
+                            std::thread::park();
+                        }
                     }
                 }
             }
@@ -329,15 +365,18 @@ mod mac {
         let Some(mut main) = MainThread::current() else {
             return false;
         };
+        let kq = freeze::WatchKq::new().map(std::sync::Arc::new);
+        let thread_kq = kq.clone();
         let spawned = std::thread::Builder::new()
             .name("ardia-freeze-watch".into())
-            .spawn(move || watch(&mut main));
+            .spawn(move || watch(&mut main, thread_kq));
         match spawned {
             Ok(handle) => {
-                freeze::begin_watching(handle.thread().clone());
+                freeze::attach_watchdog(handle.thread().clone(), kq);
                 true
             }
             Err(problem) => {
+                drop(kq);
                 log::warn!("freezes can't be sampled: {problem}");
                 false
             }

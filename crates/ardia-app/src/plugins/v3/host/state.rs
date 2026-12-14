@@ -21,7 +21,11 @@ fn effective_layout_name(layout: EffectiveLayout) -> &'static str {
     }
 }
 
-fn window_visible(state: &BrowserState, window: &WindowId, private_windows: bool) -> bool {
+pub(crate) fn window_visible(
+    state: &BrowserState,
+    window: &WindowId,
+    private_windows: bool,
+) -> bool {
     state.window(window.as_str()).is_some_and(|listed| {
         let private = listed.kind == WindowKind::Incognito || listed.profile_id.is_incognito();
         matches!(
@@ -838,6 +842,7 @@ mod tests {
                 "https://secret-group.example",
             )],
             tab_ids: None,
+            closed_tab_ids: Vec::new(),
             nested: Vec::new(),
             window_id: WindowId::new("w2"),
             index: 0,

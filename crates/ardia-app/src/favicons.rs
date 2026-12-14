@@ -203,6 +203,7 @@ pub struct IconEntry {
 }
 
 pub const MAX_INKED_ICONS: usize = 256;
+pub const DARK_CONTRAST_INK: [u8; 4] = [240, 240, 240, 255];
 
 pub fn is_white_template(theme: IconTheme) -> bool {
     matches!(theme, IconTheme::Template { mean, .. } if mean.luminance() > ardia_theme::icon_theme::NEAR_WHITE_LUMINANCE)
@@ -313,15 +314,21 @@ pub fn prepare(bytes: &[u8]) -> Option<IconEntry> {
             if mean.luminance() < ardia_theme::icon_theme::NEAR_BLACK_LUMINANCE
                 && raster.pixels().any(|pixel| pixel[3] == 0) =>
         {
-            ink_image(&raster, [240, 240, 240, 255])
+            ink_image(&raster, DARK_CONTRAST_INK)
         }
         _ => None,
     };
-    if dark_contrast.is_some() {
+    if let Some(contrast) = &dark_contrast {
         ardia_telemetry::counts::count("favicon_dark_contrast_assets");
+        ardia_ui::primitives::favicon::remember_favicon_tone(
+            contrast,
+            &inked_raster(&raster, DARK_CONTRAST_INK),
+        );
     }
+    let image = Image::from_bytes(ImageFormat::Png, png_bytes);
+    ardia_ui::primitives::favicon::remember_favicon_tone(&image, &raster);
     Some(IconEntry {
-        image: Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes)),
+        image: Arc::new(image),
         theme,
         dark_contrast,
         template: is_white_template(theme).then(|| Arc::new(raster)),

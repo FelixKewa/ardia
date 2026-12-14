@@ -17,6 +17,7 @@ pub const PAGE_FADE_START: f32 = 1.0;
 pub const PAGE_FADE_DURATION: f32 = 2.0;
 const FRAME: Duration = Duration::from_nanos(16_666_667);
 const EARLY: Duration = Duration::from_micros(4_167);
+#[cfg(target_os = "macos")]
 const RENDERED_AHEAD: usize = 2;
 
 pub fn shader_time(index: u32) -> f32 {
@@ -66,6 +67,7 @@ impl Clip {
         (reel.frames.front().cloned().unwrap_or_default(), late)
     }
 
+    #[cfg(target_os = "macos")]
     fn wait_for_room(&self) -> bool {
         let mut reel = self.reel.lock();
         while !reel.cancelled && reel.frames.len() > RENDERED_AHEAD {
@@ -79,7 +81,7 @@ impl Clip {
         self.changed.notify_all();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     fn wait_for_next_frame(&self, deadline: Instant) -> bool {
         let mut reel = self.reel.lock();
         loop {
@@ -122,6 +124,7 @@ impl Drop for Running {
 }
 
 struct Job {
+    #[cfg(target_os = "macos")]
     request: PowerUpRequest,
     clip: Arc<Clip>,
 }
@@ -166,7 +169,7 @@ pub fn frame(request: &PowerUpRequest) -> Option<PowerUpFrame> {
     frame_at(request, Instant::now())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 fn wait_for_next_frame(key: &str, deadline: Instant) -> bool {
     let clip = PLAYER
         .lock()
@@ -184,6 +187,7 @@ fn frame_at(request: &PowerUpRequest, now: Instant) -> Option<PowerUpFrame> {
             drop(previous);
             let clip = Arc::new(Clip::default());
             if !start(Job {
+                #[cfg(target_os = "macos")]
                 request: request.clone(),
                 clip: Arc::clone(&clip),
             }) {
@@ -226,7 +230,7 @@ fn start(job: Job) -> bool {
     true
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 static RENDERERS_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(target_os = "macos")]

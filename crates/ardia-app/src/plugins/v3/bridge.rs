@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, TryRecvError};
@@ -15,9 +15,8 @@ use super::bridge_shim::BridgeConfig;
 
 pub const MAX_CLIENTS: usize = 8;
 pub const MAX_WAITING: usize = 32;
-pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+pub use ardia_webkit::plugin_bridge::{MAX_MESSAGE_BYTES, MAX_TOPIC_BYTES};
 pub const MAX_QUEUE_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_TOPIC_BYTES: usize = 128;
 pub const AUTH_WINDOW: Duration = Duration::from_secs(3);
 pub const READ_WAIT: Duration = Duration::from_millis(40);
 pub const ACCEPT_WAIT: Duration = Duration::from_millis(100);
@@ -350,11 +349,17 @@ fn evict_oldest(waiting: &mut BTreeMap<u64, (Instant, TcpStream)>) {
     }
 }
 
+pub(super) fn accept_blocking(listener: &TcpListener) -> Option<(TcpStream, SocketAddr)> {
+    let (stream, peer) = listener.accept().ok()?;
+    stream.set_nonblocking(false).ok()?;
+    Some((stream, peer))
+}
+
 fn accept_all(listener: &TcpListener, shared: &Arc<Shared>) {
     let _ = listener.set_nonblocking(true);
     while !shared.closed.load(Ordering::Acquire) {
         expire(shared);
-        let Ok((stream, peer)) = listener.accept() else {
+        let Some((stream, peer)) = accept_blocking(listener) else {
             std::thread::sleep(ACCEPT_WAIT);
             continue;
         };

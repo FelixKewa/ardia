@@ -1,15 +1,15 @@
 import { useMemo, type ReactNode } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Press } from "./Press";
+import { StyleSheet, Text, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, { cancelAnimation, runOnJS, useAnimatedStyle, useSharedValue, withSpring, withTiming } from "react-native-reanimated";
 import { rowDeletes, rowOffset } from "../../lib/sheetDrag";
 import { haptic, prepareHaptic } from "../../state/app/haptics";
 import { useReduceMotion } from "./contrast";
-import { tabsMotion } from "./motion";
+import { motionTokens, tabsMotion, velocityTowards } from "./motion";
 import { Symbol } from "./Symbol";
 import { useTheme } from "./theme";
 import { font, ink, space, swipeDeleteLayout } from "./tokens";
-import { usePressStyle } from "./pressFeedback";
 
 export function SwipeToDelete({ onDelete, revealsOnly = false, children }: { onDelete: () => void; revealsOnly?: boolean; children: ReactNode }) {
   const theme = useTheme();
@@ -52,7 +52,7 @@ export function SwipeToDelete({ onDelete, revealsOnly = false, children }: { onD
           if (revealsOnly) {
             const target = offset < -swipeDeleteLayout.revealWidth / 2 ? -swipeDeleteLayout.revealWidth : 0;
             committedX.value = target;
-            const velocity = x.value === target ? 0 : event.velocityX;
+            const velocity = velocityTowards(x.value, target, event.velocityX);
             x.value = reduceMotion ? target : withSpring(target, { ...tabsMotion.settle, velocity, overshootClamping: true });
             return;
           }
@@ -63,7 +63,7 @@ export function SwipeToDelete({ onDelete, revealsOnly = false, children }: { onD
               flying.value = false;
               runOnJS(onDelete)();
             } else {
-              x.value = withTiming(-width.value, { duration: tabsMotion.flyAway }, (finished) => {
+              x.value = withSpring(-width.value, { ...motionTokens.move, velocity: Math.min(event.velocityX, 0), overshootClamping: true }, (finished) => {
                 flying.value = false;
                 if (finished) runOnJS(onDelete)();
               });
@@ -85,7 +85,6 @@ export function SwipeToDelete({ onDelete, revealsOnly = false, children }: { onD
   );
   const row = useAnimatedStyle(() => ({ transform: [{ translateX: x.value }] }));
   const under = useAnimatedStyle(() => ({ opacity: x.value < 0 ? 1 : 0 }));
-  const revealStyle = usePressStyle("text", { style: styles.reveal });
   return (
     <GestureDetector gesture={swipe}>
       <View
@@ -95,7 +94,7 @@ export function SwipeToDelete({ onDelete, revealsOnly = false, children }: { onD
       >
         <Animated.View style={[StyleSheet.absoluteFill, styles.under, { backgroundColor: theme.destructive }, under]} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
           {revealsOnly ? (
-            <Pressable
+            <Press kind="text"
               onPress={() => {
                 if (flying.value) return;
                 flying.value = true;
@@ -110,10 +109,10 @@ export function SwipeToDelete({ onDelete, revealsOnly = false, children }: { onD
                   });
                 }
               }}
-              style={revealStyle}
+              style={styles.reveal}
             >
               <Text style={styles.revealText}>Delete</Text>
-            </Pressable>
+            </Press>
           ) : (
             <Symbol name="trash" size={swipeDeleteLayout.glyph} color={ink.white} />
           )}
@@ -126,6 +125,6 @@ export function SwipeToDelete({ onDelete, revealsOnly = false, children }: { onD
 
 const styles = StyleSheet.create({
   under: { alignItems: "flex-end", justifyContent: "center", paddingHorizontal: space.xl },
-  reveal: { position: "absolute", right: 0, top: 0, bottom: 0, width: swipeDeleteLayout.revealWidth, alignItems: "center", justifyContent: "center" },
+  reveal: { position: "absolute", right: 0, top: 0, bottom: 0, height: "100%", width: swipeDeleteLayout.revealWidth, alignItems: "center", justifyContent: "center" },
   revealText: { ...font.body, color: ink.white, fontWeight: "600" },
 });

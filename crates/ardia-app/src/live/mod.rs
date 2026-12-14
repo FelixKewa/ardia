@@ -1502,11 +1502,6 @@ impl LiveHub {
         self.close_completed_tabs_with(&live, Some(folder), allow_item);
     }
 
-    pub fn close_completed_tabs(&self) {
-        let live = self.snapshot();
-        self.close_completed_tabs_with(&live, None, |_| true);
-    }
-
     fn close_completed_tabs_with(
         &self,
         live: &LiveState,

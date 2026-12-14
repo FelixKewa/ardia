@@ -18,17 +18,22 @@ public final class PhoneSystemLinks {
 
   public let defaultBrowser = DefaultBrowserStatus(defaults: .standard, asksSystem: true)
 
-  var sink: (([String: Any]) -> Void)? {
+  var sink: (([String: Any]) -> Bool)? {
     didSet { flush() }
   }
 
   private var queued: [[String: Any]] = []
+  private var recentOpens = RecentOpens()
 
   @discardableResult
   public func receive(url: URL) -> Bool {
     guard SystemInputLimits.fitsLink(url.absoluteString) else { return false }
     if let link = SystemLink(url) {
-      deliver(Self.payload(link, source: SystemLinkKey.isSigned(url, by: SystemLinkKey.shared) ? "extension" : "system"))
+      let key = SystemLinkKey.shared
+      let signed = SystemLinkKey.isSigned(url, by: key)
+      let shareOpenID = signed ? ShareOpenHandoff.requestID(url) : nil
+      let source = shareOpenID != nil ? "share" : (signed ? "extension" : "system")
+      deliver(Self.payload(link, source: source), shareOpenID: shareOpenID)
       return true
     }
     guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
@@ -86,17 +91,36 @@ public final class PhoneSystemLinks {
   }
 
   func takeInitial() -> [String: Any]? {
-    queued.isEmpty ? nil : queued.removeFirst()
+    guard !queued.isEmpty else { return nil }
+    return queued.removeFirst()
+  }
+
+  func acknowledgeOpen(_ id: UUID) {
+    recentOpens.acknowledge(id, now: .now, store: SystemStore.shared)
   }
 
   private func drainInbox() {
     guard let store = SystemStore.shared else { return }
-    for url in store.takeOpenInbox() {
-      deliver(["kind": "open", "url": url.absoluteString, "source": "share"])
+    recentOpens.retryCleanup(in: store)
+    for item in store.pendingShareOpens() {
+      guard let url = item.url else { continue }
+      deliver(["kind": "open", "url": url, "source": "share"], shareOpenID: item.id)
+    }
+    for item in store.pendingShareAdds() {
+      guard let url = item.url else { continue }
+      if queued.contains(where: { $0["key"] as? String == item.id.uuidString }) { continue }
+      var payload: [String: Any] = ["kind": "add", "url": url, "title": item.title, "key": item.id.uuidString, "source": "share"]
+      if let space = item.spaceId { payload["space"] = space }
+      deliver(payload)
     }
   }
 
-  private func deliver(_ payload: [String: Any]) {
+  private func deliver(_ payload: [String: Any], shareOpenID: UUID? = nil) {
+    var payload = payload
+    if let shareOpenID {
+      guard recentOpens.begin(shareOpenID, now: .now, store: SystemStore.shared) else { return }
+      payload["shareOpenId"] = shareOpenID.uuidString
+    }
     if PhoneTestBuild.flag("ArdiaLogSystemLinks"),
        let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
       NSLog("ARDIA_SYSTEM_LINK %@", String(decoding: data, as: UTF8.self))
@@ -107,7 +131,13 @@ public final class PhoneSystemLinks {
 
   private func flush() {
     guard let sink else { return }
-    while !queued.isEmpty { sink(queued.removeFirst()) }
+    while !queued.isEmpty {
+      let next = queued.removeFirst()
+      guard sink(next) else {
+        queued.insert(next, at: 0)
+        return
+      }
+    }
   }
 
   static func payload(_ link: SystemLink, source: String) -> [String: Any] {
@@ -144,7 +174,11 @@ public final class SystemModule: Module {
 
     OnStartObserving {
       onMain {
-        PhoneSystemLinks.shared.sink = { [weak self] link in self?.sendEvent("onSystemLink", link) }
+        PhoneSystemLinks.shared.sink = { [weak self] link in
+          guard let self else { return false }
+          sendEvent("onSystemLink", link)
+          return true
+        }
       }
     }
 
@@ -218,6 +252,16 @@ public final class SystemModule: Module {
     Function("launchInterfaceDrawn") { () in
       DispatchQueue.main.async { MainActor.assumeIsolated { LaunchBackdrop.interfaceDrawn() } }
     }
+
+    Function("acknowledgeShareAdd") { (id: String) -> Bool in
+      guard let id = UUID(uuidString: id) else { return false }
+      return SystemStore.shared?.acknowledgeShareAdd(id) == true
+    }
+
+    AsyncFunction("acknowledgeOpen") { (id: String) in
+      guard let id = UUID(uuidString: id) else { return }
+      MainActor.assumeIsolated { PhoneSystemLinks.shared.acknowledgeOpen(id) }
+    }.runOnQueue(.main)
 
     AsyncFunction("initialLink") { () -> [String: Any]? in
       MainActor.assumeIsolated { PhoneSystemLinks.shared.takeInitial() }

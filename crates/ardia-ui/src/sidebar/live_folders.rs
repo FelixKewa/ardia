@@ -1,5 +1,6 @@
 pub mod rows;
 
+use crate::sidebar::group_list::panel::now_millis;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -29,6 +30,7 @@ use crate::sidebar::group_list::{
     FoldMember, GROUP_INNER_RADIUS, GroupBlock, TITLE_GAP, TITLE_TRAILING, folder_or_icon,
     group_surface, group_title_color,
 };
+use crate::sidebar::motion_clock;
 use crate::sidebar::row_look;
 use crate::sidebar::tab_row::{row_id, tab_row};
 use crate::window::chrome::Chrome;
@@ -319,9 +321,9 @@ impl RenderOnce for CompletingRow {
             .default_global::<LiveClock>()
             .first_seen
             .entry(self.key)
-            .or_insert_with(Instant::now);
+            .or_insert_with(motion_clock::now);
         let delay = Duration::from_millis(rows::COMPLETION_MS - 420);
-        let elapsed = start.elapsed();
+        let elapsed = motion_clock::since(start);
         let fold = if elapsed <= delay {
             1.0
         } else {
@@ -352,8 +354,8 @@ impl RenderOnce for PoppingIcon {
             .default_global::<LiveClock>()
             .first_seen
             .entry((format!("pop:{}", self.key.0), self.key.1))
-            .or_insert_with(Instant::now);
-        let t = start.elapsed().as_secs_f64() / (ICON_POP_MS as f64 / 1000.0);
+            .or_insert_with(motion_clock::now);
+        let t = motion_clock::since(start).as_secs_f64() / (ICON_POP_MS as f64 / 1000.0);
         if t < 1.0 {
             window.request_animation_frame();
         }
@@ -1181,12 +1183,6 @@ fn header(x: &Ctx) -> AnyElement {
         .into_any_element()
 }
 
-fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
-
 pub fn live_folder_block(
     c: &Chrome,
     folder: &Folder,
@@ -1298,35 +1294,24 @@ pub fn live_folder_block(
     .into_any_element()
 }
 
-#[derive(Clone, Default)]
+#[derive(Debug, Default)]
 pub struct LiveFeed {
+    pub(crate) source: std::sync::Weak<ardia_state::live::LiveState>,
     pub folders: Vec<(Folder, FolderData)>,
 }
 
-thread_local! {
-    static FEED: std::cell::RefCell<LiveFeed> = std::cell::RefCell::new(LiveFeed::default());
+impl PartialEq for LiveFeed {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
 }
 
-thread_local! {
-    static FEED_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+fn folders<'a>(c: &Chrome<'a>) -> &'a [(Folder, FolderData)] {
+    c.ui.live_feed.as_ref().map_or(&[], |feed| &feed.folders)
 }
 
-pub fn publish(feed: LiveFeed) {
-    FEED.with(|cell| *cell.borrow_mut() = feed);
-    FEED_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
-}
-
-pub fn has_folders(profile: &ardia_state::ProfileId) -> bool {
-    FEED.with(|cell| {
-        cell.borrow()
-            .folders
-            .iter()
-            .any(|(f, _)| &f.profile_id == profile)
-    })
-}
-
-fn feed_generation() -> u64 {
-    FEED_GENERATION.with(std::cell::Cell::get)
+pub fn has_folders(c: &Chrome, profile: &ardia_state::ProfileId) -> bool {
+    folders(c).iter().any(|(f, _)| &f.profile_id == profile)
 }
 
 pub fn pinned_list(
@@ -1336,14 +1321,13 @@ pub fn pinned_list(
     (key, handle): (&str, &gpui::ScrollHandle),
     viewport_hint: f32,
 ) -> Option<(AnyElement, bool)> {
-    let feed = FEED.with(|cell| cell.borrow().clone());
+    let folders = folders(c);
     let entries: Vec<(String, usize)> = pinned
         .iter()
         .enumerate()
         .map(|(i, e)| (entry_anchor(e, c.state), i))
         .collect();
-    let shown: Vec<(Folder, usize)> = feed
-        .folders
+    let shown: Vec<(Folder, usize)> = folders
         .iter()
         .enumerate()
         .filter(|(_, (f, _))| &f.profile_id == profile)
@@ -1356,7 +1340,7 @@ pub fn pinned_list(
         None => false,
         Some(tab) if slot < pinned.len() => pinned[slot].tab_ids().contains(&tab.id),
         Some(tab) => tab.live_item.as_ref().is_some_and(|live| {
-            feed.folders
+            folders
                 .get(usize::MAX - slot)
                 .is_some_and(|(folder, _)| folder.id == live.folder_id)
         }),
@@ -1365,14 +1349,14 @@ pub fn pinned_list(
     let trailing: HashSet<usize> = placed[tail_from..].iter().copied().collect();
     let slots: Vec<usize> = placed
         .into_iter()
-        .filter(|slot| *slot < pinned.len() || feed.folders.get(usize::MAX - slot).is_some())
+        .filter(|slot| *slot < pinned.len() || folders.get(usize::MAX - slot).is_some())
         .filter(|slot| !folded || kept(*slot))
         .collect();
     if slots.is_empty() {
         return None;
     }
     let pinned_end_at = slots.iter().position(|slot| trailing.contains(slot));
-    let sink = crate::live::feed::sink_for(&c.window.id, c.emit);
+    let sink = crate::live::feed::sink_for(&c.window.id, c.emit, c.host);
     let window = c.window.id.as_str();
     let everything = crate::sidebar::drag::needs_every_row(window);
     let moving = crate::sidebar::motion_rows(c);
@@ -1385,7 +1369,7 @@ pub fn pinned_list(
                     crate::sidebar::model::entry_height(c.state, window, &pinned[slot]),
                 )
             } else {
-                let folder = &feed.folders[usize::MAX - slot].0;
+                let folder = &folders[usize::MAX - slot].0;
                 crate::primitives::virtual_list::VirtualItem::new(
                     SharedString::from(format!("live:{}", folder.id)),
                     ardia_theme::layout::sidebar::row_height(),
@@ -1414,14 +1398,14 @@ pub fn pinned_list(
             if slot < pinned.len() {
                 crate::sidebar::group_list::entry(c, &pinned[slot])
             } else {
-                let (folder, data) = &feed.folders[usize::MAX - slot];
+                let (folder, data) = &folders[usize::MAX - slot];
                 let folder = folder.clone();
                 let data = data.clone();
                 let sink = Rc::clone(&sink);
                 let block = crate::window::parts::sidebar_part(
                     c,
                     SharedString::from(format!("live-folder:{}", folder.id)),
-                    feed_generation().wrapping_mul(1 << 40) ^ (now_millis() / 1000) as u64,
+                    (now_millis() / 1000) as u64,
                     crate::sidebar::tab_row::list_in_motion(c),
                     move |c| live_folder_block(c, &folder, &data, &sink),
                 );
@@ -1488,10 +1472,7 @@ mod ui_tests {
             }),
             ..FolderData::default()
         };
-        publish(LiveFeed {
-            folders: vec![(f, data)],
-        });
-        let browser = Browser::open(cx);
+        let browser = Browser::open_with(cx, |host| host.set_live_folder(f, data));
         browser.redraw(cx);
         assert!(browser.bounds(cx, "live-folder-header").is_some());
         browser.host.take_calls();
@@ -1502,7 +1483,6 @@ mod ui_tests {
                 collapsed: true
             }
         )));
-        publish(LiveFeed::default());
     }
 
     #[gpui::test]
@@ -1565,20 +1545,27 @@ mod ui_tests {
                     cx,
                 )
             })
-            .expect("the second window opens");
+            .expect("the second window opens")
+            .downcast::<crate::window::browser_window::BrowserWindowView>()
+            .expect("a browser window");
         cx.run_until_parked();
         first.redraw(cx);
-        let generation = feed_generation();
+        let feed = first.view(cx, |view| {
+            view.ui().live_feed.clone().expect("the first feed")
+        });
         for _ in 0..3 {
             first.redraw(cx);
-            let _ = second.update(cx, |_, window, _| window.refresh());
+            second
+                .update(cx, |_, window, _| window.refresh())
+                .expect("the second window");
             cx.run_until_parked();
         }
-        assert_eq!(
-            feed_generation(),
-            generation,
-            "drawing another window doesn't republish the same live data"
-        );
+        let other = second
+            .read_with(cx, |view, _| {
+                view.ui().live_feed.clone().expect("the second feed")
+            })
+            .expect("the second window");
+        assert!(std::sync::Arc::ptr_eq(&feed, &other));
         first.host.take_calls();
         first.click(cx, "live-item-row");
         let opened: Vec<_> = first
@@ -1598,6 +1585,5 @@ mod ui_tests {
             vec![first.window.clone()],
             "a click in the first window opens the item in the first window"
         );
-        publish(LiveFeed::default());
     }
 }

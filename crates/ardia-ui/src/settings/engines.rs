@@ -1,8 +1,8 @@
 use crate::primitives::a11y::Accessible;
 use crate::scale::px;
 use ardia_state::engines::{
-    PROTECTED_VIDEO_SITES, RECOMMENDED_ENGINE, default_engine, engine_mode_footer, engine_name,
-    rule_site_from_input, site_label, streaming_sites_description, with_website_engine,
+    RECOMMENDED_ENGINE, default_engine, engine_mode_footer, engine_name, rule_site_from_input,
+    site_label, streaming_sites_description, with_website_engine,
 };
 use ardia_state::model::PageEngine;
 use ardia_state::settings::{EngineMode, Settings, SettingsPatch};
@@ -659,11 +659,6 @@ fn done_button(view: &SettingsWindowView, id: &'static str) -> AnyElement {
     )
 }
 
-fn dismiss(view: &SettingsWindowView) -> impl Fn(&mut Window, &mut gpui::App) + 'static {
-    let close = view.emit.clone();
-    move |window, cx| close.send(close_msg(), window, cx)
-}
-
 pub fn rule_sheet(
     view: &SettingsWindowView,
     site: Option<&str>,
@@ -683,7 +678,7 @@ pub fn rule_sheet(
         )
     });
     Dialog::sheet("engine-rule-sheet", SheetSize::M, &p)
-        .on_dismiss(dismiss(view))
+        .on_dismiss(view.emit.dismiss(close_msg()))
         .child(dialog_title(
             if site.is_some() {
                 "Edit Rule"
@@ -837,14 +832,6 @@ pub fn passkey_button(access: PasskeyAccess) -> Option<&'static str> {
     }
 }
 
-pub fn passkey_description(entitled: bool) -> &'static str {
-    if entitled {
-        PASSKEYS_AUTHORIZED
-    } else {
-        PASSKEYS_WAITING
-    }
-}
-
 pub fn passkey_row(
     view: &SettingsWindowView,
     id: &'static str,
@@ -897,7 +884,7 @@ pub fn differ_sheet(view: &SettingsWindowView) -> AnyElement {
         ),
     ];
     Dialog::sheet("engines-differ-sheet", SheetSize::L, &p)
-        .on_dismiss(dismiss(view))
+        .on_dismiss(view.emit.dismiss(close_msg()))
         .child(dialog_title(
             "How engines differ",
             Some(SharedString::new_static(
@@ -973,7 +960,7 @@ pub fn limits_sheet(view: &SettingsWindowView) -> AnyElement {
             }))
     });
     Dialog::sheet("webkit-limits-sheet", SheetSize::L, &p)
-        .on_dismiss(dismiss(view))
+        .on_dismiss(view.emit.dismiss(close_msg()))
         .child(dialog_title(ABOUT_ENGINES_TITLE, None, None, &p))
         .child(
             div()
@@ -1001,10 +988,6 @@ pub fn limits_sheet(view: &SettingsWindowView) -> AnyElement {
             &p,
         ))
         .into_any_element()
-}
-
-pub fn protected_video_sites() -> &'static [&'static str] {
-    PROTECTED_VIDEO_SITES
 }
 
 #[cfg(test)]
@@ -1097,7 +1080,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Chromium (recommended)", "WebKit"]
         );
-        assert_eq!(passkey_description(false), PASSKEYS_WAITING);
         let access = |status| PasskeyAccess {
             entitled: true,
             status,
@@ -1127,6 +1109,6 @@ mod tests {
         );
         assert_eq!(passkey_button(access(PasskeyStatus::Authorized)), None);
         assert_eq!(passkey_button(PasskeyAccess::default()), None);
-        assert_eq!(protected_video_sites().len(), 33);
+        assert_eq!(ardia_state::engines::PROTECTED_VIDEO_SITES.len(), 33);
     }
 }

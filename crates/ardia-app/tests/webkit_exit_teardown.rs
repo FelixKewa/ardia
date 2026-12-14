@@ -1,3 +1,5 @@
+mod common;
+
 #[cfg(not(target_os = "macos"))]
 fn main() {}
 
@@ -32,6 +34,8 @@ mod macos {
     use objc2::{MainThreadMarker, class, msg_send};
     use objc2_foundation::{NSString, NSURL, NSURLRequest};
     use objc2_web_kit::{WKNavigationActionPolicy, WKWebView, WKWebpagePreferences};
+
+    use crate::common::native::pump;
 
     const CHILD_SCRATCH: &str = "ARDIA_WEBKIT_EXIT_TEARDOWN_SCRATCH";
     const CHILD_SCENARIO: &str = "ARDIA_WEBKIT_EXIT_TEARDOWN_SCENARIO";
@@ -164,15 +168,6 @@ mod macos {
             STILL_OBSERVED_AFTER_EXIT
         };
         unsafe { _exit(status) }
-    }
-
-    fn pump(slice: Duration) {
-        unsafe {
-            let run_loop: *mut AnyObject = msg_send![class!(NSRunLoop), currentRunLoop];
-            let until: *mut AnyObject =
-                msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: slice.as_secs_f64()];
-            let _: () = msg_send![run_loop, runUntilDate: until];
-        }
     }
 
     fn spec(tab: &TabId) -> PageSpec {

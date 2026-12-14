@@ -1323,10 +1323,6 @@ impl EventSubscription {
         }
     }
 
-    pub fn clear_wake_hook(&self) {
-        *self.queue.hook.lock() = None;
-    }
-
     pub fn set_tap(&self, tap: impl Fn(&EngineEvent) + Send + Sync + 'static) {
         *self.queue.tap.lock() = Some(Arc::new(tap));
     }

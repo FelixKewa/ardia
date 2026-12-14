@@ -4,9 +4,9 @@ use std::rc::Rc;
 
 use ardia_state::docks::{DockEdge, valid_panel_id};
 use gpui::{
-    AnyElement, AnyView, App, Bounds, Element, ElementId, Global, GlobalElementId,
-    InspectorElementId, InteractiveElement, IntoElement, LayoutId, ParentElement, Pixels,
-    SharedString, Styled, Window, div,
+    AnyElement, AnyView, App, Bounds, Element, Global, GlobalElementId, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, ParentElement, Pixels, SharedString, Styled, Window,
+    div,
 };
 
 macro_rules! slots {
@@ -1301,14 +1301,6 @@ impl Element for Portal {
     type RequestLayoutState = ();
     type PrepaintState = Option<gpui::CaughtPrepaintToken>;
 
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -1418,14 +1410,6 @@ impl Element for NativeSlot {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -1491,14 +1475,6 @@ pub fn tracked(child: AnyElement, mounted: Rc<Cell<bool>>) -> AnyElement {
 impl Element for Tracked {
     type RequestLayoutState = ();
     type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
 
     fn request_layout(
         &mut self,

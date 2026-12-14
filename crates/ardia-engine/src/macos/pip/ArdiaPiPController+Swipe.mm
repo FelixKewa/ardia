@@ -17,6 +17,7 @@ static NSPoint gSwipeTravel;
 + (void)abandonSwipeOn:(NSWindow *)window {
   if (!window) return;
   if (gSwipeWindow == window) gSwipeWindow = nil;
+  if (gSwipeMomentum == window) gSwipeMomentum = nil;
   [[self forWindow:window] abandonSwipe];
 }
 
@@ -31,7 +32,7 @@ static NSPoint gSwipeTravel;
       }
   }
   ArdiaPiPController *controller = window ? [self forWindow:window] : nil;
-  return controller && window.visible ? controller : nil;
+  return controller.acceptsInput ? controller : nil;
 }
 
 + (BOOL)handleSwipe:(NSEvent *)event {

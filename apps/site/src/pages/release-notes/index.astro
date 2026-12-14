@@ -113,7 +113,6 @@ const jsonLd = [
     <section class="masthead" aria-labelledby="notes-title">
       <div class="wrap mast-grid">
         <div class="mast-copy">
-          <p class="label kicker">Release notes</p>
           <h1 class="poster title" id="notes-title">
             <span class="visually-hidden">Ardia release notes: </span>Fresh <br />paint.
           </h1>
@@ -122,7 +121,6 @@ const jsonLd = [
           </p>
         </div>
         <a class="newest" href={`#${latest.version}`}>
-          <span class="label newest-tag">Latest, {dayMonth.format(latest.date)}</span>
           <span class="poster newest-version">{latest.version}</span>
           <span class="newest-headline">{latest.headline}</span>
         </a>
@@ -247,7 +245,6 @@ const jsonLd = [
 
     <section class="end paint edge" data-paint="sundown" aria-labelledby="end-title">
       <div class="wrap end-inner">
-        <p class="label kicker">0.1.0 was the first</p>
         <h2 class="poster end-title" id="end-title">That’s all of them.</h2>
         <p class="end-line">Download Ardia for Mac and try it yourself.</p>
         <DownloadButton location="release_notes" class="not-phone sun-btn" />
@@ -322,9 +319,6 @@ const jsonLd = [
       rotate: 0deg;
       translate: 0 -2px;
     }
-  }
-  .newest-tag {
-    color: var(--ink-2);
   }
   .newest-version {
     font-size: clamp(3rem, 2rem + 3vw, 5.4rem);

@@ -103,11 +103,13 @@ extension PageView {
       let automatic = UIScrollEdgeEffect.Style.automatic
       if scrollView.topEdgeEffect.style !== automatic { scrollView.topEdgeEffect.style = automatic }
       if scrollView.bottomEdgeEffect.style !== automatic { scrollView.bottomEdgeEffect.style = automatic }
+      if scrollView.bottomEdgeEffect.isHidden { scrollView.bottomEdgeEffect.isHidden = false }
       return
     }
     let soft = UIScrollEdgeEffect.Style.soft
     if scrollView.topEdgeEffect.style !== soft { scrollView.topEdgeEffect.style = soft }
     if scrollView.bottomEdgeEffect.style !== soft { scrollView.bottomEdgeEffect.style = soft }
+    if !scrollView.bottomEdgeEffect.isHidden { scrollView.bottomEdgeEffect.isHidden = true }
     guard !parked, !primed, let window else {
       detachScrollEdges()
       return

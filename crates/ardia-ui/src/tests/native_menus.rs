@@ -1,39 +1,13 @@
-use ardia_state::{Action, BrowserState, TabId};
+use ardia_state::{Action, TabId};
 use gpui::{TestAppContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, remove_default_containers, window_of};
 use crate::host::NativeMenuItem;
 use crate::mock::HostCall;
 use crate::msg::{MenuTarget, Msg};
 use crate::popovers::context_menu::{MenuEntry, MenuItem, key_equivalent, native_menu};
 use crate::popovers::menu_items::tab_or_selection;
 use crate::sidebar::overflow_menu::overflow_menu;
-
-fn remove_default_containers(browser: &Browser, cx: &mut TestAppContext) {
-    let profile = browser.state().profile_order[0].clone();
-    let containers = browser
-        .state()
-        .profile(profile.as_str())
-        .expect("profile")
-        .containers
-        .clone();
-    for container in containers {
-        browser.act(
-            cx,
-            Action::DeleteContainer {
-                profile: profile.clone(),
-                container: container.id,
-            },
-        );
-    }
-}
-
-fn window_of(browser: &Browser, state: &BrowserState) -> ardia_state::windows::BrowserWindow {
-    state
-        .window(browser.window.as_str())
-        .map(|w| w.as_ref().clone())
-        .expect("window")
-}
 
 fn find<'a>(items: &'a [NativeMenuItem], title: &str) -> &'a NativeMenuItem {
     items
@@ -333,7 +307,7 @@ fn the_shown_tabs_native_menu_matches_the_old_reference_dump(cx: &mut TestAppCon
         "Duplicate [plus.square.on.square]",
         "Open in Split View [rectangle.split.2x1] ⌃⇧=",
         "Mute Tab [speaker.slash]",
-        "Mute Site [speaker.slash] ⌥ (alt)",
+        "Mute Site [speaker.slash]",
         "---",
         "Pin Tab [pin] ⌥⇧⌘D",
         "Move to [arrow.up.forward.square] ›",
@@ -380,6 +354,50 @@ fn deep(entries: &[MenuEntry]) -> Vec<String> {
     lines
 }
 
+fn mute_rows(browser: &Browser, tab: &TabId) -> Vec<String> {
+    let state = browser.state();
+    deep(&tab_or_selection(&state, &window_of(browser, &state), tab))
+        .into_iter()
+        .filter(|line| !line.ends_with("(alt)"))
+        .filter_map(|line| line.split(" [").next().map(str::to_owned))
+        .filter(|title| {
+            ["Mute Tab", "Unmute Tab", "Mute Site", "Unmute Site"].contains(&title.as_str())
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn the_tab_menu_shows_mute_tab_and_mute_site_side_by_side(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let tab = browser.new_tab(cx, "https://www.music.test/a");
+    assert_eq!(mute_rows(&browser, &tab), ["Mute Tab", "Mute Site"]);
+    browser.act(
+        cx,
+        Action::SetMuted {
+            tab: tab.clone(),
+            muted: true,
+        },
+    );
+    assert_eq!(mute_rows(&browser, &tab), ["Unmute Tab", "Mute Site"]);
+    browser.act(
+        cx,
+        Action::SetSiteMuted {
+            tab: tab.clone(),
+            muted: true,
+        },
+    );
+    assert_eq!(mute_rows(&browser, &tab), ["Unmute Site"]);
+    let other = browser.new_tab(cx, "https://music.test/b");
+    assert_eq!(mute_rows(&browser, &other), ["Unmute Site"]);
+}
+
+#[gpui::test]
+fn a_page_without_a_host_offers_only_mute_tab(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let tab = browser.new_tab(cx, "about:blank");
+    assert_eq!(mute_rows(&browser, &tab), ["Mute Tab"]);
+}
+
 #[gpui::test]
 fn exit_picture_in_picture_joins_the_quick_actions_while_a_video_floats(cx: &mut TestAppContext) {
     use crate::popovers::menu_items::tab_or_selection_full;
@@ -415,7 +433,7 @@ fn exit_picture_in_picture_joins_the_quick_actions_while_a_video_floats(cx: &mut
         .iter()
         .position(|l| l == "Exit Picture in Picture [pip.exit]")
         .expect("the row is there");
-    assert_eq!(lines[at - 1], "Mute Site [speaker.slash] ⌥ (alt)");
+    assert_eq!(lines[at - 1], "Mute Site [speaker.slash]");
     assert_eq!(lines[at + 1], "---");
 }
 
@@ -565,7 +583,7 @@ fn a_top_apps_tile_matches_the_old_reference_dump(cx: &mut TestAppContext) {
         "Copy Link as Markdown [link] ⌥ (alt)",
         "Duplicate [plus.square.on.square]",
         "Mute Tab [speaker.slash]",
-        "Mute Site [speaker.slash] ⌥ (alt)",
+        "Mute Site [speaker.slash]",
         "---",
         "Unpin from Top Apps [pin.slash]",
         "Move to [arrow.up.forward.square] ›",

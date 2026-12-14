@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from "react-native";
+import { StyleSheet, Text, View, type LayoutChangeEvent } from "react-native";
 import { withAlpha } from "../../lib/color";
 import { linearGradientCss } from "../../lib/gradient";
 import { barIsDark } from "../../lib/pageTone";
@@ -7,7 +7,7 @@ import { BAR_MATCH_WORDS, barMatchOffered, INTERFACE_STYLE_NAMES, INTERFACE_STYL
 import { setInterfaceStyle } from "../../state/settings/actions";
 import { useChromeStyle } from "../../state/settings/appearance";
 import { usePreferences } from "../../state/settings/hooks";
-import { capsule, font, FrostSource, GlassPrivacy, GlassSource, PlateInk, smoothCorners, Symbol, useDesign, useProfileLook, useTheme } from "../ui";
+import { capsule, font, FrostSource, GlassPrivacy, GlassSource, PlateInk, smoothCorners, Symbol, useDesign, useProfileLook, useTheme, Press } from "../ui";
 import { APPEARANCE_PREVIEW_FROST, APPEARANCE_PREVIEW_WORDS, appearancePreviewInk, appearancePreviewLayout as L, stylePictureInk, stylePictureLayout as P } from "./appearancePreviewTokens";
 import { ChromeGlass } from "../browsing/ChromeGlass";
 import { GLASS_CLARITY_WORDS, glassClarityText, useGlassClarityOffer } from "./glassClarity";
@@ -114,14 +114,14 @@ function StylePicture({ choice, selected, disabled }: { choice: InterfaceStyleCh
   const glass = choice === "glass";
   const name = INTERFACE_STYLE_NAMES[choice];
   return (
-    <Pressable
+    <Press kind="icon"
       testID={`interfaceStyle:${choice}`}
       accessibilityRole="radio"
       accessibilityLabel={name}
       accessibilityState={{ selected, checked: selected, ...(disabled ? { disabled } : {}) }}
       disabled={disabled}
       onPress={() => setInterfaceStyle(choice)}
-      style={({ pressed }) => [styles.picture, pressed ? styles.pressed : null, disabled ? styles.disabled : null]}
+      style={[styles.picture, disabled ? styles.disabled : null]}
     >
       <View style={[styles.ring, { borderColor: selected ? theme.formAccent : stylePictureInk.unselectedRing }]}>
         <View onLayout={(event) => setWidth(event.nativeEvent.layout.width)} style={[styles.thumb, { backgroundColor: ink.page, borderColor: theme.separator }]}>
@@ -145,7 +145,7 @@ function StylePicture({ choice, selected, disabled }: { choice: InterfaceStyleCh
       <View style={[styles.check, selected ? { backgroundColor: theme.formAccent } : { borderWidth: P.checkRing, borderColor: theme.tertiaryLabel }]}>
         {selected ? <Symbol name="checkmark" size={P.checkGlyph} color={stylePictureInk.checkInk} /> : null}
       </View>
-    </Pressable>
+    </Press>
   );
 }
 

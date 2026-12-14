@@ -4,8 +4,8 @@ use ardia_state::{Action, ProfileId, ProfilePatch, WindowId};
 use ardia_theme::ProfileColor;
 use ardia_theme::tokens::{radius, space};
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, IntoElement, MouseButton, ParentElement, Render,
-    SharedString, Styled, Subscription, Window, deferred, div, prelude::*,
+    AnyElement, Context, Entity, IntoElement, MouseButton, ParentElement, Render, SharedString,
+    Styled, Subscription, Window, deferred, div, prelude::*,
 };
 
 use crate::host::UiHost;
@@ -131,10 +131,6 @@ impl PeopleLayer {
         self.picker.as_ref().map(|p| &p.profile)
     }
 
-    pub fn picker_view(&self) -> Option<&Entity<IconPickerView>> {
-        self.picker.as_ref().map(|p| &p.view)
-    }
-
     fn look(&self, window: &Window) -> Look {
         let state = self.host.store().snapshot();
         Look::new(&state, self.window_id.as_str(), window.appearance())
@@ -171,7 +167,9 @@ impl PeopleLayer {
         let state = self.host.store().snapshot();
         let p = self.look(window).p;
         let input = cx.new(|cx| TextInput::new("Profile name", cx));
-        input.update(cx, |input, cx| input.set_style(field_style(&p), cx));
+        input.update(cx, |input, cx| {
+            input.set_style(crate::primitives::text_input::InputStyle::palette(&p), cx)
+        });
         let subscription =
             cx.subscribe_in(&input, window, |layer, _, event, window, cx| match event {
                 InputEvent::Submit(_) => layer.submit_create(window, cx),
@@ -260,7 +258,7 @@ impl PeopleLayer {
         let name = found.name.clone();
         let input = cx.new(|cx| TextInput::new("Profile name", cx));
         input.update(cx, |input, cx| {
-            input.set_style(field_style(&p), cx);
+            input.set_style(crate::primitives::text_input::InputStyle::palette(&p), cx);
             input.set_text(name, true, cx);
         });
         let subscription = cx.subscribe_in(&input, window, |layer, _, event, _, cx| match event {
@@ -370,7 +368,7 @@ impl PeopleLayer {
         let p = self.look(window).p;
         let input = cx.new(|cx| TextInput::new("Live folder name", cx));
         input.update(cx, |input, cx| {
-            input.set_style(field_style(&p), cx);
+            input.set_style(crate::primitives::text_input::InputStyle::palette(&p), cx);
             input.set_text(name, true, cx);
         });
         let subscription = cx.subscribe_in(&input, window, |layer, _, event, _, cx| match event {
@@ -652,17 +650,6 @@ impl PeopleLayer {
     }
 }
 
-fn field_style(p: &Palette) -> crate::primitives::text_input::InputStyle {
-    crate::primitives::text_input::InputStyle {
-        text: p.text,
-        placeholder: p.placeholder,
-        caret: p.caret,
-        selection: p.selection,
-        font_size: crate::primitives::tokens::type_size::body(),
-        weight: FontWeight::NORMAL,
-    }
-}
-
 type ClickHandler = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>;
 
 fn actions(
@@ -762,14 +749,14 @@ impl Render for PeopleLayer {
         }
         let p = self.look(window).p;
         if let Some(sheet) = &self.create {
-            sheet
-                .input
-                .update(cx, |input, cx| input.set_style(field_style(&p), cx));
+            sheet.input.update(cx, |input, cx| {
+                input.set_style(crate::primitives::text_input::InputStyle::palette(&p), cx)
+            });
         }
         if let Some(sheet) = &self.rename {
-            sheet
-                .input
-                .update(cx, |input, cx| input.set_style(field_style(&p), cx));
+            sheet.input.update(cx, |input, cx| {
+                input.set_style(crate::primitives::text_input::InputStyle::palette(&p), cx)
+            });
         }
         if let Some(picker) = &self.picker {
             picker.view.update(cx, |view, cx| view.set_palette(p, cx));

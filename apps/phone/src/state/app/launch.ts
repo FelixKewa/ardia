@@ -1,3 +1,4 @@
+import { AccessibilityInfo } from "react-native";
 import type { BarTint, InterfaceStyleChoice, SchemeChoice } from "../../lib/appearance";
 import { deckSteps, LAUNCH_TIMING, TRUSTED_SITES_SAMPLE, type DeckStep, type LaunchArguments } from "../../lib/launchArguments";
 import { neighbourAt } from "../../lib/pagerPhysics";
@@ -18,7 +19,7 @@ import { deckOrder } from "../tabs/tabsState";
 import { showToast } from "../toasts/store";
 import { pages } from "../../platform/pages";
 import { launchArguments } from "./launchFlags";
-import { isLabBuild } from "../../platform/lab";
+import { isLabBuild, labLog } from "../../platform/lab";
 import { markTiming } from "./interactionPerf";
 import { runDeckPullScript } from "../browse/deckPullScript";
 import { usePages } from "../pages/store";
@@ -59,6 +60,13 @@ export function runLaunchScenario() {
   void runLaunchHooks(args);
   if (args.deckScript) void runDeckScript(args.deckScript);
   if (isLabBuild && args.browseDeckPull !== null) void runDeckPullScript(args.browseDeckPull);
+  if (isLabBuild) reportReduceMotion();
+}
+
+function reportReduceMotion() {
+  const report = (on: boolean) => labLog(`PAGELAB look reduceMotion=${on ? 1 : 0}`);
+  void AccessibilityInfo.isReduceMotionEnabled().then(report, () => undefined);
+  AccessibilityInfo.addEventListener("reduceMotionChanged", report);
 }
 
 let demoWarming: Promise<void> | null = null;

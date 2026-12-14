@@ -6,7 +6,7 @@ use ardia_state::{SplitId, TabId};
 use serde_json::{Value, json};
 
 use super::kit::{ANY_WINDOW, bad, didnt, expect, now, shown, tab_of, window_of};
-use super::old;
+use super::schema;
 use super::table::{Run, SocketMethod};
 use crate::control_methods::eligible_kind;
 use crate::coordinator::AppCoordinator;
@@ -217,7 +217,7 @@ pub const METHODS: &[SocketMethod] = &[
         name: "splits.list",
         mutates: false,
         description: "Split views and their panes",
-        params: || old::params("splits.list"),
+        params: || schema::obj(json!({ "window": schema::window() }), &[]),
         result: "[split]",
         run: Run::Now(list),
         wait: None,
@@ -226,7 +226,15 @@ pub const METHODS: &[SocketMethod] = &[
         name: "splits.create",
         mutates: true,
         description: "Show tabs of one window side by side",
-        params: || old::params("splits.create"),
+        params: || {
+            schema::obj(
+                json!({
+                    "tabs": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 3, "description": "2 to 3 tab ids of one window"},
+                    "orientation": schema::one_of(&["horizontal", "vertical"], "Side by side (horizontal) or stacked (vertical)")
+                }),
+                &["tabs"],
+            )
+        },
         result: "split",
         run: Run::Now(create),
         wait: None,
@@ -235,7 +243,12 @@ pub const METHODS: &[SocketMethod] = &[
         name: "splits.separate",
         mutates: true,
         description: "End a split view; its tabs stay open",
-        params: || old::params("splits.separate"),
+        params: || {
+            schema::obj(
+                json!({ "split": schema::id("A split id from splits.list") }),
+                &["split"],
+            )
+        },
         result: "{ok}",
         run: Run::Now(separate),
         wait: None,
@@ -244,7 +257,7 @@ pub const METHODS: &[SocketMethod] = &[
         name: "splits.removeTab",
         mutates: true,
         description: "Take one tab out of its split view",
-        params: || old::params("splits.removeTab"),
+        params: || schema::obj(json!({ "tab": schema::tab() }), &["tab"]),
         result: "{ok}",
         run: Run::Now(remove_tab),
         wait: None,
@@ -253,7 +266,15 @@ pub const METHODS: &[SocketMethod] = &[
         name: "splits.resize",
         mutates: true,
         description: "Set the panes' sizes (any positive numbers; they're made proportional)",
-        params: || old::params("splits.resize"),
+        params: || {
+            schema::obj(
+                json!({
+                    "split": schema::text("A split id"),
+                    "sizes": {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000000}, "minItems": 2, "maxItems": 4, "description": "One size per pane"}
+                }),
+                &["split", "sizes"],
+            )
+        },
         result: "split",
         run: Run::Now(resize),
         wait: None,
@@ -262,7 +283,7 @@ pub const METHODS: &[SocketMethod] = &[
         name: "splits.flip",
         mutates: true,
         description: "Reverse the panes' order",
-        params: || old::params("splits.flip"),
+        params: || schema::obj(json!({ "split": schema::text("A split id") }), &["split"]),
         result: "split",
         run: Run::Now(flip),
         wait: None,
@@ -271,7 +292,15 @@ pub const METHODS: &[SocketMethod] = &[
         name: "splits.setOrientation",
         mutates: true,
         description: "Side by side or stacked",
-        params: || old::params("splits.setOrientation"),
+        params: || {
+            schema::obj(
+                json!({
+                    "split": schema::text("A split id"),
+                    "orientation": schema::one_of(&["horizontal", "vertical"], "horizontal or vertical")
+                }),
+                &["split", "orientation"],
+            )
+        },
         result: "split",
         run: Run::Now(set_orientation),
         wait: None,

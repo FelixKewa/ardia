@@ -130,6 +130,7 @@ impl SceneSnapshot {
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
+    pub client_corner_radii: Corners<ScaledPixels>,
     pub(crate) paint_operations: Vec<PaintOperation>,
     pub(crate) primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<usize>,
@@ -171,6 +172,7 @@ pub struct Scene {
 #[expect(missing_docs)]
 impl Scene {
     pub fn clear(&mut self) {
+        self.client_corner_radii = Corners::default();
         crate::fast::rounded_clip::clear(self);
         self.paint_operations.clear();
         self.primitive_bounds.clear();
@@ -207,6 +209,86 @@ impl Scene {
         self.capture = None;
     }
 
+    pub(crate) fn collect_live_atlas_tiles(
+        &self,
+        live: &mut collections::FxHashSet<(AtlasTextureId, u32)>,
+        visited: &mut collections::FxHashSet<*const Scene>,
+    ) {
+        if !visited.insert(std::ptr::from_ref(self)) {
+            return;
+        }
+        for sprite in &self.polychrome_sprites {
+            live.insert((sprite.tile.texture_id, sprite.tile.tile_id.0));
+        }
+        for sprite in &self.monochrome_sprites {
+            live.insert((sprite.tile.texture_id, sprite.tile.tile_id.0));
+        }
+        for group in &self.groups {
+            group
+                .content
+                .borrow()
+                .collect_live_atlas_tiles(live, visited);
+        }
+        for op in &self.paint_operations {
+            collect_operation_atlas_tiles(op, live, visited);
+        }
+        for (_, primitives) in &self.fallbacks {
+            for primitive in primitives {
+                collect_primitive_atlas_tiles(primitive, live, visited);
+            }
+        }
+        for (_, primitives) in &self.group_frosts {
+            for primitive in primitives {
+                collect_primitive_atlas_tiles(primitive, live, visited);
+            }
+        }
+        if let Some(primitives) = &self.capture {
+            for primitive in primitives {
+                collect_primitive_atlas_tiles(primitive, live, visited);
+            }
+        }
+        for frame in &self.layers.frames {
+            for op in frame.content.operations() {
+                collect_operation_atlas_tiles(op, live, visited);
+            }
+        }
+    }
+}
+
+pub(crate) fn collect_primitive_atlas_tiles(
+    primitive: &Primitive,
+    live: &mut collections::FxHashSet<(AtlasTextureId, u32)>,
+    visited: &mut collections::FxHashSet<*const Scene>,
+) {
+    match primitive {
+        Primitive::PolychromeSprite(sprite) => {
+            live.insert((sprite.tile.texture_id, sprite.tile.tile_id.0));
+        }
+        Primitive::MonochromeSprite(sprite) => {
+            live.insert((sprite.tile.texture_id, sprite.tile.tile_id.0));
+        }
+        Primitive::Group(group) => {
+            group
+                .content
+                .borrow()
+                .collect_live_atlas_tiles(live, visited);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn collect_operation_atlas_tiles(
+    operation: &PaintOperation,
+    live: &mut collections::FxHashSet<(AtlasTextureId, u32)>,
+    visited: &mut collections::FxHashSet<*const Scene>,
+) {
+    if let PaintOperation::Primitive(primitive) = operation {
+        collect_primitive_atlas_tiles(primitive, live, visited);
+    }
+}
+
+#[expect(missing_docs)]
+impl Scene {
     pub(crate) fn mark(&self) -> SceneMark {
         SceneMark {
             operations: self.paint_operations.len(),
@@ -2945,5 +3027,53 @@ mod tests {
             scene.liquid_glass_regions[0].content_mask.size.width.0,
             300.
         );
+    }
+
+    #[test]
+    fn collect_live_atlas_tiles_visits_nested_shared_groups_once() {
+        let mut scene = Scene::default();
+        let depth = 20;
+        for _ in 0..depth {
+            scene.push_group(0.5);
+        }
+        let texture_id = crate::AtlasTextureId {
+            index: 7,
+            kind: crate::AtlasTextureKind::Polychrome,
+        };
+        let tile = crate::AtlasTile {
+            texture_id,
+            tile_id: crate::TileId(42),
+            padding: 0,
+            bounds: Bounds {
+                origin: point(crate::DevicePixels(0), crate::DevicePixels(0)),
+                size: size(crate::DevicePixels(16), crate::DevicePixels(16)),
+            },
+        };
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            grayscale: crate::PaddedBool32::from(false),
+            opacity: 1.0,
+            bounds: Bounds {
+                origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                size: size(ScaledPixels(16.), ScaledPixels(16.)),
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size: size(ScaledPixels(100.), ScaledPixels(100.)),
+                },
+            },
+            corner_radii: Corners::default(),
+        });
+        for _ in 0..depth {
+            scene.pop_group();
+        }
+        let mut live = collections::FxHashSet::default();
+        let mut visited = collections::FxHashSet::default();
+        scene.collect_live_atlas_tiles(&mut live, &mut visited);
+        assert!(live.contains(&(texture_id, 42)));
+        assert_eq!(visited.len(), depth + 1);
     }
 }

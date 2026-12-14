@@ -1,11 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Keyboard, Platform, ScrollView, StyleSheet, Text, useWindowDimensions, View, type ViewInstance } from "react-native";
-import Animated, { Easing, FadeIn, FadeInLeft, FadeInRight, FadeOut, FadeOutLeft, FadeOutRight, useAnimatedStyle, useSharedValue, withDelay, withSpring } from "react-native-reanimated";
+import Animated, { Easing, FadeIn, FadeInLeft, FadeInRight, FadeOut, FadeOutLeft, FadeOutRight, ReduceMotion, useAnimatedStyle, useSharedValue, withDelay, withSpring } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { advanceOnboarding, finishOnboarding, useOnboarding } from "../../state/onboarding/hooks";
 import { refreshSettings, setBlockingCategory, useBlocking } from "../../state/settings/actions";
 import { ActionButton, AppIcon, appIconLayout, closingGate, focusForScreenReader, LookBackdrop, ModalOverlay, moveTo, onboardingArt, font, PrimaryButton, radius, settingsTint, shadowCss, smoothCorners, space, Symbol, tabsMotion, ToggleRow as SwitchRow, useTheme, type SymbolName, useReduceMotion } from "../ui";
-import type { Motion } from "../ui/motion";
+import { motionTokens, type Motion } from "../ui/motion";
 import { useDesign } from "../ui";
 import { useMaterialTheme } from "../ui/materialTheme";
 import { materialEasing, materialMotion, materialType } from "../ui/materialTokens";
@@ -16,6 +16,7 @@ import { LinkBubble } from "./LinkBubble";
 import { MaterialDefaultBrowserInstructions, MaterialOnboardingAction, MaterialOnboardingList } from "./MaterialOnboarding";
 import { SyncScanIllustration } from "./SyncScanIllustration";
 import { onboardingInk, onboardingLayout, onboardingMotion } from "./onboardingTokens";
+import { onboardingContentWidth } from "../../lib/onboardingFrame";
 import { PHONE_SHARING_COPY } from "../../lib/telemetryCopy";
 import { copy } from "../../lib/platformCopy";
 import { syncWords } from "../../lib/sharedWords";
@@ -100,8 +101,8 @@ const MATERIAL_STEP = {
   outBack: FadeOutRight.duration(materialMotion.sharedAxisOut.durationMs).easing(axisOut),
 };
 
-const REDUCED_IN = FadeIn.duration(tabsMotion.fade);
-const REDUCED_OUT = FadeOut.duration(tabsMotion.fade);
+const REDUCED_IN = FadeIn.duration(tabsMotion.fade).reduceMotion(ReduceMotion.Never);
+const REDUCED_OUT = FadeOut.duration(motionTokens.quickFadeMs).reduceMotion(ReduceMotion.Never);
 
 const slideUp = (height: number) => () => {
   "worklet";
@@ -137,7 +138,7 @@ export function OnboardingView() {
   const welcome = step === "welcome";
   const ink = theme.dark ? onboardingInk.dark : onboardingInk.light;
   return (
-    <Animated.View testID="onboarding" exiting={FadeOut.duration(tabsMotion.surfaceFade)} {...closingGate(!showing)} style={[StyleSheet.absoluteFill, { backgroundColor: material ? theme.canvas : ink.steps }]}>
+    <Animated.View testID="onboarding" exiting={FadeOut.duration(tabsMotion.surfaceFade).reduceMotion(ReduceMotion.Never)} {...closingGate(!showing)} style={[StyleSheet.absoluteFill, { backgroundColor: material ? theme.canvas : ink.steps }]}>
       <Animated.View key={welcome ? "welcomeBackdrop" : "stepsBackdrop"} entering={backdropIn(reduceMotion)} exiting={backdropOut(reduceMotion)} style={[StyleSheet.absoluteFill, { zIndex: welcome ? ONBOARDING_LAYERS.welcomeBackdrop : ONBOARDING_LAYERS.stepsBackdrop }, material ? null : { backgroundColor: welcome ? ink.welcome : ink.steps }]}>
         {material ? <LookBackdrop softened={!welcome} fadesOut={!welcome} /> : null}
       </Animated.View>
@@ -187,12 +188,14 @@ function StepContent({ step }: { step: OnboardingStep }) {
 }
 
 function OnboardingPage({ children }: { children: ReactNode }) {
-  const { fontScale } = useWindowDimensions();
+  const { width, fontScale } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const content = android ? <View style={[styles.column, { width: onboardingContentWidth(width, insets.left, insets.right) }]}>{children}</View> : children;
   return android || fontScale > onboardingLayout.scrollsAboveFontScale ? (
     <ScrollView bounces={false} overScrollMode="never" contentContainerStyle={styles.scrolled} keyboardShouldPersistTaps="handled">
-      {children}
+      {content}
     </ScrollView>
-  ) : children;
+  ) : content;
 }
 
 function DefaultBrowserStep() {
@@ -437,7 +440,7 @@ function AllSet() {
       subtitle="Happy browsing."
       illustration={
         material ? <MaterialOnboardingList rows={TIPS.map((tip) => ({ title: tip.text }))} /> : onboardingLayout.tipIcons ? (
-          <Animated.View entering={FadeIn.duration(tabsMotion.surfaceFade)} style={[styles.card, styles.tips, { backgroundColor: theme.groupFill, boxShadow: shadowCss("card", theme.dark) }]}>
+          <Animated.View entering={FadeIn.duration(tabsMotion.surfaceFade).reduceMotion(ReduceMotion.Never)} style={[styles.card, styles.tips, { backgroundColor: theme.groupFill, boxShadow: shadowCss("card", theme.dark) }]}>
             {TIPS.map((tip) => (
               <View key={tip.text} style={styles.tip}>
                 <View style={styles.tipIcon}>
@@ -488,6 +491,7 @@ function SharingChoice() {
 
 const styles = StyleSheet.create({
   scrolled: { flexGrow: 1, minHeight: onboardingLayout.minPage },
+  column: { flexGrow: 1, flexShrink: 0, alignSelf: "center" },
   sharing: { gap: space.s },
   sharingCard: { borderRadius: radius.card, overflow: "hidden", ...smoothCorners },
   fill: android ? { flexGrow: 1, flexShrink: 0 } : { flex: 1 },

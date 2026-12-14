@@ -209,7 +209,7 @@ function setupTabGrid(options: { platform?: "ios" | "android"; dragAvailable?: b
   const slotMod = loadTsModule(TAB_GRID_SLOT_PATH, {});
   const motionMod = loadTsModule(MOTION_PATH, {
     "react-native": { Easing: { bezier: () => () => 0 }, Platform: { OS: platform } },
-    "react-native-reanimated": { Easing: { bezier: () => () => 0, out: () => () => 0, cubic: () => 0 }, withSpring: (v: unknown) => v, withTiming: (v: unknown) => v },
+    "react-native-reanimated": { Easing: { bezier: () => () => 0, out: () => () => 0, cubic: () => 0 }, ReduceMotion: { Never: "never" }, withSpring: (v: unknown) => v, withTiming: (v: unknown) => v },
     "../../lib/sharedMotion": { CARD_MOVE_RESPONSE: 0.25, GLASS_FADE_MS: 150, SETTLE_RESPONSE: 0.22 },
     "../../lib/trayMotion": { TRAY_ARRIVAL: { response: 0.3, dampingFraction: 1 }, TRAY_LIFT: { landingDelayMs: 60 } },
   });
@@ -324,6 +324,7 @@ function setupTabGrid(options: { platform?: "ios" | "android"; dragAvailable?: b
     "../../lib/pageTone": { shownTone: () => ({ top: "#fff", bottom: "#fff" }) },
     "../../state/browse/deckHold": { useHeldDeckPicture: () => null, useHeldPageTone: () => null },
     "../../state/browse/tabMenus": { menuOpenedHaptic: () => undefined },
+    "../../lib/sharedWords": { actionWords: { newTab: "New Tab", newIncognitoTab: "New Incognito Tab" } },
     "../../state/search/omnibox": { display: (url: string) => ({ host: url.replace(/^https?:\/\//, "").replace(/\/.*$/, "") }) },
     "../../lib/tabFace": { isUnseenReceived: () => false },
     "../ui": {
@@ -454,6 +455,7 @@ function setupTabGrid(options: { platform?: "ios" | "android"; dragAvailable?: b
       "../../lib/pageTone": { shownTone: () => ({ top: "#fff", bottom: "#fff" }) },
       "../../state/browse/deckHold": { useHeldDeckPicture: () => null, useHeldPageTone: () => null },
       "../../state/browse/tabMenus": { menuOpenedHaptic: () => undefined },
+      "../../lib/sharedWords": { actionWords: { newTab: "New Tab", newIncognitoTab: "New Incognito Tab" } },
       "../../state/search/omnibox": { display: (url: string) => ({ host: url.replace(/^https?:\/\//, "").replace(/\/.*$/, "") }) },
       "../../lib/tabFace": { isUnseenReceived: () => false },
       "../ui": {
@@ -795,4 +797,78 @@ test("cardDragItem restricts Incognito and non-http tabs to local in-app reorder
   assert.deepEqual(cardDragItem(makeTab("pub", 0, { url: "https://ardia.dev/", title: "Ardia" })), { id: "pub", url: "https://ardia.dev/", title: "Ardia", localOnly: false });
   assert.deepEqual(cardDragItem(makeTab("priv", 0, { url: "https://secret.example/", title: "Secret", isPrivate: true })), { id: "priv", url: "", title: "", localOnly: true });
   assert.deepEqual(cardDragItem(makeTab("blank", 0, { url: "about:blank", title: "New Tab" })), { id: "blank", url: "", title: "", localOnly: true });
+});
+
+test("TabGrid places a trailing + button after the last tab, expands scroll height when starting a new row, and opens a new tab on press", () => {
+  const ctx = setupTabGrid({ platform: "ios", dragAvailable: false });
+  const tabs = [makeTab("a", 0), makeTab("b", 1)];
+  let opened = 0;
+  const onNewTab = () => {
+    opened += 1;
+  };
+  const withoutNewTab = ctx.renderGrid({
+    tabs,
+    selectedId: "b",
+    geometry: portraitGeometry,
+    reduceMotion: false,
+    shown: true,
+    onOpen: () => undefined,
+    onClose: () => undefined,
+  });
+  const heightWithout = (findElements(withoutNewTab, (el) => el.props.testID === "tabGridScroll")[0]!.props.contentContainerStyle as { height: number }).height;
+  assert.equal(findElements(withoutNewTab, (el) => el.key === "tab-grid-new-tab").length, 0);
+
+  const ctxWith = setupTabGrid({ platform: "ios", dragAvailable: false });
+  const withNewTab = ctxWith.renderGrid({
+    tabs,
+    selectedId: "b",
+    geometry: portraitGeometry,
+    reduceMotion: false,
+    shown: true,
+    onOpen: () => undefined,
+    onClose: () => undefined,
+    onNewTab,
+  });
+  const heightWith = (findElements(withNewTab, (el) => el.props.testID === "tabGridScroll")[0]!.props.contentContainerStyle as { height: number }).height;
+  assert.ok(heightWith > heightWithout, "2 tabs in 2 columns push the trailing + tile onto row 2");
+  const newTabEl = findElements(withNewTab, (el) => el.key === "tab-grid-new-tab")[0]!;
+  assert.equal(newTabEl.props.index, 2);
+
+  const NewTabTile = newTabEl.type as (p: Record<string, unknown>) => unknown;
+  ctxWith.host.resetCursor();
+  const rendered = NewTabTile(newTabEl.props);
+  const button = findElements(rendered, (el) => el.props.testID === "tabGridNewTab")[0]!;
+  assert.equal(button.props.accessibilityLabel, "New Tab");
+  (button.props.onPress as () => void)();
+  assert.equal(opened, 1);
+
+  ctxWith.host.resetCursor();
+  const incognitoRendered = NewTabTile({ ...newTabEl.props, incognito: true, opensIncognito: true });
+  const incognitoButton = findElements(incognitoRendered, (el) => el.props.testID === "tabGridNewTab")[0]!;
+  assert.equal(incognitoButton.props.accessibilityLabel, "New Incognito Tab");
+
+  ctxWith.host.resetCursor();
+  const leavingIncognitoRendered = NewTabTile({ ...newTabEl.props, incognito: true, opensIncognito: false });
+  const leavingIncognitoButton = findElements(leavingIncognitoRendered, (el) => el.props.testID === "tabGridNewTab")[0]!;
+  assert.equal(leavingIncognitoButton.props.accessibilityLabel, "New Tab");
+
+  ctxWith.host.resetCursor();
+  const draggingRendered = NewTabTile({ ...newTabEl.props, dragging: true });
+  const draggingButton = findElements(draggingRendered, (el) => el.props.testID === "tabGridNewTab")[0]!;
+  assert.equal(draggingButton.props.disabled, true);
+  (draggingButton.props.onPress as () => void)();
+  assert.equal(opened, 1);
+
+  const ctxEmpty = setupTabGrid({ platform: "ios", dragAvailable: false });
+  const empty = ctxEmpty.renderGrid({
+    tabs: [],
+    selectedId: null,
+    geometry: portraitGeometry,
+    reduceMotion: false,
+    shown: true,
+    onOpen: () => undefined,
+    onClose: () => undefined,
+    onNewTab,
+  });
+  assert.equal(findElements(empty, (el) => el.key === "tab-grid-new-tab").length, 0);
 });

@@ -101,6 +101,7 @@ mod tests {
         assert_eq!(bundle_id("safari-export"), Some("com.apple.Safari"));
         assert_eq!(bundle_id("firefox"), Some("org.mozilla.firefox"));
         assert_eq!(bundle_id("helium"), Some("net.imput.helium"));
+        assert_eq!(bundle_id("aside"), Some("at.studio.AsideBrowser"));
         assert_eq!(bundle_id("netscape"), None);
     }
 }

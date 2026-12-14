@@ -1,21 +1,11 @@
 use ardia_state::model::TabPin;
 use ardia_state::{Action, NewTab, TabId};
-use gpui::{Modifiers, MouseButton, Point, TestAppContext, VisualTestContext, point, px};
+use gpui::{
+    AppContext as _, Modifiers, MouseButton, Point, TestAppContext, VisualTestContext, point, px,
+};
 
-use super::support::Browser;
+use super::support::{Browser, id_selector as selector, order};
 use crate::UiHost;
-
-fn selector(prefix: &str, id: &str) -> &'static str {
-    Box::leak(format!("{prefix}:{id}").into_boxed_str())
-}
-
-fn order(browser: &Browser) -> Vec<TabId> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .map(|w| w.tab_ids.clone())
-        .unwrap_or_default()
-}
 
 fn blank_tab(browser: &Browser, cx: &mut TestAppContext) -> TabId {
     let outcome = browser
@@ -195,17 +185,221 @@ fn pressing_a_pane_close_does_not_show_that_pane(cx: &mut TestAppContext) {
     pin_rows(&browser, cx, &[first.clone(), second.clone()]);
     browser.act(cx, Action::ActivateTab { tab: first.clone() });
     browser.redraw(cx);
-    let at = chip(&browser, cx, &second);
-    hover(&browser, cx, at.center());
-    let close = browser
-        .bounds(cx, selector("split-pane-close", second.as_str()))
-        .expect("the close button shows on hover");
+    let close = hover_close(&browser, cx, &second);
     cx.executor().advance_clock(super::support::CLICK_REACH);
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
     visual.simulate_mouse_down(close.center(), MouseButton::Left, Modifiers::none());
     visual.run_until_parked();
     assert_eq!(browser.active(), first, "the press alone switches nothing");
     release(&mut visual, close.center());
+}
+
+fn grouped_split(
+    cx: &mut TestAppContext,
+    count: usize,
+    width: f64,
+    folders: &[&str],
+) -> (Browser, Vec<TabId>) {
+    let browser = Browser::open(cx);
+    super::support::apply_settings(
+        &browser,
+        cx,
+        ardia_state::settings::SettingsPatch::new().set("sidebarWidth", width),
+    );
+    let panes = tabs(&browser, cx, count);
+    split(&browser, cx, &panes);
+    for &name in folders {
+        browser.act(
+            cx,
+            Action::CreateGroup {
+                tabs: panes.clone(),
+                name: name.into(),
+            },
+        );
+    }
+    browser.settle_rows(cx);
+    (browser, panes)
+}
+
+fn hover_close(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    tab: &TabId,
+) -> gpui::Bounds<gpui::Pixels> {
+    let pane = chip(browser, cx, tab);
+    hover(browser, cx, pane.center());
+    let close = browser
+        .bounds(cx, selector("split-pane-close", tab.as_str()))
+        .expect("the hovered pane shows Close");
+    assert!(
+        close.left() >= pane.left() && close.right() <= pane.right(),
+        "Close {close:?} spills out of {pane:?}"
+    );
+    close
+}
+
+fn painted_pane_title(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    pane: gpui::Bounds<gpui::Pixels>,
+) -> gpui::Bounds<gpui::Pixels> {
+    use crate::primitives::fade_label::take_painted_labels;
+
+    let _ = take_painted_labels();
+    cx.update_window(browser.handle.into(), |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    })
+    .expect("the window is open");
+    take_painted_labels()
+        .into_iter()
+        .find(|(bounds, ink)| {
+            pane.contains(&bounds.center()) && bounds.size.width > px(0.) && ink.a > 0.
+        })
+        .expect("the pane paints a visible title")
+        .0
+}
+
+#[gpui::test]
+fn grouped_split_controls_keep_the_nested_title_still_on_hover(cx: &mut TestAppContext) {
+    let (browser, panes) = grouped_split(cx, 2, 160., &["Outer", "Inner"]);
+    let first = chip(&browser, cx, &panes[0]);
+    let gap = point(first.right() + px(2.), first.center().y);
+    for tab in &panes {
+        let pane = chip(&browser, cx, tab);
+        let resting = painted_pane_title(&browser, cx, pane);
+        let close = hover_close(&browser, cx, tab);
+        let hovered = painted_pane_title(&browser, cx, pane);
+        assert_eq!(hovered.origin, resting.origin);
+        assert!(hovered.right() <= close.left());
+        hover(&browser, cx, gap);
+        assert!(
+            browser
+                .bounds(cx, selector("split-pane-close", tab.as_str()))
+                .is_none()
+        );
+        assert_eq!(painted_pane_title(&browser, cx, pane), resting);
+    }
+}
+
+#[gpui::test]
+fn a_narrow_pane_drops_its_favicon_for_the_speaker_whether_hovered_or_not(cx: &mut TestAppContext) {
+    let _clock = super::support::SteppedClock::start();
+    let (browser, panes) = grouped_split(cx, 2, 160., &["Outer", "Inner"]);
+    let first = &panes[0];
+    super::tab_speaker::audible(&browser, cx, first);
+    super::tab_speaker::step(&browser, cx, crate::sidebar::tab_badge_motion::BADGE_MS);
+    let speaker = selector("pane-mute", first.as_str());
+    for (width, title_left, speaker_left) in [
+        (171., 6., None),
+        (172., 26., None),
+        (198., 28., Some(6.)),
+        (215., 28., Some(6.)),
+        (216., 48., Some(26.)),
+    ] {
+        hover(&browser, cx, point(px(1.), px(400.)));
+        super::support::apply_settings(
+            &browser,
+            cx,
+            ardia_state::settings::SettingsPatch::new().set("sidebarWidth", width),
+        );
+        browser.settle_rows(cx);
+        let pane = chip(&browser, cx, first);
+        let title = painted_pane_title(&browser, cx, pane);
+        let resting = browser.bounds(cx, speaker);
+        assert_eq!(title.left() - pane.left(), px(title_left));
+        assert_eq!(
+            resting.map(|b| b.left() - pane.left()),
+            speaker_left.map(px)
+        );
+        let close = hover_close(&browser, cx, first);
+        assert_eq!(browser.bounds(cx, speaker), resting);
+        let title_end = close.left() - px(crate::sidebar::tab_row::PANE_CLOSE_INSET);
+        assert!(title.left() <= title_end);
+        if title.left() < title_end {
+            assert_eq!(painted_pane_title(&browser, cx, pane).origin, title.origin);
+        }
+    }
+}
+
+#[gpui::test]
+fn grouped_split_controls_close_only_the_nested_pane(cx: &mut TestAppContext) {
+    let (browser, panes) = grouped_split(cx, 2, 160., &["Outer", "Inner"]);
+    let first = &panes[0];
+    assert_eq!(chip(&browser, cx, first).size.width, px(46.));
+    let close = hover_close(&browser, cx, first);
+    browser.click_at(cx, point(close.right() - px(1.), close.center().y));
+    assert!(browser.state().tab(first.as_str()).is_none());
+    assert!(browser.state().tab(panes[1].as_str()).is_some());
+}
+
+fn press_first_pane(browser: &Browser, cx: &mut TestAppContext, panes: &[TabId]) {
+    let first = &panes[0];
+    assert_eq!(browser.active(), panes[1]);
+    let title = browser.state().tab(first.as_str()).unwrap().display_title();
+    assert!(super::a11y_scenes_browser::press(
+        cx,
+        browser.handle.into(),
+        gpui::accesskit::Role::Button,
+        &title,
+    ));
+    assert_eq!(panes_of(browser, first).as_deref(), Some(panes));
+    assert!(!browser.state().tab(first.as_str()).unwrap().muted);
+    assert_eq!(&browser.active(), first);
+}
+
+#[gpui::test]
+fn grouped_split_controls_ax_press_over_close(cx: &mut TestAppContext) {
+    let (browser, panes) = grouped_split(cx, 2, 160., &["Outer", "Inner"]);
+    let close = hover_close(&browser, cx, &panes[0]);
+    assert!(close.contains(&chip(&browser, cx, &panes[0]).center()));
+    press_first_pane(&browser, cx, &panes);
+}
+
+#[gpui::test]
+fn grouped_split_controls_ax_press_over_speaker(cx: &mut TestAppContext) {
+    let _clock = super::support::SteppedClock::start();
+    let (browser, panes) = grouped_split(cx, 2, 200., &["Music"]);
+    let first = &panes[0];
+    super::tab_speaker::audible(&browser, cx, first);
+    super::tab_speaker::step(&browser, cx, crate::sidebar::tab_badge_motion::BADGE_MS);
+    let speaker = browser
+        .bounds(cx, selector("pane-mute", first.as_str()))
+        .unwrap();
+    assert!(speaker.contains(&chip(&browser, cx, first).center()));
+    press_first_pane(&browser, cx, &panes);
+}
+
+#[gpui::test]
+fn grouped_split_controls_follow_the_three_pane_drop_slots(cx: &mut TestAppContext) {
+    let _clock = super::support::SteppedClock::start();
+    let (browser, panes) = grouped_split(cx, 3, 160., &["Outer", "Inner"]);
+    let first = chip(&browser, cx, &panes[0]);
+    let second = chip(&browser, cx, &panes[1]);
+    let from = point(first.left() + px(2.), first.center().y);
+    let to = point(second.left() + px(2.), second.center().y);
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    lift(&mut visual, from, point(px(12.), px(0.)));
+    glide(&mut visual, to);
+    let width = crate::sidebar::drag::with_drag(browser.window.as_str(), |s| {
+        s.grip
+            .ghost
+            .as_ref()
+            .and_then(|g| g.chip)
+            .expect("a lifted pane")
+            .0
+    });
+    assert!(
+        (width - f32::from(first.size.width)).abs() <= 1.,
+        "the {width} pt drag preview should match {first:?}"
+    );
+    release(&mut visual, to);
+    assert_eq!(
+        panes_of(&browser, &panes[0]),
+        Some(vec![panes[1].clone(), panes[0].clone(), panes[2].clone()])
+    );
+    browser.settle_rows(cx);
+    hover_close(&browser, cx, &panes[0]);
 }
 
 #[gpui::test]
@@ -227,7 +421,7 @@ fn a_dragged_split_row_ghost_shows_its_panes_not_a_count(cx: &mut TestAppContext
     lift(&mut visual, edge, down(14.));
     glide(&mut visual, onto.center());
     let panes = crate::sidebar::drag::with_drag(browser.window.as_str(), |s| {
-        s.ghost.as_ref().map(|g| {
+        s.grip.ghost.as_ref().map(|g| {
             matches!(
                 &g.art,
                 Some(crate::sidebar::drag::GhostArt::Panes(p)) if p.panes.len() == 2

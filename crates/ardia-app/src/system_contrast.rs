@@ -44,36 +44,15 @@ fn reduce_motion() -> bool {
 
 #[cfg(target_os = "macos")]
 fn observe(changed: impl Fn() + 'static) {
-    use std::ptr::NonNull;
-
-    use block2::RcBlock;
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_app_kit::NSWorkspace;
-    use objc2_foundation::NSString;
-
-    let workspace = NSWorkspace::sharedWorkspace();
-    unsafe {
-        let center: Option<Retained<AnyObject>> = msg_send![&*workspace, notificationCenter];
-        let queue: Option<Retained<AnyObject>> = msg_send![class!(NSOperationQueue), mainQueue];
-        let (Some(center), Some(queue)) = (center, queue) else {
-            return;
-        };
-        let block = RcBlock::new(move |_: NonNull<AnyObject>| changed());
-        let name =
-            NSString::from_str("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification");
-        let nothing: *const AnyObject = std::ptr::null();
-        let observer: Option<Retained<AnyObject>> = msg_send![
-            &*center,
-            addObserverForName: &*name,
-            object: nothing,
-            queue: &*queue,
-            usingBlock: &*block
-        ];
-        std::mem::forget(observer);
-        std::mem::forget(block);
-    }
+    use crate::note_center::{Center, Queue, observe_forever};
+    let block =
+        block2::RcBlock::new(move |_: std::ptr::NonNull<objc2::runtime::AnyObject>| changed());
+    observe_forever(
+        Center::Workspace,
+        "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification",
+        Queue::Main,
+        &block,
+    );
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -102,6 +102,7 @@ ArdiaBridgeStatus ardia_bridge_alert_dismiss(const char *tag);
 ArdiaBridgeStatus ardia_bridge_file_panel(const char *json, void *window, uint64_t request);
 ArdiaBridgeStatus ardia_bridge_share(const char *json, void *view, double x, double y, double width, double height);
 ArdiaBridgeStatus ardia_bridge_workspace(const char *json, char **out_json);
+ArdiaBridgeStatus ardia_bridge_workspace_open(const char *json, uint64_t request);
 ArdiaBridgeStatus ardia_bridge_install_app_events(bool urls, bool reopen);
 ArdiaBridgeStatus ardia_bridge_ask_before_terminating(void);
 ArdiaBridgeStatus ardia_bridge_set_terminate_check_seconds(double seconds);
@@ -121,6 +122,7 @@ typedef struct ArdiaHostedWindowHooks {
 } ArdiaHostedWindowHooks;
 
 ArdiaBridgeStatus ardia_bridge_style_browser_window(void *window);
+void ardia_bridge_prepare_little_link_window(void *window);
 bool ardia_bridge_close_foreign_window(void *window);
 ArdiaBridgeStatus ardia_bridge_hosted_hooks_install(const ArdiaHostedWindowHooks *hooks);
 ArdiaBridgeStatus ardia_bridge_hosted_hooks_remove(uint64_t *restored);

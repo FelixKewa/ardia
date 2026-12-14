@@ -1,11 +1,13 @@
 use std::time::Duration;
 
+use gpui::ParentElement;
+use gpui::Styled;
 use gpui::{
-    AppContext as _, Bounds, Context, IntoElement, Modifiers, ParentElement, Pixels, Render,
-    Styled, TestAppContext, VisualTestContext, Window, div, point, px,
+    AppContext as _, Bounds, Context, IntoElement, Modifiers, Pixels, Render, TestAppContext,
+    VisualTestContext, Window, div, point, px,
 };
 
-use super::support::Browser;
+use super::support::{Browser, send_msg as send};
 use crate::msg::Msg;
 
 const STEP_MS: u64 = 8;
@@ -104,13 +106,6 @@ fn overlapping_layers() -> gpui::Div {
             .size(px(40.))
             .bg(gpui::white()),
     )
-}
-
-fn send(browser: &Browser, cx: &mut TestAppContext, msg: Msg) {
-    browser
-        .handle
-        .update(cx, |view, window, cx| view.handle(msg, window, cx))
-        .expect("the window is open");
 }
 
 #[gpui::test]

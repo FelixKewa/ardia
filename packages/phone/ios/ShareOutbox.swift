@@ -80,14 +80,14 @@ final class ShareOutbox {
       drainAgain = false
       let host = host()
       let service = await host.ready()
-      let sends = store.pendingInbox().filter { $0.device != nil && $0.failure?.removesItem != true }
+      let sends = store.pendingShareSendsForDrain()
       let window = UsageConsent.lock.withLock { UsageConsent.windowLocked() }
       await waitForSync(sends, service: service)
       var submitted: [SystemInboxItem] = []
       var needsCycle = false
       for item in sends where !Task.isCancelled && store.contains(item.id) {
         let publication = await publication(for: item, service: service)
-        if finishPublication(publication, item: item, store: store, window: window) { continue }
+        if await finishPublication(publication, item: item, store: store, window: window) { continue }
         if SystemStore.isExpired(item, now: .now) {
           await finishExpired(item, service: service, store: store, window: window)
           continue
@@ -103,11 +103,11 @@ final class ShareOutbox {
       if needsCycle { await service.syncNow() }
       for item in submitted where !Task.isCancelled {
         let publication = await publication(for: item, service: service)
-        if finishPublication(publication, item: item, store: store, window: window) { continue }
+        if await finishPublication(publication, item: item, store: store, window: window) { continue }
         if SystemStore.isExpired(item, now: .now) {
           await finishExpired(item, service: service, store: store, window: window)
         } else if !service.isEnabled {
-          fail(item, .syncOff, store: store, window: window)
+          await fail(item, .syncOff, store: store, window: window)
         } else if needsCycle || publicationStalled(service) {
           retry(item, store: store, window: window)
         }
@@ -126,7 +126,7 @@ final class ShareOutbox {
       await finishExpired(item, service: service, store: store, window: window)
       return nil
     case .fail(let failure):
-      fail(item, failure, store: store, window: window)
+      await fail(item, failure, store: store, window: window)
       return nil
     case .send(let url, let deviceId, let spaceId):
       guard let device = service.snapshot.devices.first(where: { $0.id == deviceId }),
@@ -154,16 +154,20 @@ final class ShareOutbox {
   private func finishExpired(_ item: SystemInboxItem, service: SyncService, store: SystemStore, window: Int?) async {
     let publication = await publication(for: item, service: service, afterCurrentCycle: true)
     guard !Task.isCancelled else { return }
-    _ = finishPublication(publication.afterExpiry, item: item, store: store, window: window)
+    _ = await finishPublication(publication.afterExpiry, item: item, store: store, window: window)
   }
 
-  private func finishPublication(_ publication: ShareDelivery.Publication, item: SystemInboxItem, store: SystemStore, window: Int?) -> Bool {
+  private func finishPublication(_ publication: ShareDelivery.Publication, item: SystemInboxItem, store: SystemStore, window: Int?) async -> Bool {
     switch publication {
     case .delivered:
-      if store.removeFromInbox(item.id) { count("share_sends_delivered", window: window) }
+      if await store.finishShareSend(item.id) {
+        count("share_sends_delivered", window: window)
+      } else if !Task.isCancelled {
+        Self.scheduleProcessing()
+      }
       return true
     case .failed(let failure):
-      fail(item, failure, store: store, window: window)
+      await fail(item, failure, store: store, window: window)
       return true
     case .missing, .pending, .pendingRecovery, .unavailable:
       return false
@@ -185,10 +189,15 @@ final class ShareOutbox {
     if next.failure != item.failure { count("share_sends_failed", window: window) }
   }
 
-  private func fail(_ item: SystemInboxItem, _ failure: ShareSendFailure, store: SystemStore, window: Int?) {
+  private func fail(_ item: SystemInboxItem, _ failure: ShareSendFailure, store: SystemStore, window: Int?) async {
     guard let item = store.inboxItem(item.id) else { return }
     let next = ShareDelivery.withFailure(failure, on: item)
-    guard next != item, store.update(next) else { return }
+    guard next != item else { return }
+    let saved = failure.removesItem ? await store.finishShareSend(item.id, rejecting: failure) : store.update(next)
+    guard saved else {
+      if failure.removesItem && !Task.isCancelled { Self.scheduleProcessing() }
+      return
+    }
     if failure == .expired { count("share_sends_expired", window: window) }
     else if failure.removesItem { count("share_sends_failed", window: window) }
   }
@@ -202,22 +211,21 @@ final class ShareOutbox {
     guard UIApplication.shared.applicationState == .active, let store = SystemStore.shared else { return nil }
     let center = UNUserNotificationCenter.current()
     let delivered = Set(await center.deliveredNotifications().map { $0.request.identifier })
-    guard UIApplication.shared.applicationState == .active else { return nil }
-    for item in store.pendingInbox() where item.device != nil && ShareDelivery.needsSurfacing(item) {
-      guard let failure = item.failure else { continue }
-      let identifier = Self.notificationID(item.id, failure)
-      if delivered.contains(identifier) {
-        store.acknowledgeFailure(item.id, failure: failure)
-        continue
-      }
-      center.removePendingNotificationRequests(withIdentifiers: [identifier])
-      return item
-    }
-    return nil
+    return await store.nextShareFailure(
+      isAppActive: { UIApplication.shared.applicationState == .active },
+      wasDelivered: { delivered.contains(Self.notificationID($0, $1)) },
+      cancelPending: { center.removePendingNotificationRequests(withIdentifiers: [Self.notificationID($0, $1)]) }
+    )
   }
 
   private func publishFailures(_ store: SystemStore) async {
-    let failures = store.pendingInbox().filter { $0.device != nil && ShareDelivery.needsSurfacing($0) }
+    let sends = store.pendingInbox().filter { $0.device != nil }
+    for item in sends where item.surfaced == true && !Task.isCancelled {
+      if let failure = item.failure, failure.removesItem {
+        await store.acknowledgeFailure(item.id, failure: failure)
+      }
+    }
+    let failures = sends.filter(ShareDelivery.needsSurfacing)
     guard !failures.isEmpty else { return }
     if UIApplication.shared.applicationState == .active {
       host().shareFailuresChanged()
@@ -232,7 +240,7 @@ final class ShareOutbox {
       guard let failure = item.failure else { continue }
       let identifier = Self.notificationID(item.id, failure)
       if delivered.contains(identifier) {
-        store.acknowledgeFailure(item.id, failure: failure)
+        await store.acknowledgeFailure(item.id, failure: failure)
       } else if !pending.contains(identifier) {
         await store.presentFailure(item) {
           try await Self.notify(center, item: item, failure: failure, identifier: identifier)

@@ -65,6 +65,9 @@ or calls a script other than its reviewed entry point.
 - Visual proof has no waiver. A PR that changes UI files lands only with before/after media in its description, even
   when the change shows nothing new on screen: then the before/after proves the affected surface looks the same. A
   stale `visual-proof-waived` label does nothing.
+- The gate is a floor, not the bar. It passes two screenshots, but any behavior change the user can notice needs a
+  real before/after video wherever its files sit, and static screenshots or proof cards alone prove only purely
+  internal changes ([PR media](git-and-prs.md#issues-vouching-pr-media-and-landing)).
 - A draft never lands. Mark it ready for review.
 
 ## Visual proof

@@ -5,7 +5,7 @@ import { useCustomTheme } from "../settings/themeDraft";
 import { useShallow } from "zustand/react/shallow";
 import { liveTab } from "../tabs/tabIndex";
 import { useTabs } from "../tabs/store";
-import type { SyncedDevice } from "../../platform/sync";
+import type { SyncedDevice, SyncedProfile } from "../../platform/sync";
 import { isSyncableUrl } from "../tabs/tabModels";
 import { isPinnedOnMac, pinsOnTheirWay, spacesByName } from "./spaces";
 import { shownSpace, useSync } from "./store";
@@ -38,6 +38,13 @@ export function useLook(presets: readonly PresetSpec[], fallback: string): Profi
 }
 
 const NO_DEVICES: SyncedDevice[] = [];
+
+export function useLookOf(profile: SyncedProfile | null, presets: readonly PresetSpec[], fallback: string): ProfileLook {
+  const choice = usePreferences((p) => p.colorChoice);
+  const custom = useCustomTheme();
+  const enabled = useSyncEnabled();
+  return useMemo(() => lookForApp(choice, enabled, profile, presets, fallback, custom), [choice, enabled, profile, presets, fallback, custom]);
+}
 
 export function useSendTargets(tabId: string): SyncedDevice[] {
   const sendable = useTabs((s) => {

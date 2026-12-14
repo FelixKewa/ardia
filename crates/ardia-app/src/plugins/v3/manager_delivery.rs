@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ardia_ui::plugins::model::{PluginRemoval, RemovalIdentity};
 
+use super::super::manifest::ManifestV3;
 use super::super::migrate::{self, Migration};
 use super::super::official::{self, Installed, NOT_IN_CATALOG, NOT_OURS, Package};
 use super::Manager;
@@ -197,7 +198,15 @@ impl Manager {
             ardia_telemetry::counts::count("plugin_v3_official_cancelled");
             return Err(CANCELLED.to_owned());
         }
-        self.migrate_official_v2(name)?;
+        match self.migrate_official_v2(name)? {
+            Migration::NeedsReview(reason) => {
+                log::warn!(target: "ardia_app::plugins::v3", "{name} didn't migrate: {reason}");
+            }
+            Migration::NotApproved if migrate::legacy_enabled(&self.config.data_dir, name) => {
+                log::warn!(target: "ardia_app::plugins::v3", "{name} needs approval again. Review it in Settings › Plugins.");
+            }
+            _ => {}
+        }
         Ok(delivered)
     }
 
@@ -226,17 +235,47 @@ impl Manager {
         } else {
             migrate::LegacyApproval::NotApproved
         };
-        let outcome = {
-            let mut book = self.book.lock();
-            migrate::carry_over(&mut book, &manifest, verified, approved)?
-        };
+        let outcome =
+            self.write_book(|book| migrate::carry_over(book, &manifest, verified, approved))?;
+        let approved_update = name == super::super::CONTROL_PLUGIN
+            && outcome == Migration::Already
+            && approved != migrate::LegacyApproval::Approved
+            && self.book.lock().pending_control_grant(&manifest).is_none();
         let should_start = outcome == Migration::Migrated
             || (outcome == Migration::Already && !self.is_running(name));
         if should_start && !self.refuses_in_safe_mode() {
             self.enable_locked(name)?;
             self.env.changed();
         }
+        if approved_update
+            && self.is_running(name)
+            && let Err(problem) = self.env.restore_migrated_control()
+        {
+            log::warn!("Command Line: couldn't restore control: {problem}");
+        }
         Ok(outcome)
+    }
+
+    pub(super) fn restore_control_after_start(&self, manifest: &ManifestV3) {
+        if self.book.lock().pending_control_grant(manifest).is_none() {
+            return;
+        }
+        if migrate::legacy_approval(
+            &self.config.data_dir,
+            &self.official_catalog(),
+            &manifest.id,
+            manifest,
+        ) != migrate::LegacyApproval::ApprovedWithControl
+        {
+            log::warn!(target: "ardia_app::plugins::v3", "Command Line's earlier approval changed. Review it in Settings › Plugins.");
+        } else if let Err(problem) = self.env.restore_migrated_control() {
+            log::warn!("Command Line: couldn't restore control: {problem}");
+            return;
+        }
+        let (cleared, landed) = self.write_book_at(|book| book.clear_pending_control(manifest));
+        if let Err(problem) = cleared {
+            self.report(&manifest.id, &problem, landed);
+        }
     }
 
     pub fn remove_confirmed_official(
@@ -297,7 +336,7 @@ impl Manager {
             return Err(format!("couldn't remove {}: {problem}", folder.display()));
         }
         official::forget_receipt(&self.config.data_dir, name)?;
-        if let Err(problem) = self.book.lock().forget(name) {
+        if let Err(problem) = self.write_book(|book| book.forget(name)) {
             log::warn!(target: "ardia_app::plugins::v3", "{name}'s access couldn't be forgotten: {problem}");
         }
         self.unlink_programs(name, true);

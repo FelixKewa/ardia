@@ -14,12 +14,12 @@ use ardia_engine::{
 };
 use ardia_state::windows::{Toast, ToastKind};
 use ardia_state::{Action, ProfileId, TabId};
-use ardia_ui::UiHost as _;
 use ardia_ui::host_data::HostTopics;
 use ardia_ui::site::model::{
     BlockerList, BlockerStats, ContentBlockerCommand, ContentBlockerView, HiddenElement,
     HiddenList, covers_host, hiding_host, parse_hiding_filter,
 };
+use ardia_ui::{HostCommand, UiHost as _};
 use futures::channel::oneshot;
 use serde_json::{Value, json};
 
@@ -31,8 +31,9 @@ pub const ATTEMPTS: u32 = 40;
 pub const RETRY_AFTER: Duration = Duration::from_millis(250);
 pub const PAGE_IDLE: Duration = Duration::from_secs(10);
 pub const SETTLE_AFTER_LAUNCH: Duration = Duration::from_millis(1500);
-pub const INHERIT_ATTEMPTS: u32 = 6;
-pub const LAUNCH_READS: u32 = 6;
+pub const INHERIT_FOR: Duration = Duration::from_secs(180);
+pub const LAUNCH_READ_FOR: Duration = Duration::from_secs(180);
+pub const LAUNCH_READ_LONGEST_WAIT: Duration = Duration::from_secs(8);
 pub const PAGE_LOAD_LIMIT: Duration = Duration::from_secs(10);
 pub const MAX_HIDING_FILTER: usize = 1024;
 
@@ -71,6 +72,8 @@ pub struct BlockerBook {
     idle_after: Option<Duration>,
     menu_point: Option<menu_pick::MenuPoint>,
     launch_reading: bool,
+    launch_read_due: Option<Instant>,
+    inheriting: HashMap<EngineProfileId, Option<Instant>>,
 }
 
 impl BlockerBook {
@@ -80,10 +83,6 @@ impl BlockerBook {
 
     pub fn view(&self) -> Option<&ContentBlockerView> {
         self.view.as_ref()
-    }
-
-    pub fn is_page(&self, tab: EngineTabId) -> bool {
-        self.pages.values().any(|(_, known)| *known == tab)
     }
 
     fn keys(&mut self) -> Arc<PickerKeys> {
@@ -379,6 +378,20 @@ pub fn savable_picked_selector(selector: &str) -> Option<String> {
 
 pub fn delay(duration: Duration) -> oneshot::Receiver<()> {
     crate::counted::sleep_under("ardia-blocker-timer", duration)
+}
+
+pub fn slow_start_wait(retry: u32) -> Duration {
+    Duration::from_secs(1 << retry.min(3)).min(LAUNCH_READ_LONGEST_WAIT)
+}
+
+struct Inheriting(Weak<AppCoordinator>, EngineProfileId);
+
+impl Drop for Inheriting {
+    fn drop(&mut self) {
+        if let Some(me) = self.0.upgrade() {
+            me.bridge.lock().blocker.inheriting.remove(&self.1);
+        }
+    }
 }
 
 struct LaunchReading(Weak<AppCoordinator>);
@@ -879,7 +892,7 @@ impl AppCoordinator {
                 bridge.blocker.default_settled
             };
             if settled {
-                self.inherit_default(id, 0, hold);
+                self.inherit_default(id, hold);
             }
             return;
         }
@@ -904,43 +917,84 @@ impl AppCoordinator {
             std::mem::take(&mut bridge.blocker.waiting)
         };
         for profile in waiting {
-            self.inherit_default(profile, 0, false);
+            self.inherit_default(profile, false);
         }
         self.read_content_blocker_at_launch();
     }
 
-    fn inherit_default(&self, profile: EngineProfileId, attempt: u32, held: bool) {
+    fn inherit_default(&self, profile: EngineProfileId, held: bool) {
         let me = self.weak();
-        let follow = self.follow_default(Some(vec![profile]));
+        let clock = self.clock();
+        self.bridge.lock().blocker.inheriting.insert(profile, None);
+        let inheriting = Inheriting(me.clone(), profile);
+        let mut follow = self.follow_default(Some(vec![profile]));
         self.spawn(async move {
-            let error = follow.await.err();
-            let Some(me) = me.upgrade() else {
-                return;
-            };
-            if held
-                && attempt == 0
-                && let Some(engine) = me.engine()
-            {
-                let command = match &error {
-                    None => ProfileCommand::ReleaseNavigationHoldReady,
-                    Some(error) => ProfileCommand::ReleaseNavigationHold {
-                        reason: format!("the default profile's settings didn't apply: {error}"),
-                    },
+            let _inheriting = inheriting;
+            let started = clock.now();
+            for retry in 0.. {
+                let error = follow.await.err();
+                let Some(coordinator) = me.upgrade() else {
+                    return;
                 };
-                let _ = engine.profile_command(profile, command);
-            }
-            let gone = !me.bridge.lock().blocker.loaded.contains_key(&profile);
-            match error {
-                Some(_) if !gone && attempt + 1 < INHERIT_ATTEMPTS => {
-                    let _ = delay(Duration::from_secs(1 << attempt)).await;
-                    me.inherit_default(profile, attempt + 1, false);
+                if held
+                    && retry == 0
+                    && let Some(engine) = coordinator.engine()
+                {
+                    let command = match &error {
+                        None => ProfileCommand::ReleaseNavigationHoldReady,
+                        Some(error) => ProfileCommand::ReleaseNavigationHold {
+                            reason: format!("the default profile's settings didn't apply: {error}"),
+                        },
+                    };
+                    let _ = engine.profile_command(profile, command);
                 }
-                Some(error) if !gone => {
+                let Some(error) = error else {
+                    return;
+                };
+                if !coordinator
+                    .bridge
+                    .lock()
+                    .blocker
+                    .loaded
+                    .contains_key(&profile)
+                {
+                    return;
+                }
+                if clock.now().saturating_duration_since(started) >= INHERIT_FOR {
+                    ardia_telemetry::counts::count("content_blocker_inherit_gave_up");
                     log::warn!(
                         "[blocker] a profile didn't take the default profile's settings: {error}"
-                    )
+                    );
+                    return;
                 }
-                _ => {}
+                let due = clock.now() + slow_start_wait(retry);
+                coordinator
+                    .bridge
+                    .lock()
+                    .blocker
+                    .inheriting
+                    .insert(profile, Some(due));
+                drop(coordinator);
+                if clock
+                    .sleep_until("ardia-blocker-inherit", due)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let Some(coordinator) = me.upgrade() else {
+                    return;
+                };
+                let still_loaded = {
+                    let mut bridge = coordinator.bridge.lock();
+                    bridge.blocker.inheriting.insert(profile, None);
+                    bridge.blocker.loaded.contains_key(&profile)
+                };
+                if !still_loaded || coordinator.is_shutting_down() {
+                    return;
+                }
+                ardia_telemetry::counts::count("content_blocker_inherit_retried");
+                follow = coordinator.follow_default(Some(vec![profile]));
             }
         });
     }
@@ -948,7 +1002,7 @@ impl AppCoordinator {
     fn follow_default(
         &self,
         profiles: Option<Vec<EngineProfileId>>,
-    ) -> impl std::future::Future<Output = Result<(), String>> + 'static {
+    ) -> impl std::future::Future<Output = Result<(), String>> + 'static + use<> {
         let me = self.weak();
         let default = self.blocker_default_profile();
         let profiles: Vec<EngineProfileId> =
@@ -1005,11 +1059,18 @@ impl AppCoordinator {
         let reading = LaunchReading(me.clone());
         self.spawn(async move {
             let _reading = reading;
-            for attempt in 0..LAUNCH_READS {
+            let started = clock.now();
+            for attempt in 0.. {
                 if attempt > 0 {
-                    let backoff = Duration::from_secs(1 << (attempt - 1));
+                    if clock.now().saturating_duration_since(started) >= LAUNCH_READ_FOR {
+                        break;
+                    }
+                    let due = clock.now() + slow_start_wait(attempt - 1);
+                    if let Some(me) = me.upgrade() {
+                        me.bridge.lock().blocker.launch_read_due = Some(due);
+                    }
                     if clock
-                        .sleep("ardia-blocker-launch-read", backoff)
+                        .sleep_until("ardia-blocker-launch-read", due)
                         .await
                         .is_err()
                     {
@@ -1019,6 +1080,7 @@ impl AppCoordinator {
                 let Some(coordinator) = me.upgrade() else {
                     return;
                 };
+                coordinator.bridge.lock().blocker.launch_read_due = None;
                 if coordinator.is_shutting_down() {
                     return;
                 }
@@ -1184,7 +1246,7 @@ impl AppCoordinator {
                     },
                 });
             } else {
-                me.reload(tab, false);
+                me.send(HostCommand::Reload(tab, false));
             }
         });
     }
@@ -1425,7 +1487,7 @@ impl AppCoordinator {
                 && self.saved_engine_profile(&tab.profile_id) == saved
                 && self.engine_tab(&tab.id).is_some()
             {
-                self.reload(tab.id.clone(), false);
+                self.send(HostCommand::Reload(tab.id.clone(), false));
             }
         }
     }
@@ -1479,7 +1541,7 @@ impl AppCoordinator {
             ardia_telemetry::counts::count("element_picker_context_menu_starts");
         }
         if self.reader_status(tab).active {
-            self.toggle_reader(tab.clone());
+            self.send(HostCommand::ToggleReader(tab.clone()));
         }
         let Some(document) = self.picker_document(tab) else {
             return;
@@ -1679,12 +1741,17 @@ impl AppCoordinator {
         self.bridge.lock().blocker.extension = ExtensionLookup::Resolved(path);
     }
 
-    pub fn blocker_fail_next_message(&self) {
-        self.bridge.lock().blocker.fail_next = true;
-    }
-
     pub fn content_blocker_launch_reading(&self) -> bool {
         self.bridge.lock().blocker.launch_reading
+    }
+
+    pub fn content_blocker_launch_read_due(&self) -> Option<Instant> {
+        let bridge = self.bridge.lock();
+        bridge
+            .blocker
+            .launch_reading
+            .then_some(bridge.blocker.launch_read_due)
+            .flatten()
     }
 
     pub fn set_content_blocker_idle(&self, idle: Duration) {
@@ -1711,6 +1778,29 @@ fn note_blocker_write(adds_list: bool, removes_list: bool, result: &Result<Value
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_app_hands_its_blocker_view_to_the_site_menu_and_settings() {
+        use ardia_engine::MockBrowserEngine;
+        use ardia_state::{BrowserState, BrowserStore, ids::IdGen};
+
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let engine = Arc::new(MockBrowserEngine::started());
+        let store = Arc::new(BrowserStore::in_memory(
+            BrowserState::default(),
+            IdGen::new(1),
+        ));
+        let app = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
+        let view = ContentBlockerView {
+            enabled: true,
+            ..ContentBlockerView::default()
+        };
+        app.bridge.lock().blocker.view = Some(view.clone());
+        assert_eq!(
+            ardia_ui::host::UiHost::content_blocker(app.as_ref()),
+            Some(view)
+        );
+    }
 
     #[test]
     fn a_loaded_profile_inherits_blocker_settings_under_an_expired_socket_ticket() {
@@ -1884,6 +1974,217 @@ mod tests {
             app.bridge.lock().blocker.waiting.is_empty(),
             "nothing is left waiting for a launch that already settled"
         );
+    }
+
+    struct SlowDefault {
+        app: Arc<AppCoordinator>,
+        other: EngineProfileId,
+        now: Arc<parking_lot::Mutex<Instant>>,
+        started: Instant,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        follows: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SlowDefault {
+        fn wakes_after(wake: Option<Duration>) -> SlowDefault {
+            use ardia_engine::{BrowserEngine, MockBrowserEngine};
+            use ardia_state::{BrowserState, BrowserStore, ids::IdGen};
+            use std::sync::atomic::AtomicUsize;
+
+            let engine = Arc::new(MockBrowserEngine::started());
+            let started = Instant::now();
+            let now = Arc::new(parking_lot::Mutex::new(started));
+            let reads = Arc::new(AtomicUsize::new(0));
+            let follows = Arc::new(AtomicUsize::new(0));
+            engine.set_evaluator({
+                let (now, reads, follows) =
+                    (Arc::clone(&now), Arc::clone(&reads), Arc::clone(&follows));
+                move |_, code| {
+                    if code.contains("whitelist: [...t.whitelist].sort()") {
+                        let read = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                        let awake =
+                            wake.is_some_and(|after| *now.lock() >= started + after);
+                        if !awake {
+                            return Ok(Some(
+                                json!({"error": format!("uBlock Origin: timed out ({read})")}),
+                            ));
+                        }
+                        return Ok(Some(
+                            json!({"value": {"lists": ["easylist"], "whitelist": ["news.example"]}}),
+                        ));
+                    }
+                    if code.contains("const want = ") {
+                        follows.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(Some(json!({"value": Value::Null})))
+                }
+            });
+            let store = Arc::new(BrowserStore::in_memory(
+                BrowserState::default(),
+                IdGen::new(1),
+            ));
+            let app =
+                AppCoordinator::new(store, engine.clone(), crate::CoordinatorConfig::default());
+            let reading = Arc::clone(&now);
+            app.set_clock(move || *reading.lock());
+            app.set_content_blocker_extension(Some("blocker-fixture".into()));
+            app.start();
+            app.pump();
+            let default = futures::executor::block_on(engine.load_profile("Profile 1")).unwrap();
+            let other = futures::executor::block_on(engine.load_profile("Profile 2")).unwrap();
+            app.bridge.lock().blocker.default_profile = Some(default);
+            app.bridge
+                .lock()
+                .blocker
+                .loaded
+                .insert(default, "blocker-id".into());
+            app.content_blocker_profile_loaded(&ProfileId::from("work"), other);
+            app.blocker_default_settled();
+            SlowDefault {
+                app,
+                other,
+                now,
+                started,
+                reads,
+                follows,
+            }
+        }
+
+        fn follows(&self) -> usize {
+            self.follows.load(Ordering::SeqCst)
+        }
+
+        fn inheriting(&self) -> Option<Option<Instant>> {
+            self.app
+                .bridge
+                .lock()
+                .blocker
+                .inheriting
+                .get(&self.other)
+                .copied()
+        }
+
+        fn next_retry(&self) -> Option<Option<Instant>> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                self.app.pump();
+                self.app.poll_parked();
+                let now = *self.now.lock();
+                if self.follows() > 0 {
+                    return None;
+                }
+                match self.inheriting() {
+                    None => return Some(None),
+                    Some(Some(due)) if due > now => return Some(Some(due)),
+                    _ => {}
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the inherit never settled at {}s",
+                    self.elapsed().as_secs()
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn elapsed(&self) -> Duration {
+            self.now.lock().saturating_duration_since(self.started)
+        }
+
+        fn run(&self) -> Vec<(Duration, bool)> {
+            let mut timeline = Vec::new();
+            loop {
+                match self.next_retry() {
+                    None => {
+                        timeline.push((self.elapsed(), true));
+                        return timeline;
+                    }
+                    Some(None) => {
+                        timeline.push((self.elapsed(), false));
+                        return timeline;
+                    }
+                    Some(Some(due)) => {
+                        timeline.push((self.elapsed(), false));
+                        *self.now.lock() = due;
+                        self.app.clock().moved();
+                    }
+                }
+            }
+        }
+    }
+
+    fn described(timeline: &[(Duration, bool)]) -> String {
+        timeline
+            .iter()
+            .map(|(at, inherited)| {
+                format!(
+                    "{}s:{}",
+                    at.as_secs(),
+                    if *inherited { "inherited" } else { "failed" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn a_profile_opened_at_launch_inherits_from_a_default_blocker_that_wakes_after_a_rosetta_cold_start()
+     {
+        let launch = SlowDefault::wakes_after(Some(Duration::from_secs(60)));
+        let timeline = launch.run();
+        let described = described(&timeline);
+        eprintln!("inherit timeline: {described}");
+        let (last, inherited) = *timeline.last().expect("tried at least once");
+        assert!(
+            inherited,
+            "the profile gave up inheriting at {}s with uBlock Origin ready at 60s: {described}",
+            last.as_secs()
+        );
+        assert!(
+            last >= Duration::from_secs(60) && last <= Duration::from_secs(68),
+            "{described}"
+        );
+        assert_eq!(launch.follows(), 1);
+        assert_eq!(launch.reads.load(Ordering::SeqCst), timeline.len());
+    }
+
+    #[test]
+    fn a_profile_stops_asking_a_default_blocker_that_never_answers() {
+        let launch = SlowDefault::wakes_after(None);
+        let timeline = launch.run();
+        let described = described(&timeline);
+        let (last, inherited) = *timeline.last().expect("tried at least once");
+        assert!(!inherited, "{described}");
+        assert!(last >= INHERIT_FOR, "gave up at {}s", last.as_secs());
+        assert!(
+            last < INHERIT_FOR + LAUNCH_READ_LONGEST_WAIT,
+            "gave up at {}s",
+            last.as_secs()
+        );
+        assert_eq!(launch.follows(), 0);
+        let reads = launch.reads.load(Ordering::SeqCst);
+        assert_eq!(reads, timeline.len());
+        assert!(reads <= 30, "{reads} reads in {}s", last.as_secs());
+    }
+
+    #[test]
+    fn a_profile_closed_while_its_inherit_waits_stops_asking() {
+        let launch = SlowDefault::wakes_after(None);
+        let Some(Some(due)) = launch.next_retry() else {
+            panic!("the first inherit should fail and wait");
+        };
+        let reads = launch.reads.load(Ordering::SeqCst);
+        launch
+            .app
+            .bridge
+            .lock()
+            .blocker
+            .forget_profile(launch.other);
+        *launch.now.lock() = due;
+        launch.app.clock().moved();
+        assert_eq!(launch.next_retry(), Some(None));
+        assert_eq!(launch.reads.load(Ordering::SeqCst), reads);
+        assert_eq!(launch.follows(), 0);
     }
 
     #[test]

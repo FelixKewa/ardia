@@ -1,5 +1,8 @@
+mod input;
+
 use std::collections::{HashMap, HashSet};
 
+use crate::HostCommand;
 use crate::scale::px;
 use ardia_state::omnibox::suggest::Suggestion;
 use ardia_state::tabs::Tab;
@@ -11,13 +14,13 @@ use gpui::{
     Styled, Subscription, Window, div, prelude::*,
 };
 
+use crate::content::toolbar::empty_pane_height;
 use crate::msg::Msg;
 use crate::omnibox::{CommandPanel, PanelRequest};
 use crate::primitives::favicon::render_favicon;
 use crate::primitives::field_keys::HeldEscape;
 use crate::primitives::icons::{Icon, icon};
-use crate::primitives::text_input::{InputEvent, InputStyle};
-use crate::primitives::theme_bridge::hsla;
+use crate::primitives::text_input::InputStyle;
 use crate::window::browser_window::BrowserWindowView;
 use crate::window::chrome::Chrome;
 use crate::window::layout::Rect;
@@ -80,6 +83,7 @@ pub struct SplitEmptyPane {
     pub focused: bool,
     pub text: String,
     _input: Subscription,
+    _index: Subscription,
 }
 
 impl SplitEmptyPane {
@@ -218,12 +222,8 @@ pub fn shows_split_empty(state: &BrowserState, tab: &Tab) -> bool {
 impl BrowserWindowView {
     pub(crate) fn sync_split_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chrome_style = InputStyle {
-            text: self.look.p.text,
-            placeholder: self.look.p.placeholder,
-            caret: hsla(self.look.theme.caret_color(FieldSurface::Field)),
-            selection: self.look.p.selection,
             font_size: crate::primitives::tokens::type_size::title(),
-            weight: FontWeight::NORMAL,
+            ..InputStyle::themed(&self.look, FieldSurface::Field)
         };
         let state = std::sync::Arc::clone(&self.state);
         let wanted: Vec<TabId> = self
@@ -265,6 +265,7 @@ impl BrowserWindowView {
                     cx.subscribe_in(&panel.input, window, move |this, _, event, window, cx| {
                         this.on_split_empty_input(tab.clone(), event, window, cx)
                     });
+                let index = Self::subscribe_split_index(id.clone(), &panel, window, cx);
                 if !focused && let Some(before) = before {
                     window.focus(&before, cx);
                 }
@@ -278,6 +279,7 @@ impl BrowserWindowView {
                         focused,
                         text: String::new(),
                         _input: sub,
+                        _index: index,
                     },
                 );
                 continue;
@@ -304,13 +306,10 @@ impl BrowserWindowView {
     pub(crate) fn split_empty_fits(&self, tab: &TabId) -> usize {
         self.layout.map_or(usize::MAX, |layout| {
             let page = layout.page();
-            let pane = self.active_pane(page, tab);
-            let bar = crate::content::toolbar::lower_pane_bar(
-                &self.state,
-                layout.toolbar,
-                pane.y - page.y,
-            );
-            rows_that_fit(pane.h - bar)
+            let mut pane = self.active_pane(page, tab);
+            pane.y -= page.y;
+            let tab = self.state.tab(tab.as_str()).map(AsRef::as_ref);
+            rows_that_fit(empty_pane_height(&self.state, &layout, pane, tab))
         })
     }
 
@@ -336,8 +335,11 @@ impl BrowserWindowView {
             if let Some(pick) = items.get(index).or(all.first()).cloned() {
                 self.split_empty_choose(tab, pick, window, cx);
             } else {
-                self.host
-                    .navigate(self.window_id.clone(), tab.clone(), typed);
+                self.host.send(HostCommand::Navigate(
+                    self.window_id.clone(),
+                    tab.clone(),
+                    typed,
+                ));
             }
             return;
         }
@@ -373,7 +375,11 @@ impl BrowserWindowView {
                 } else if self.state.tab(target.as_str()).is_some() {
                     crate::switch_tab::switch_to_tab(self.host.as_ref(), target);
                 } else {
-                    self.host.navigate(self.window_id.clone(), tab.clone(), url);
+                    self.host.send(HostCommand::Navigate(
+                        self.window_id.clone(),
+                        tab.clone(),
+                        url,
+                    ));
                 }
             }
             Suggestion::Calc { value, .. } => {
@@ -391,8 +397,11 @@ impl BrowserWindowView {
             }
             other => {
                 if let Some(url) = other.url() {
-                    self.host
-                        .navigate(self.window_id.clone(), tab.clone(), url.to_owned());
+                    self.host.send(HostCommand::Navigate(
+                        self.window_id.clone(),
+                        tab.clone(),
+                        url.to_owned(),
+                    ));
                 }
             }
         }
@@ -439,71 +448,6 @@ impl BrowserWindowView {
             .and_then(|i| suggestions.get(i).cloned());
     }
 
-    pub(crate) fn on_split_empty_input(
-        &mut self,
-        tab: TabId,
-        event: &InputEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            InputEvent::Changed { deleting } => {
-                let state = std::sync::Arc::clone(&self.state);
-                let window_id = self.window_id.clone();
-                let host = std::sync::Arc::clone(&self.host);
-                if let Some(pane) = self.split_empty.panes.get_mut(&tab) {
-                    pane.selected = None;
-                    pane.picked = None;
-                    pane.text = pane.panel.input.read(cx).text().to_owned();
-                    pane.panel.providers = crate::omnibox::provider_queries::discover_providers(
-                        host.as_ref(),
-                        &state,
-                        &window_id,
-                    );
-                    pane.panel.refresh(
-                        &state,
-                        &window_id,
-                        *deleting,
-                        ardia_state::store::now_ms(),
-                        cx,
-                    );
-                    pane.panel.input.update(cx, |input, cx| {
-                        input.set_placeholder(SEARCH_PLACEHOLDER, cx)
-                    });
-                    let profile =
-                        crate::omnibox::provider_queries::window_profile(&state, &window_id);
-                    let pane_tab = tab.clone();
-                    crate::omnibox::provider_queries::query_providers(
-                        &host,
-                        profile,
-                        &mut pane.panel,
-                        window,
-                        cx,
-                        move |this: &mut Self, answer, _, cx| {
-                            let state = std::sync::Arc::clone(&this.state);
-                            let window_id = this.window_id.clone();
-                            if let Some(pane) = this.split_empty.panes.get_mut(&pane_tab) {
-                                let _ = pane.panel.take_provider_rows(
-                                    answer,
-                                    &state,
-                                    &window_id,
-                                    ardia_state::store::now_ms(),
-                                    cx,
-                                );
-                            }
-                            cx.notify();
-                        },
-                    );
-                }
-            }
-            InputEvent::Submit(_) => self.split_empty_go(&tab, window, cx),
-            InputEvent::Up => self.split_empty_move(&tab, -1),
-            InputEvent::Down | InputEvent::Tab => self.split_empty_move(&tab, 1),
-            InputEvent::Cancel => self.split_empty_escape(&tab, window.last_key_down_held(), cx),
-        }
-        cx.notify();
-    }
-
     pub(crate) fn focus_split_empty(
         &mut self,
         tab: &TabId,
@@ -538,6 +482,7 @@ impl BrowserWindowView {
                 pane.selected = None;
                 pane.picked = None;
                 pane.text.clear();
+                pane.panel.reset_typed();
                 pane.panel.input.update(cx, |input, cx| {
                     input.set_text("", false, cx);
                     input.set_placeholder(SEARCH_PLACEHOLDER, cx);
@@ -712,8 +657,7 @@ pub fn split_empty_state(
         .split_of(tab.id.as_str())
         .map(|s| s.tab_ids())
         .unwrap_or_default();
-    let bar = crate::content::toolbar::lower_pane_bar(c.state, c.layout.toolbar, rect.y);
-    let fits = rows_that_fit(rect.h - bar);
+    let fits = rows_that_fit(empty_pane_height(c.state, c.layout, rect, Some(tab)));
     let items: Vec<Suggestion> = ranked(&pane.panel.result.items, &pane_ids, &typed_text)
         .into_iter()
         .take(fits)

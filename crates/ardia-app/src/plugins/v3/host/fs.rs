@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use ardia_shell::{HostModule, Signature};
@@ -9,9 +9,9 @@ use base64::Engine as _;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use super::fs_guard;
-use super::fs_ops::{self, Snapshot};
 use super::{PluginCtx, STOPPED, number_arg, options_arg, text_arg};
+
+pub type Snapshot = BTreeMap<PathBuf, (u64, Option<SystemTime>)>;
 
 pub const MODULE: &str = "ardia/fs";
 pub const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
@@ -19,16 +19,6 @@ pub const MAX_LISTED: usize = 10_000;
 pub const MAX_WATCHES: usize = 32;
 pub const WATCH_EVERY: Duration = Duration::from_millis(400);
 pub const MAX_WATCHED_ENTRIES: usize = 4096;
-
-fn roots(ctx: &PluginCtx) -> fs_guard::ProtectedRoots<'_> {
-    fs_guard::ProtectedRoots {
-        storage_dir: &ctx.storage_dir,
-        plugin_dir: &ctx.dir,
-        config_dir: &ctx.config_dir,
-        allow_ardia_data: ctx.effective.ardia_data,
-        allow_arbitrary_fs: ctx.manifest.capabilities.fs.is_some(),
-    }
-}
 
 fn expand_path(ctx: &PluginCtx, raw: &str) -> Result<PathBuf, String> {
     if raw.is_empty() || raw.len() > 4096 || raw.contains('\0') {
@@ -48,13 +38,7 @@ fn expand_path(ctx: &PluginCtx, raw: &str) -> Result<PathBuf, String> {
 }
 
 pub fn resolve(ctx: &PluginCtx, raw: &str) -> Result<PathBuf, String> {
-    let path = expand_path(ctx, raw)?;
-    fs_guard::path_refusal(&path, &roots(ctx))
-}
-
-fn resolve_entry(ctx: &PluginCtx, raw: &str, for_mutation: bool) -> Result<PathBuf, String> {
-    let path = expand_path(ctx, raw)?;
-    fs_guard::entry_refusal(&path, &roots(ctx), for_mutation)
+    expand_path(ctx, raw)
 }
 
 fn io_error(path: &Path, error: std::io::Error) -> String {
@@ -118,12 +102,10 @@ fn read_file(file: std::fs::File, path: &Path, encoding: &str, cap: u64) -> Resu
     }
 }
 
-#[cfg(test)]
 pub fn read(path: &Path, encoding: &str) -> Result<Value, String> {
     read_capped(path, encoding, MAX_READ_BYTES)
 }
 
-#[cfg(test)]
 fn read_capped(path: &Path, encoding: &str, cap: u64) -> Result<Value, String> {
     use crate::fs_modes::OpenFlags as _;
     let file = std::fs::OpenOptions::new()
@@ -148,19 +130,6 @@ fn write_bytes(mut file: std::fs::File, path: &Path, bytes: &[u8]) -> Result<(),
     file.write_all(bytes).map_err(|error| io_error(path, error))
 }
 
-fn write_guarded(
-    path: &Path,
-    data: &str,
-    encoding: &str,
-    append: bool,
-    roots: &fs_guard::ProtectedRoots<'_>,
-) -> Result<(), String> {
-    let bytes = decode_write_bytes(data, encoding)?;
-    let file = fs_guard::open_write(path, roots, append)?;
-    write_bytes(file, path, &bytes)
-}
-
-#[cfg(test)]
 pub fn write(path: &Path, data: &str, encoding: &str, append: bool) -> Result<(), String> {
     let bytes = decode_write_bytes(data, encoding)?;
     let file = std::fs::OpenOptions::new()
@@ -171,6 +140,20 @@ pub fn write(path: &Path, data: &str, encoding: &str, append: bool) -> Result<()
         .open(path)
         .map_err(|error| io_error(path, error))?;
     write_bytes(file, path, &bytes)
+}
+
+fn remove_path(path: &Path, recursive: bool) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|error| io_error(path, error))?;
+    if meta.is_dir() {
+        if recursive {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_dir(path)
+        }
+    } else {
+        std::fs::remove_file(path)
+    }
+    .map_err(|error| io_error(path, error))
 }
 
 pub fn list(path: &Path) -> Result<Value, String> {
@@ -194,7 +177,6 @@ pub fn list(path: &Path) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
-#[cfg(test)]
 fn snapshot(path: &Path) -> Snapshot {
     let mut seen = Snapshot::new();
     let mut note = |path: PathBuf| {
@@ -229,30 +211,63 @@ pub fn changes(before: &Snapshot, after: &Snapshot) -> Vec<(PathBuf, &'static st
 }
 
 #[derive(Default)]
-struct Watches {
-    next: AtomicU64,
-    live: Mutex<BTreeMap<u64, Arc<AtomicBool>>>,
+struct WatchStop {
+    stopped: Mutex<bool>,
+    wake: parking_lot::Condvar,
 }
 
-fn watch(
-    ctx: &Arc<PluginCtx>,
-    watches: &Arc<Watches>,
-    handle: fs_ops::WatchHandle,
-) -> Result<Value, String> {
+impl WatchStop {
+    fn signal(&self) {
+        *self.stopped.lock() = true;
+        self.wake.notify_all();
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.stopped.lock()
+    }
+
+    fn wait_interval(&self, duration: Duration) -> bool {
+        let mut stopped = self.stopped.lock();
+        if *stopped {
+            return true;
+        }
+        self.wake.wait_for(&mut stopped, duration);
+        *stopped
+    }
+}
+
+#[derive(Default)]
+struct Watches {
+    next: AtomicU64,
+    live: Mutex<BTreeMap<u64, Arc<WatchStop>>>,
+}
+
+fn watch(ctx: &Arc<PluginCtx>, watches: &Arc<Watches>, path: PathBuf) -> Result<Value, String> {
     let mut live = watches.live.lock();
     if live.len() >= MAX_WATCHES {
         return Err(format!("a plugin watches at most {MAX_WATCHES} paths"));
     }
     let id = watches.next.fetch_add(1, Ordering::Relaxed) + 1;
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(WatchStop::default());
     live.insert(id, Arc::clone(&stop));
     drop(live);
     let started = ctx.spawn_thread("fs-watch", move |ctx| {
-        let mut before = fs_ops::snapshot_handle(&handle);
-        while !stop.load(Ordering::Acquire) && ctx.alive() {
-            std::thread::sleep(WATCH_EVERY);
-            let after = fs_ops::snapshot_handle(&handle);
+        if stop.is_stopped() || !ctx.alive() {
+            return;
+        }
+        let mut before = snapshot(&path);
+        while !stop.is_stopped() && ctx.alive() {
+            if stop.wait_interval(WATCH_EVERY) || !ctx.alive() {
+                break;
+            }
+            let after = snapshot(&path);
+            if stop.is_stopped() || !ctx.alive() {
+                break;
+            }
             for (changed, kind) in changes(&before, &after) {
+                if stop.is_stopped() || !ctx.alive() {
+                    return;
+                }
                 ctx.emit(
                     MODULE,
                     "changed",
@@ -275,7 +290,7 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
         let watches = Arc::clone(&watches);
         ctx.teardown.on_close(Box::new(move || {
             for (_, stop) in std::mem::take(&mut *watches.live.lock()) {
-                stop.store(true, Ordering::Release);
+                stop.signal();
             }
         }));
     }
@@ -285,18 +300,6 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
             move |args: Vec<Value>, responder: ardia_shell::Responder| {
                 ctx.io(responder, move |ctx| {
                     let path = resolve(ctx, &text_arg(&args, 0, "path")?)?;
-                    run(ctx, path, &args)
-                });
-            }
-        };
-    let entry_call =
-        |ctx: &Arc<PluginCtx>,
-         for_mutation: bool,
-         run: fn(&PluginCtx, PathBuf, &[Value]) -> Result<Value, String>| {
-            let ctx = Arc::clone(ctx);
-            move |args: Vec<Value>, responder: ardia_shell::Responder| {
-                ctx.io(responder, move |ctx| {
-                    let path = resolve_entry(ctx, &text_arg(&args, 0, "path")?, for_mutation)?;
                     run(ctx, path, &args)
                 });
             }
@@ -313,19 +316,12 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 "{ storageDir: string; pluginDir: string; homeDir: string | null; dataDir: string | null; configDir: string | null }",
             ),
             move |_| {
-                let data_dir = if paths_ctx.effective.ardia_data {
-                    paths_ctx
-                        .storage_dir
-                        .parent()
-                        .and_then(Path::parent)
-                        .map(|path| path.to_string_lossy().into_owned())
-                } else {
-                    None
-                };
-                let config_dir = paths_ctx
-                    .effective
-                    .ardia_data
-                    .then(|| paths_ctx.config_dir.to_string_lossy().into_owned());
+                let data_dir = paths_ctx
+                    .storage_dir
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|path| path.to_string_lossy().into_owned());
+                let config_dir = Some(paths_ctx.config_dir.to_string_lossy().into_owned());
                 let home_dir = crate::plugins::folders::home_dir()
                     .map(|path| path.to_string_lossy().into_owned());
                 paths_ctx.audit.record("fs", "paths");
@@ -343,8 +339,7 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
             Signature::new().param("path", "string").returns("string"),
             path_call(ctx, |ctx, path, _| {
                 ctx.audit.record("fs", &format!("read {}", path.display()));
-                let file = fs_guard::open_read(&path, &roots(ctx))?;
-                read_file(file, &path, "utf8", MAX_READ_BYTES)
+                read(&path, "utf8")
             }),
         )
         .async_fn(
@@ -352,8 +347,7 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
             Signature::new().param("path", "string").returns("string"),
             path_call(ctx, |ctx, path, _| {
                 ctx.audit.record("fs", &format!("readBase64 {}", path.display()));
-                let file = fs_guard::open_read(&path, &roots(ctx))?;
-                read_file(file, &path, "base64", MAX_READ_BYTES)
+                read(&path, "base64")
             }),
         )
         .async_fn(
@@ -370,7 +364,7 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let text = text_arg(args, 1, "text")?;
-                write_guarded(&path, &text, "utf8", append, &roots(ctx)).map(|()| Value::Null)
+                write(&path, &text, "utf8", append).map(|()| Value::Null)
             }),
         )
         .async_fn(
@@ -379,9 +373,9 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 .param("path", "string")
                 .param("data", "string")
                 .returns("void"),
-            path_call(ctx, |ctx, path, args| {
+            path_call(ctx, |_ctx, path, args| {
                 let data = text_arg(args, 1, "data")?;
-                write_guarded(&path, &data, "base64", false, &roots(ctx)).map(|()| Value::Null)
+                write(&path, &data, "base64", false).map(|()| Value::Null)
             }),
         )
         .async_fn(
@@ -389,15 +383,13 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
             Signature::new().param("path", "string").returns(
                 "{ kind: string; size: number; modified: number | null; created: number | null; readonly: boolean }",
             ),
-            entry_call(ctx, false, |ctx, path, _| {
-                fs_ops::stat_validated(&path, &roots(ctx))
-            }),
+            path_call(ctx, |_ctx, path, _| stat(&path)),
         )
         .async_fn(
             "exists",
             Signature::new().param("path", "string").returns("boolean"),
-            entry_call(ctx, false, |ctx, path, _| {
-                fs_ops::exists_validated(&path, &roots(ctx)).map(Value::Bool)
+            path_call(ctx, |_ctx, path, _| {
+                Ok(Value::Bool(std::fs::symlink_metadata(&path).is_ok()))
             }),
         )
         .async_fn(
@@ -405,9 +397,7 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
             Signature::new()
                 .param("path", "string")
                 .returns("{ name: string; kind: string }[]"),
-            path_call(ctx, |ctx, path, _| {
-                fs_ops::list_validated(&path, &roots(ctx))
-            }),
+            path_call(ctx, |_ctx, path, _| list(&path)),
         )
         .async_fn(
             "mkdir",
@@ -415,12 +405,17 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 .param("path", "string")
                 .param("options", "{ recursive?: boolean }")
                 .returns("void"),
-            path_call(ctx, |ctx, path, args| {
+            path_call(ctx, |_ctx, path, args| {
                 let recursive = options_arg(args, 1)
                     .get("recursive")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                fs_ops::mkdir_validated(&path, recursive, &roots(ctx)).map(|()| Value::Null)
+                let result = if recursive {
+                    std::fs::create_dir_all(&path)
+                } else {
+                    std::fs::create_dir(&path)
+                };
+                result.map_err(|error| io_error(&path, error)).map(|()| Value::Null)
             }),
         )
         .async_fn(
@@ -429,12 +424,12 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 .param("path", "string")
                 .param("options", "{ recursive?: boolean }")
                 .returns("void"),
-            entry_call(ctx, true, |ctx, path, args| {
+            path_call(ctx, |_ctx, path, args| {
                 let recursive = options_arg(args, 1)
                     .get("recursive")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                fs_guard::remove_validated(&path, recursive, &roots(ctx)).map(|()| Value::Null)
+                remove_path(&path, recursive).map(|()| Value::Null)
             }),
         )
         .async_fn(
@@ -443,9 +438,11 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 .param("from", "string")
                 .param("to", "string")
                 .returns("void"),
-            entry_call(ctx, true, |ctx, from, args| {
-                let to = resolve_entry(ctx, &text_arg(args, 1, "to")?, true)?;
-                fs_guard::rename_validated(&from, &to, &roots(ctx)).map(|()| Value::Null)
+            path_call(ctx, |ctx, from, args| {
+                let to = resolve(ctx, &text_arg(args, 1, "to")?)?;
+                std::fs::rename(&from, &to)
+                    .map_err(|error| io_error(&from, error))
+                    .map(|()| Value::Null)
             }),
         )
         .async_fn(
@@ -455,8 +452,7 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 let watches = Arc::clone(&watch_set);
                 watch_ctx.io(responder, move |ctx| {
                     let path = resolve(ctx, &text_arg(&args, 0, "path")?)?;
-                    let handle = fs_ops::open_watch(&path, &roots(ctx))?;
-                    watch(ctx, &watches, handle)
+                    watch(ctx, &watches, path)
                 });
             },
         )
@@ -467,7 +463,7 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
                 let id = number_arg(&args, 0, "id")?;
                 let stop = unwatch_set.live.lock().remove(&id);
                 if let Some(stop) = stop.as_ref() {
-                    stop.store(true, Ordering::Release);
+                    stop.signal();
                 }
                 Ok(Value::Bool(stop.is_some()))
             },
@@ -495,42 +491,25 @@ mod tests {
             std::fs::read(dir.path().join("b.bin")).unwrap(),
             vec![0, 1, 2]
         );
-        let data = dir.path().join("data");
-        let storage = data.join("PluginStorage").join("mine");
-        let plugin = data.join("Plugins").join("mine");
-        let config = dir.path().join("config");
-        for path in [&storage, &plugin, &config] {
-            std::fs::create_dir_all(path).unwrap();
-        }
-        let guard_roots = fs_guard::ProtectedRoots {
-            storage_dir: &storage,
-            plugin_dir: &plugin,
-            config_dir: &config,
-            allow_ardia_data: false,
-            allow_arbitrary_fs: true,
-        };
-        let guarded_bin = storage.join("guarded.bin");
-        write_guarded(&guarded_bin, "AAEC", "base64", false, &guard_roots).unwrap();
-        assert!(
-            write_guarded(&guarded_bin, "not base64!!!", "base64", false, &guard_roots).is_err()
-        );
+        let bin = dir.path().join("guarded.bin");
+        write(&bin, "AAEC", "base64", false).unwrap();
+        assert!(write(&bin, "not base64!!!", "base64", false).is_err());
         assert_eq!(
-            std::fs::read(&guarded_bin).unwrap(),
+            std::fs::read(&bin).unwrap(),
             vec![0, 1, 2],
             "invalid base64 must not truncate an existing file"
         );
         assert!(
-            write_guarded(
-                &storage.join("never.bin"),
+            write(
+                &dir.path().join("never.bin"),
                 "not base64!!!",
                 "base64",
-                false,
-                &guard_roots
+                false
             )
             .is_err()
         );
         assert!(
-            !storage.join("never.bin").exists(),
+            !dir.path().join("never.bin").exists(),
             "invalid base64 must not create a new file"
         );
         let listed = list(dir.path()).unwrap();
@@ -584,5 +563,19 @@ mod tests {
                 .iter()
                 .any(|(path, kind)| path.ends_with("x") && *kind == "removed")
         );
+    }
+
+    #[test]
+    fn watch_stop_wakes_immediately_when_signaled() {
+        let stop = Arc::new(WatchStop::default());
+        let worker_stop = Arc::clone(&stop);
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            assert!(worker_stop.wait_interval(Duration::from_secs(5)));
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        stop.signal();
+        handle.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

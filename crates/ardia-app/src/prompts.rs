@@ -223,7 +223,7 @@ impl PromptBook {
     }
 
     pub fn password(&mut self, tab: &TabId, prompt: &PasswordPrompt) -> bool {
-        if !matches!(prompt.state.as_str(), "save" | "update") {
+        if !prompt.asks_to_save() {
             return self.clear_password(tab);
         }
         self.put(

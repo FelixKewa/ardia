@@ -1,11 +1,11 @@
 use ardia_state::model::Orientation;
 use ardia_state::settings::SettingsPatch;
-use ardia_state::{Action, PageUpdate, TabId};
+use ardia_state::{Action, TabId};
 use gpui::{
     Bounds, Hsla, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point,
 };
 
-use super::support::Browser;
+use super::support::{Browser, leaked, page_full_screen};
 use crate::content::split_view::HANDLE_SLOP;
 
 const SEPARATOR: &str = "split-separator-0";
@@ -234,10 +234,6 @@ fn the_hairline_keeps_one_steady_device_width_at_every_interface_size(cx: &mut T
     }
 }
 
-fn leaked(text: String) -> &'static str {
-    Box::leak(text.into_boxed_str())
-}
-
 #[gpui::test]
 fn three_panes_keep_their_hairlines_clear_at_110_percent_on_a_125_display(cx: &mut TestAppContext) {
     let browser = frameless(cx);
@@ -311,26 +307,6 @@ fn a_frameless_split_in_minimalism_mode_keeps_its_hairline(cx: &mut TestAppConte
     let painted = painted_separator(&browser, cx, true);
     assert_light_hairline(&painted);
     assert!(browser.bounds(cx, "split-handle-0").is_some());
-}
-
-fn page_full_screen(browser: &Browser, cx: &mut TestAppContext, tab: &TabId, on: bool) {
-    browser.act(
-        cx,
-        Action::UpdatePage {
-            tab: tab.clone(),
-            update: PageUpdate {
-                fullscreen: Some(on),
-                ..PageUpdate::default()
-            },
-        },
-    );
-    for _ in 0..3 {
-        browser.redraw(cx);
-        cx.executor()
-            .advance_clock(crate::window::page_full_screen::DRAW_WAIT);
-    }
-    cx.run_until_parked();
-    browser.redraw(cx);
 }
 
 #[gpui::test]

@@ -1,40 +1,14 @@
 use ardia_state::model::TabPin;
 use ardia_state::settings::BookmarksBar;
-use ardia_state::{Action, BrowserState, GroupId, TabId};
+use ardia_state::{Action, GroupId, TabId};
 use gpui::{TestAppContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, remove_default_containers, window_of};
 use crate::msg::{MenuTarget, Msg};
 use crate::popovers::context_menu::{MenuEntry, find, titles};
 use crate::popovers::menu_items::{
     group_menu, multi_tab_menu, profile_menu, sidebar_menu, tab_or_selection,
 };
-
-fn remove_default_containers(browser: &Browser, cx: &mut TestAppContext) {
-    let profile = browser.state().profile_order[0].clone();
-    let containers = browser
-        .state()
-        .profile(profile.as_str())
-        .expect("profile")
-        .containers
-        .clone();
-    for container in containers {
-        browser.act(
-            cx,
-            Action::DeleteContainer {
-                profile: profile.clone(),
-                container: container.id,
-            },
-        );
-    }
-}
-
-fn window_of(browser: &Browser, state: &BrowserState) -> ardia_state::windows::BrowserWindow {
-    state
-        .window(browser.window.as_str())
-        .map(|w| w.as_ref().clone())
-        .expect("window")
-}
 
 fn tab_titles(browser: &Browser, tab: &TabId) -> Vec<String> {
     let state = browser.state();
@@ -60,6 +34,7 @@ fn the_tab_menu_matches_the_old_sections(cx: &mut TestAppContext) {
             "Duplicate",
             "Open in Split View",
             "Mute Tab",
+            "Mute Site",
             "-",
             "Pin Tab",
             "Move to",

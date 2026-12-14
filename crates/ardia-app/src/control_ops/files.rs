@@ -8,7 +8,7 @@ use ardia_state::{BrowserState, TabId, WindowId};
 use serde_json::{Value, json};
 
 use super::kit::{STOPPED, bad, failed, now, refused, tab_of};
-use super::old;
+use super::schema;
 use super::table::{Done, Run, SocketMethod};
 use crate::coordinator::AppCoordinator;
 use crate::file_arms::paths::{clipped, path_problem};
@@ -554,7 +554,23 @@ pub const METHODS: &[SocketMethod] = &[
         name: "files.armUpload",
         mutates: true,
         description: "Answer the next file chooser opened by this tab's current document (or a same-origin frame in it) with these files, without showing a panel or taking focus; one waiting upload arm per tab",
-        params: || old::params("files.armUpload"),
+        params: || {
+            schema::obj(
+                json!({
+                    "tab": schema::tab(),
+                    "paths": {
+                        "type": "array",
+                        "items": schema::text("An absolute path on this Mac, at most 1024 bytes"),
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "description": "Regular files to choose (Ardia hands the page its own copy of each); more than one only for a chooser that takes several"
+                    },
+                    "once": schema::bool("Answer only the next one (default true); false keeps answering until the time runs out or files.disarm"),
+                    "seconds": schema::int("How long the arm waits, in seconds (default 120, at most 600)", Some(1), Some(600))
+                }),
+                &["tab", "paths"],
+            )
+        },
         result: "{arm, kind, tab, paths | path, folder?, once, state, reason?, armedAt, expiresAt, answered, chosen?, downloads?}",
         run: Run::Later(arm_upload),
         wait: None,
@@ -563,7 +579,17 @@ pub const METHODS: &[SocketMethod] = &[
         name: "files.armDownload",
         mutates: true,
         description: "Save the next download to this path without asking where, and report its id, path, size and state in files.arms",
-        params: || old::params("files.armDownload"),
+        params: || {
+            schema::obj(
+                json!({
+                    "tab": schema::text("Only a download started in this tab's profile; the next download in any regular profile when left out"),
+                    "path": schema::text("A file that doesn't exist yet, in a folder that does; or an existing folder, where each download keeps its own name"),
+                    "once": schema::bool("Answer only the next one (default true); false keeps answering until the time runs out or files.disarm"),
+                    "seconds": schema::int("How long the arm waits, in seconds (default 120, at most 600)", Some(1), Some(600))
+                }),
+                &["path"],
+            )
+        },
         result: "{arm, kind, tab, paths | path, folder?, once, state, reason?, armedAt, expiresAt, answered, chosen?, downloads?}",
         run: Run::Later(arm_download),
         wait: None,
@@ -572,7 +598,12 @@ pub const METHODS: &[SocketMethod] = &[
         name: "files.arms",
         mutates: false,
         description: "Armed uploads and downloads from the last ten minutes and how each went: the files chosen, and each download's id, path, bytes and state",
-        params: || old::params("files.arms"),
+        params: || {
+            schema::obj(
+                json!({ "arms": schema::ids("Arm ids from files.armUpload or files.armDownload", 64) }),
+                &[],
+            )
+        },
         result: "{items: [{arm, kind, tab, paths | path, folder?, once, state, reason?, armedAt, expiresAt, answered, chosen?, downloads?}]}",
         run: Run::Now(arms),
         wait: None,
@@ -581,7 +612,12 @@ pub const METHODS: &[SocketMethod] = &[
         name: "files.disarm",
         mutates: true,
         description: "Stop armed uploads and downloads before they answer",
-        params: || old::params("files.disarm"),
+        params: || {
+            schema::obj(
+                json!({ "arms": schema::ids("These arms; every waiting arm when left out", 64) }),
+                &[],
+            )
+        },
         result: "{cleared}",
         run: Run::Now(disarm),
         wait: None,

@@ -8,6 +8,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 public final class SyncModule: Module {
+  @MainActor private var selectionSequence = 0
   private let alive = OSAllocatedUnfairLock(initialState: true)
 
   public func definition() -> ModuleDefinition {
@@ -39,7 +40,10 @@ public final class SyncModule: Module {
     }
 
     AsyncFunction("view") { (promise: Promise) in
-      PageViewModule.main(promise) { SyncPayloads.object(SyncPayloads.view(await PhoneSyncHost.shared.ready())) }
+      PageViewModule.main(promise) {
+        let sync = await PhoneSyncHost.shared.ready()
+        return SyncPayloads.object(SyncPayloads.view(sync, selectionSequence: self.selectionSequence))
+      }
     }
 
     AsyncFunction("isCycleRunning") { (promise: Promise) in
@@ -111,10 +115,18 @@ public final class SyncModule: Module {
       }
     }
 
-    AsyncFunction("selectProfile") { (profileSyncId: String?, promise: Promise) in
+    AsyncFunction("selectProfile") { (profileSyncId: String?, sequence: Int?, promise: Promise) in
       PageViewModule.main(promise) {
         let sync = await PhoneSyncHost.shared.ready()
-        sync.selectedProfileId = profileSyncId
+        if let sequence {
+          guard sequence >= self.selectionSequence else { return }
+          self.selectionSequence = sequence
+        }
+        if sync.selectedProfileId == profileSyncId {
+          self.emit(.view)
+        } else {
+          sync.selectedProfileId = profileSyncId
+        }
       }
     }
 
@@ -142,7 +154,7 @@ public final class SyncModule: Module {
     AsyncFunction("acknowledgeShareFailure") { (id: String, reason: String, promise: Promise) in
       PageViewModule.main(promise) {
         guard let key = UUID(uuidString: id), let failure = ShareSendFailure(rawValue: reason) else { return }
-        SystemStore.shared?.acknowledgeFailure(key, failure: failure)
+        await SystemStore.shared?.acknowledgeFailure(key, failure: failure)
       }
     }
 
@@ -199,7 +211,7 @@ public final class SyncModule: Module {
     case .status:
       sendEvent("onSyncEvent", ["name": "sync.status", "status": SyncPayloads.object(SyncPayloads.status(host.service, isDemo: host.isDemo, inboxProblem: host.inbox.problem))])
     case .view:
-      sendEvent("onSyncEvent", ["name": "sync.view", "view": SyncPayloads.object(SyncPayloads.view(host.service))])
+      sendEvent("onSyncEvent", ["name": "sync.view", "view": SyncPayloads.object(SyncPayloads.view(host.service, selectionSequence: selectionSequence))])
     case .incoming:
       sendEvent("onSyncEvent", ["name": "sync.incoming", "tabs": host.incoming.map(SyncPayloads.received)])
     case .inbox(let count):

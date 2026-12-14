@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use crate::control_ops::interceptors::with_tab;
 use ardia_state::TabId;
 use serde_json::{Map, Value, json};
 
@@ -103,15 +104,6 @@ pub fn call_engine(
         }
         done(answer.map_err(engine_failure).and_then(shape))
     });
-}
-
-fn with_tab(tab: &TabId, answer: Value) -> Value {
-    let mut out = Map::new();
-    out.insert("tab".into(), json!(tab.as_str()));
-    if let Value::Object(fields) = answer {
-        out.extend(fields);
-    }
-    Value::Object(out)
 }
 
 fn shape_page_answer(

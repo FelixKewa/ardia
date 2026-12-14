@@ -41,7 +41,7 @@ import { actionWords, blockingWords, dismissWords } from "../../lib/sharedWords"
 
 const FILL = Number.MAX_SAFE_INTEGER;
 
-export const TRUSTED_SITES_EMPTY = { title: "No Trusted Sites", message: `Sites where you turn off ${blockingWords.blockAdsAndTrackers} in the page menu show up here.` } as const;
+export const TRUSTED_SITES_EMPTY = { title: "No Trusted Sites", message: `Sites where you turn off ${blockingWords.contentBlockers} in the page menu show up here.` } as const;
 const SECONDARY = { type: "hierarchical", style: "secondary" } as const;
 const BLUE = PlatformColor("systemBlue");
 

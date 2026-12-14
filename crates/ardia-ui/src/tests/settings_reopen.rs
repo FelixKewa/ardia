@@ -1,38 +1,9 @@
-use std::sync::Arc;
+use gpui::{TestAppContext, VisualTestContext};
 
-use ardia_state::windows::WindowKind;
-use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
-
-use crate::mock::MockUiHost;
-use crate::settings::SettingsWindowView;
+use super::support::{click_selector as click, open_settings as settings};
+use crate::UiHost;
 use crate::settings::rows::Pane;
 use crate::tests::usage_sharing::Sharing;
-use crate::{UiHost, bind_global_keybindings, open_settings_window};
-
-fn settings(cx: &mut TestAppContext) -> (Arc<MockUiHost>, WindowHandle<SettingsWindowView>) {
-    cx.update(bind_global_keybindings);
-    let host = MockUiHost::fresh();
-    host.open_window(WindowKind::Main, Some("https://example.com"))
-        .expect("a main window");
-    let shared: Arc<dyn UiHost> = host.clone();
-    let handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    cx.run_until_parked();
-    (host, handle)
-}
-
-fn click(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, selector: &'static str) {
-    let mut visual = VisualTestContext::from_window(window, cx);
-    visual.run_until_parked();
-    let bounds = visual
-        .debug_bounds(selector)
-        .unwrap_or_else(|| panic!("{selector} is on screen"));
-    visual.simulate_click(bounds.center(), Modifiers::none());
-    visual.run_until_parked();
-}
 
 fn bounds(
     cx: &mut TestAppContext,

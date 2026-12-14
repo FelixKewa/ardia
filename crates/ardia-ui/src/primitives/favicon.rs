@@ -59,22 +59,44 @@ impl<K: Eq + Hash + Clone, V> BoundedLru<K, V> {
         Some(&entry.value)
     }
 
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+        let removed = self.entries.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        Some(removed.value)
+    }
+
     pub(crate) fn insert(&mut self, key: K, value: V) {
         self.insert_sized(key, value, 0);
     }
 
+    pub(crate) fn insert_evicting(&mut self, key: K, value: V, on_evict: impl FnMut(V)) {
+        self.insert_sized_evicting(key, value, 0, on_evict);
+    }
+
     pub(crate) fn insert_sized(&mut self, key: K, value: V, bytes: usize) {
+        self.insert_sized_evicting(key, value, bytes, |_| {});
+    }
+
+    pub(crate) fn insert_sized_evicting(
+        &mut self,
+        key: K,
+        value: V,
+        bytes: usize,
+        mut on_evict: impl FnMut(V),
+    ) {
         if let Some(previous) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(previous.bytes);
+            on_evict(previous.value);
         }
         if bytes > self.max_bytes {
+            on_evict(value);
             return;
         }
         if self.entries.len() >= self.cap {
-            self.evict_oldest_batch();
+            self.evict_oldest_batch(&mut on_evict);
         }
         if self.total_bytes > self.max_bytes - bytes {
-            self.evict_for_bytes(bytes);
+            self.evict_for_bytes(bytes, &mut on_evict);
         }
         self.clock = self.clock.wrapping_add(1);
         self.total_bytes = self.total_bytes.saturating_add(bytes);
@@ -105,7 +127,7 @@ impl<K: Eq + Hash + Clone, V> BoundedLru<K, V> {
         self.clock = 0;
     }
 
-    fn evict_oldest_batch(&mut self) {
+    fn evict_oldest_batch(&mut self, on_evict: &mut impl FnMut(V)) {
         let target_evict = (self.cap / 4).max(1).min(self.entries.len());
         let mut stamps: Vec<(u64, K)> = self
             .entries
@@ -117,11 +139,12 @@ impl<K: Eq + Hash + Clone, V> BoundedLru<K, V> {
         for (_, key) in stamps.into_iter().take(target_evict) {
             if let Some(removed) = self.entries.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                on_evict(removed.value);
             }
         }
     }
 
-    fn evict_for_bytes(&mut self, incoming: usize) {
+    fn evict_for_bytes(&mut self, incoming: usize, on_evict: &mut impl FnMut(V)) {
         let max_kept = self.max_bytes - incoming;
         let target = (self.max_bytes - self.max_bytes / 4).min(max_kept);
         let mut stamps: Vec<(u64, K)> = self
@@ -136,6 +159,7 @@ impl<K: Eq + Hash + Clone, V> BoundedLru<K, V> {
             }
             if let Some(removed) = self.entries.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                on_evict(removed.value);
             }
         }
     }
@@ -290,10 +314,57 @@ pub fn decode_data_uri(uri: &str) -> Option<Arc<Image>> {
     };
     let mut png = std::io::Cursor::new(Vec::new());
     raster.write_to(&mut png, image::ImageFormat::Png).ok()?;
-    Some(Arc::new(Image::from_bytes(
-        ImageFormat::Png,
-        png.into_inner(),
-    )))
+    let image = Image::from_bytes(ImageFormat::Png, png.into_inner());
+    remember_favicon_tone(&image, &raster);
+    Some(Arc::new(image))
+}
+
+pub const FAVICON_TONES_KEPT: usize = 4096;
+pub const TONE_SIDE: u32 = 32;
+
+fn favicon_tones() -> &'static parking_lot::Mutex<BoundedLru<u64, Option<ardia_theme::FaviconTone>>>
+{
+    static TONES: std::sync::OnceLock<
+        parking_lot::Mutex<BoundedLru<u64, Option<ardia_theme::FaviconTone>>>,
+    > = std::sync::OnceLock::new();
+    TONES.get_or_init(|| parking_lot::Mutex::new(BoundedLru::new(FAVICON_TONES_KEPT)))
+}
+
+pub fn tone_of_raster(raster: &image::RgbaImage) -> Option<ardia_theme::FaviconTone> {
+    ardia_theme::favicon_tone(ardia_theme::IconPixels {
+        width: raster.width() as usize,
+        height: raster.height() as usize,
+        rgba: raster.as_raw(),
+    })
+}
+
+pub fn remember_favicon_tone(image: &Image, raster: &image::RgbaImage) {
+    let tone = tone_of_raster(raster);
+    favicon_tones().lock().insert(image.id, tone);
+}
+
+pub fn favicon_tone(image: &Image) -> Option<ardia_theme::FaviconTone> {
+    if let Some(known) = favicon_tones().lock().get(&image.id) {
+        return *known;
+    }
+    let tone = (image.format != ImageFormat::Svg)
+        .then(|| super::web_image::thumbnail(&image.bytes, TONE_SIDE))
+        .flatten()
+        .and_then(|raster| tone_of_raster(&raster));
+    favicon_tones().lock().insert(image.id, tone);
+    tone
+}
+
+pub fn drawn_image<'a>(favicon: &'a Favicon, p: &Palette) -> Option<&'a Arc<Image>> {
+    match favicon {
+        Favicon::Image(image)
+        | Favicon::Template {
+            image,
+            inker: FaviconInker::DarkClassic(_),
+        } => Some(image),
+        Favicon::Template { image, .. } => template_ink(p).is_none().then_some(image),
+        _ => None,
+    }
 }
 
 pub fn percent_decode(payload: &str) -> Vec<u8> {
@@ -439,14 +510,6 @@ pub fn cached_data_uri(uri: &str) -> Option<Arc<Image>> {
     })
 }
 
-pub fn initial_of(label: &str) -> char {
-    label
-        .trim_start_matches("www.")
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map_or('•', |c| c.to_uppercase().next().unwrap_or(c))
-}
-
 fn looks_like_emoji(text: &str) -> bool {
     let Some(first) = text.chars().next() else {
         return false;
@@ -562,6 +625,107 @@ pub fn tab_favicon_of(tab: &ardia_state::tabs::Tab) -> Favicon {
         memo.borrow_mut().insert_sized(tab.id.clone(), entry, bytes);
     });
     shown
+}
+
+#[derive(Clone)]
+struct PinnedSiteIcon {
+    host: String,
+    icon: Option<String>,
+    left_on: Option<String>,
+}
+
+thread_local! {
+    static PINNED_SITE_ICONS: RefCell<BoundedLru<ardia_state::TabId, PinnedSiteIcon>> =
+        RefCell::new(BoundedLru::with_max_bytes(
+            MAX_TAB_FAVICONS,
+            MAX_TAB_FAVICONS_BYTES,
+        ));
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PinnedFace {
+    pub favicon: Favicon,
+    pub page: String,
+    pub icon: String,
+}
+
+fn known_pinned_site_icon(tab: &ardia_state::TabId, host: &str) -> Option<PinnedSiteIcon> {
+    PINNED_SITE_ICONS.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let known = memo.get(tab).cloned()?;
+        if known.host == host {
+            return Some(known);
+        }
+        memo.remove(tab);
+        None
+    })
+}
+
+fn keep_pinned_site_icon(tab: &ardia_state::TabId, known: PinnedSiteIcon) {
+    let bytes = std::mem::size_of::<PinnedSiteIcon>()
+        + tab.as_str().len()
+        + known.host.len()
+        + known.icon.as_ref().map_or(0, String::len)
+        + known.left_on.as_ref().map_or(0, String::len);
+    PINNED_SITE_ICONS.with(|memo| {
+        memo.borrow_mut().insert_sized(tab.clone(), known, bytes);
+    });
+}
+
+pub fn pinned_tile_face(tab: &ardia_state::tabs::Tab) -> Option<PinnedFace> {
+    if !tab
+        .pin
+        .as_ref()
+        .is_some_and(ardia_state::model::TabPin::is_tile)
+    {
+        return None;
+    }
+    let pinned = tab.pinned_url.as_deref().filter(|url| !url.is_empty())?;
+    let home = ardia_state::omnibox::url::host_of(pinned);
+    if home.is_empty() || tab.url.is_empty() {
+        return None;
+    }
+    let shown = tab
+        .favicon
+        .as_deref()
+        .map(str::trim)
+        .filter(|icon| !icon.is_empty());
+    let known = known_pinned_site_icon(&tab.id, &home);
+    let face = |icon: String| PinnedFace {
+        favicon: favicon_of(pinned, Some(&icon), tab.custom_icon.as_deref(), ""),
+        page: pinned.to_owned(),
+        icon,
+    };
+    if ardia_state::omnibox::url::host_of(&tab.url) != home {
+        let fresh = known.is_none();
+        let mut known = known.unwrap_or(PinnedSiteIcon {
+            host: home,
+            icon: None,
+            left_on: None,
+        });
+        if fresh || known.left_on.as_deref() != shown {
+            known.left_on = shown.map(str::to_owned);
+            keep_pinned_site_icon(&tab.id, known.clone());
+            if known.icon.is_some() && shown.is_some() && known.icon.as_deref() != shown {
+                ardia_telemetry::counts::count("top_app_pinned_icons_kept");
+            }
+        }
+        return known.icon.map(face);
+    }
+    let Some(icon) = shown else {
+        return known?.icon.map(face);
+    };
+    if known.is_none_or(|known| known.icon.as_deref() != Some(icon) || known.left_on.is_some()) {
+        keep_pinned_site_icon(
+            &tab.id,
+            PinnedSiteIcon {
+                host: home,
+                icon: Some(icon.to_owned()),
+                left_on: None,
+            },
+        );
+    }
+    None
 }
 
 fn fallback_favicon(site: Option<SiteIcon>, letter: Option<char>) -> Favicon {
@@ -741,7 +905,6 @@ pub fn resolve_page_favicon(
 
 pub const LETTER_TILE_RATIO: f32 = 14.0 / 16.0;
 pub const LETTER_TILE_RADIUS: f32 = 0.32;
-pub const LETTER_GLYPH_SCALE: f32 = 0.64;
 
 pub fn letter_tile(letter: char, side: f32, p: &Palette) -> AnyElement {
     let tile = (side * LETTER_TILE_RATIO).round();
@@ -772,10 +935,6 @@ pub fn letter_tile(letter: char, side: f32, p: &Palette) -> AnyElement {
 }
 
 const NEW_TAB_MARK_PNG: &[u8] = include_bytes!("../../assets/new-tab-mark.png");
-
-pub fn new_tab_mark_png() -> &'static [u8] {
-    NEW_TAB_MARK_PNG
-}
 
 pub fn new_tab_mark(side: f32, color: gpui::Hsla) -> AnyElement {
     crate::primitives::symbol_glyphs::tinted_png_mask(NEW_TAB_MARK_PNG, side, color)
@@ -1240,8 +1399,6 @@ mod tests {
             "a group's symbol icon is drawn, not the New Tab mark"
         );
         assert_eq!(favicon_of("", None, Some("symbol:"), ""), Favicon::NewTab);
-        assert_eq!(initial_of("www.github.com"), 'G');
-        assert_eq!(initial_of("  "), '•');
     }
 
     #[test]
@@ -1406,7 +1563,7 @@ mod tests {
     #[test]
     fn new_tab_mark_renders_as_a_tinted_png_mask() {
         let image = crate::primitives::symbol_glyphs::tinted_png_image(
-            new_tab_mark_png(),
+            NEW_TAB_MARK_PNG,
             gpui::hsla(0.0, 0.0, 1.0, 1.0),
         )
         .expect("new tab mark PNG decodes");

@@ -203,6 +203,7 @@ public struct SystemInboxItem: Codable, Equatable, Identifiable, Sendable {
   public enum Action: Codable, Equatable, Sendable {
     case open
     case send(to: SystemDevice)
+    case add
   }
 
   public var id: UUID
@@ -345,7 +346,7 @@ public struct SystemStore: Sendable {
   public func enqueue(_ item: SystemInboxItem) -> Bool {
     guard let item = Self.validated(item) else { return false }
     let file = inboxFile(item.id)
-    if !FileManager.default.fileExists(atPath: file.path(percentEncoded: false)), inboxCount() >= Self.inboxCapacity { return false }
+    if !FileManager.default.fileExists(atPath: file.path(percentEncoded: false)), inboxCount(for: item.action) >= Self.inboxCapacity { return false }
     return write(item, to: file)
   }
 
@@ -380,7 +381,7 @@ public struct SystemStore: Sendable {
       guard SystemText.identifier(spaceId, limit: SystemSpace.idLimit) != nil else { return nil }
     }
     switch item.action {
-    case .open:
+    case .open, .add:
       guard let url = SharedLink.sendable(item.url) else { return nil }
       clean.url = url.absoluteString
     case .send(let device):
@@ -395,8 +396,18 @@ public struct SystemStore: Sendable {
     inboxDirectory.appending(path: id.uuidString + ".json")
   }
 
-  private func inboxCount() -> Int {
-    ((try? FileManager.default.contentsOfDirectory(atPath: inboxDirectory.path(percentEncoded: false))) ?? []).count { $0.hasSuffix(".json") }
+  private func inboxFiles() -> [URL] {
+    let files = try? FileManager.default.contentsOfDirectory(at: inboxDirectory, includingPropertiesForKeys: Array(Self.inboxFileKeys))
+    return (files ?? []).filter { $0.pathExtension == "json" }
+  }
+
+  private func inboxCount(for action: SystemInboxItem.Action) -> Int {
+    let files = inboxFiles()
+    guard files.count >= Self.inboxCapacity else { return files.count }
+    return files.count { file in
+      let item = readInboxFile(file, read: { try Data(contentsOf: $0, options: .mappedIfSafe) })
+      return (item?.action == .add) == (action == .add)
+    }
   }
 
   public static func isExpired(_ item: SystemInboxItem, now: Date) -> Bool {
@@ -408,19 +419,42 @@ public struct SystemStore: Sendable {
   }
 
   func pendingInbox(read: (URL) throws -> Data) -> [SystemInboxItem] {
-    guard let files = try? FileManager.default.contentsOfDirectory(at: inboxDirectory, includingPropertiesForKeys: Array(Self.inboxFileKeys)) else { return [] }
-    return files.filter { $0.pathExtension == "json" }.compactMap { readInboxFile($0, read: read) }.sorted { $0.created < $1.created }
+    inboxFiles().compactMap { readInboxFile($0, read: read) }.sorted { $0.created < $1.created }
   }
 
   public func inboxItem(_ id: UUID) -> SystemInboxItem? {
     readInboxFile(inboxFile(id), read: { try Data(contentsOf: $0, options: .mappedIfSafe) })
   }
 
-  public func takeOpenInbox(now: Date = .now) -> [URL] {
-    pendingInbox().filter { $0.device == nil }.compactMap { item in
-      removeFromInbox(item.id)
-      guard !Self.isExpired(item, now: now) else { return nil }
-      return SharedLink.sendable(item.url)
+  public func pendingShareOpens(now: Date = .now) -> [SystemInboxItem] {
+    pendingInbox().filter { $0.action == .open }.compactMap { item in
+      guard !hasConsumedShareOpen(item.id), !Self.isExpired(item, now: now), let item = Self.validated(item) else {
+        removeFromInbox(item.id)
+        return nil
+      }
+      return item
+    }
+  }
+
+  public func pendingShareAdds() -> [SystemInboxItem] {
+    pendingInbox().compactMap { item in
+      guard item.action == .add else { return nil }
+      return Self.validated(item)
+    }
+  }
+
+  @discardableResult
+  public func acknowledgeShareAdd(_ id: UUID) -> Bool {
+    let file = inboxFile(id)
+    do {
+      _ = try FileManager.default.attributesOfItem(atPath: file.path(percentEncoded: false))
+      guard inboxItem(id)?.action == .add else { return false }
+      try FileManager.default.removeItem(at: file)
+      return true
+    } catch let error as CocoaError {
+      return error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile
+    } catch {
+      return false
     }
   }
 
@@ -465,15 +499,48 @@ public struct SystemStore: Sendable {
   @MainActor
   public func presentFailure(_ item: SystemInboxItem, using present: () async throws -> Bool) async {
     guard let failure = item.failure, (try? await present()) == true else { return }
-    acknowledgeFailure(item.id, failure: failure)
+    await acknowledgeFailure(item.id, failure: failure)
   }
 
+  public func pendingShareFailures() -> [SystemInboxItem] {
+    pendingInbox().filter { $0.device != nil && ShareDelivery.needsSurfacing($0) }
+  }
+
+  @MainActor
+  public func nextShareFailure(
+    isAppActive: () -> Bool,
+    wasDelivered: (UUID, ShareSendFailure) -> Bool,
+    cancelPending: (UUID, ShareSendFailure) -> Void
+  ) async -> SystemInboxItem? {
+    guard isAppActive() else { return nil }
+    for item in pendingShareFailures() {
+      guard let failure = item.failure else { continue }
+      if wasDelivered(item.id, failure) {
+        await acknowledgeFailure(item.id, failure: failure)
+        guard isAppActive() else { return nil }
+        continue
+      }
+      cancelPending(item.id, failure)
+      return item
+    }
+    return nil
+  }
+
+  @MainActor
   @discardableResult
-  public func acknowledgeFailure(_ id: UUID, failure: ShareSendFailure) -> Bool {
-    guard var item = inboxItem(id), item.failure == failure, ShareDelivery.needsSurfacing(item) else { return false }
-    if failure.removesItem { return removeFromInbox(id) }
-    item.surfaced = true
-    return update(item)
+  public func acknowledgeFailure(_ id: UUID, failure: ShareSendFailure) async -> Bool {
+    guard var item = inboxItem(id), item.failure == failure else { return false }
+    if item.surfaced != true {
+      item.surfaced = true
+      guard update(item) else {
+        guard failure.removesItem else { return false }
+        return await cleanUpAcknowledgedRejection(item, retryOnContention: false)
+      }
+    } else if !failure.removesItem {
+      return false
+    }
+    if failure.removesItem { _ = await cleanUpAcknowledgedRejection(item, retryOnContention: true) }
+    return true
   }
 }
 

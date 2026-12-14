@@ -1096,6 +1096,7 @@ mod tests {
             reserved_command_on(Platform::Linux, &sources, &map, &keys, false)
         };
         for (keys, id) in [
+            ("ctrl-shift-a", "searchTabs"),
             ("ctrl-t", "newTab"),
             ("ctrl-w", "closeTab"),
             ("ctrl-shift-t", "reopenClosedTab"),
@@ -1508,6 +1509,7 @@ mod tests {
                 .map(|id| id.to_string())
         };
         for (keys, id) in [
+            ("ctrl-shift-a", "searchTabs"),
             ("ctrl-t", "newTab"),
             ("ctrl-w", "closeTab"),
             ("ctrl-shift-t", "reopenClosedTab"),
@@ -1677,6 +1679,10 @@ mod tests {
                 ("newTab", "ctrl-t", "Ctrl+T"),
                 ("openSettings", "ctrl-,", "Ctrl+,"),
                 ("focusCommandBar", "ctrl-l", "Ctrl+L"),
+                ("copyUrl", "ctrl-shift-c", "Ctrl+Shift+C"),
+                ("reload", "ctrl-r", "Ctrl+R"),
+                ("closeTab", "ctrl-w", "Ctrl+W"),
+                ("openFile", "ctrl-o", "Ctrl+O"),
                 ("newWindow", "ctrl-n", "Ctrl+N"),
                 ("std:quit:", "ctrl-shift-q", "Ctrl+Shift+Q"),
             ] {

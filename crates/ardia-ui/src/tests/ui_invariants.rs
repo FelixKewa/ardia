@@ -10,7 +10,7 @@ use gpui::{
     TestAppContext, VisualTestContext, Window, div, prelude::*, px,
 };
 
-use super::support::Browser;
+use super::support::{Browser, SteppedClock};
 use crate::host::UiHost;
 use crate::keybindings::{command_bindings, fixed_bindings};
 use crate::look::{Look, Palette};
@@ -753,12 +753,6 @@ fn incognito_cue_renders_once_across_all_layouts_and_modes(cx: &mut TestAppConte
     use ardia_state::model::Orientation;
     use gpui::accesskit::Role;
 
-    struct ClockGuard;
-    impl Drop for ClockGuard {
-        fn drop(&mut self) {
-            motion_clock::run_freely();
-        }
-    }
     struct LookGuard;
     impl Drop for LookGuard {
         fn drop(&mut self) {
@@ -779,8 +773,7 @@ fn incognito_cue_renders_once_across_all_layouts_and_modes(cx: &mut TestAppConte
         LookGuard
     };
 
-    motion_clock::step_by_hand();
-    let _clock = ClockGuard;
+    let _clock = SteppedClock::start();
 
     let browser = Browser::open_kind(cx, WindowKind::Incognito, |host| {
         host.enable_page_slots();

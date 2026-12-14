@@ -6,7 +6,7 @@ import { haptic } from "../../state/app/haptics";
 import { chooseFolderTitle, setupStepLabel, connectMessage, MAC_HINT, phraseFooter } from "../../state/sync/syncRules";
 import { ActionButton, capsule, font, radius, settingsLayout, space, spacesLayout, Symbol, tabsMotion, useDesign, useTheme, useReduceMotion } from "../ui";
 import { BarButton, CrossfadeText, Group, SettingsPage } from "../settings/SettingsKit";
-import Animated, { FadeIn, FadeOut, SlideInRight, SlideOutRight } from "react-native-reanimated";
+import Animated, { FadeIn, FadeOut, ReduceMotion, SlideInRight, SlideOutRight } from "react-native-reanimated";
 import { PasteAction, SyncHero } from "./SyncPage";
 import { SyncScan } from "./SyncScan";
 import { copy } from "../../lib/platformCopy";
@@ -98,8 +98,8 @@ export function SyncConnect({ onClose, onConnected, closes }: FlowProps) {
   const words = entering ? (
     <Animated.View
       testID="enterWordsPushed"
-      entering={reduceMotion ? FadeIn.duration(tabsMotion.fade) : SlideInRight.duration(PUSH_MS)}
-      exiting={reduceMotion ? FadeOut.duration(tabsMotion.fade) : SlideOutRight.duration(PUSH_MS)}
+      entering={reduceMotion ? FadeIn.duration(tabsMotion.fade).reduceMotion(ReduceMotion.Never) : SlideInRight.duration(PUSH_MS)}
+      exiting={reduceMotion ? FadeOut.duration(tabsMotion.fade).reduceMotion(ReduceMotion.Never) : SlideOutRight.duration(PUSH_MS)}
       style={StyleSheet.absoluteFill}
     >
       <PhraseEntry
@@ -201,8 +201,8 @@ function PhraseAdded({ locked, onChange }: { locked: boolean; onChange: () => vo
 const noSubscription = () => () => undefined;
 
 const PUSH_MS = 350;
-const STEP_IN = FadeIn.duration(tabsMotion.fade);
-const STEP_OUT = FadeOut.duration(tabsMotion.fade);
+const STEP_IN = FadeIn.duration(tabsMotion.fade).reduceMotion(ReduceMotion.Never);
+const STEP_OUT = FadeOut.duration(tabsMotion.fade).reduceMotion(ReduceMotion.Never);
 
 const idleConnect = (): ConnectState<ConnectResult> => IDLE_CONNECT;
 

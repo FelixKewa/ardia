@@ -27,6 +27,15 @@
   "synced": false
  },
  {
+  "key": "restoreTabsUnloaded",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": false,
+  "writable": true,
+  "synced": false
+ },
+ {
   "key": "separateDownloadFolders",
   "schema": {
    "type": "boolean"
@@ -1117,7 +1126,7 @@
   "schema": {
    "type": "boolean"
   },
-  "default": false,
+  "default": true,
   "writable": false,
   "why": "cliControl is set with nothing: the ardia command can't switch its own control",
   "synced": false
@@ -1130,15 +1139,6 @@
   "default": true,
   "writable": false,
   "why": "showCliPill is set with nothing: the ardia command can't hide its own control pill",
-  "synced": true
- },
- {
-  "key": "compactCliPill",
-  "schema": {
-   "type": "boolean"
-  },
-  "default": false,
-  "writable": true,
   "synced": true
  },
  {
@@ -1184,6 +1184,27 @@
    ]
   },
   "default": "auto",
+  "writable": true,
+  "synced": true
+ },
+ {
+  "key": "adaptiveDarkMode",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": false,
+  "writable": true,
+  "synced": true
+ },
+ {
+  "key": "adaptiveDarkModeSites",
+  "schema": {
+   "type": "object",
+   "additionalProperties": {
+    "type": "boolean"
+   }
+  },
+  "default": {},
   "writable": true,
   "synced": true
  },

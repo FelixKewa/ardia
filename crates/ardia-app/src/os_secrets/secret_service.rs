@@ -181,6 +181,7 @@ async fn forget(cache: &SharedService, service: &Arc<Service>) {
     }
 }
 
+#[cfg(test)]
 async fn connect() -> Result<Arc<Service>, Failure> {
     shared_service(&SHARED_SERVICE)
         .await

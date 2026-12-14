@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -14,7 +13,6 @@ use crate::swipe_pager::{REST, SwipePager, Track, WheelBurst};
 
 pub const TRACKING_SCALE: f32 = crate::swipe_pager::TRACKING_SCALE;
 pub const WHEEL_THRESHOLD: f32 = 1.0;
-pub const PAGER_VERTICAL_INTENT: f32 = crate::swipe_pager::CROSS_INTENT;
 
 pub fn drag_bounds(home: usize, position: f32, pages: usize) -> (usize, usize) {
     let last = pages.saturating_sub(1);
@@ -271,8 +269,8 @@ impl Pager {
     }
 }
 
-thread_local! {
-    static PAGERS: RefCell<HashMap<String, Pager>> = RefCell::new(HashMap::new());
+crate::window::forget::window_state! {
+    static PAGERS: HashMap<String, Pager>;
 }
 
 pub fn with_pager<R>(window: &str, f: impl FnOnce(&mut Pager) -> R) -> R {
@@ -321,18 +319,6 @@ pub fn pager_position(window: &str, now: Instant) -> Option<f32> {
             .filter(|pager| pager.moving())
             .map(|pager| pager.position(now))
     })
-}
-
-pub(crate) fn forget_window(window: &str) {
-    PAGERS.with(|pagers| crate::window::forget::drop_window_keys(&mut pagers.borrow_mut(), window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![(
-        "pager::PAGERS",
-        PAGERS.with(|pagers| crate::window::forget::count_window_keys(&pagers.borrow(), window)),
-    )]
 }
 
 #[cfg(test)]

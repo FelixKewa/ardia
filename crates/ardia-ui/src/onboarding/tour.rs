@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -16,6 +15,7 @@ use crate::msg::{Emit, Msg};
 use crate::primitives::controls::{PillButton, panel_shadows};
 use crate::primitives::theme_bridge::hsla;
 use crate::scale::px;
+use crate::sidebar::motion_clock;
 use crate::window::chrome::Chrome;
 
 pub const CARD_WIDTH: f32 = 296.0;
@@ -27,7 +27,7 @@ pub const RING_WIDTH: f32 = 1.5;
 pub const TOUR_IN: Duration = Duration::from_millis(250);
 pub const TOUR_OUT: Duration = Duration::from_millis(150);
 pub const PULSE_MS: f32 = 1100.0;
-pub const SMOOTH: Spring = Spring::new(0.4, 0.85);
+pub const SMOOTH: Spring = Spring::SMOOTH;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Anchor {
@@ -130,8 +130,8 @@ fn mac_stops(sidebar_keys: Option<&str>) -> Vec<TourStop> {
     ]
 }
 
-thread_local! {
-    static ANCHORS: RefCell<HashMap<(WindowId, Anchor), Rect>> = RefCell::new(HashMap::new());
+crate::window::forget::window_state! {
+    static ANCHORS: HashMap<(WindowId, Anchor), Rect>;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -193,14 +193,6 @@ pub fn window_closed(window: &WindowId, cx: &mut App) {
 
 pub fn anchored(window: &WindowId) -> usize {
     ANCHORS.with(|map| map.borrow().keys().filter(|(w, _)| w == window).count())
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &WindowId) -> Vec<(&'static str, usize)> {
-    vec![(
-        "onboarding::tour::ANCHORS",
-        ANCHORS.with(|map| map.borrow().keys().filter(|(w, _)| w == window).count()),
-    )]
 }
 
 fn anchor_rect(window: &WindowId, anchor: Anchor) -> Option<Rect> {
@@ -339,10 +331,6 @@ impl Sprung {
         self.from + (self.to - self.from) * progress
     }
 
-    fn settled(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start).as_secs_f64() >= SMOOTH.settling_time(0.001)
-    }
-
     fn aim(&mut self, to: f32, now: Instant) {
         if (self.to - to).abs() > 0.01 {
             *self = Sprung {
@@ -380,7 +368,7 @@ impl Default for TourState {
             shown_at: None,
             leaving: None,
             springs: None,
-            pulse_start: Instant::now(),
+            pulse_start: motion_clock::now(),
             card_height: 150.0,
             target: None,
         }
@@ -413,7 +401,7 @@ fn begin(window: WindowId, sidebar_keys: Option<String>, cx: &mut App) {
 }
 
 pub fn end(cx: &mut App) {
-    let now = Instant::now();
+    let now = motion_clock::now();
     let state = cx.default_global::<TourState>();
     if state.window.is_some() && state.leaving.is_none() {
         state.leaving = Some(now);
@@ -465,7 +453,7 @@ pub fn overlay(c: &Chrome, emit: &Emit, window: &mut Window, cx: &mut App) -> Op
     if !active_for(&id, cx) {
         return None;
     }
-    let now = Instant::now();
+    let now = motion_clock::now();
     let size = (
         f32::from(window.viewport_size().width) / crate::scale::current(),
         f32::from(window.viewport_size().height) / crate::scale::current(),
@@ -625,13 +613,6 @@ pub fn overlay(c: &Chrome, emit: &Emit, window: &mut Window, cx: &mut App) -> Op
         .child(height_probe)
         .child(
             div()
-                .text_size(px(crate::primitives::tokens::type_size::tiny()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_tertiary)
-                .child(SharedString::from(format!("{} OF {count}", index + 1))),
-        )
-        .child(
-            div()
                 .text_size(px(crate::primitives::tokens::type_size::title()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
@@ -709,13 +690,6 @@ pub fn shown(cx: &App) -> Option<Shown> {
     })
 }
 
-pub fn springs_settled(cx: &App) -> bool {
-    let now = Instant::now();
-    cx.try_global::<TourState>()
-        .and_then(|s| s.springs)
-        .is_none_or(|springs| springs.iter().all(|s| s.settled(now)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,7 +708,7 @@ mod tests {
 
     #[test]
     fn a_retargeted_spring_moves_from_where_it_was_to_the_new_place() {
-        let start = Instant::now();
+        let start = motion_clock::now();
         let mut spring = Sprung::at(10.0, start);
         spring.aim(110.0, start);
         assert!((spring.value(start) - 10.0).abs() < 1e-3);

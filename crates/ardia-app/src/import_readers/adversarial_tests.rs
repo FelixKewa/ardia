@@ -93,6 +93,7 @@ fn check_bookmark_tree(label: &str, root: &BookmarkNode) -> Result<(), String> {
     check_dates(label, root)
 }
 
+#[cfg(target_os = "macos")]
 fn check_history_entries(label: &str, entries: &[HistoryEntry]) -> Result<(), String> {
     for (idx, entry) in entries.iter().enumerate() {
         check_timestamp(&format!("{label}[{idx}]"), entry.last_visit_ms)?;

@@ -4,17 +4,11 @@ use gpui::{
     Bounds, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px,
 };
 
-use super::support::{Browser, creep, release, tab_row as row, tab_row_selector as selector};
+use super::support::{
+    Browser, creep, order, release, tab_row as row, tab_row_selector as selector,
+};
 use super::usage_sharing::sharing_on;
 use crate::sidebar::drag::{DropSpot, PIN_ZONE_HYSTERESIS, with_drag};
-
-fn order(browser: &Browser) -> Vec<TabId> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .map(|w| w.tab_ids.clone())
-        .unwrap_or_default()
-}
 
 fn at(order: &[TabId], tab: &TabId) -> usize {
     order
@@ -88,7 +82,7 @@ impl World {
 }
 
 fn spot(browser: &Browser) -> Option<DropSpot> {
-    with_drag(browser.window.as_str(), |s| s.spot.clone())
+    with_drag(browser.window.as_str(), |s| s.aim.spot.clone())
 }
 
 fn to(visual: &mut VisualTestContext, at: Point<Pixels>) {
@@ -579,8 +573,8 @@ fn a_pinned_group_dragged_under_the_tab_list_leaves_the_pinned_rows(cx: &mut Tes
     let mut visual = press(&browser, cx, header);
     creep(&mut visual, header, lifted);
     let list_row_top = with_drag(browser.window.as_str(), |s| {
-        assert_eq!(s.frames.len(), 1, "only the list tab is left to aim at");
-        s.frames[0].top
+        assert_eq!(s.aim.frames.len(), 1, "only the list tab is left to aim at");
+        s.aim.frames[0].top
     });
     let list_bottom = list_row_top + row_height * 2.0 + 12.0;
     assert!(
@@ -621,7 +615,6 @@ fn the_pinned_end_gap_opens_above_a_trailing_live_folder_where_the_tab_lands(
 ) {
     use crate::sidebar::live_folders::rows::fixtures::{folder, pr};
     use crate::sidebar::live_folders::rows::{FetchState, FolderData, FolderKind, Section, Status};
-    use crate::sidebar::live_folders::{LiveFeed, publish};
     let browser = Browser::open(cx);
     let t: Vec<TabId> = (0..3)
         .map(|i| browser.new_tab(cx, &format!("https://u{i}.test/")))
@@ -652,9 +645,7 @@ fn the_pinned_end_gap_opens_above_a_trailing_live_folder_where_the_tab_lands(
         }),
         ..FolderData::default()
     };
-    publish(LiveFeed {
-        folders: vec![(live, data)],
-    });
+    browser.host.set_live_folder(live, data);
     browser.redraw(cx);
     browser.settle_rows(cx);
     let header = |cx: &mut TestAppContext| {
@@ -683,7 +674,6 @@ fn the_pinned_end_gap_opens_above_a_trailing_live_folder_where_the_tab_lands(
     browser.settle_rows(cx);
     let landed = header(cx);
     let moved = row(&browser, cx, &t[2]);
-    publish(LiveFeed::default());
     assert_eq!(aimed, Some(DropSpot::PinnedEnd));
     assert!(
         resting.top() > pinned.bottom(),

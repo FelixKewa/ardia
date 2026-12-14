@@ -10,9 +10,10 @@ use crate::primitives::text_editing::{
 };
 use crate::primitives::tokens::{line_height, type_size};
 use crate::scale::px;
+use crate::sidebar::motion_clock;
 use ardia_theme::FieldSurface;
 use gpui::{
-    A11ySubtreeBuilder, App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    A11ySubtreeBuilder, App, Bounds, ClipboardItem, Context, CursorStyle, Element,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalItems, FocusHandle,
     Focusable, FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
@@ -360,6 +361,28 @@ pub enum InputEvent {
     Tab,
 }
 
+macro_rules! input_actions {
+    (@window) => { _ };
+    (@window $window:ident) => { $window };
+    (|$this:ident, $cx:ident| $($name:ident($action:ty $(, $window:ident)?) => $body:expr;)*) => {
+        $(fn $name(
+            &mut self,
+            _: &$action,
+            input_actions!(@window $($window)?): &mut Window,
+            $cx: &mut Context<Self>,
+        ) {
+            let $this = self;
+            $body;
+        })*
+    };
+}
+
+macro_rules! listen_actions {
+    ($field:expr, $cx:ident { $($handler:ident)* }) => {
+        $field$(.on_action($cx.listener(Self::$handler)))*
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InputStyle {
     pub text: Hsla,
@@ -368,6 +391,35 @@ pub struct InputStyle {
     pub selection: Hsla,
     pub font_size: f32,
     pub weight: FontWeight,
+}
+
+impl InputStyle {
+    pub fn palette(p: &Palette) -> Self {
+        InputStyle {
+            text: p.text,
+            placeholder: p.placeholder,
+            caret: p.caret,
+            selection: p.selection,
+            font_size: type_size::body(),
+            weight: FontWeight::NORMAL,
+        }
+    }
+
+    pub fn themed(look: &Look, surface: FieldSurface) -> Self {
+        InputStyle {
+            caret: crate::primitives::theme_bridge::hsla(look.theme.caret_color(surface)),
+            ..InputStyle::palette(&look.p)
+        }
+    }
+
+    pub fn command(look: &Look, surface: FieldSurface, font_size: f32) -> Self {
+        InputStyle {
+            text: look.p.command_text,
+            placeholder: look.p.command_placeholder,
+            font_size,
+            ..InputStyle::themed(look, surface)
+        }
+    }
 }
 
 impl Default for InputStyle {
@@ -385,57 +437,141 @@ impl Default for InputStyle {
 
 pub struct TextInput {
     focus: FocusHandle,
+    session: Option<FocusSession>,
     text: String,
     selection: Range<usize>,
     reversed: bool,
-    marked: Option<Range<usize>>,
-    completion: bool,
+    granularity: Step,
+    inline: InlineText,
+    history: UndoHistory,
     placeholder: SharedString,
-    verbatim_placeholder: bool,
     spoken_label: SharedString,
     style: InputStyle,
-    layout: Option<ShapedLine>,
-    bounds: Option<Bounds<Pixels>>,
-    scroll: Pixels,
-    dragging: bool,
-    last_click: Option<(Instant, usize, u8)>,
+    options: TextInputOptions,
+    viewport: Viewport,
+    pointer: PointerState,
+    paste: PasteSession,
+    spelling: Spelling,
+    words: Option<std::sync::Arc<dyn editing::TextFieldServices>>,
+    refused_long: bool,
+}
+
+#[derive(Default)]
+struct TextInputOptions {
     secure: bool,
     multiline: bool,
-    multiline_line_height: f32,
-    wrapped: Option<WrappedText>,
-    scroll_y: Pixels,
-    goal_x: Option<Pixels>,
-    reveal_caret: bool,
-    history: UndoHistory,
-    word_granular: bool,
+    verbatim_placeholder: bool,
     folds_pasted_lines: bool,
     passes_idle_history: bool,
-    checks_spelling: bool,
-    misspelled: Vec<Range<usize>>,
-    spelled_text: Option<String>,
-    secure_claim: Option<SecureInputClaim>,
-    was_focused: bool,
-    text_drag: Option<TextDrag>,
-    drop_caret: Option<usize>,
+    tab_to_next: bool,
+    max_len: Option<usize>,
     substitutions: Substitutions,
+}
+
+#[derive(Default)]
+struct FocusSession {
+    secure_claim: Option<SecureInputClaim>,
+}
+
+#[derive(Default)]
+struct Spelling {
+    enabled: bool,
+    checked: Option<String>,
+    ranges: Vec<Range<usize>>,
+}
+
+#[derive(Default)]
+struct PasteSession {
+    generation: u64,
+    held_returns: Option<Vec<SubmitKind>>,
+}
+
+impl PasteSession {
+    fn begin(&mut self) -> u64 {
+        self.generation += 1;
+        self.held_returns.get_or_insert_default();
+        self.generation
+    }
+
+    fn cancel(&mut self) {
+        self.generation += 1;
+        self.held_returns = None;
+    }
+}
+
+#[derive(Default)]
+struct Viewport {
+    layout: Option<ShapedLine>,
+    wrapped: Option<WrappedText>,
+    bounds: Option<Bounds<Pixels>>,
+    x: Pixels,
+    y: Pixels,
+    goal_x: Option<Pixels>,
+    reveal_caret: bool,
     free_scroll: bool,
-    drag_pointer: Option<Point<Pixels>>,
-    edge_scrolling: bool,
     swipe: SwipeClaim,
     phased_sources: PhasedSources,
     gesture_bounds: GestureBounds,
-    words: Option<std::sync::Arc<dyn editing::TextFieldServices>>,
-    max_len: Option<usize>,
-    refused_long: bool,
-    tab_to_next: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct TextDrag {
-    moved: Range<usize>,
-    pressed_at: Point<Pixels>,
-    click_index: usize,
-    dragging: bool,
+#[derive(Debug, PartialEq, Eq)]
+enum InlineText {
+    None,
+    Marked(Range<usize>),
+    Completion,
+}
+
+impl InlineText {
+    fn marked(&self) -> Option<&Range<usize>> {
+        match self {
+            Self::Marked(range) => Some(range),
+            _ => None,
+        }
+    }
+
+    fn dismiss_completion(&mut self) {
+        if *self == Self::Completion {
+            *self = Self::None;
+        }
+    }
+}
+
+#[derive(Default)]
+struct PointerState {
+    last_click: Option<(Instant, usize, u8)>,
+    drag: PointerDrag,
+    edge_timer_running: bool,
+}
+
+#[derive(Debug, Default, PartialEq)]
+enum PointerDrag {
+    #[default]
+    Idle,
+    Selecting {
+        position: Option<Point<Pixels>>,
+    },
+    Pressed {
+        moved: Range<usize>,
+        pressed_at: Point<Pixels>,
+        click_index: usize,
+    },
+    Dragging {
+        moved: Range<usize>,
+        drop_caret: usize,
+    },
+}
+
+impl PointerDrag {
+    fn selecting(&self) -> bool {
+        matches!(self, Self::Selecting { .. })
+    }
+
+    fn drop_caret(&self) -> Option<usize> {
+        match self {
+            Self::Dragging { drop_caret, .. } => Some(*drop_caret),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -445,11 +581,15 @@ enum SwipeStage {
     Coasting,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum SwipeClaim {
+    #[default]
     Unseen,
     Starting,
-    Owned { sideways: bool, stage: SwipeStage },
+    Owned {
+        sideways: bool,
+        stage: SwipeStage,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -582,6 +722,8 @@ impl SwipeClaim {
 
 const TEXT_DRAG_SLOP: f32 = 3.0;
 const EDGE_SCROLL_TICK: Duration = Duration::from_millis(16);
+const PASTE_HOLDS_RETURN_FOR: Duration = Duration::from_secs(1);
+const MENU_WAITS_FOR_CLIPBOARD_AT_MOST: Duration = Duration::from_millis(300);
 const EDGE_SCROLL_MAX_STEP: f32 = 40.0;
 
 fn edge_scroll_step(x: Pixels, left: Pixels, right: Pixels) -> Pixels {
@@ -600,14 +742,9 @@ fn edge_scroll_step(x: Pixels, left: Pixels, right: Pixels) -> Pixels {
 pub const MULTILINE_INSET_X: f32 = 1.0;
 
 pub fn text_field_style(look: &Look) -> InputStyle {
-    let p = &look.p;
     InputStyle {
-        text: p.text,
-        placeholder: p.text_tertiary,
-        caret: crate::primitives::theme_bridge::hsla(look.theme.caret_color(FieldSurface::Field)),
-        selection: p.selection,
-        font_size: type_size::body(),
-        weight: FontWeight::NORMAL,
+        placeholder: look.p.text_tertiary,
+        ..InputStyle::themed(look, FieldSurface::Field)
     }
 }
 
@@ -758,6 +895,83 @@ fn clipboard_text(cx: &mut App) -> Option<String> {
     TextServices::get(cx)
         .and_then(|services| services.pasteboard_text())
         .or_else(|| cx.read_from_clipboard().as_ref().and_then(pasteboard_text))
+}
+
+#[derive(Clone)]
+pub struct EngineClipboard(
+    pub std::rc::Rc<dyn Fn() -> futures::future::LocalBoxFuture<'static, Option<String>>>,
+);
+
+impl gpui::Global for EngineClipboard {}
+
+fn engine_answer_or(
+    answer: Option<String>,
+    unanswered: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    match answer {
+        Some(text) => Some(text).filter(|text| !text.is_empty()),
+        None => unanswered(),
+    }
+}
+
+fn copied_text(cx: &App) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+pub fn with_clipboard_text(
+    window: &mut Window,
+    cx: &mut App,
+    then: impl FnOnce(Option<String>, &mut Window, &mut App) + 'static,
+) {
+    let Some(engine) = cx.try_global::<EngineClipboard>().cloned() else {
+        let text = copied_text(cx);
+        then(text, window, cx);
+        return;
+    };
+    let mut reading = (engine.0)();
+    if let Some(answer) = futures::FutureExt::now_or_never(&mut reading) {
+        let text = engine_answer_or(answer, || copied_text(cx));
+        then(text, window, cx);
+        return;
+    }
+    let gave_up = cx
+        .background_executor()
+        .timer(MENU_WAITS_FOR_CLIPBOARD_AT_MOST);
+    window
+        .spawn(cx, async move |cx| {
+            let answer = match futures::future::select(reading, gave_up).await {
+                futures::future::Either::Left((answer, _)) => Some(answer),
+                futures::future::Either::Right(_) => None,
+            };
+            cx.update(|window, cx| {
+                let text = answer.and_then(|answer| engine_answer_or(answer, || copied_text(cx)));
+                then(text, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+}
+
+pub fn read_clipboard_text(cx: &mut App, then: impl FnOnce(Option<String>, &mut App) + 'static) {
+    let Some(engine) = cx.try_global::<EngineClipboard>().cloned() else {
+        let text = copied_text(cx);
+        then(text, cx);
+        return;
+    };
+    let mut reading = (engine.0)();
+    if let Some(answer) = futures::FutureExt::now_or_never(&mut reading) {
+        let text = engine_answer_or(answer, || copied_text(cx));
+        then(text, cx);
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let answer = reading.await;
+        cx.update(|cx| {
+            let text = engine_answer_or(answer, || copied_text(cx));
+            then(text, cx);
+        });
+    })
+    .detach();
 }
 
 fn normalize_newlines(text: &str) -> String {
@@ -981,66 +1195,45 @@ pub fn reveal_scroll(
 
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        let words = TextServices::get(cx);
         TextInput {
             focus: cx.focus_handle().tab_stop(true),
+            session: None,
             text: String::new(),
             selection: 0..0,
             reversed: false,
-            marked: None,
-            completion: false,
+            granularity: Step::Character,
+            inline: InlineText::None,
+            history: UndoHistory::default(),
             placeholder: placeholder.into(),
-            verbatim_placeholder: false,
             spoken_label: SharedString::default(),
             style: InputStyle::default(),
-            layout: None,
-            bounds: None,
-            scroll: px(0.),
-            dragging: false,
-            last_click: None,
-            secure: false,
-            multiline: false,
-            multiline_line_height: line_height::PROSE_BODY,
-            wrapped: None,
-            scroll_y: px(0.),
-            goal_x: None,
-            reveal_caret: false,
-            history: UndoHistory::default(),
-            word_granular: false,
-            folds_pasted_lines: false,
-            passes_idle_history: false,
-            checks_spelling: false,
-            misspelled: Vec::new(),
-            spelled_text: None,
-            secure_claim: None,
-            was_focused: false,
-            text_drag: None,
-            drop_caret: None,
-            substitutions: TextServices::get(cx)
-                .map(|services| services.substitution_defaults())
-                .unwrap_or_default(),
-            free_scroll: false,
-            drag_pointer: None,
-            edge_scrolling: false,
-            swipe: SwipeClaim::Unseen,
-            phased_sources: PhasedSources::default(),
-            gesture_bounds: GestureBounds::default(),
-            words: TextServices::get(cx),
-            max_len: None,
+            options: TextInputOptions {
+                substitutions: words
+                    .as_ref()
+                    .map(|services| services.substitution_defaults())
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
+            viewport: Viewport::default(),
+            pointer: PointerState::default(),
+            paste: PasteSession::default(),
+            spelling: Spelling::default(),
+            words,
             refused_long: false,
-            tab_to_next: false,
         }
     }
 
     pub fn set_verbatim_placeholder(&mut self, raw: bool) {
-        self.verbatim_placeholder = raw;
+        self.options.verbatim_placeholder = raw;
     }
 
     pub fn substitutions(&self) -> Substitutions {
-        self.substitutions
+        self.options.substitutions
     }
 
     pub fn set_substitutions(&mut self, substitutions: Substitutions, cx: &mut Context<Self>) {
-        self.substitutions = substitutions;
+        self.options.substitutions = substitutions;
         cx.notify();
     }
 
@@ -1049,36 +1242,84 @@ impl TextInput {
         change: impl FnOnce(&mut Substitutions),
         cx: &mut Context<Self>,
     ) {
-        change(&mut self.substitutions);
+        change(&mut self.options.substitutions);
         cx.notify();
     }
 
-    fn scroll_to_start(&mut self, _: &ScrollToStart, _: &mut Window, cx: &mut Context<Self>) {
-        self.scroll_to_edge(false, cx);
+    input_actions! { |this, cx|
+        scroll_to_start(ScrollToStart) => this.scroll_to_edge(false, cx);
+        scroll_to_end(ScrollToEnd) => this.scroll_to_edge(true, cx);
+        select_to_start(SelectToStart) => this.select_to(0, cx);
+        select_to_end(SelectToEnd) => this.select_to(this.text.len(), cx);
+        toggle_smart_insert(ToggleSmartInsert) => this.toggle_substitution(|s| s.smart_insert = !s.smart_insert, cx);
+        toggle_smart_quotes(ToggleSmartQuotes) => this.toggle_substitution(|s| s.quotes = !s.quotes, cx);
+        toggle_smart_dashes(ToggleSmartDashes) => this.toggle_substitution(|s| s.dashes = !s.dashes, cx);
+        toggle_data_detectors(ToggleDataDetectors) => this.toggle_substitution(|s| s.data = !s.data, cx);
+        toggle_text_replacement(ToggleTextReplacement) => this.toggle_substitution(|s| s.replacement = !s.replacement, cx);
+        toggle_smart_links(ToggleSmartLinks) => this.toggle_substitution(|s| s.links = !s.links, cx);
+        replace_quotes(ReplaceQuotes) => this.transform_selection(editing::smart_quotes_in, cx);
+        replace_dashes(ReplaceDashes) => this.transform_selection(editing::smart_dashes_in, cx);
+        share_selection(ShareSelection) => this.share(cx);
+        delete_decomposing_action(DeleteBackwardDecomposing) => this.delete_decomposing(cx);
+        select_document_start(SelectDocumentStart) => this.select_to(0, cx);
+        select_document_end(SelectDocumentEnd) => this.select_to(this.text.len(), cx);
+        backspace(Backspace) => this.delete_with(DeleteBy::Character, false, cx);
+        delete(Delete) => this.delete_with(DeleteBy::Character, true, cx);
+        delete_word_left(DeleteWordLeft) => this.delete_with(DeleteBy::Word, false, cx);
+        delete_to_start(DeleteToStart) => this.delete_with(DeleteBy::Line, false, cx);
+        delete_word_right(DeleteWordRight) => this.delete_with(DeleteBy::Word, true, cx);
+        delete_to_end(DeleteToEnd) => this.delete_with(DeleteBy::Line, true, cx);
+        kill_to_end(KillToEnd) => this.kill_paragraph_end(cx);
+        yank(Yank) => this.yank_kill_buffer(cx);
+        transpose(Transpose) => this.transpose_at_caret(cx);
+        page_down_line(PageDownLine) => this.vertical(1, false, cx);
+        previous_line(PreviousLine) => this.vertical(-1, false, cx);
+        next_line(NextLine) => this.vertical(1, false, cx);
+        select_up(SelectUp) => this.vertical(-1, true, cx);
+        select_down(SelectDown) => this.vertical(1, true, cx);
+        left(Left) => this.move_visually(true, cx);
+        right(Right) => this.move_visually(false, cx);
+        delete_selection_action(DeleteSelection) => this.delete_selection(cx);
+        paste_and_match_style(PasteAndMatchStyle, window) => this.paste_clipboard(window, cx);
+        toggle_spell_checking(ToggleSpellChecking) => this.set_checks_spelling(!this.spelling.enabled, cx);
+        uppercase_word(UppercaseWord) => this.change_case(CaseChange::Upper, cx);
+        lowercase_word(LowercaseWord) => this.change_case(CaseChange::Lower, cx);
+        capitalize_word(CapitalizeWord) => this.change_case(CaseChange::Capitalize, cx);
+        check_spelling(CheckSpelling) => this.select_next_misspelling(cx);
+        document_start(DocumentStart) => this.move_to(0, cx);
+        document_end(DocumentEnd) => this.move_to(this.text.len(), cx);
+        word_left(WordLeft) => this.move_to(this.visual_step(true, Step::Word), cx);
+        word_right(WordRight) => this.move_to(this.visual_step(false, Step::Word), cx);
+        select_left(SelectLeft) => this.select_to(this.visual_step(true, Step::Character), cx);
+        select_right(SelectRight) => this.select_to(this.visual_step(false, Step::Character), cx);
+        select_word_left(SelectWordLeft) => this.select_to(this.visual_step(true, Step::Word), cx);
+        select_word_right(SelectWordRight) => this.select_to(this.visual_step(false, Step::Word), cx);
+        home(Home) => this.move_to(this.line_start(), cx);
+        end(End) => this.move_to(this.line_end(), cx);
+        select_home(SelectHome) => this.select_to(this.line_start(), cx);
+        select_end(SelectEnd) => this.select_to(this.line_end(), cx);
+        select_all(SelectAll) => this.select_all_text(cx);
+        copy(Copy) => this.copy_selection(cx);
+        paste(Paste, window) => this.paste_clipboard(window, cx);
+        submit(Submit) => this.press_return(SubmitKind::Plain, cx);
+        submit_alternate(SubmitAlternate) => this.press_return(SubmitKind::Alternate, cx);
+        submit_shift(SubmitShift) => this.press_return(SubmitKind::Shift, cx);
     }
 
-    fn scroll_to_end(&mut self, _: &ScrollToEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.scroll_to_edge(true, cx);
+    fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(InputEvent::Cancel);
     }
 
     fn scroll_to_edge(&mut self, end: bool, cx: &mut Context<Self>) {
-        self.reveal_caret = false;
+        self.viewport.reveal_caret = false;
         let edge = if end { px(f32::MAX / 4.) } else { px(0.) };
         if self.wraps() {
-            self.scroll_y = edge;
+            self.viewport.y = edge;
         } else {
-            self.scroll = edge;
-            self.free_scroll = true;
+            self.viewport.x = edge;
+            self.viewport.free_scroll = true;
         }
         cx.notify();
-    }
-
-    fn select_to_start(&mut self, _: &SelectToStart, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(0, cx);
-    }
-
-    fn select_to_end(&mut self, _: &SelectToEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.text.len(), cx);
     }
 
     fn show_spelling_panel(
@@ -1087,7 +1328,7 @@ impl TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.secure {
+        if self.options.secure {
             return;
         }
         if let Some(services) = TextServices::get(cx) {
@@ -1102,7 +1343,7 @@ impl TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.spelled_text = None;
+        self.spelling.checked = None;
         self.refresh_spelling(cx);
         cx.notify();
     }
@@ -1118,61 +1359,12 @@ impl TextInput {
         }
     }
 
-    fn toggle_smart_insert(
-        &mut self,
-        _: &ToggleSmartInsert,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_substitution(|s| s.smart_insert = !s.smart_insert, cx);
-    }
-
-    fn toggle_smart_quotes(
-        &mut self,
-        _: &ToggleSmartQuotes,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_substitution(|s| s.quotes = !s.quotes, cx);
-    }
-
-    fn toggle_smart_dashes(
-        &mut self,
-        _: &ToggleSmartDashes,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_substitution(|s| s.dashes = !s.dashes, cx);
-    }
-
-    fn toggle_smart_links(&mut self, _: &ToggleSmartLinks, _: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_substitution(|s| s.links = !s.links, cx);
-    }
-
-    fn toggle_data_detectors(
-        &mut self,
-        _: &ToggleDataDetectors,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_substitution(|s| s.data = !s.data, cx);
-    }
-
-    fn toggle_text_replacement(
-        &mut self,
-        _: &ToggleTextReplacement,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_substitution(|s| s.replacement = !s.replacement, cx);
-    }
-
     pub fn transform_selection(
         &mut self,
         change: impl FnOnce(&str) -> String,
         cx: &mut Context<Self>,
     ) {
-        if self.secure || self.selection.is_empty() {
+        if self.options.secure || self.selection.is_empty() {
             return;
         }
         let range = self.selection.clone();
@@ -1191,14 +1383,6 @@ impl TextInput {
         cx.notify();
     }
 
-    fn replace_quotes(&mut self, _: &ReplaceQuotes, _: &mut Window, cx: &mut Context<Self>) {
-        self.transform_selection(editing::smart_quotes_in, cx);
-    }
-
-    fn replace_dashes(&mut self, _: &ReplaceDashes, _: &mut Window, cx: &mut Context<Self>) {
-        self.transform_selection(editing::smart_dashes_in, cx);
-    }
-
     fn replace_text(&mut self, _: &ReplaceText, _: &mut Window, cx: &mut Context<Self>) {
         let table = TextServices::get(cx)
             .map(|services| services.text_replacements())
@@ -1206,12 +1390,8 @@ impl TextInput {
         self.transform_selection(|text| editing::replace_words(text, &table), cx);
     }
 
-    fn share_selection(&mut self, _: &ShareSelection, _: &mut Window, cx: &mut Context<Self>) {
-        self.share(cx);
-    }
-
     pub fn share(&mut self, cx: &mut Context<Self>) {
-        if self.secure || self.selection.is_empty() {
+        if self.options.secure || self.selection.is_empty() {
             return;
         }
         let Some(selected) = self.text.get(self.selection.clone()).map(str::to_owned) else {
@@ -1232,12 +1412,12 @@ impl TextInput {
     }
 
     fn typed_substitution(&self, typed: &str) -> Option<(Range<usize>, String)> {
-        if self.secure || self.marked.is_some() || !self.selection.is_empty() {
+        if self.options.secure || self.inline.marked().is_some() || !self.selection.is_empty() {
             return None;
         }
         let caret = self.selection.start;
         let before = self.text[..caret].chars().next_back();
-        let subs = self.substitutions;
+        let subs = self.options.substitutions;
         if subs.quotes
             && let Some(quote) = editing::smart_quote(typed, before)
         {
@@ -1250,9 +1430,9 @@ impl TextInput {
     }
 
     fn replacement_before(&self, typed: &str, cx: &App) -> Option<(Range<usize>, String)> {
-        if !self.substitutions.replacement
-            || self.secure
-            || self.marked.is_some()
+        if !self.options.substitutions.replacement
+            || self.options.secure
+            || self.inline.marked().is_some()
             || !self.selection.is_empty()
             || !editing::ends_word(typed)
         {
@@ -1266,25 +1446,25 @@ impl TextInput {
     }
 
     pub fn folding_pasted_lines(mut self) -> Self {
-        self.folds_pasted_lines = true;
+        self.options.folds_pasted_lines = true;
         self
     }
 
     pub fn passing_idle_history(mut self) -> Self {
-        self.passes_idle_history = true;
+        self.options.passes_idle_history = true;
         self
     }
 
     pub fn set_passes_idle_history(&mut self, passes: bool) {
-        self.passes_idle_history = passes;
+        self.options.passes_idle_history = passes;
     }
 
     fn passes_on_history_key(&self) -> bool {
-        self.passes_idle_history && self.text.is_empty()
+        self.options.passes_idle_history && self.text.is_empty()
     }
 
     pub fn set_folds_pasted_lines(&mut self, folds: bool) {
-        self.folds_pasted_lines = folds;
+        self.options.folds_pasted_lines = folds;
     }
 
     pub fn clear_history(&mut self) {
@@ -1300,11 +1480,11 @@ impl TextInput {
     }
 
     pub fn checks_spelling(&self) -> bool {
-        self.checks_spelling
+        self.spelling.enabled
     }
 
     pub fn misspelled_ranges(&self) -> &[Range<usize>] {
-        &self.misspelled
+        &self.spelling.ranges
     }
 
     fn snapshot(&self) -> TextState {
@@ -1319,18 +1499,21 @@ impl TextInput {
         self.text = state.text;
         self.selection = clamp_to_boundary(&self.text, state.selection.start)
             ..clamp_to_boundary(&self.text, state.selection.end);
+        self.finish_edit(deleting, cx);
+    }
+
+    fn finish_edit(&mut self, deleting: bool, cx: &mut Context<Self>) {
         self.reversed = false;
-        self.marked = None;
-        self.completion = false;
-        self.word_granular = false;
-        self.goal_x = None;
-        self.reveal_caret = true;
+        self.inline = InlineText::None;
+        self.granularity = Step::Character;
+        self.viewport.goal_x = None;
+        self.viewport.reveal_caret = true;
         cx.emit(InputEvent::Changed { deleting });
         cx.notify();
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.marked.is_some() {
+        if self.inline.marked().is_some() {
             return false;
         }
         let current = self.snapshot();
@@ -1346,7 +1529,7 @@ impl TextInput {
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.marked.is_some() {
+        if self.inline.marked().is_some() {
             return false;
         }
         let current = self.snapshot();
@@ -1360,25 +1543,25 @@ impl TextInput {
     }
 
     pub fn set_checks_spelling(&mut self, checks: bool, cx: &mut Context<Self>) {
-        if self.checks_spelling != checks {
-            self.checks_spelling = checks;
-            self.spelled_text = None;
-            self.misspelled.clear();
+        if self.spelling.enabled != checks {
+            self.spelling.enabled = checks;
+            self.spelling.checked = None;
+            self.spelling.ranges.clear();
             self.refresh_spelling(cx);
             cx.notify();
         }
     }
 
     fn refresh_spelling(&mut self, cx: &mut Context<Self>) {
-        if !self.checks_spelling || self.secure {
-            self.misspelled.clear();
-            self.spelled_text = None;
+        if !self.spelling.enabled || self.options.secure {
+            self.spelling.ranges.clear();
+            self.spelling.checked = None;
             return;
         }
-        if self.spelled_text.as_deref() == Some(self.text.as_str()) {
+        if self.spelling.checked.as_deref() == Some(self.text.as_str()) {
             return;
         }
-        self.misspelled = TextServices::get(cx)
+        self.spelling.ranges = TextServices::get(cx)
             .map(|services| services.misspelled_ranges(&self.text))
             .unwrap_or_default()
             .into_iter()
@@ -1389,11 +1572,11 @@ impl TextInput {
                     && self.text.is_char_boundary(range.end)
             })
             .collect();
-        self.spelled_text = Some(self.text.clone());
+        self.spelling.checked = Some(self.text.clone());
     }
 
     pub fn edit_state(&self) -> FieldEditState {
-        let selected = if self.secure {
+        let selected = if self.options.secure {
             String::new()
         } else {
             self.text
@@ -1404,15 +1587,15 @@ impl TextInput {
         FieldEditState {
             owner: self.focus_owner(),
             window: 0,
-            substitutions: self.substitutions,
+            substitutions: self.options.substitutions,
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
             has_selection: !self.selection.is_empty(),
             has_text: !self.text.is_empty(),
-            secure: self.secure,
-            checks_spelling: self.checks_spelling,
+            secure: self.options.secure,
+            checks_spelling: self.spelling.enabled,
             selected_text: selected,
-            text: if self.secure {
+            text: if self.options.secure {
                 String::new()
             } else {
                 self.text.clone()
@@ -1426,12 +1609,12 @@ impl TextInput {
     }
 
     pub fn max_len(mut self, max_len: usize) -> Self {
-        self.max_len = Some(max_len);
+        self.options.max_len = Some(max_len);
         self
     }
 
     pub fn set_max_len(&mut self, max_len: Option<usize>) {
-        self.max_len = max_len;
+        self.options.max_len = max_len;
     }
 
     pub fn refused_long(&self) -> bool {
@@ -1450,7 +1633,7 @@ impl TextInput {
         deleting: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let refused = self.max_len.is_some_and(|max_len| {
+        let refused = self.options.max_len.is_some_and(|max_len| {
             inserted > replaced && self.text.len() - replaced + inserted > max_len
         });
         self.refused_long = refused;
@@ -1462,44 +1645,17 @@ impl TextInput {
     }
 
     pub fn multiline(mut self) -> Self {
-        self.multiline = true;
+        self.options.multiline = true;
         self
     }
 
     pub fn tab_to_next(mut self) -> Self {
-        self.tab_to_next = true;
+        self.options.tab_to_next = true;
         self
     }
 
-    pub fn set_multiline(&mut self, multiline: bool, cx: &mut Context<Self>) {
-        if self.multiline != multiline {
-            self.multiline = multiline;
-            self.wrapped = None;
-            self.scroll = px(0.);
-            self.scroll_y = px(0.);
-            self.goal_x = None;
-            if !multiline {
-                self.text = self.text.replace(['\n', '\r'], " ");
-                self.selection = clamp_to_boundary(&self.text, self.selection.start)
-                    ..clamp_to_boundary(&self.text, self.selection.end);
-            }
-            cx.notify();
-        }
-    }
-
-    pub fn is_multiline(&self) -> bool {
-        self.multiline
-    }
-
-    pub fn set_line_height(&mut self, line_height: f32, cx: &mut Context<Self>) {
-        if (self.multiline_line_height - line_height).abs() > f32::EPSILON {
-            self.multiline_line_height = line_height;
-            cx.notify();
-        }
-    }
-
     fn wraps(&self) -> bool {
-        self.multiline && !self.secure
+        self.options.multiline && !self.options.secure
     }
 
     fn normalized(&self, text: &str) -> String {
@@ -1511,20 +1667,19 @@ impl TextInput {
     }
 
     pub fn set_secure(&mut self, secure: bool, cx: &mut Context<Self>) {
-        if self.secure != secure {
-            self.secure = secure;
-            self.marked = None;
-            self.completion = false;
+        if self.options.secure != secure {
+            self.options.secure = secure;
+            self.inline = InlineText::None;
             cx.notify();
         }
     }
 
     pub fn is_secure(&self) -> bool {
-        self.secure
+        self.options.secure
     }
 
     fn shown_offset(&self, offset: usize) -> usize {
-        if self.secure {
+        if self.options.secure {
             secure_display_offset(&self.text, offset)
         } else {
             offset
@@ -1532,7 +1687,7 @@ impl TextInput {
     }
 
     fn text_offset(&self, shown: usize) -> usize {
-        if self.secure {
+        if self.options.secure {
             secure_text_offset(&self.text, shown)
         } else {
             shown
@@ -1544,7 +1699,7 @@ impl TextInput {
     }
 
     pub fn typed(&self) -> &str {
-        if self.completion {
+        if self.has_completion() {
             &self.text[..self.selection.start]
         } else {
             &self.text
@@ -1556,7 +1711,7 @@ impl TextInput {
     }
 
     pub fn has_completion(&self) -> bool {
-        self.completion
+        self.inline == InlineText::Completion
     }
 
     pub fn is_focused(&self, window: &Window) -> bool {
@@ -1602,16 +1757,17 @@ impl TextInput {
 
     pub fn set_text(&mut self, text: impl Into<String>, select_all: bool, cx: &mut Context<Self>) {
         let text = self.normalized(&text.into());
-        if self.marked.is_some() && text == self.text {
+        if self.inline.marked().is_some() && text == self.text {
             return;
         }
-        if self.was_focused && text != self.text {
+        self.paste.cancel();
+        if self.session.is_some() && text != self.text {
             self.history.record(self.snapshot(), EditKind::Discrete);
-        } else if !self.was_focused {
+        } else if self.session.is_none() {
             self.history.clear();
         }
-        self.word_granular = false;
-        self.free_scroll = false;
+        self.granularity = Step::Character;
+        self.viewport.free_scroll = false;
         self.text = text;
         self.selection = if select_all {
             0..self.text.len()
@@ -1619,49 +1775,44 @@ impl TextInput {
             self.text.len()..self.text.len()
         };
         self.reversed = false;
-        self.marked = None;
-        self.completion = false;
-        self.scroll = px(0.);
-        self.scroll_y = px(0.);
-        self.goal_x = None;
+        self.inline = InlineText::None;
+        self.viewport.x = px(0.);
+        self.viewport.y = px(0.);
+        self.viewport.goal_x = None;
         cx.notify();
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        self.set_text("", false, cx);
-        self.history.clear();
+        self.reset_text("", cx);
     }
 
     pub fn set_completion(&mut self, suffix: &str, cx: &mut Context<Self>) {
-        let typed_end = if self.completion {
-            self.selection.start
-        } else {
-            self.selection.end
+        let typed_end = match self.inline {
+            InlineText::Completion => self.selection.start,
+            InlineText::None
+                if self.selection.is_empty() && self.selection.end == self.text.len() =>
+            {
+                self.selection.end
+            }
+            _ => return,
         };
-        if self.marked.is_some() || (!self.completion && !self.selection.is_empty()) {
-            return;
-        }
-        if typed_end != self.text.len() && !self.completion {
-            return;
-        }
         self.text.truncate(typed_end);
-        if suffix.is_empty() {
-            self.selection = typed_end..typed_end;
-            self.completion = false;
+        self.inline = if suffix.is_empty() {
+            InlineText::None
         } else {
             self.text.push_str(&suffix.replace(['\n', '\r'], " "));
-            self.selection = typed_end..self.text.len();
-            self.completion = true;
-        }
+            InlineText::Completion
+        };
+        self.selection = typed_end..self.text.len();
         self.reversed = false;
         cx.notify();
     }
 
     pub fn accept_completion(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.completion {
+        if !self.has_completion() {
             return false;
         }
-        self.completion = false;
+        self.inline = InlineText::None;
         self.selection = self.text.len()..self.text.len();
         cx.notify();
         true
@@ -1669,7 +1820,7 @@ impl TextInput {
 
     pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
         self.history.break_typing();
-        self.completion = false;
+        self.inline.dismiss_completion();
         self.selection = 0..self.text.len();
         self.reversed = false;
         cx.notify();
@@ -1685,25 +1836,15 @@ impl TextInput {
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         let offset = clamp_to_boundary(&self.text, offset);
-        self.history.break_typing();
-        self.word_granular = false;
         KillBuffer::end_run(cx);
         self.selection = offset..offset;
         self.reversed = false;
-        self.completion = false;
-        self.goal_x = None;
-        self.reveal_caret = true;
-        cx.notify();
+        self.selection_changed(cx);
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         let offset = clamp_to_boundary(&self.text, offset);
-        self.history.break_typing();
-        self.word_granular = false;
         KillBuffer::end_run(cx);
-        self.completion = false;
-        self.goal_x = None;
-        self.reveal_caret = true;
         if self.reversed {
             self.selection.start = offset;
         } else {
@@ -1713,7 +1854,7 @@ impl TextInput {
             self.reversed = !self.reversed;
             self.selection = self.selection.end..self.selection.start;
         }
-        cx.notify();
+        self.selection_changed(cx);
     }
 
     fn edit(&mut self, range: Range<usize>, insert: &str, deleting: bool, cx: &mut Context<Self>) {
@@ -1744,29 +1885,22 @@ impl TextInput {
         }
         if let Some(kind) = kind {
             let mut before = self.snapshot();
-            if let Some(marked) = self.marked.as_ref() {
+            if let Some(marked) = self.inline.marked() {
                 before.text.replace_range(marked.clone(), "");
                 before.selection = marked.start..marked.start;
             }
-            let deletes = insert.is_empty() && self.marked.is_none();
-            if self.marked.is_none() && start < end {
+            let deletes = insert.is_empty() && self.inline.marked().is_none();
+            if self.inline.marked().is_none() && start < end {
                 before.selection = start..end;
             }
             if self.history.record(before, kind) && deletes {
                 self.history.grow_deleted_span(start..end);
             }
         }
-        self.word_granular = false;
         self.text.replace_range(start..end, &insert);
         let cursor = start + insert.len();
         self.selection = cursor..cursor;
-        self.reversed = false;
-        self.marked = None;
-        self.completion = false;
-        self.goal_x = None;
-        self.reveal_caret = true;
-        cx.emit(InputEvent::Changed { deleting });
-        cx.notify();
+        self.finish_edit(deleting, cx);
         true
     }
 
@@ -1817,19 +1951,6 @@ impl TextInput {
         self.edit_as(Some(kind), range, "", true, cx);
     }
 
-    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
-        self.delete_with(DeleteBy::Character, false, cx);
-    }
-
-    fn delete_decomposing_action(
-        &mut self,
-        _: &DeleteBackwardDecomposing,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.delete_decomposing(cx);
-    }
-
     fn delete_decomposing(&mut self, cx: &mut Context<Self>) {
         if !self.selection.is_empty() {
             self.delete_with(DeleteBy::Character, false, cx);
@@ -1846,18 +1967,6 @@ impl TextInput {
         };
     }
 
-    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
-        self.delete_with(DeleteBy::Character, true, cx);
-    }
-
-    fn delete_word_left(&mut self, _: &DeleteWordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.delete_with(DeleteBy::Word, false, cx);
-    }
-
-    fn delete_to_start(&mut self, _: &DeleteToStart, _: &mut Window, cx: &mut Context<Self>) {
-        self.delete_with(DeleteBy::Line, false, cx);
-    }
-
     fn paragraph_end(&self, from: usize) -> usize {
         if self.wraps() {
             self.text[from..]
@@ -1866,18 +1975,6 @@ impl TextInput {
         } else {
             self.text.len()
         }
-    }
-
-    fn delete_word_right(&mut self, _: &DeleteWordRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.delete_with(DeleteBy::Word, true, cx);
-    }
-
-    fn delete_to_end(&mut self, _: &DeleteToEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.delete_with(DeleteBy::Line, true, cx);
-    }
-
-    fn kill_to_end(&mut self, _: &KillToEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.kill_paragraph_end(cx);
     }
 
     fn kill_paragraph_end(&mut self, cx: &mut Context<Self>) {
@@ -1895,17 +1992,13 @@ impl TextInput {
             return;
         }
         let killed = self.text[start..end].to_owned();
-        if !self.secure {
+        if !self.options.secure {
             KillBuffer::kill(&killed, cx);
         }
         self.edit_as(Some(EditKind::Discrete), start..end, "", true, cx);
-        if !self.secure {
+        if !self.options.secure {
             KillBuffer::kill("", cx);
         }
-    }
-
-    fn yank(&mut self, _: &Yank, _: &mut Window, cx: &mut Context<Self>) {
-        self.yank_kill_buffer(cx);
     }
 
     fn yank_kill_buffer(&mut self, cx: &mut Context<Self>) {
@@ -1923,10 +2016,6 @@ impl TextInput {
                 cx,
             );
         }
-    }
-
-    fn transpose(&mut self, _: &Transpose, _: &mut Window, cx: &mut Context<Self>) {
-        self.transpose_at_caret(cx);
     }
 
     fn transpose_at_caret(&mut self, cx: &mut Context<Self>) {
@@ -1956,26 +2045,6 @@ impl TextInput {
         cx.notify();
     }
 
-    fn previous_line(&mut self, _: &PreviousLine, _: &mut Window, cx: &mut Context<Self>) {
-        if self.wraps() {
-            self.vertical(-1, false, cx);
-        } else {
-            self.move_to(0, cx);
-        }
-    }
-
-    fn page_down_line(&mut self, _: &PageDownLine, window: &mut Window, cx: &mut Context<Self>) {
-        self.next_line(&NextLine, window, cx);
-    }
-
-    fn next_line(&mut self, _: &NextLine, _: &mut Window, cx: &mut Context<Self>) {
-        if self.wraps() {
-            self.vertical(1, false, cx);
-        } else {
-            self.move_to(self.text.len(), cx);
-        }
-    }
-
     fn undo_action(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         if !self.undo(cx) && self.passes_on_history_key() {
             cx.propagate();
@@ -1997,7 +2066,7 @@ impl TextInput {
     }
 
     pub fn change_case(&mut self, change: CaseChange, cx: &mut Context<Self>) {
-        if self.secure {
+        if self.options.secure {
             return;
         }
         let range = self.transform_range();
@@ -2016,20 +2085,8 @@ impl TextInput {
         cx.notify();
     }
 
-    fn uppercase_word(&mut self, _: &UppercaseWord, _: &mut Window, cx: &mut Context<Self>) {
-        self.change_case(CaseChange::Upper, cx);
-    }
-
-    fn lowercase_word(&mut self, _: &LowercaseWord, _: &mut Window, cx: &mut Context<Self>) {
-        self.change_case(CaseChange::Lower, cx);
-    }
-
-    fn capitalize_word(&mut self, _: &CapitalizeWord, _: &mut Window, cx: &mut Context<Self>) {
-        self.change_case(CaseChange::Capitalize, cx);
-    }
-
     fn spoken_text(&self) -> Option<String> {
-        if self.secure {
+        if self.options.secure {
             return None;
         }
         let text = if self.selection.is_empty() {
@@ -2052,18 +2109,8 @@ impl TextInput {
         }
     }
 
-    fn toggle_spell_checking(
-        &mut self,
-        _: &ToggleSpellChecking,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let checks = !self.checks_spelling;
-        self.set_checks_spelling(checks, cx);
-    }
-
     pub fn select_next_misspelling(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.secure {
+        if self.options.secure {
             return false;
         }
         let ranges = TextServices::get(cx)
@@ -2085,8 +2132,8 @@ impl TextInput {
                 self.history.break_typing();
                 self.selection = range;
                 self.reversed = false;
-                self.completion = false;
-                self.reveal_caret = true;
+                self.inline.dismiss_completion();
+                self.viewport.reveal_caret = true;
                 cx.notify();
                 true
             }
@@ -2099,15 +2146,15 @@ impl TextInput {
         }
     }
 
-    fn check_spelling(&mut self, _: &CheckSpelling, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_next_misspelling(cx);
+    fn wrapped_text(&self) -> Option<&WrappedText> {
+        self.viewport
+            .wrapped
+            .as_ref()
+            .filter(|_| self.wraps() && !self.text.is_empty())
     }
 
     fn visual_line(&self, index: usize) -> Option<Range<usize>> {
-        let wrapped = self
-            .wrapped
-            .as_ref()
-            .filter(|_| self.wraps() && !self.text.is_empty())?;
+        let wrapped = self.wrapped_text()?;
         let range = wrapped.row_caret_range(wrapped.row_for_index(index));
         Some(range.start.min(self.text.len())..range.end.min(self.text.len()))
     }
@@ -2130,9 +2177,10 @@ impl TextInput {
             self.selection.end
         };
         let edge = if rows < 0 { 0 } else { self.text.len() };
-        let (target, goal) = match self.wrapped.as_ref().filter(|_| !self.text.is_empty()) {
+        let (target, goal) = match self.wrapped_text() {
             Some(wrapped) => {
                 let goal = self
+                    .viewport
                     .goal_x
                     .unwrap_or_else(|| wrapped.position_for_index(from).x);
                 (
@@ -2149,49 +2197,7 @@ impl TextInput {
         } else {
             self.move_to(target, cx);
         }
-        self.goal_x = goal;
-    }
-
-    fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
-        if self.wraps() {
-            self.vertical(-1, true, cx);
-        } else {
-            self.select_to(0, cx);
-        }
-    }
-
-    fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
-        if self.wraps() {
-            self.vertical(1, true, cx);
-        } else {
-            self.select_to(self.text.len(), cx);
-        }
-    }
-
-    fn document_start(&mut self, _: &DocumentStart, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(0, cx);
-    }
-
-    fn document_end(&mut self, _: &DocumentEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.text.len(), cx);
-    }
-
-    fn select_document_start(
-        &mut self,
-        _: &SelectDocumentStart,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_to(0, cx);
-    }
-
-    fn select_document_end(
-        &mut self,
-        _: &SelectDocumentEnd,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_to(self.text.len(), cx);
+        self.viewport.goal_x = goal;
     }
 
     fn paragraph_back_from(&self, from: usize) -> usize {
@@ -2220,9 +2226,54 @@ impl TextInput {
         }
     }
 
-    pub fn perform_text_command(&mut self, selector: &str, cx: &mut Context<Self>) -> bool {
-        let len = self.text.len();
+    fn perform_movement(&mut self, selector: &str, cx: &mut Context<Self>) -> bool {
+        let Some(command) = selector.strip_suffix(':') else {
+            return false;
+        };
+        let (movement, extend) = match command.strip_suffix("AndModifySelection") {
+            Some(movement) => (movement, true),
+            None => (command, false),
+        };
+        let collapse = !extend && !self.selection.is_empty();
         let cursor = self.cursor();
+        let target = match movement {
+            "moveLeft" | "moveRight" if !extend => {
+                self.move_visually(movement == "moveLeft", cx);
+                return true;
+            }
+            "moveBackward" if collapse => self.selection.start,
+            "moveForward" if collapse => self.selection.end,
+            "moveLeft" => self.visual_step(true, Step::Character),
+            "moveRight" => self.visual_step(false, Step::Character),
+            "moveBackward" => previous_boundary(&self.text, cursor),
+            "moveForward" => next_boundary(&self.text, cursor),
+            "moveWordLeft" => self.visual_step(true, Step::Word),
+            "moveWordRight" => self.visual_step(false, Step::Word),
+            "moveWordBackward" => self.word_before(cursor),
+            "moveWordForward" => self.word_after(cursor),
+            "moveToBeginningOfLine" | "moveToLeftEndOfLine" => self.line_start(),
+            "moveToEndOfLine" | "moveToRightEndOfLine" => self.line_end(),
+            "moveToBeginningOfParagraph" => self.paragraph_start(cursor),
+            "moveToEndOfParagraph" => self.paragraph_end(cursor),
+            "moveParagraphBackward" => self.paragraph_back_from(cursor),
+            "moveParagraphForward" => self.paragraph_ahead_from(cursor),
+            "moveUp" | "moveDown" => {
+                self.vertical(if movement == "moveUp" { -1 } else { 1 }, extend, cx);
+                return true;
+            }
+            "moveToBeginningOfDocument" => 0,
+            "moveToEndOfDocument" => self.text.len(),
+            _ => return false,
+        };
+        if extend {
+            self.select_to(target, cx);
+        } else {
+            self.move_to(target, cx);
+        }
+        true
+    }
+
+    pub fn perform_text_command(&mut self, selector: &str, cx: &mut Context<Self>) -> bool {
         match selector {
             "deleteBackward:" => self.delete_with(DeleteBy::Character, false, cx),
             "deleteBackwardByDecomposingPreviousCharacter:" => self.delete_decomposing(cx),
@@ -2235,88 +2286,20 @@ impl TextInput {
             "deleteToEndOfParagraph:" => self.kill_paragraph_end(cx),
             "yank:" => self.yank_kill_buffer(cx),
             "transpose:" => self.transpose_at_caret(cx),
-            "moveLeft:" if !self.selection.is_empty() => self.collapse_visually(true, cx),
-            "moveRight:" if !self.selection.is_empty() => self.collapse_visually(false, cx),
-            "moveBackward:" if !self.selection.is_empty() => self.move_to(self.selection.start, cx),
-            "moveForward:" if !self.selection.is_empty() => self.move_to(self.selection.end, cx),
-            "moveLeft:" => self.move_to(self.visual_step(true, Step::Character), cx),
-            "moveRight:" => self.move_to(self.visual_step(false, Step::Character), cx),
-            "moveBackward:" => self.move_to(previous_boundary(&self.text, cursor), cx),
-            "moveForward:" => self.move_to(next_boundary(&self.text, cursor), cx),
-            "moveWordLeft:" => self.move_to(self.visual_step(true, Step::Word), cx),
-            "moveWordRight:" => self.move_to(self.visual_step(false, Step::Word), cx),
-            "moveWordBackward:" => self.move_to(self.word_before(cursor), cx),
-            "moveWordForward:" => self.move_to(self.word_after(cursor), cx),
-            "moveToBeginningOfLine:" | "moveToLeftEndOfLine:" => {
-                self.move_to(self.line_start(), cx)
-            }
-            "moveToEndOfLine:" | "moveToRightEndOfLine:" => self.move_to(self.line_end(), cx),
-            "moveToBeginningOfParagraph:" => self.move_to(self.paragraph_start(cursor), cx),
-            "moveToEndOfParagraph:" => self.move_to(self.paragraph_end(cursor), cx),
-            "moveParagraphBackward:" => self.move_to(self.paragraph_back_from(cursor), cx),
-            "moveParagraphForward:" => self.move_to(self.paragraph_ahead_from(cursor), cx),
-            "moveToBeginningOfDocument:" => self.move_to(0, cx),
-            "moveToEndOfDocument:" => self.move_to(len, cx),
-            "moveUp:" if self.wraps() => self.vertical(-1, false, cx),
-            "moveUp:" => self.move_to(0, cx),
-            "moveDown:" if self.wraps() => self.vertical(1, false, cx),
-            "moveDown:" => self.move_to(len, cx),
-            "moveLeftAndModifySelection:" => {
-                self.select_to(self.visual_step(true, Step::Character), cx)
-            }
-            "moveRightAndModifySelection:" => {
-                self.select_to(self.visual_step(false, Step::Character), cx)
-            }
-            "moveWordLeftAndModifySelection:" => {
-                self.select_to(self.visual_step(true, Step::Word), cx)
-            }
-            "moveWordRightAndModifySelection:" => {
-                self.select_to(self.visual_step(false, Step::Word), cx)
-            }
-            "moveBackwardAndModifySelection:" => {
-                self.select_to(previous_boundary(&self.text, cursor), cx)
-            }
-            "moveForwardAndModifySelection:" => {
-                self.select_to(next_boundary(&self.text, cursor), cx)
-            }
-            "moveWordBackwardAndModifySelection:" => self.select_to(self.word_before(cursor), cx),
-            "moveWordForwardAndModifySelection:" => self.select_to(self.word_after(cursor), cx),
-            "moveToBeginningOfLineAndModifySelection:"
-            | "moveToLeftEndOfLineAndModifySelection:" => self.select_to(self.line_start(), cx),
-            "moveToEndOfLineAndModifySelection:" | "moveToRightEndOfLineAndModifySelection:" => {
-                self.select_to(self.line_end(), cx)
-            }
-            "moveToBeginningOfParagraphAndModifySelection:" => {
-                self.select_to(self.paragraph_start(cursor), cx)
-            }
-            "moveToEndOfParagraphAndModifySelection:" => {
-                self.select_to(self.paragraph_end(cursor), cx)
-            }
-            "moveParagraphBackwardAndModifySelection:" => {
-                self.select_to(self.paragraph_back_from(cursor), cx)
-            }
-            "moveParagraphForwardAndModifySelection:" => {
-                self.select_to(self.paragraph_ahead_from(cursor), cx)
-            }
-            "moveToBeginningOfDocumentAndModifySelection:" => self.select_to(0, cx),
-            "moveToEndOfDocumentAndModifySelection:" => self.select_to(len, cx),
-            "moveUpAndModifySelection:" if self.wraps() => self.vertical(-1, true, cx),
-            "moveUpAndModifySelection:" => self.select_to(0, cx),
-            "moveDownAndModifySelection:" if self.wraps() => self.vertical(1, true, cx),
-            "moveDownAndModifySelection:" => self.select_to(len, cx),
+            _ if selector.starts_with("move") => return self.perform_movement(selector, cx),
             "selectAll:" | "selectLine:" | "selectParagraph:" if !self.wraps() => {
                 self.select_all_text(cx)
             }
             "selectAll:" => self.select_all_text(cx),
             "selectWord:" => {
-                let word = editing::word_range_at(&self.text, cursor);
+                let word = editing::word_range_at(&self.text, self.cursor());
                 self.select_range(word, cx)
             }
             "uppercaseWord:" => self.change_case(CaseChange::Upper, cx),
             "lowercaseWord:" => self.change_case(CaseChange::Lower, cx),
             "capitalizeWord:" => self.change_case(CaseChange::Capitalize, cx),
             "centerSelectionInVisibleArea:" => {
-                self.reveal_caret = true;
+                self.viewport.reveal_caret = true;
                 cx.notify();
             }
             "scrollToBeginningOfDocument:" => self.scroll_to_edge(false, cx),
@@ -2327,19 +2310,23 @@ impl TextInput {
     }
 
     fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
-        self.history.break_typing();
-        self.word_granular = false;
         self.selection =
             clamp_to_boundary(&self.text, range.start)..clamp_to_boundary(&self.text, range.end);
         self.reversed = false;
-        self.completion = false;
-        self.goal_x = None;
-        self.reveal_caret = true;
+        self.selection_changed(cx);
+    }
+
+    fn selection_changed(&mut self, cx: &mut Context<Self>) {
+        self.history.break_typing();
+        self.granularity = Step::Character;
+        self.inline.dismiss_completion();
+        self.viewport.goal_x = None;
+        self.viewport.reveal_caret = true;
         cx.notify();
     }
 
     pub fn word_before(&self, from: usize) -> usize {
-        if self.secure {
+        if self.options.secure {
             return 0;
         }
         self.words
@@ -2350,7 +2337,7 @@ impl TextInput {
     }
 
     pub fn word_after(&self, from: usize) -> usize {
-        if self.secure {
+        if self.options.secure {
             return self.text.len();
         }
         self.words
@@ -2375,11 +2362,11 @@ impl TextInput {
 
     fn caret_point(&self, index: usize) -> Option<(Pixels, Pixels)> {
         if self.wraps() {
-            let wrapped = self.wrapped.as_ref().filter(|_| !self.text.is_empty())?;
+            let wrapped = self.wrapped_text()?;
             let at = wrapped.position_for_index(index.min(self.text.len()));
             return Some((at.x, at.y));
         }
-        let line = self.layout.as_ref()?;
+        let line = self.viewport.layout.as_ref()?;
         Some((line.x_for_index(self.shown_offset(index)), px(0.)))
     }
 
@@ -2403,7 +2390,11 @@ impl TextInput {
         )
     }
 
-    fn collapse_visually(&mut self, leftward: bool, cx: &mut Context<Self>) {
+    fn move_visually(&mut self, leftward: bool, cx: &mut Context<Self>) {
+        if self.selection.is_empty() {
+            self.move_to(self.visual_step(leftward, Step::Character), cx);
+            return;
+        }
         let (start, end) = (self.selection.start, self.selection.end);
         let to = match (self.caret_point(start), self.caret_point(end)) {
             (Some(a), Some(b)) if a.1 == b.1 && (a.0 > b.0) == leftward => end,
@@ -2413,68 +2404,8 @@ impl TextInput {
         self.move_to(to, cx);
     }
 
-    fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selection.is_empty() {
-            self.move_to(self.visual_step(true, Step::Character), cx);
-        } else {
-            self.collapse_visually(true, cx);
-        }
-    }
-
-    fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
-        if self.selection.is_empty() {
-            self.move_to(self.visual_step(false, Step::Character), cx);
-        } else {
-            self.collapse_visually(false, cx);
-        }
-    }
-
-    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.visual_step(true, Step::Word), cx);
-    }
-
-    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.visual_step(false, Step::Word), cx);
-    }
-
-    fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.visual_step(true, Step::Character), cx);
-    }
-
-    fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.visual_step(false, Step::Character), cx);
-    }
-
-    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.visual_step(true, Step::Word), cx);
-    }
-
-    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.visual_step(false, Step::Word), cx);
-    }
-
-    fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.line_start(), cx);
-    }
-
-    fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.line_end(), cx);
-    }
-
-    fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.line_start(), cx);
-    }
-
-    fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.line_end(), cx);
-    }
-
-    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_all_text(cx);
-    }
-
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.secure {
+        if self.options.secure {
             return false;
         }
         match self
@@ -2484,7 +2415,10 @@ impl TextInput {
         {
             Some(selected) => {
                 let selected = selected.to_owned();
-                SmartPasteMemory::remember(self.word_granular.then(|| selected.clone()), cx);
+                SmartPasteMemory::remember(
+                    (self.granularity == Step::Word).then(|| selected.clone()),
+                    cx,
+                );
                 cx.write_to_clipboard(ClipboardItem::new_string(selected));
                 true
             }
@@ -2492,29 +2426,19 @@ impl TextInput {
         }
     }
 
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        self.copy_selection(cx);
-    }
-
     pub fn delete_selection(&mut self, cx: &mut Context<Self>) {
         if self.selection.is_empty() {
             return;
         }
-        let range = if self.word_granular && !self.secure && self.substitutions.smart_insert {
+        let range = if self.granularity == Step::Word
+            && !self.options.secure
+            && self.options.substitutions.smart_insert
+        {
             editing::smart_delete_range(&self.text, self.selection.clone())
         } else {
             self.selection.clone()
         };
         self.edit_as(Some(EditKind::Discrete), range, "", true, cx);
-    }
-
-    fn delete_selection_action(
-        &mut self,
-        _: &DeleteSelection,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.delete_selection(cx);
     }
 
     fn replace_selection_action(
@@ -2547,7 +2471,7 @@ impl TextInput {
     fn pasted_text(&self, text: &str) -> String {
         if self.wraps() {
             text.to_owned()
-        } else if self.folds_pasted_lines {
+        } else if self.options.folds_pasted_lines {
             editing::fold_pasted_lines(text)
         } else {
             text.trim_end_matches(['\n', '\r']).to_owned()
@@ -2556,8 +2480,8 @@ impl TextInput {
 
     pub fn insert_pasted(&mut self, text: &str, cx: &mut Context<Self>) {
         let mut pasted = self.pasted_text(text);
-        if !self.secure
-            && self.substitutions.smart_insert
+        if !self.options.secure
+            && self.options.substitutions.smart_insert
             && self.selection.is_empty()
             && SmartPasteMemory::was_word(text, cx)
         {
@@ -2572,19 +2496,68 @@ impl TextInput {
         );
     }
 
-    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = clipboard_text(cx) {
-            self.insert_pasted(&text, cx);
+    fn paste_clipboard(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(engine) = cx.try_global::<EngineClipboard>().cloned() else {
+            if let Some(text) = clipboard_text(cx) {
+                self.insert_pasted(&text, cx);
+            }
+            return;
+        };
+        let mut reading = (engine.0)();
+        if let Some(answer) = futures::FutureExt::now_or_never(&mut reading) {
+            self.paste_engine_answer(answer, cx);
+            return;
+        }
+        let session = self.paste.begin();
+        let text_before = self.text.clone();
+        let selection_before = self.selection.clone();
+        cx.spawn_in(window, async move |input, cx| {
+            let answer = reading.await;
+            input
+                .update_in(cx, |input, window, cx| {
+                    if input.paste.generation != session {
+                        return;
+                    }
+                    let focused = input.focus.is_focused(window);
+                    if focused && input.text == text_before && input.selection == selection_before {
+                        input.paste_engine_answer(answer, cx);
+                    }
+                    input.release_held_returns(focused, cx);
+                })
+                .ok();
+        })
+        .detach();
+        cx.spawn_in(window, async move |input, cx| {
+            cx.background_executor().timer(PASTE_HOLDS_RETURN_FOR).await;
+            input
+                .update_in(cx, |input, window, cx| {
+                    if input.paste.generation == session
+                        && let Some(held) = &input.paste.held_returns
+                    {
+                        if !held.is_empty() {
+                            input.paste.generation += 1;
+                        }
+                        let focused = input.focus.is_focused(window);
+                        input.release_held_returns(focused, cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    fn release_held_returns(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if let Some(held) = self.paste.held_returns.take()
+            && focused
+        {
+            for kind in held {
+                self.press_return(kind, cx);
+            }
         }
     }
 
-    fn paste_and_match_style(
-        &mut self,
-        _: &PasteAndMatchStyle,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(text) = clipboard_text(cx) {
+    fn paste_engine_answer(&mut self, answer: Option<String>, cx: &mut Context<Self>) {
+        if let Some(text) = engine_answer_or(answer, || clipboard_text(cx)) {
             self.insert_pasted(&text, cx);
         }
     }
@@ -2593,28 +2566,16 @@ impl TextInput {
         self.edit(self.selection.clone(), "\n", false, cx);
     }
 
-    fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
-        if self.wraps() {
+    fn press_return(&mut self, kind: SubmitKind, cx: &mut Context<Self>) {
+        if let Some(held) = &mut self.paste.held_returns {
+            held.push(kind);
+            return;
+        }
+        if kind != SubmitKind::Alternate && self.wraps() {
             self.insert_newline(cx);
             return;
         }
-        cx.emit(InputEvent::Submit(SubmitKind::Plain));
-    }
-
-    fn submit_alternate(&mut self, _: &SubmitAlternate, _: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(InputEvent::Submit(SubmitKind::Alternate));
-    }
-
-    fn submit_shift(&mut self, _: &SubmitShift, _: &mut Window, cx: &mut Context<Self>) {
-        if self.wraps() {
-            self.insert_newline(cx);
-            return;
-        }
-        cx.emit(InputEvent::Submit(SubmitKind::Shift));
-    }
-
-    fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(InputEvent::Cancel);
+        cx.emit(InputEvent::Submit(kind));
     }
 
     fn move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -2639,7 +2600,7 @@ impl TextInput {
         }
         if self.wraps() {
             self.edit(self.selection.clone(), "\t", false, cx);
-        } else if self.tab_to_next {
+        } else if self.options.tab_to_next {
             window.focus_next(cx);
         } else {
             cx.emit(InputEvent::Tab);
@@ -2658,13 +2619,15 @@ impl TextInput {
     fn wrapped_local(&self, position: Point<Pixels>, bounds: Bounds<Pixels>) -> Point<Pixels> {
         point(
             position.x - bounds.left() - px(MULTILINE_INSET_X),
-            position.y - bounds.top() + self.scroll_y,
+            position.y - bounds.top() + self.viewport.y,
         )
     }
 
     fn index_for_position(&self, position: Point<Pixels>) -> usize {
         if self.wraps() {
-            let (Some(bounds), Some(wrapped)) = (self.bounds, self.wrapped.as_ref()) else {
+            let (Some(bounds), Some(wrapped)) =
+                (self.viewport.bounds, self.viewport.wrapped.as_ref())
+            else {
                 return if self.text.is_empty() {
                     0
                 } else {
@@ -2675,20 +2638,21 @@ impl TextInput {
                 .index_for_position(self.wrapped_local(position, bounds))
                 .min(self.text.len());
         }
-        let (Some(bounds), Some(line)) = (self.bounds, self.layout.as_ref()) else {
+        let (Some(bounds), Some(line)) = (self.viewport.bounds, self.viewport.layout.as_ref())
+        else {
             return self.text.len();
         };
         if self.text.is_empty() {
             return 0;
         }
         if position.x <= bounds.left() {
-            return if self.scroll > px(0.) {
-                self.text_offset(line.closest_index_for_x(self.scroll))
+            return if self.viewport.x > px(0.) {
+                self.text_offset(line.closest_index_for_x(self.viewport.x))
             } else {
                 0
             };
         }
-        self.text_offset(line.closest_index_for_x(position.x - bounds.left() + self.scroll))
+        self.text_offset(line.closest_index_for_x(position.x - bounds.left() + self.viewport.x))
             .min(self.text.len())
     }
 
@@ -2697,10 +2661,11 @@ impl TextInput {
         if self.wraps() {
             return caret;
         }
-        let (Some(bounds), Some(line)) = (self.bounds, self.layout.as_ref()) else {
+        let (Some(bounds), Some(line)) = (self.viewport.bounds, self.viewport.layout.as_ref())
+        else {
             return caret;
         };
-        let x = position.x - bounds.left() + self.scroll;
+        let x = position.x - bounds.left() + self.viewport.x;
         if x < px(0.) {
             return caret;
         }
@@ -2716,28 +2681,26 @@ impl TextInput {
     ) {
         window.focus(&self.focus, cx);
         let index = self.index_for_position(event.position);
-        self.text_drag = None;
-        self.drop_caret = None;
+        self.pointer.drag = PointerDrag::Idle;
         let in_selection = !self.selection.is_empty()
             && index >= self.selection.start
             && index <= self.selection.end;
         if event.click_count <= 1
             && in_selection
             && !event.modifiers.shift
-            && !self.secure
-            && !self.completion
+            && !self.options.secure
+            && !self.has_completion()
         {
-            self.text_drag = Some(TextDrag {
+            self.pointer.drag = PointerDrag::Pressed {
                 moved: self.selection.clone(),
                 pressed_at: event.position,
                 click_index: index,
-                dragging: false,
-            });
-            self.last_click = Some((Instant::now(), index, 1));
+            };
+            self.pointer.last_click = Some((motion_clock::now(), index, 1));
             return;
         }
-        let now = Instant::now();
-        let clicks = match self.last_click {
+        let now = motion_clock::now();
+        let clicks = match self.pointer.last_click {
             Some((at, previous, count))
                 if now.duration_since(at) < DOUBLE_CLICK && previous == index =>
             {
@@ -2745,21 +2708,21 @@ impl TextInput {
             }
             _ => 1,
         };
-        self.last_click = Some((now, index, clicks));
+        self.pointer.last_click = Some((now, index, clicks));
         match clicks {
-            2 if self.secure => self.select_all_text(cx),
+            2 if self.options.secure => self.select_all_text(cx),
             2 => {
                 let word = self.word_around(self.character_at(event.position));
                 self.history.break_typing();
                 self.selection = word;
                 self.reversed = false;
-                self.completion = false;
-                self.word_granular = true;
+                self.inline.dismiss_completion();
+                self.granularity = Step::Word;
                 cx.notify();
             }
             3.. => self.select_all_text(cx),
             _ => {
-                self.dragging = true;
+                self.pointer.drag = PointerDrag::Selecting { position: None };
                 if event.modifiers.shift {
                     self.select_to(index, cx);
                 } else {
@@ -2770,21 +2733,17 @@ impl TextInput {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let selecting = self.dragging;
-        self.end_drag();
-        let Some(drag) = self.text_drag.take() else {
-            if selecting && self.drag_index(event.position) != self.cursor() {
+        match std::mem::take(&mut self.pointer.drag) {
+            PointerDrag::Selecting { .. } if self.drag_index(event.position) != self.cursor() => {
                 self.select_dragged_to(event.position, cx);
             }
-            return;
-        };
-        self.drop_caret = None;
-        if !drag.dragging {
-            self.move_to(drag.click_index, cx);
-            return;
+            PointerDrag::Pressed { click_index, .. } => self.move_to(click_index, cx),
+            PointerDrag::Dragging { moved, .. } => {
+                let target = self.index_for_position(event.position);
+                self.finish_text_drag(moved, target, event.modifiers.alt, cx);
+            }
+            PointerDrag::Idle | PointerDrag::Selecting { .. } => {}
         }
-        let target = self.index_for_position(event.position);
-        self.finish_text_drag(drag.moved, target, event.modifiers.alt, cx);
     }
 
     pub fn move_text(
@@ -2829,15 +2788,8 @@ impl TextInput {
         };
         self.text.insert_str(insert_at, &piece);
         self.selection = insert_at..insert_at + piece.len();
-        self.reversed = false;
-        self.marked = None;
-        self.completion = false;
-        self.word_granular = false;
-        self.goal_x = None;
-        self.reveal_caret = true;
         self.history.break_typing();
-        cx.emit(InputEvent::Changed { deleting: false });
-        cx.notify();
+        self.finish_edit(false, cx);
     }
 
     fn on_drop_items(
@@ -2882,7 +2834,7 @@ impl TextInput {
             && index >= self.selection.start
             && index <= self.selection.end;
         if !inside {
-            let word = if self.secure {
+            let word = if self.options.secure {
                 index..index
             } else {
                 self.word_around(self.character_at(event.position))
@@ -2890,8 +2842,12 @@ impl TextInput {
             self.history.break_typing();
             self.selection = word;
             self.reversed = false;
-            self.completion = false;
-            self.word_granular = !self.selection.is_empty();
+            self.inline.dismiss_completion();
+            self.granularity = if self.selection.is_empty() {
+                Step::Character
+            } else {
+                Step::Word
+            };
             cx.notify();
         }
         self.show_text_menu(window, cx);
@@ -2907,7 +2863,7 @@ impl TextInput {
         let single_word = !selected.is_empty()
             && !selected.chars().any(char::is_whitespace)
             && selected.chars().any(char::is_alphabetic);
-        let misspelled = !self.secure
+        let misspelled = !self.options.secure
             && single_word
             && services
                 .as_ref()
@@ -2921,21 +2877,21 @@ impl TextInput {
             Vec::new()
         };
         TextMenuContext {
-            secure: self.secure,
+            secure: self.options.secure,
             has_selection: !self.selection.is_empty(),
             has_text: !self.text.is_empty(),
             can_paste: services
                 .as_ref()
                 .is_none_or(|services| services.can_paste()),
             editable: true,
-            word: (!self.secure && !selected.is_empty()).then_some(selected),
+            word: (!self.options.secure && !selected.is_empty()).then_some(selected),
             guesses,
             misspelled,
-            checks_while_typing: self.checks_spelling,
+            checks_while_typing: self.spelling.enabled,
             speaking: services
                 .as_ref()
                 .is_some_and(|services| services.is_speaking()),
-            substitutions: self.substitutions,
+            substitutions: self.options.substitutions,
         }
     }
 
@@ -2978,7 +2934,7 @@ impl TextInput {
                 ) {
                     self.selection = start..start + guess.len();
                 }
-                self.spelled_text = None;
+                self.spelling.checked = None;
                 self.refresh_spelling(cx);
                 cx.notify();
             }
@@ -2998,7 +2954,7 @@ impl TextInput {
                         services.ignore_word(&selected);
                     }
                 }
-                self.spelled_text = None;
+                self.spelling.checked = None;
                 self.refresh_spelling(cx);
                 cx.notify();
             }
@@ -3024,7 +2980,7 @@ impl TextInput {
                 self.select_next_misspelling(cx);
             }
             menu_ids::CHECK_WHILE_TYPING => {
-                let checks = !self.checks_spelling;
+                let checks = !self.spelling.enabled;
                 self.set_checks_spelling(checks, cx);
             }
             menu_ids::UPPERCASE => self.change_case(CaseChange::Upper, cx),
@@ -3055,23 +3011,23 @@ impl TextInput {
     }
 
     fn look_up_request(&self, text: &str) -> LookUp {
-        let bounds = self.bounds.unwrap_or_default();
-        let x = match (&self.layout, self.wraps()) {
+        let bounds = self.viewport.bounds.unwrap_or_default();
+        let x = match (&self.viewport.layout, self.wraps()) {
             (Some(line), false) => {
-                line.x_for_index(self.shown_offset(self.selection.start)) - self.scroll
+                line.x_for_index(self.shown_offset(self.selection.start)) - self.viewport.x
             }
-            _ => self.wrapped.as_ref().map_or(px(0.), |wrapped| {
+            _ => self.viewport.wrapped.as_ref().map_or(px(0.), |wrapped| {
                 wrapped.position_for_index(self.selection.start).x
             }),
         };
         let line_height = if self.wraps() {
-            px(self.multiline_line_height)
+            px(line_height::PROSE_BODY)
         } else {
             bounds.size.height
         };
-        let row_top = match (&self.wrapped, self.wraps()) {
+        let row_top = match (&self.viewport.wrapped, self.wraps()) {
             (Some(wrapped), true) => {
-                wrapped.position_for_index(self.selection.start).y - self.scroll_y
+                wrapped.position_for_index(self.selection.start).y - self.viewport.y
             }
             _ => px(0.),
         };
@@ -3084,7 +3040,7 @@ impl TextInput {
     }
 
     fn line_scroll_limit(&self) -> Option<Pixels> {
-        let (bounds, line) = (self.bounds?, self.layout.as_ref()?);
+        let (bounds, line) = (self.viewport.bounds?, self.viewport.layout.as_ref()?);
         let limit = line.width - bounds.size.width + px(2.);
         (limit > px(0.)).then_some(limit)
     }
@@ -3094,7 +3050,8 @@ impl TextInput {
             self.scroll_line(event, cx);
             return;
         }
-        let (Some(bounds), Some(wrapped)) = (self.bounds, self.wrapped.as_ref()) else {
+        let (Some(bounds), Some(wrapped)) = (self.viewport.bounds, self.viewport.wrapped.as_ref())
+        else {
             return;
         };
         let viewport = bounds.size.height;
@@ -3104,30 +3061,33 @@ impl TextInput {
         }
         cx.stop_propagation();
         let delta = event.delta.pixel_delta(wrapped.line_height());
-        let next = clamp_scroll(self.scroll_y - delta.y, viewport, content);
-        if next != self.scroll_y {
-            self.scroll_y = next;
+        let next = clamp_scroll(self.viewport.y - delta.y, viewport, content);
+        if next != self.viewport.y {
+            self.viewport.y = next;
             cx.notify();
         }
     }
 
     fn scroll_line(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        let Some(bounds) = self.bounds else {
+        let Some(bounds) = self.viewport.bounds else {
             return;
         };
         let delta = event.delta.pixel_delta(bounds.size.height);
         let limit = self.line_scroll_limit();
         let can_move = limit.is_some_and(|limit| {
-            (delta.x > px(0.) && self.scroll > px(0.)) || (delta.x < px(0.) && self.scroll < limit)
+            (delta.x > px(0.) && self.viewport.x > px(0.))
+                || (delta.x < px(0.) && self.viewport.x < limit)
         });
         let wants = can_move && delta.x.abs() > delta.y.abs();
         let takes = if event.delta.precise() {
-            let phased_device = self.phased_sources.note(event);
-            if self.gesture_bounds.missed_before(event) || self.swipe_was_interrupted(event) {
-                self.swipe = SwipeClaim::Unseen;
+            let phased_device = self.viewport.phased_sources.note(event);
+            if self.viewport.gesture_bounds.missed_before(event)
+                || self.swipe_was_interrupted(event)
+            {
+                self.viewport.swipe = SwipeClaim::Unseen;
             }
-            let (swipe, takes) = self.swipe.next(event, delta, wants, phased_device);
-            self.swipe = swipe;
+            let (swipe, takes) = self.viewport.swipe.next(event, delta, wants, phased_device);
+            self.viewport.swipe = swipe;
             takes
         } else {
             wants
@@ -3139,29 +3099,29 @@ impl TextInput {
         let Some(limit) = limit else {
             return;
         };
-        let next = (self.scroll - delta.x).clamp(px(0.), limit);
-        if next != self.scroll {
-            self.scroll = next;
-            self.free_scroll = true;
-            self.reveal_caret = false;
+        let next = (self.viewport.x - delta.x).clamp(px(0.), limit);
+        if next != self.viewport.x {
+            self.viewport.x = next;
+            self.viewport.free_scroll = true;
+            self.viewport.reveal_caret = false;
             cx.notify();
         }
     }
 
     fn swipe_was_interrupted(&self, event: &ScrollEvent) -> bool {
         let coasting = matches!(
-            self.swipe,
+            self.viewport.swipe,
             SwipeClaim::Owned {
                 stage: SwipeStage::Lifted | SwipeStage::Coasting,
                 ..
             }
         );
-        let caret_wants_view = self.reveal_caret || !self.free_scroll;
+        let caret_wants_view = self.viewport.reveal_caret || !self.viewport.free_scroll;
         coasting && event.momentum_phase != gpui::ScrollPhase::None && caret_wants_view
     }
 
     fn drag_index(&self, position: Point<Pixels>) -> usize {
-        let Some(bounds) = self.bounds else {
+        let Some(bounds) = self.viewport.bounds else {
             return self.index_for_position(position);
         };
         let y = self.wrapped_drag_y(position).unwrap_or(position.y);
@@ -3169,25 +3129,26 @@ impl TextInput {
     }
 
     fn wrapped_drag_y(&self, position: Point<Pixels>) -> Option<Pixels> {
-        let bounds = self.bounds.filter(|_| self.wraps())?;
+        let bounds = self.viewport.bounds.filter(|_| self.wraps())?;
         let last_row_y = (bounds.bottom() - px(1.)).max(bounds.top());
         Some(position.y.clamp(bounds.top(), last_row_y))
     }
 
     fn select_dragged_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let revealing = self.reveal_caret;
+        let revealing = self.viewport.reveal_caret;
         self.select_to(self.drag_index(position), cx);
         if self
             .wrapped_drag_y(position)
             .is_some_and(|y| y != position.y)
         {
-            self.reveal_caret = revealing;
+            self.viewport.reveal_caret = revealing;
         }
     }
 
-    fn end_drag(&mut self) {
-        self.dragging = false;
-        self.drag_pointer = None;
+    fn end_selection_drag(&mut self) {
+        if self.pointer.drag.selecting() {
+            self.pointer.drag = PointerDrag::Idle;
+        }
     }
 
     fn drag_select_to(
@@ -3197,15 +3158,17 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         self.select_dragged_to(position, cx);
-        let Some(bounds) = self.bounds.filter(|_| !self.wraps()) else {
+        let Some(bounds) = self.viewport.bounds.filter(|_| !self.wraps()) else {
             return;
         };
-        self.drag_pointer = Some(position);
+        self.pointer.drag = PointerDrag::Selecting {
+            position: Some(position),
+        };
         let step = edge_scroll_step(position.x, bounds.left(), bounds.right());
-        if self.edge_scrolling || !self.can_edge_scroll(step) {
+        if self.pointer.edge_timer_running || !self.can_edge_scroll(step) {
             return;
         }
-        self.edge_scrolling = true;
+        self.pointer.edge_timer_running = true;
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(EDGE_SCROLL_TICK).await;
@@ -3216,7 +3179,7 @@ impl TextInput {
                     break;
                 }
             }
-            this.update(cx, |input, _| input.edge_scrolling = false)
+            this.update(cx, |input, _| input.pointer.edge_timer_running = false)
                 .ok();
         })
         .detach();
@@ -3224,7 +3187,7 @@ impl TextInput {
 
     fn edge_scroll_tick(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         if !self.focus.is_focused(window) || !window.is_window_active() {
-            self.end_drag();
+            self.end_selection_drag();
             return false;
         }
         self.step_edge_scroll(cx)
@@ -3234,24 +3197,28 @@ impl TextInput {
         let Some(limit) = self.line_scroll_limit() else {
             return false;
         };
-        (step < px(0.) && self.scroll > px(0.)) || (step > px(0.) && self.scroll < limit)
+        (step < px(0.) && self.viewport.x > px(0.)) || (step > px(0.) && self.viewport.x < limit)
     }
 
     fn step_edge_scroll(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.dragging || self.wraps() {
+        if self.wraps() {
             return false;
         }
-        let (Some(bounds), Some(pointer), Some(limit)) =
-            (self.bounds, self.drag_pointer, self.line_scroll_limit())
+        let PointerDrag::Selecting {
+            position: Some(pointer),
+        } = self.pointer.drag
         else {
             return false;
         };
+        let (Some(bounds), Some(limit)) = (self.viewport.bounds, self.line_scroll_limit()) else {
+            return false;
+        };
         let step = edge_scroll_step(pointer.x, bounds.left(), bounds.right());
-        let next = (self.scroll + step).clamp(px(0.), limit);
-        if step == px(0.) || next == self.scroll {
+        let next = (self.viewport.x + step).clamp(px(0.), limit);
+        if step == px(0.) || next == self.viewport.x {
             return false;
         }
-        self.scroll = next;
+        self.viewport.x = next;
         let edge = if step < px(0.) {
             bounds.left()
         } else {
@@ -3262,24 +3229,38 @@ impl TextInput {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.pressed_button == Some(MouseButton::Left)
-            && let Some(drag) = self.text_drag.as_mut()
-        {
-            let delta = event.position - drag.pressed_at;
-            if !drag.dragging
-                && (f32::from(delta.x).abs() > TEXT_DRAG_SLOP
-                    || f32::from(delta.y).abs() > TEXT_DRAG_SLOP)
-            {
-                drag.dragging = true;
-            }
-            if drag.dragging {
-                let index = self.index_for_position(event.position);
-                if self.drop_caret != Some(index) {
-                    self.drop_caret = Some(index);
-                    cx.notify();
-                }
-            }
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
         }
+        let moved = match &self.pointer.drag {
+            PointerDrag::Pressed {
+                moved, pressed_at, ..
+            } => {
+                let delta = event.position - *pressed_at;
+                let beyond_slop = f32::from(delta.x).abs() > TEXT_DRAG_SLOP
+                    || f32::from(delta.y).abs() > TEXT_DRAG_SLOP;
+                if !beyond_slop {
+                    return;
+                }
+                moved
+            }
+            PointerDrag::Dragging { moved, .. } => moved,
+            _ => return,
+        };
+        let index = self.index_for_position(event.position);
+        if self.pointer.drag.drop_caret() != Some(index) {
+            self.pointer.drag = PointerDrag::Dragging {
+                moved: moved.clone(),
+                drop_caret: index,
+            };
+            cx.notify();
+        }
+    }
+
+    fn replacement_range(&self, explicit: Option<&Range<usize>>) -> Range<usize> {
+        explicit
+            .map(|range| self.range_from_utf16(range))
+            .unwrap_or_else(|| self.inline.marked().unwrap_or(&self.selection).clone())
     }
 
     fn utf16_to_offset(&self, utf16: usize) -> usize {
@@ -3325,7 +3306,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        if self.secure {
+        if self.options.secure {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
@@ -3353,7 +3334,7 @@ impl EntityInputHandler for TextInput {
     ) {
         self.selection = self.range_from_utf16(&range_utf16);
         self.reversed = false;
-        self.completion = false;
+        self.inline.dismiss_completion();
         self.history.break_typing();
         cx.notify();
     }
@@ -3363,11 +3344,13 @@ impl EntityInputHandler for TextInput {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked.as_ref().map(|range| self.range_to_utf16(range))
+        self.inline.marked().map(|range| self.range_to_utf16(range))
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
+        if let InlineText::Marked(_) = self.inline {
+            self.inline = InlineText::None;
+        }
         cx.notify();
     }
 
@@ -3377,7 +3360,7 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.marked.is_none()
+        self.inline.marked().is_none()
             && self.focus.is_focused(window)
             && self.perform_text_command(selector, cx)
     }
@@ -3389,12 +3372,8 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|range| self.range_from_utf16(range))
-            .or_else(|| self.marked.clone())
-            .unwrap_or_else(|| self.selection.clone());
-        let kind = if self.marked.is_some() {
+        let range = self.replacement_range(range_utf16.as_ref());
+        let kind = if self.inline.marked().is_some() {
             None
         } else if range_utf16.is_some() && !range.is_empty() {
             Some(EditKind::Discrete)
@@ -3422,22 +3401,22 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|range| self.range_from_utf16(range))
-            .or_else(|| self.marked.clone())
-            .unwrap_or_else(|| self.selection.clone());
+        let range = self.replacement_range(range_utf16.as_ref());
         let start = clamp_to_boundary(&self.text, range.start);
         let end = clamp_to_boundary(&self.text, range.end.max(start));
         if self.over_max_len(end - start, new_text.len(), false, cx) {
             return;
         }
-        if self.marked.is_none() {
+        if self.inline.marked().is_none() {
             self.history.record(self.snapshot(), EditKind::Typing);
         }
         let previous_len = self.text.len();
         self.text.replace_range(start..end, new_text);
-        self.marked = (!new_text.is_empty()).then(|| start..start + new_text.len());
+        self.inline = if new_text.is_empty() {
+            InlineText::None
+        } else {
+            InlineText::Marked(start..start + new_text.len())
+        };
         let base = self.offset_to_utf16(start);
         let inserted = new_text.encode_utf16().count();
         self.selection = new_selected_range_utf16
@@ -3448,9 +3427,8 @@ impl EntityInputHandler for TextInput {
             })
             .unwrap_or_else(|| start + new_text.len()..start + new_text.len());
         self.reversed = false;
-        self.completion = false;
-        self.goal_x = None;
-        self.reveal_caret = true;
+        self.viewport.goal_x = None;
+        self.viewport.reveal_caret = true;
         cx.emit(InputEvent::Changed {
             deleting: self.text.len() < previous_len,
         });
@@ -3468,10 +3446,10 @@ impl EntityInputHandler for TextInput {
             let range = self.range_from_utf16(&range_utf16);
             let origin = point(
                 bounds.left() + px(MULTILINE_INSET_X),
-                bounds.top() - self.scroll_y,
+                bounds.top() - self.viewport.y,
             );
-            let Some(wrapped) = self.wrapped.as_ref().filter(|_| !self.text.is_empty()) else {
-                let height = px(self.multiline_line_height);
+            let Some(wrapped) = self.wrapped_text() else {
+                let height = px(line_height::PROSE_BODY);
                 return Some(Bounds::new(origin, size(px(0.), height)));
             };
             let start = wrapped.position_for_index(range.start);
@@ -3482,15 +3460,15 @@ impl EntityInputHandler for TextInput {
                 origin + point(right, start.y + wrapped.line_height()),
             ));
         }
-        let line = self.layout.as_ref()?;
+        let line = self.viewport.layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + line.x_for_index(self.shown_offset(range.start)) - self.scroll,
+                bounds.left() + line.x_for_index(self.shown_offset(range.start)) - self.viewport.x,
                 bounds.top(),
             ),
             point(
-                bounds.left() + line.x_for_index(self.shown_offset(range.end)) - self.scroll,
+                bounds.left() + line.x_for_index(self.shown_offset(range.end)) - self.viewport.x,
                 bounds.bottom(),
             ),
         ))
@@ -3502,26 +3480,26 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        let local = self.bounds?.localize(&point)?;
+        let local = self.viewport.bounds?.localize(&point)?;
         if self.wraps() {
-            let wrapped = self.wrapped.as_ref()?;
+            let wrapped = self.viewport.wrapped.as_ref()?;
             let index = wrapped
                 .index_for_position(gpui::point(
                     local.x - px(MULTILINE_INSET_X),
-                    local.y + self.scroll_y,
+                    local.y + self.viewport.y,
                 ))
                 .min(self.text.len());
             return Some(self.offset_to_utf16(index));
         }
-        let line = self.layout.as_ref()?;
-        let shown = line.closest_index_for_x(local.x + self.scroll);
+        let line = self.viewport.layout.as_ref()?;
+        let shown = line.closest_index_for_x(local.x + self.viewport.x);
         Some(self.offset_to_utf16(self.text_offset(shown)))
     }
 }
 
 impl TextInput {
     fn a11y_role(&self) -> Role {
-        if self.secure {
+        if self.options.secure {
             Role::PasswordInput
         } else if self.wraps() {
             Role::MultilineTextInput
@@ -3531,7 +3509,7 @@ impl TextInput {
     }
 
     fn a11y_shown_text(&self) -> String {
-        if self.secure {
+        if self.options.secure {
             secure_display(&self.text)
         } else {
             self.text.clone()
@@ -3540,7 +3518,7 @@ impl TextInput {
 
     fn a11y_selection(&self) -> (usize, usize) {
         let chars = |offset: usize| {
-            if self.secure {
+            if self.options.secure {
                 self.text
                     .get(..offset)
                     .map_or(0, |head| head.graphemes(true).count())
@@ -3560,20 +3538,21 @@ impl TextInput {
 
     fn publish_session(&mut self, focused: bool, window: &Window, cx: &mut Context<Self>) {
         let active = focused && window.is_window_active();
-        if self.was_focused && !focused {
+        if focused {
+            let session = self.session.get_or_insert_default();
+            if active && self.options.secure {
+                if session.secure_claim.is_none() {
+                    session.secure_claim = SecureInputClaim::claim(cx);
+                }
+            } else {
+                session.secure_claim = None;
+            }
+        } else if self.session.take().is_some() {
+            self.paste.cancel();
             self.history.clear();
-            self.text_drag = None;
-            self.drop_caret = None;
-            self.word_granular = false;
-            self.end_drag();
+            self.pointer.drag = PointerDrag::Idle;
+            self.granularity = Step::Character;
             KillBuffer::end_run(cx);
-        }
-        self.was_focused = focused;
-        let wants_secure_input = active && self.secure;
-        if wants_secure_input && self.secure_claim.is_none() {
-            self.secure_claim = SecureInputClaim::claim(cx);
-        } else if !wants_secure_input {
-            self.secure_claim = None;
         }
         let owner = self.focus_owner();
         let published = editing::focused_field_owner();
@@ -3627,7 +3606,7 @@ impl Render for TextInput {
         let shown = self.a11y_shown_text();
         let selection = self.a11y_selection();
         let role = self.a11y_role();
-        let placeholder = if self.verbatim_placeholder {
+        let placeholder = if self.options.verbatim_placeholder {
             self.placeholder.clone()
         } else {
             crate::i18n::shared(self.placeholder.clone())
@@ -3639,11 +3618,11 @@ impl Render for TextInput {
         };
         let wraps = self.wraps();
         let line_height = if wraps {
-            self.multiline_line_height
+            line_height::PROSE_BODY
         } else {
             (self.style.font_size * 1.3).round()
         };
-        div()
+        let field = div()
             .id("text-input")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
@@ -3659,95 +3638,37 @@ impl Render for TextInput {
             .w_full()
             .when(wraps, |this| this.h_full().items_start())
             .when(!wraps, |this| this.items_center().h(px(line_height)))
-            .overflow_hidden()
-            .on_action(cx.listener(Self::backspace))
-            .on_action(cx.listener(Self::delete))
-            .on_action(cx.listener(Self::delete_word_left))
-            .on_action(cx.listener(Self::delete_decomposing_action))
-            .on_action(cx.listener(Self::delete_to_start))
-            .on_action(cx.listener(Self::left))
-            .on_action(cx.listener(Self::right))
-            .on_action(cx.listener(Self::word_left))
-            .on_action(cx.listener(Self::word_right))
-            .on_action(cx.listener(Self::select_left))
-            .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::select_word_left))
-            .on_action(cx.listener(Self::select_word_right))
-            .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end))
-            .on_action(cx.listener(Self::select_home))
-            .on_action(cx.listener(Self::select_end))
-            .on_action(cx.listener(Self::select_all))
-            .on_action(cx.listener(Self::copy))
-            .on_action(cx.listener(Self::cut))
-            .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::submit))
-            .on_action(cx.listener(Self::submit_alternate))
-            .on_action(cx.listener(Self::submit_shift))
-            .on_action(cx.listener(Self::cancel))
-            .on_action(cx.listener(Self::move_up))
-            .on_action(cx.listener(Self::move_down))
-            .on_action(cx.listener(Self::accept))
-            .on_action(cx.listener(Self::show_character_palette))
-            .on_action(cx.listener(Self::select_up))
-            .on_action(cx.listener(Self::select_down))
-            .on_action(cx.listener(Self::document_start))
-            .on_action(cx.listener(Self::document_end))
-            .on_action(cx.listener(Self::select_document_start))
-            .on_action(cx.listener(Self::select_document_end))
-            .on_action(cx.listener(Self::undo_action))
-            .on_action(cx.listener(Self::redo_action))
-            .on_action(cx.listener(Self::paste_and_match_style))
-            .on_action(cx.listener(Self::delete_word_right))
-            .on_action(cx.listener(Self::delete_to_end))
-            .on_action(cx.listener(Self::kill_to_end))
-            .on_action(cx.listener(Self::yank))
-            .on_action(cx.listener(Self::transpose))
-            .on_action(cx.listener(Self::open_line))
-            .on_action(cx.listener(Self::previous_line))
-            .on_action(cx.listener(Self::next_line))
-            .on_action(cx.listener(Self::page_down_line))
-            .on_action(cx.listener(Self::check_spelling))
-            .on_action(cx.listener(Self::toggle_spell_checking))
-            .on_action(cx.listener(Self::uppercase_word))
-            .on_action(cx.listener(Self::lowercase_word))
-            .on_action(cx.listener(Self::capitalize_word))
-            .on_action(cx.listener(Self::start_speaking))
-            .on_action(cx.listener(Self::stop_speaking))
-            .on_action(cx.listener(Self::delete_selection_action))
-            .on_action(cx.listener(Self::replace_selection_action))
-            .on_action(cx.listener(Self::scroll_to_start))
-            .on_action(cx.listener(Self::scroll_to_end))
-            .on_action(cx.listener(Self::select_to_start))
-            .on_action(cx.listener(Self::select_to_end))
-            .on_action(cx.listener(Self::show_spelling_panel))
-            .on_action(cx.listener(Self::refresh_spelling_action))
-            .on_action(cx.listener(Self::show_substitutions))
-            .on_action(cx.listener(Self::toggle_smart_insert))
-            .on_action(cx.listener(Self::toggle_smart_quotes))
-            .on_action(cx.listener(Self::toggle_smart_dashes))
-            .on_action(cx.listener(Self::toggle_smart_links))
-            .on_action(cx.listener(Self::toggle_data_detectors))
-            .on_action(cx.listener(Self::toggle_text_replacement))
-            .on_action(cx.listener(Self::replace_quotes))
-            .on_action(cx.listener(Self::replace_dashes))
-            .on_action(cx.listener(Self::replace_text))
-            .on_action(cx.listener(Self::share_selection))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
-            .when(focused, |this| {
-                this.drag_over::<ExternalItems>(|style, _, _, _| style)
-                    .on_drop(cx.listener(Self::on_drop_items))
-            })
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll(cx.listener(Self::on_scroll_wheel))
-            .child(InputLine {
-                input: cx.entity(),
-                line_height: px(line_height),
-                fills_height: wraps,
-            })
+            .overflow_hidden();
+        listen_actions!(field, cx {
+            backspace delete delete_word_left delete_decomposing_action delete_to_start left right
+            word_left word_right select_left select_right select_word_left select_word_right home
+            end select_home select_end select_all copy cut paste submit submit_alternate
+            submit_shift cancel move_up move_down accept show_character_palette select_up
+            select_down document_start document_end select_document_start select_document_end
+            undo_action redo_action paste_and_match_style delete_word_right delete_to_end
+            kill_to_end yank transpose open_line previous_line next_line page_down_line
+            check_spelling toggle_spell_checking uppercase_word lowercase_word capitalize_word
+            start_speaking stop_speaking delete_selection_action replace_selection_action
+            scroll_to_start scroll_to_end select_to_start select_to_end show_spelling_panel
+            refresh_spelling_action show_substitutions toggle_smart_insert toggle_smart_quotes
+            toggle_smart_dashes toggle_smart_links toggle_data_detectors toggle_text_replacement
+            replace_quotes replace_dashes replace_text share_selection
+        })
+        .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+        .when(focused, |this| {
+            this.drag_over::<ExternalItems>(|style, _, _, _| style)
+                .on_drop(cx.listener(Self::on_drop_items))
+        })
+        .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+        .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+        .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+        .on_mouse_move(cx.listener(Self::on_mouse_move))
+        .on_scroll(cx.listener(Self::on_scroll_wheel))
+        .child(InputLine {
+            input: cx.entity(),
+            line_height: px(line_height),
+            fills_height: wraps,
+        })
     }
 }
 
@@ -3859,16 +3780,16 @@ impl InputLine {
         } else {
             self.line_height
         };
-        let scroll_y = if input.reveal_caret {
+        let scroll_y = if input.viewport.reveal_caret {
             reveal_scroll(
-                input.scroll_y,
+                input.viewport.y,
                 caret_at.y,
                 self.line_height,
                 viewport,
                 content,
             )
         } else {
-            clamp_scroll(input.scroll_y, viewport, content)
+            clamp_scroll(input.viewport.y, viewport, content)
         };
         let origin = point(bounds.left() + inset, bounds.top() - scroll_y);
         let right_edge = bounds.right() - inset;
@@ -3893,7 +3814,7 @@ impl InputLine {
         } else {
             Vec::new()
         };
-        let caret_at = match input.drop_caret.filter(|_| has_text) {
+        let caret_at = match input.pointer.drag.drop_caret().filter(|_| has_text) {
             Some(index) => Some(wrapped.position_for_index(index)),
             None => (focused && input.selection.is_empty()).then_some(caret_at),
         };
@@ -3920,14 +3841,6 @@ impl InputLine {
 impl Element for InputLine {
     type RequestLayoutState = ();
     type PrepaintState = InputPaint;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
 
     fn request_layout(
         &mut self,
@@ -3959,13 +3872,13 @@ impl Element for InputLine {
         let style = input.style;
         let focused = input.focus.is_focused(window);
         let (shown, color) = if input.text.is_empty() {
-            let placeholder = if input.verbatim_placeholder {
+            let placeholder = if input.options.verbatim_placeholder {
                 input.placeholder.clone()
             } else {
                 crate::i18n::shared(input.placeholder.clone())
             };
             (placeholder, style.placeholder)
-        } else if input.secure {
+        } else if input.options.secure {
             (SharedString::from(secure_display(&input.text)), style.text)
         } else {
             (SharedString::from(input.text.clone()), style.text)
@@ -3980,12 +3893,13 @@ impl Element for InputLine {
             underline: None,
             strikethrough: None,
         };
-        let styled = !input.text.is_empty() && !input.secure;
+        let styled = !input.text.is_empty() && !input.options.secure;
         let marked = input
-            .marked
-            .clone()
+            .inline
+            .marked()
+            .cloned()
             .filter(|marked| styled && marked.end <= shown.len());
-        let misspelled: &[Range<usize>] = if styled { &input.misspelled } else { &[] };
+        let misspelled: &[Range<usize>] = if styled { &input.spelling.ranges } else { &[] };
         let runs = styled_runs(&run, shown.len(), marked, misspelled);
         if input.wraps() {
             return self.prepaint_wrapped(bounds, shown, &runs, window, cx);
@@ -4005,8 +3919,8 @@ impl Element for InputLine {
             _ => px(0.),
         };
         let width = bounds.size.width;
-        let free_scroll = input.free_scroll && !input.reveal_caret;
-        let mut scroll = input.scroll;
+        let free_scroll = input.viewport.free_scroll && !input.viewport.reveal_caret;
+        let mut scroll = input.viewport.x;
         if !free_scroll {
             if caret_x - scroll > width - px(2.) {
                 scroll = caret_x - width + px(2.);
@@ -4048,7 +3962,7 @@ impl Element for InputLine {
                 })
             })
             .flatten();
-        let drop_x = input.drop_caret.and_then(|index| {
+        let drop_x = input.pointer.drag.drop_caret().and_then(|index| {
             line.as_ref()
                 .map(|line| line.x_for_index(input.shown_offset(index)))
         });
@@ -4093,26 +4007,28 @@ impl Element for InputLine {
         let focus = self.input.read(cx).focus.clone();
         let input = self.input.clone();
         window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
-            if phase.capture() && input.read(cx).dragging {
-                input.update(cx, |input, _| input.end_drag());
+            if phase.capture() && input.read(cx).pointer.drag.selecting() {
+                input.update(cx, |input, _| input.end_selection_drag());
             }
         });
         let input = self.input.clone();
         window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
             if phase.capture() && SwipeClaim::bounds_a_gesture(event) {
-                input.update(cx, |input, _| input.gesture_bounds.note_in_window());
+                input.update(cx, |input, _| {
+                    input.viewport.gesture_bounds.note_in_window()
+                });
             }
         });
         let input = self.input.clone();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-            if !phase.capture() || !input.read(cx).dragging {
+            if !phase.capture() || !input.read(cx).pointer.drag.selecting() {
                 return;
             }
             input.update(cx, |input, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
                     input.drag_select_to(event.position, window, cx);
                 } else {
-                    input.end_drag();
+                    input.end_selection_drag();
                 }
             });
         });
@@ -4170,13 +4086,13 @@ impl Element for InputLine {
         let line = prepaint.line.take();
         let wrapped = prepaint.wrapped.take();
         self.input.update(cx, |input, _| {
-            input.layout = line.filter(|_| !input.text.is_empty());
-            input.wrapped = wrapped.filter(|_| !input.text.is_empty());
-            input.bounds = Some(bounds);
-            input.scroll = scroll;
-            input.scroll_y = scroll_y;
-            input.free_scroll = input.free_scroll && !input.reveal_caret;
-            input.reveal_caret = false;
+            input.viewport.layout = line.filter(|_| !input.text.is_empty());
+            input.viewport.wrapped = wrapped.filter(|_| !input.text.is_empty());
+            input.viewport.bounds = Some(bounds);
+            input.viewport.x = scroll;
+            input.viewport.y = scroll_y;
+            input.viewport.free_scroll = input.viewport.free_scroll && !input.viewport.reveal_caret;
+            input.viewport.reveal_caret = false;
         });
     }
 }
@@ -4431,14 +4347,14 @@ mod tests {
         type_text(&input, cx, "1\n2\n3\n4\n5\n6");
         input.update(cx, |i, cx| i.move_to(0, cx));
         cx.run_until_parked();
-        assert_eq!(input.read_with(cx, |i, _| i.scroll_y), px(0.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.y), px(0.));
         cx.simulate_keystrokes("cmd-down");
         cx.run_until_parked();
         assert_eq!(
-            input.read_with(cx, |i, _| i.scroll_y),
+            input.read_with(cx, |i, _| i.viewport.y),
             px(18. * 6. - FIELD_HEIGHT)
         );
-        let origin = input.read_with(cx, |i, _| i.bounds.map(|b| b.origin));
+        let origin = input.read_with(cx, |i, _| i.viewport.bounds.map(|b| b.origin));
         let origin = origin.unwrap_or_default();
         cx.simulate_click(origin + point(px(1.), px(1.)), gpui::Modifiers::none());
         assert_eq!(input.read_with(cx, |i, _| i.selection()), 6..6);
@@ -4680,8 +4596,12 @@ mod tests {
         let (input, cx) = field(cx, false);
         cx.simulate_input("abc");
         assert!(input.read_with(cx, |i, _| i.can_undo()));
+        let bounds = field_bounds(&input, cx);
+        cx.simulate_mouse_down(bounds.center(), MouseButton::Left, gpui::Modifiers::none());
+        assert!(input.read_with(cx, |i, _| i.pointer.drag.selecting()));
         cx.update(|window, cx| window.blur(cx));
         cx.run_until_parked();
+        input.read_with(cx, |i, _| assert_eq!(i.pointer.drag, PointerDrag::Idle));
         assert!(!input.read_with(cx, |i, _| i.can_undo()));
         input.update(cx, |i, cx| i.set_text("set from outside", false, cx));
         assert!(!input.read_with(cx, |i, _| i.can_undo()));
@@ -4749,6 +4669,390 @@ mod tests {
     }
 
     #[gpui::test]
+    fn paste_reads_the_engine_clipboard_and_falls_back_only_when_the_engine_cannot_answer(
+        cx: &mut TestAppContext,
+    ) {
+        let engine_text = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+        let answer = engine_text.clone();
+        cx.update(|cx| {
+            cx.set_global(EngineClipboard(std::rc::Rc::new(move || {
+                let text = answer.borrow().clone();
+                futures::FutureExt::boxed_local(async move { text })
+            })))
+        });
+        let (input, cx) = field(cx, false);
+        input.update(cx, |i, _| i.set_folds_pasted_lines(true));
+        cx.write_to_clipboard(ClipboardItem::new_string("from gpui".to_owned()));
+        *engine_text.borrow_mut() = Some("  https://exa\nmple.com/a\n".to_owned());
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        assert_eq!(text_of(&input, cx), "https://example.com/a");
+        *engine_text.borrow_mut() = Some(String::new());
+        input.update_in(cx, |i, window, cx| {
+            i.paste_and_match_style(&PasteAndMatchStyle, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "https://example.com/a");
+        *engine_text.borrow_mut() = None;
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "https://example.com/afrom gpui");
+    }
+
+    #[gpui::test]
+    fn url_bar_menus_and_plugins_read_the_engine_clipboard_not_gpuis_own(cx: &mut TestAppContext) {
+        type Answers =
+            std::rc::Rc<std::cell::RefCell<Vec<futures::channel::oneshot::Sender<Option<String>>>>>;
+        let answers: Answers = Default::default();
+        let pending = answers.clone();
+        cx.update(|cx| {
+            cx.set_global(EngineClipboard(std::rc::Rc::new(move || {
+                let (send, receive) = futures::channel::oneshot::channel();
+                pending.borrow_mut().push(send);
+                futures::FutureExt::boxed_local(async move { receive.await.ok().flatten() })
+            })))
+        });
+        let answer = |answers: &Answers, text: Option<&str>| {
+            let send = answers.borrow_mut().remove(0);
+            send.send(text.map(str::to_owned)).ok();
+        };
+        let (_input, cx) = field(cx, false);
+        cx.write_to_clipboard(ClipboardItem::new_string("from gpui".to_owned()));
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Option<String>>::new()));
+
+        for (engine, expected) in [
+            (Some("https://ardia.dev/"), Some("https://ardia.dev/")),
+            (Some(""), None),
+            (None, Some("from gpui")),
+        ] {
+            let record = seen.clone();
+            cx.update(|window, cx| {
+                with_clipboard_text(window, cx, move |text, _, _| record.borrow_mut().push(text))
+            });
+            assert!(seen.borrow().is_empty(), "the menu waits for the engine");
+            answer(&answers, engine);
+            cx.run_until_parked();
+            assert_eq!(
+                seen.borrow_mut().drain(..).collect::<Vec<_>>(),
+                vec![expected.map(str::to_owned)]
+            );
+
+            let record = seen.clone();
+            cx.update(|_, cx| {
+                read_clipboard_text(cx, move |text, _| record.borrow_mut().push(text))
+            });
+            answer(&answers, engine);
+            cx.run_until_parked();
+            assert_eq!(
+                seen.borrow_mut().drain(..).collect::<Vec<_>>(),
+                vec![expected.map(str::to_owned)]
+            );
+        }
+
+        let record = seen.clone();
+        cx.update(|window, cx| {
+            with_clipboard_text(window, cx, move |text, _, _| record.borrow_mut().push(text))
+        });
+        cx.run_until_parked();
+        assert!(seen.borrow().is_empty());
+        cx.executor()
+            .advance_clock(MENU_WAITS_FOR_CLIPBOARD_AT_MOST);
+        cx.run_until_parked();
+        assert_eq!(
+            seen.borrow_mut().drain(..).collect::<Vec<_>>(),
+            vec![None],
+            "a stalled engine opens the menu without a paste item instead of never"
+        );
+        answers.borrow_mut().clear();
+
+        let (emit, sent) = crate::msg::Emit::recording();
+        cx.update(|window, cx| {
+            emit.open_url_bar_menu(
+                ardia_state::TabId::new("a"),
+                gpui::point(gpui::px(4.), gpui::px(5.)),
+                window,
+                cx,
+            )
+        });
+        assert!(matches!(
+            sent.borrow().as_slice(),
+            [crate::msg::Msg::Menu(Some((crate::msg::MenuTarget::UrlBar(tab, None), _)))]
+                if tab.as_str() == "a"
+        ));
+        answer(&answers, Some("https://ardia.dev/"));
+        cx.run_until_parked();
+        assert!(matches!(
+            &sent.borrow()[1..],
+            [crate::msg::Msg::RefineMenu {
+                open: (crate::msg::MenuTarget::UrlBar(_, None), _),
+                into: (crate::msg::MenuTarget::UrlBar(tab, Some(_)), _),
+            }] if tab.as_str() == "a"
+        ));
+    }
+
+    #[gpui::test]
+    fn a_late_engine_paste_lands_only_in_the_editing_session_that_asked(cx: &mut TestAppContext) {
+        type Answers =
+            std::rc::Rc<std::cell::RefCell<Vec<futures::channel::oneshot::Sender<Option<String>>>>>;
+        let answers: Answers = Default::default();
+        let pending = answers.clone();
+        cx.update(|cx| {
+            cx.set_global(EngineClipboard(std::rc::Rc::new(move || {
+                let (send, receive) = futures::channel::oneshot::channel();
+                pending.borrow_mut().push(send);
+                futures::FutureExt::boxed_local(async move { receive.await.ok().flatten() })
+            })))
+        });
+        let answer = |answers: &Answers, text: &str| {
+            let send = answers.borrow_mut().remove(0);
+            send.send(Some(text.to_owned())).ok();
+        };
+        let (input, cx) = field(cx, false);
+
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        cx.simulate_input("typed");
+        answer(&answers, "late");
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "typed");
+
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        input.update(cx, |i, cx| i.reset_text("typed", cx));
+        answer(&answers, "late");
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "typed");
+
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        input.update_in(cx, |i, window, cx| i.select_all(&SelectAll, window, cx));
+        answer(&answers, "late");
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "typed");
+        input.update(cx, |i, cx| i.reset_text("typed", cx));
+
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| focus_input(&input, window, cx));
+        cx.run_until_parked();
+        answer(&answers, "late");
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "typed");
+
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        answer(&answers, "first");
+        answer(&answers, "second");
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "typedsecond");
+    }
+
+    #[gpui::test]
+    fn enter_during_a_pending_paste_submits_the_pasted_text(cx: &mut TestAppContext) {
+        let answers = std::rc::Rc::new(std::cell::RefCell::new(Vec::<
+            futures::channel::oneshot::Sender<Option<String>>,
+        >::new()));
+        let pending = answers.clone();
+        cx.update(|cx| {
+            cx.set_global(EngineClipboard(std::rc::Rc::new(move || {
+                let (send, receive) = futures::channel::oneshot::channel();
+                pending.borrow_mut().push(send);
+                futures::FutureExt::boxed_local(async move { receive.await.ok().flatten() })
+            })))
+        });
+        let (input, cx) = field(cx, false);
+        let submitted = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let seen = submitted.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&input, move |input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Submit(SubmitKind::Plain)) {
+                    seen.borrow_mut().push(input.read(cx).text().to_owned());
+                }
+            })
+            .detach()
+        });
+
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        input.update_in(cx, |i, window, cx| i.submit(&Submit, window, cx));
+        cx.run_until_parked();
+        assert!(submitted.borrow().is_empty());
+        answers
+            .borrow_mut()
+            .remove(0)
+            .send(Some("https://ardia.dev/".to_owned()))
+            .ok();
+        cx.run_until_parked();
+        assert_eq!(*submitted.borrow(), vec!["https://ardia.dev/".to_owned()]);
+
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        input.update_in(cx, |i, window, cx| i.submit(&Submit, window, cx));
+        input.update(cx, |i, cx| i.reset_text("", cx));
+        answers
+            .borrow_mut()
+            .remove(0)
+            .send(Some("late".to_owned()))
+            .ok();
+        cx.run_until_parked();
+        assert_eq!(submitted.borrow().len(), 1);
+        input.update_in(cx, |i, window, cx| i.submit(&Submit, window, cx));
+        assert_eq!(submitted.borrow().len(), 2);
+
+        cx.write_to_clipboard(ClipboardItem::new_string("from gpui".to_owned()));
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        input.update_in(cx, |i, window, cx| i.submit(&Submit, window, cx));
+        answers.borrow_mut().remove(0).send(None).ok();
+        cx.run_until_parked();
+        assert_eq!(submitted.borrow().last().unwrap(), "from gpui");
+
+        let before = submitted.borrow().len();
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        input.update_in(cx, |i, window, cx| i.submit(&Submit, window, cx));
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+        answers
+            .borrow_mut()
+            .remove(0)
+            .send(Some("late".to_owned()))
+            .ok();
+        cx.run_until_parked();
+        assert_eq!(submitted.borrow().len(), before);
+    }
+
+    #[gpui::test]
+    fn return_during_a_pending_paste_in_a_multiline_field_lands_after_the_paste(
+        cx: &mut TestAppContext,
+    ) {
+        let answers = std::rc::Rc::new(std::cell::RefCell::new(Vec::<
+            futures::channel::oneshot::Sender<Option<String>>,
+        >::new()));
+        let pending = answers.clone();
+        cx.update(|cx| {
+            cx.set_global(EngineClipboard(std::rc::Rc::new(move || {
+                let (send, receive) = futures::channel::oneshot::channel();
+                pending.borrow_mut().push(send);
+                futures::FutureExt::boxed_local(async move { receive.await.ok().flatten() })
+            })))
+        });
+        let (input, cx) = field(cx, true);
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        input.update_in(cx, |i, window, cx| i.submit(&Submit, window, cx));
+        answers
+            .borrow_mut()
+            .remove(0)
+            .send(Some("pasted".to_owned()))
+            .ok();
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "pasted\n");
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        input.update_in(cx, |i, window, cx| i.submit_shift(&SubmitShift, window, cx));
+        answers
+            .borrow_mut()
+            .remove(0)
+            .send(Some("again".to_owned()))
+            .ok();
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "pasted\nagain\n");
+    }
+
+    #[gpui::test]
+    fn held_returns_replay_in_order_and_never_wait_past_the_limit(cx: &mut TestAppContext) {
+        let answers = std::rc::Rc::new(std::cell::RefCell::new(Vec::<
+            futures::channel::oneshot::Sender<Option<String>>,
+        >::new()));
+        let pending = answers.clone();
+        cx.update(|cx| {
+            cx.set_global(EngineClipboard(std::rc::Rc::new(move || {
+                let (send, receive) = futures::channel::oneshot::channel();
+                pending.borrow_mut().push(send);
+                futures::FutureExt::boxed_local(async move { receive.await.ok().flatten() })
+            })))
+        });
+        let (input, cx) = field(cx, true);
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        input.update_in(cx, |i, window, cx| i.submit(&Submit, window, cx));
+        input.update_in(cx, |i, window, cx| i.submit(&Submit, window, cx));
+        answers
+            .borrow_mut()
+            .remove(0)
+            .send(Some("pasted".to_owned()))
+            .ok();
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "pasted\n\n");
+
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        input.update_in(cx, |i, window, cx| i.submit(&Submit, window, cx));
+        cx.executor().advance_clock(PASTE_HOLDS_RETURN_FOR);
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "pasted\n\n\n");
+        answers
+            .borrow_mut()
+            .remove(0)
+            .send(Some("late".to_owned()))
+            .ok();
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "pasted\n\n\n");
+
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        cx.executor().advance_clock(PASTE_HOLDS_RETURN_FOR);
+        cx.run_until_parked();
+        answers
+            .borrow_mut()
+            .remove(0)
+            .send(Some("slow".to_owned()))
+            .ok();
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "pasted\n\n\nslow");
+    }
+
+    struct HideableField {
+        input: Entity<TextInput>,
+        shown: bool,
+    }
+
+    impl Render for HideableField {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(FIELD_WIDTH))
+                .h(px(FIELD_HEIGHT))
+                .flex()
+                .when(self.shown, |this| this.child(self.input.clone()))
+        }
+    }
+
+    #[gpui::test]
+    fn a_late_engine_paste_skips_a_field_that_stopped_rendering(cx: &mut TestAppContext) {
+        let answers = std::rc::Rc::new(std::cell::RefCell::new(Vec::<
+            futures::channel::oneshot::Sender<Option<String>>,
+        >::new()));
+        let pending = answers.clone();
+        cx.update(|cx| {
+            cx.bind_keys(bindings());
+            cx.set_global(EngineClipboard(std::rc::Rc::new(move || {
+                let (send, receive) = futures::channel::oneshot::channel();
+                pending.borrow_mut().push(send);
+                futures::FutureExt::boxed_local(async move { receive.await.ok().flatten() })
+            })))
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| HideableField {
+            input: cx.new(|cx| TextInput::new("", cx)),
+            shown: true,
+        });
+        let input = view.read_with(cx, |field, _| field.input.clone());
+        input.update(cx, |i, cx| i.reset_text("find me", cx));
+        cx.update(|window, cx| focus_input(&input, window, cx));
+        cx.run_until_parked();
+
+        input.update_in(cx, |i, window, cx| i.paste(&Paste, window, cx));
+        view.update_in(cx, |field, window, cx| {
+            field.shown = false;
+            window.blur(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let send = answers.borrow_mut().remove(0);
+        send.send(Some("late".to_owned())).ok();
+        cx.run_until_parked();
+        assert_eq!(text_of(&input, cx), "find me");
+    }
+
+    #[gpui::test]
     fn a_secure_field_never_copies_and_holds_secure_input_while_focused(cx: &mut TestAppContext) {
         let services = FakeServices::new(None);
         cx.update(|cx| TextServices::install(services.clone(), cx));
@@ -4777,7 +5081,9 @@ mod tests {
         cx.update(|cx| TextServices::install(services.clone(), cx));
         let (input, cx) = field(cx, false);
         type_text(&input, cx, "a wrold");
-        let origin = input.read_with(cx, |i, _| i.bounds.map(|b| b.origin).unwrap_or_default());
+        let origin = input.read_with(cx, |i, _| {
+            i.viewport.bounds.map(|b| b.origin).unwrap_or_default()
+        });
         cx.simulate_mouse_down(
             origin + point(px(CHAR * 4.), px(4.)),
             MouseButton::Right,
@@ -4807,6 +5113,68 @@ mod tests {
             i.change_case(CaseChange::Capitalize, cx);
         });
         assert_eq!(text_of(&input, cx), "Make It Loud");
+    }
+
+    #[gpui::test]
+    #[cfg(target_os = "macos")]
+    fn dragging_selected_text_only_shows_a_drop_caret_after_motion(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx, false);
+        type_text(&input, cx, "abcd");
+        input.update(cx, |i, cx| i.select_range(0..2, cx));
+        let bounds = field_bounds(&input, cx);
+        let press = point(bounds.left() + px(1.), bounds.center().y);
+        let drop_at = point(bounds.right() - px(1.), press.y);
+        let none = gpui::Modifiers::none();
+        cx.simulate_mouse_down(press, MouseButton::Left, none);
+        input.read_with(cx, |i, _| {
+            assert!(matches!(i.pointer.drag, PointerDrag::Pressed { .. }))
+        });
+        cx.simulate_mouse_move(drop_at, MouseButton::Left, none);
+        assert_eq!(
+            input.read_with(cx, |i, _| i.pointer.drag.drop_caret()),
+            Some(4)
+        );
+        cx.simulate_mouse_up(drop_at, MouseButton::Left, none);
+        input.read_with(cx, |i, _| assert_eq!(i.pointer.drag, PointerDrag::Idle));
+        assert_eq!(text_of(&input, cx), "cdab");
+    }
+
+    #[gpui::test]
+    fn composition_replaces_a_completion_and_blocks_new_suggestions_until_unmarked(
+        cx: &mut TestAppContext,
+    ) {
+        let (input, cx) = field(cx, false);
+        input.update_in(cx, |i, window, cx| {
+            i.set_text("a", false, cx);
+            i.set_completion("bc", cx);
+            assert_eq!(i.typed(), "a");
+            i.replace_and_mark_text_in_range(None, "😀", None, window, cx);
+            assert_eq!(i.marked_text_range(window, cx), Some(1..3));
+            i.set_completion("ignored", cx);
+            assert_eq!(i.typed(), "a😀");
+            i.replace_and_mark_text_in_range(None, "日", None, window, cx);
+            assert_eq!(i.marked_text_range(window, cx), Some(1..2));
+            i.unmark_text(window, cx);
+            i.set_completion("本", cx);
+            i.unmark_text(window, cx);
+            assert!(i.accept_completion(cx));
+            assert_eq!(i.text(), "a日本");
+        });
+    }
+
+    #[gpui::test]
+    fn reset_cancels_held_returns_and_inline_text(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx, true);
+        input.update(cx, |i, cx| {
+            i.set_completion("suffix", cx);
+            let pending = i.paste.begin();
+            i.press_return(SubmitKind::Plain, cx);
+            i.reset_text("new", cx);
+            assert_ne!(i.paste.generation, pending);
+            assert_eq!(i.inline, InlineText::None);
+            i.release_held_returns(true, cx);
+            assert_eq!(i.text(), "new");
+        });
     }
 
     #[gpui::test]
@@ -4844,7 +5212,7 @@ mod tests {
         });
         assert_eq!(changes.get(), 1);
         input.update(cx, |i, cx| i.set_text("\u{3042}", false, cx));
-        assert!(input.read_with(cx, |i, _| i.marked.is_some()));
+        assert!(input.read_with(cx, |i, _| i.inline.marked().is_some()));
         cx.update(|window, cx| {
             input.update(cx, |i, cx| {
                 i.replace_text_in_range(None, "\u{611B}", window, cx)
@@ -4862,30 +5230,29 @@ mod tests {
         cx.simulate_input("a long line that is wider than the narrow test field");
         cx.run_until_parked();
         let end = input.read_with(cx, |i, _| i.text().len());
-        assert!(input.read_with(cx, |i, _| i.scroll) > px(0.));
+        assert!(input.read_with(cx, |i, _| i.viewport.x) > px(0.));
         cx.simulate_keystrokes("home");
         cx.run_until_parked();
         assert_eq!(input.read_with(cx, |i, _| i.selection()), end..end);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), px(0.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), px(0.));
         cx.simulate_keystrokes("end");
         cx.run_until_parked();
-        assert!(input.read_with(cx, |i, _| i.scroll) > px(0.));
+        assert!(input.read_with(cx, |i, _| i.viewport.x) > px(0.));
         cx.simulate_keystrokes("home shift-end");
         assert_eq!(input.read_with(cx, |i, _| i.selection()), end..end);
         cx.simulate_keystrokes("shift-home");
         assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..end);
         cx.simulate_keystrokes("left");
         cx.run_until_parked();
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), px(0.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), px(0.));
     }
 
     #[cfg(target_os = "macos")]
     const LONG_LINE: &str = "a long line that is wider than the narrow test field";
 
-    #[cfg(target_os = "macos")]
     fn field_bounds(input: &Entity<TextInput>, cx: &mut VisualTestContext) -> Bounds<Pixels> {
         input
-            .read_with(cx, |i, _| i.bounds)
+            .read_with(cx, |i, _| i.viewport.bounds)
             .expect("the field painted")
     }
 
@@ -4979,16 +5346,16 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn a_swipe_stays_with_the_axis_it_started_on(cx: &mut TestAppContext) {
         let (input, behind, cx) = swipe_host(cx);
-        let at_end = input.read_with(cx, |i, _| i.scroll);
+        let at_end = input.read_with(cx, |i, _| i.viewport.x);
         assert!(at_end > px(0.));
         let center = field_bounds(&input, cx).center();
 
         swipe_gesture(cx, center, &[(1., 8.), (4., 3.), (1., 8.)]);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end);
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end);
         assert_eq!(behind.get(), 4);
 
         swipe_gesture(cx, center, &[(8., 1.), (3., 4.), (0., 2.), (8., 1.)]);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end - px(19.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end - px(19.));
         assert_eq!(
             behind.get(),
             5,
@@ -5000,7 +5367,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn a_swipe_the_text_cannot_follow_latches_onto_the_view_behind(cx: &mut TestAppContext) {
         let (input, behind, cx) = swipe_host(cx);
-        let at_end = input.read_with(cx, |i, _| i.scroll);
+        let at_end = input.read_with(cx, |i, _| i.viewport.x);
         let center = field_bounds(&input, cx).center();
         let notch = |cx: &mut VisualTestContext| {
             cx.simulate_event(ScrollEvent {
@@ -5012,17 +5379,17 @@ mod tests {
         };
 
         swipe_gesture(cx, center, &[(-8., 1.), (12., 1.), (12., 1.)]);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end);
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end);
         assert_eq!(behind.get(), 4);
 
         swipe(cx, center, 8., 1.);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end - px(8.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end - px(8.));
         assert_eq!(behind.get(), 5);
         notch(cx);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end);
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end);
         assert_eq!(behind.get(), 5);
         notch(cx);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end);
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end);
         assert_eq!(behind.get(), 6);
     }
 
@@ -5030,7 +5397,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn typing_during_a_fling_lets_the_caret_win_over_the_momentum(cx: &mut TestAppContext) {
         let (input, behind, cx) = swipe_host(cx);
-        let at_end = input.read_with(cx, |i, _| i.scroll);
+        let at_end = input.read_with(cx, |i, _| i.viewport.x);
         let center = field_bounds(&input, cx).center();
         let coast = |phase| ScrollEvent {
             position: center,
@@ -5042,15 +5409,15 @@ mod tests {
         swipe_gesture(cx, center, &[(20., 0.)]);
         cx.simulate_event(coast(gpui::ScrollPhase::Began));
         cx.run_until_parked();
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end - px(26.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end - px(26.));
         let seen = behind.get();
 
         cx.simulate_input("!");
         cx.run_until_parked();
-        let revealed = input.read_with(cx, |i, _| i.scroll);
+        let revealed = input.read_with(cx, |i, _| i.viewport.x);
         cx.simulate_event(coast(gpui::ScrollPhase::Changed));
         cx.run_until_parked();
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), revealed);
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), revealed);
         assert_eq!(behind.get(), seen + 1);
     }
 
@@ -5070,10 +5437,10 @@ mod tests {
         cx.run_until_parked();
 
         let (scroll, reveal) = input.update(cx, |i, cx| {
-            let before = i.scroll;
+            let before = i.viewport.x;
             i.move_to(i.text.len(), cx);
             i.scroll_line(&coast(gpui::ScrollPhase::Changed), cx);
-            (i.scroll == before, i.reveal_caret)
+            (i.viewport.x == before, i.viewport.reveal_caret)
         });
         assert!(scroll, "the momentum must not scroll past a pending reveal");
         assert!(reveal);
@@ -5109,7 +5476,7 @@ mod tests {
         let center = field_bounds(&input, cx).center();
 
         swipe_gesture(cx, center, &[(8., 1.), (8., 1.)]);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), px(0.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), px(0.));
         assert_eq!(behind.get(), 3);
     }
 
@@ -5128,13 +5495,13 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_mouse_move(point(bounds.right() + px(40.), y), None, none);
         cx.run_until_parked();
-        assert!(!input.read_with(cx, |i, _| i.dragging));
+        assert!(!input.read_with(cx, |i, _| i.pointer.drag.selecting()));
         assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..0);
 
         cx.simulate_mouse_move(point(bounds.right() + px(40.), y), MouseButton::Left, none);
         hold_for_ticks(cx, 10);
         assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..0);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), px(0.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), px(0.));
     }
 
     #[gpui::test]
@@ -5153,12 +5520,12 @@ mod tests {
         let elsewhere = point(bounds.right() + px(40.), y);
         cx.simulate_mouse_down(elsewhere, MouseButton::Left, none);
         cx.run_until_parked();
-        assert!(!input.read_with(cx, |i, _| i.dragging));
+        assert!(!input.read_with(cx, |i, _| i.pointer.drag.selecting()));
 
         cx.simulate_mouse_move(elsewhere + point(px(20.), px(0.)), MouseButton::Left, none);
         hold_for_ticks(cx, 10);
         assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..0);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), px(0.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), px(0.));
     }
 
     #[gpui::test]
@@ -5176,7 +5543,7 @@ mod tests {
         cx.simulate_mouse_up(point(bounds.right() + px(40.), y), MouseButton::Left, none);
         cx.run_until_parked();
         assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..6);
-        assert!(!input.read_with(cx, |i, _| i.dragging));
+        assert!(!input.read_with(cx, |i, _| i.pointer.drag.selecting()));
     }
 
     #[gpui::test]
@@ -5195,11 +5562,11 @@ mod tests {
         cx.simulate_mouse_down(point(bounds.left() + px(1.), y), MouseButton::Left, none);
         cx.simulate_mouse_move(point(bounds.left() - px(40.), y), MouseButton::Left, none);
         cx.run_until_parked();
-        assert!(!input.read_with(cx, |i, _| i.edge_scrolling));
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), px(0.));
+        assert!(!input.read_with(cx, |i, _| i.pointer.edge_timer_running));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), px(0.));
 
         cx.simulate_mouse_up(point(bounds.left() - px(40.), y), MouseButton::Left, none);
-        assert_eq!(input.read_with(cx, |i, _| i.drag_pointer), None);
+        input.read_with(cx, |i, _| assert_eq!(i.pointer.drag, PointerDrag::Idle));
     }
 
     #[cfg(target_os = "macos")]
@@ -5217,21 +5584,21 @@ mod tests {
         cx.simulate_input(LONG_LINE);
         cx.run_until_parked();
         let end = LONG_LINE.len();
-        let at_end = input.read_with(cx, |i, _| i.scroll);
+        let at_end = input.read_with(cx, |i, _| i.viewport.x);
         assert!(at_end > px(0.));
         let center = field_bounds(&input, cx).center();
 
         swipe(cx, center, 30., 0.);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end - px(30.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end - px(30.));
         assert_eq!(input.read_with(cx, |i, _| i.selection()), end..end);
 
         swipe(cx, center, 0., 30.);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end - px(30.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end - px(30.));
 
         swipe(cx, center, 10_000., 0.);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), px(0.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), px(0.));
         swipe(cx, center, -10_000., 0.);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end);
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end);
     }
 
     #[gpui::test]
@@ -5261,7 +5628,7 @@ mod tests {
             input.read_with(cx, |i, _| i.selection()),
             0..LONG_LINE.len()
         );
-        let at_end = input.read_with(cx, |i, _| i.scroll);
+        let at_end = input.read_with(cx, |i, _| i.viewport.x);
         assert!(at_end > px(0.));
 
         cx.simulate_mouse_up(past_right, MouseButton::Left, left);
@@ -5272,7 +5639,7 @@ mod tests {
         hold_for_ticks(cx, 60);
         let back = input.read_with(cx, |i, _| i.selection());
         assert_eq!(back.start, 0, "{back:?}");
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), px(0.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), px(0.));
     }
 
     #[gpui::test]
@@ -5294,7 +5661,7 @@ mod tests {
         cx.simulate_mouse_up(past_right, MouseButton::Left, left);
         cx.run_until_parked();
         let held = (
-            input.read_with(cx, |i, _| i.scroll),
+            input.read_with(cx, |i, _| i.viewport.x),
             input.read_with(cx, |i, _| i.selection()),
         );
         assert!(held.0 > px(0.));
@@ -5302,7 +5669,7 @@ mod tests {
         hold_for_ticks(cx, 30);
         assert_eq!(
             (
-                input.read_with(cx, |i, _| i.scroll),
+                input.read_with(cx, |i, _| i.viewport.x),
                 input.read_with(cx, |i, _| i.selection()),
             ),
             held
@@ -5326,7 +5693,7 @@ mod tests {
         hold_for_ticks(cx, 3);
         cx.deactivate_window();
         let held = (
-            input.read_with(cx, |i, _| i.scroll),
+            input.read_with(cx, |i, _| i.viewport.x),
             input.read_with(cx, |i, _| i.selection()),
         );
         assert!(held.0 > px(0.));
@@ -5334,13 +5701,13 @@ mod tests {
         hold_for_ticks(cx, 30);
         assert_eq!(
             (
-                input.read_with(cx, |i, _| i.scroll),
+                input.read_with(cx, |i, _| i.viewport.x),
                 input.read_with(cx, |i, _| i.selection()),
             ),
             held
         );
-        assert!(!input.read_with(cx, |i, _| i.dragging));
-        assert!(!input.read_with(cx, |i, _| i.edge_scrolling));
+        assert!(!input.read_with(cx, |i, _| i.pointer.drag.selecting()));
+        assert!(!input.read_with(cx, |i, _| i.pointer.edge_timer_running));
     }
 
     #[gpui::test]
@@ -5358,7 +5725,7 @@ mod tests {
         cx.update(|window, cx| focus_input(&input, window, cx));
         cx.simulate_input(LONG_LINE);
         cx.run_until_parked();
-        let at_end = input.read_with(cx, |i, _| i.scroll);
+        let at_end = input.read_with(cx, |i, _| i.viewport.x);
         assert!(at_end > px(0.));
         let bounds = field_bounds(&input, cx);
         let over = bounds.center();
@@ -5378,14 +5745,14 @@ mod tests {
 
         scroll(cx, over, gpui::TouchPhase::Started, (8., 1.));
         scroll(cx, over, gpui::TouchPhase::Moved, (8., 1.));
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end - px(16.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end - px(16.));
         assert_eq!(behind.get(), 0);
         scroll(cx, outside, gpui::TouchPhase::Ended, (0., 0.));
         scroll(cx, outside, gpui::TouchPhase::Started, (1., 8.));
         assert_eq!(behind.get(), 2);
 
         scroll(cx, over, gpui::TouchPhase::Moved, (1., 8.));
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end - px(16.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end - px(16.));
         assert_eq!(behind.get(), 3);
     }
 
@@ -5393,7 +5760,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn a_touch_pan_leaves_later_trackpad_scrolls_moving_the_text(cx: &mut TestAppContext) {
         let (input, behind, cx) = swipe_host(cx);
-        let at_end = input.read_with(cx, |i, _| i.scroll);
+        let at_end = input.read_with(cx, |i, _| i.viewport.x);
         assert!(at_end > px(0.));
         let center = field_bounds(&input, cx).center();
         let scroll = |cx: &mut VisualTestContext,
@@ -5425,7 +5792,7 @@ mod tests {
             0.,
             0.,
         );
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end);
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end);
         let reached_behind = behind.get();
 
         scroll(
@@ -5435,7 +5802,7 @@ mod tests {
             8.,
             1.,
         );
-        assert_eq!(input.read_with(cx, |i, _| i.scroll), at_end - px(8.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.x), at_end - px(8.));
         assert_eq!(behind.get(), reached_behind);
     }
 
@@ -5461,7 +5828,7 @@ mod tests {
         );
         cx.run_until_parked();
         assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..4);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll_y), px(0.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.y), px(0.));
         cx.simulate_mouse_up(bounds.origin, MouseButton::Left, none);
     }
 
@@ -5484,16 +5851,16 @@ mod tests {
         cx.simulate_mouse_move(below, MouseButton::Left, none);
         cx.run_until_parked();
         assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..4);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll_y), px(0.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.y), px(0.));
 
         cx.simulate_mouse_up(below, MouseButton::Left, none);
         cx.run_until_parked();
         assert_eq!(input.read_with(cx, |i, _| i.selection()), 0..4);
-        assert_eq!(input.read_with(cx, |i, _| i.scroll_y), px(0.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.y), px(0.));
 
         input.update(cx, |i, cx| i.move_to(4, cx));
         cx.run_until_parked();
-        assert_eq!(input.read_with(cx, |i, _| i.scroll_y), px(4.));
+        assert_eq!(input.read_with(cx, |i, _| i.viewport.y), px(4.));
     }
 
     #[gpui::test]
@@ -6177,7 +6544,7 @@ mod tests {
         cx.simulate_input("one two three");
         input.update(cx, |i, cx| {
             i.select_range(4..7, cx);
-            i.word_granular = true;
+            i.granularity = Step::Word;
             i.delete_selection(cx);
         });
         assert_eq!(text_of(&input, cx), "one three");
@@ -6221,10 +6588,12 @@ mod tests {
         let (input, cx) = field(cx, false);
         type_text(&input, cx, "example.com");
         cx.run_until_parked();
-        let origin = input.read_with(cx, |i, _| i.bounds.map(|b| b.origin).unwrap_or_default());
+        let origin = input.read_with(cx, |i, _| {
+            i.viewport.bounds.map(|b| b.origin).unwrap_or_default()
+        });
         let lefts: Vec<Pixels> = input.read_with(cx, |i, _| {
             (0..=11)
-                .map(|ix| i.caret_point(ix).map_or(px(0.), |(x, _)| x) - i.scroll)
+                .map(|ix| i.caret_point(ix).map_or(px(0.), |(x, _)| x) - i.viewport.x)
                 .collect()
         });
         let at_char = |ix: usize| origin + point(lefts[ix] + px(2.), px(4.));

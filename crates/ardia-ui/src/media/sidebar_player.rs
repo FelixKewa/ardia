@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,14 +12,18 @@ use gpui::{
     prelude::*,
 };
 
+use crate::HostCommand;
 use crate::icon_picker::symbols::{SymbolWeight, symbol};
 use crate::media::marquee::marquee;
 use crate::media::mini_player::{
-    TICK_MS, animating, artwork, end_seek, media_tokens, mute_title, muted, now_ms, seek_dragging,
-    tabular_label, ticker, time_bar, toggle_mute,
+    animating, artwork, end_seek, media_tokens, mute_title, muted, next_elapsed_tick_ms,
+    next_remaining_tick_ms, now_ms, pip_control, seek_dragging, tabular_label, ticker, time_bar,
+    toggle_mute,
 };
 use crate::media::session::{MediaAction, Session, format_time, transport_icons};
-use crate::media::volume::{VOLUME_ROW, VolumeSlider, volume_dragging};
+use crate::media::volume::{
+    PillLook, VolumePill, pill_held, pill_openness, prune_pills, volume_dragging,
+};
 use crate::msg::Msg;
 use crate::primitives::a11y::Accessible;
 use crate::primitives::controls::{focus_ring, keyboard_focus, keyboard_only, tooltip};
@@ -46,8 +49,7 @@ const CONTROLS_ROW: f32 = 32.0;
 const CONTROLS_GAP: f32 = space::S;
 const CONTROLS_LIFT: f32 = space::S;
 const EXPANDED_BOTTOM: f32 = space::XS;
-pub const EXPANDED_HEIGHT: f32 =
-    ROW_HEIGHT + SEEK_ROW + CONTROLS_ROW + VOLUME_ROW + EXPANDED_BOTTOM;
+pub const EXPANDED_HEIGHT: f32 = ROW_HEIGHT + SEEK_ROW + CONTROLS_ROW + EXPANDED_BOTTOM;
 pub const GROWTH: f32 = EXPANDED_HEIGHT - ROW_HEIGHT;
 const HOVER_SLOP: f32 = space::M;
 pub const EXPAND_MS: f32 = 220.0;
@@ -327,46 +329,10 @@ struct SlotTop {
     window: gpui::Pixels,
 }
 
-thread_local! {
-    static MOTIONS: RefCell<HashMap<String, Motion>> = RefCell::new(HashMap::new());
-    static PLAYER_SLOTS: RefCell<HashMap<(String, ProfileId), SlotTop>> = RefCell::new(HashMap::new());
-    static SHOWN_PROFILE: RefCell<HashMap<String, ProfileId>> = RefCell::new(HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &str) {
-    MOTIONS.with(|m| {
-        m.borrow_mut()
-            .retain(|key, _| !crate::window::forget::owns_after(key, "sidebar-player:", window))
-    });
-    PLAYER_SLOTS
-        .with(|slots| crate::window::forget::drop_window_pairs(&mut slots.borrow_mut(), window));
-    SHOWN_PROFILE
-        .with(|shown| crate::window::forget::drop_window_keys(&mut shown.borrow_mut(), window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![
-        (
-            "sidebar_player::MOTIONS",
-            MOTIONS.with(|m| {
-                m.borrow()
-                    .keys()
-                    .filter(|key| crate::window::forget::owns_after(key, "sidebar-player:", window))
-                    .count()
-            }),
-        ),
-        (
-            "sidebar_player::PLAYER_SLOTS",
-            PLAYER_SLOTS
-                .with(|slots| crate::window::forget::count_window_pairs(&slots.borrow(), window)),
-        ),
-        (
-            "sidebar_player::SHOWN_PROFILE",
-            SHOWN_PROFILE
-                .with(|shown| crate::window::forget::count_window_keys(&shown.borrow(), window)),
-        ),
-    ]
+crate::window::forget::window_state! {
+    static MOTIONS: HashMap<String, Motion> where |key: &String, window: &str| crate::window::forget::owns_after(key, "sidebar-player:", window);
+    static PLAYER_SLOTS: HashMap<(String, ProfileId), SlotTop>;
+    static SHOWN_PROFILE: HashMap<String, ProfileId>;
 }
 
 fn with_motion<R>(key: &str, f: impl FnOnce(&mut Motion) -> R) -> R {
@@ -522,14 +488,6 @@ struct OnSlot {
 impl gpui::Element for OnSlot {
     type RequestLayoutState = ();
     type PrepaintState = ();
-
-    fn id(&self) -> Option<gpui::ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
 
     fn request_layout(
         &mut self,
@@ -1064,7 +1022,7 @@ fn stack_row(
                                 .flex_shrink(1.0)
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(12.0))
+                                .text_size(px(crate::primitives::tokens::type_size::small()))
                                 .line_height(px(TITLE_HEIGHT))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c.p.text)
@@ -1076,7 +1034,7 @@ fn stack_row(
                                     .flex_shrink(1.0)
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(11.0))
+                                    .text_size(px(crate::primitives::tokens::type_size::caption()))
                                     .line_height(px(ARTIST_HEIGHT))
                                     .text_color(c.p.text_secondary)
                                     .child(artist),
@@ -1136,8 +1094,8 @@ fn icon_button(
                     cx.stop_propagation();
                     run(window, cx);
                 })
+                .tooltip(tooltip(tip.into(), c.p))
         })
-        .tooltip(tooltip(tip.into(), c.p))
         .child(div().relative().left(px(optical_x)).child(symbol(
             c.host.as_ref(),
             name,
@@ -1152,7 +1110,7 @@ fn icon_button(
 fn act(c: &Chrome, tab: &TabId, action: MediaAction) -> impl Fn(&mut Window, &mut App) + 'static {
     let host = Arc::clone(c.host);
     let tab = tab.clone();
-    move |_, _| host.media_action(tab.clone(), action)
+    move |_, _| host.send(HostCommand::Media(tab.clone(), action))
 }
 
 fn play_button(
@@ -1224,6 +1182,8 @@ fn controls(
     let pip = c.host.media_pip_open(&tab.id);
     let pip_host = Arc::clone(c.host);
     let pip_tab = tab.id.clone();
+    let open = pill_openness(key, &tab.id, crate::sidebar::motion_clock::now());
+    let live = enabled && !pill_held(key, &tab.id);
     div()
         .px(px(ROW_INSET + 2.0))
         .flex()
@@ -1244,13 +1204,14 @@ fn controls(
                 .items_center()
                 .justify_between()
                 .opacity(r.controls)
-                .child(mute_button(c, key, "mute", tab, call, enabled))
+                .child(div().flex_none().size(px(BUTTON)))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(CONTROLS_GAP))
+                        .opacity(1.0 - open)
                         .when(!call, |this| {
                             this.child(icon_button(
                                 c,
@@ -1259,10 +1220,10 @@ fn controls(
                                 BUTTON,
                                 11.0,
                                 icons.back_tip,
-                                enabled,
+                                live,
                                 act(c, &tab.id, MediaAction::Back),
                             ))
-                            .child(play_button(c, key, &tab.id, playing, true, enabled))
+                            .child(play_button(c, key, &tab.id, playing, true, live))
                             .child(icon_button(
                                 c,
                                 format!("{key}:ahead"),
@@ -1270,26 +1231,23 @@ fn controls(
                                 BUTTON,
                                 11.0,
                                 icons.ahead_tip,
-                                enabled,
+                                live,
                                 act(c, &tab.id, MediaAction::Ahead),
                             ))
                         }),
                 )
                 .child(div().opacity(r.unpinned).map(|this| {
                     if video {
+                        let (pip_icon, pip_tip) = pip_control(pip);
                         this.child(icon_button(
                             c,
                             format!("{key}:pip"),
-                            if pip { "pip.exit" } else { "pip.enter" },
+                            pip_icon,
                             BUTTON,
                             11.0,
-                            if pip {
-                                "Exit Picture in Picture"
-                            } else {
-                                "Picture in Picture"
-                            },
+                            pip_tip,
                             enabled && !pinned,
-                            move |_, _| pip_host.toggle_media_pip(pip_tab.clone()),
+                            move |_, _| pip_host.send(HostCommand::ToggleMediaPip(pip_tab.clone())),
                         ))
                     } else {
                         this.child(div().w(px(BUTTON)))
@@ -1299,29 +1257,49 @@ fn controls(
         .into_any_element()
 }
 
-fn volume_slider(
+fn volume_pill(
     c: &Chrome,
     key: &str,
     motion_key: &str,
     tab: &Tab,
     session: &Session,
+    call: bool,
     enabled: bool,
 ) -> AnyElement {
-    let tokens = media_tokens(c);
     let motion_key = motion_key.to_owned();
-    VolumeSlider {
+    let host = Arc::clone(c.host);
+    let tab_for_press = tab.clone();
+    VolumePill {
         host: Arc::clone(c.host),
         key: key.to_owned(),
+        selector: "sidebar-player",
         tab: tab.id.clone(),
         page_volume: session.now.volume,
         silenced: muted(c, tab),
         enabled,
-        tokens,
-        icon: tokens.secondary,
-        ring: c.p.form_accent,
+        tokens: media_tokens(c),
+        look: PillLook {
+            side: BUTTON,
+            glyph: 11.0,
+            icon: c.p.icon,
+            rest_alpha: 1.0,
+            surface: c.p.toolbar_hover,
+            pressed: c.p.toolbar_pressed,
+            ring: c.p.form_accent,
+        },
+        palette: *c.p,
+        mute_id: format!("{key}:mute"),
+        mute_tip: mute_title(c, tab),
+        on_mute: Box::new(move |_, _| {
+            if call {
+                ardia_telemetry::counts::count("media_card_call_mutes");
+            }
+            toggle_mute(&host, &tab_for_press)
+        }),
         hold: Box::new(move |focused| {
             with_motion(&motion_key, |m| m.hold_row(VOLUME_HOLD, focused))
         }),
+        on_release: None,
     }
     .into_any_element()
 }
@@ -1434,9 +1412,45 @@ fn row(c: &Chrome, key: &str, tab: &Tab, session: &Session, r: Reveal, want: boo
         .into_any_element()
 }
 
-fn time_left(c: &Chrome, key: &str, tab: &TabId, session: &Session, enabled: bool) -> AnyElement {
+fn sidebar_tick_ms(
+    position: f64,
+    duration: f64,
+    playback_rate: f64,
+    looping: bool,
+    show_elapsed: bool,
+) -> Option<u64> {
+    let remaining = (duration.is_finite() && duration > 0.0)
+        .then(|| next_remaining_tick_ms(duration - position, playback_rate, looping))
+        .flatten();
+    let elapsed = show_elapsed
+        .then(|| next_elapsed_tick_ms(position, Some(duration), playback_rate, looping))
+        .flatten();
+    match (elapsed, remaining) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn time_left(
+    c: &Chrome,
+    key: &str,
+    tab: &TabId,
+    session: &Session,
+    enabled: bool,
+    show_elapsed: bool,
+) -> AnyElement {
     let tokens = media_tokens(c);
-    let left = format_time(session.now.duration.unwrap_or(0.0) - session.now.position_at(now_ms()));
+    let duration = session.now.duration.unwrap_or(0.0);
+    let pos = session.now.position_at(now_ms());
+    let remaining = duration - pos;
+    let left = format_time(remaining);
+    let tick_ms = sidebar_tick_ms(
+        pos,
+        duration,
+        session.now.rate,
+        session.now.looping,
+        show_elapsed,
+    );
     div()
         .id(gpui::SharedString::from(format!("{key}:left")))
         .a11y_button(format!("{left} left"))
@@ -1448,7 +1462,9 @@ fn time_left(c: &Chrome, key: &str, tab: &TabId, session: &Session, enabled: boo
         .flex()
         .items_center()
         .justify_end()
-        .child(ticker(format!("{key}:left"), TICK_MS))
+        .when_some(tick_ms, |this, every| {
+            this.child(ticker(format!("{key}:left"), every))
+        })
         .child(tabular_label(
             format!("-{left}"),
             11.0,
@@ -1497,6 +1513,7 @@ pub fn sidebar_player(c: &Chrome, profile: &ProfileId, docked: bool) -> Option<A
     if players.is_empty() {
         end_seek(&format!("{key}:seek"));
         crate::media::volume::end_drag(&key);
+        prune_pills(&key, |_| false);
         forget_shown(c, profile, &motion_key);
         return None;
     }
@@ -1550,6 +1567,7 @@ pub fn shared_card(
     if players.is_empty() {
         end_seek(&format!("{key}:seek"));
         crate::media::volume::end_drag(&key);
+        prune_pills(&key, |_| false);
         return None;
     }
     let docked = docked_of(profile);
@@ -1640,6 +1658,9 @@ fn card(
         return div().into_any_element();
     };
     let others: Vec<Player> = players.collect();
+    prune_pills(key, |shown| {
+        *shown == tab_id || others.iter().any(|(other, _, _)| other == shown)
+    });
     let siblings = Siblings::of(others.len(), card_width(c));
     let opens_by_keyboard = visible && siblings.slots() == 0 && siblings.stacked > 0;
     with_motion(&motion_key, |m| {
@@ -1746,7 +1767,9 @@ fn card(
                                             "Close Player",
                                             settled,
                                             move |_, _| {
-                                                close_host.dismiss_player(close_tab.clone())
+                                                close_host.send(HostCommand::DismissPlayer(
+                                                    close_tab.clone(),
+                                                ))
                                             },
                                         )),
                                 ),
@@ -1774,7 +1797,7 @@ fn card(
                     if call {
                         this.child(mute_button(c, key, "call-mute", &tab, true, enabled))
                     } else if playing && session.now.duration.is_some() {
-                        this.child(time_left(c, key, &tab_id, &session, enabled))
+                        this.child(time_left(c, key, &tab_id, &session, enabled, r.seek > 0.0))
                     } else {
                         this.child(play_button(c, key, &tab_id, playing, false, enabled))
                     }
@@ -1865,18 +1888,30 @@ fn card(
                     }),
             )
     });
-    let volume_bottom =
-        height - (ROW_HEIGHT + r.controls_lift + SEEK_ROW + CONTROLS_ROW + VOLUME_ROW);
-    let volume = visible.then(|| {
+    let pill_room = if session.now.has_video || c.host.media_pip_open(&tab_id) {
+        BUTTON + CONTROLS_GAP
+    } else {
+        0.0
+    };
+    let pill_bottom =
+        height - (ROW_HEIGHT + r.controls_lift + SEEK_ROW + (CONTROLS_ROW + BUTTON) / 2.0);
+    let pill = visible.then(|| {
         div()
             .absolute()
             .left(px(ROW_INSET + 2.0))
-            .right(px(shrink + ROW_INSET + 2.0))
-            .bottom(px(volume_bottom))
-            .h(px(VOLUME_ROW))
-            .flex()
+            .right(px(shrink + ROW_INSET + 2.0 + pill_room))
+            .bottom(px(pill_bottom))
+            .h(px(BUTTON))
             .opacity(r.controls * switch)
-            .child(volume_slider(c, key, &motion_key, &tab, &session, settled))
+            .child(volume_pill(
+                c,
+                key,
+                &motion_key,
+                &tab,
+                &session,
+                call,
+                settled,
+            ))
     });
     let zone_right = if expanded || siblings.slots() == 0 {
         -HOVER_SLOP
@@ -1911,7 +1946,7 @@ fn card(
         .children(stack.into_iter().flatten())
         .child(primary)
         .children(chips)
-        .children(volume)
+        .children(pill)
         .into_any_element()
 }
 
@@ -2051,9 +2086,9 @@ mod tests {
     }
 
     #[test]
-    fn the_player_grows_by_the_seek_control_and_volume_rows() {
-        assert_eq!(EXPANDED_HEIGHT, 114.0);
-        assert_eq!(GROWTH, 74.0);
+    fn the_player_grows_by_the_seek_and_control_rows_alone() {
+        assert_eq!(EXPANDED_HEIGHT, 94.0);
+        assert_eq!(GROWTH, 54.0);
         assert_eq!(SIDEBAR_PLAYER_HEIGHT, 48.0);
     }
 
@@ -2187,12 +2222,26 @@ mod tests {
         let rest = reveal(0.0, 0.0);
         assert_eq!(rest.trailing, 1.0);
         assert_eq!(rest.title_drop, 7.0);
-        assert_eq!(rest.controls_lift, -68.0);
+        assert_eq!(rest.controls_lift, -48.0);
         assert_eq!(rest.closing, 0.0);
         let open = reveal(1.0, 0.0);
         assert_eq!(open.trailing, 0.0);
         assert_eq!(open.seek, 1.0);
         assert_eq!(open.controls_lift, 0.0);
         assert!((reveal(0.85, 0.0).seek - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn expanded_sidebar_player_ticks_on_elapsed_and_remaining_boundaries() {
+        assert_eq!(sidebar_tick_ms(12.92, 60.9, 1.0, false, false), Some(995));
+        assert_eq!(sidebar_tick_ms(12.92, 60.9, 1.0, false, true), Some(100));
+        assert_eq!(sidebar_tick_ms(12.1, 60.9, 1.0, false, false), Some(815));
+        assert_eq!(sidebar_tick_ms(12.1, 60.9, 1.0, false, true), Some(815));
+        assert_eq!(
+            sidebar_tick_ms(5.5, 0.0, 1.0, false, true),
+            Some(515),
+            "position_at never clamps a zero duration, so the expanded elapsed label keeps ticking"
+        );
+        assert_eq!(sidebar_tick_ms(5.5, 0.0, 1.0, false, false), None);
     }
 }

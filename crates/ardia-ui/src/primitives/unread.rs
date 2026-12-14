@@ -1,5 +1,4 @@
 use ardia_state::unread::Unread;
-use ardia_theme::motion::Spring;
 use gpui::{
     AnyElement, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div, rgba,
 };
@@ -10,7 +9,6 @@ pub const UNREAD_DOT: f32 = 6.0;
 pub const UNREAD_INLINE_GAP: f32 = 6.0;
 pub const TILE_INSET: f32 = 2.0;
 pub const TILE_DOT_INSET: f32 = 5.5;
-pub const SHOW_SPRING: Spring = Spring::new(0.3, 0.6);
 pub const HIDDEN_SCALE: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,11 +135,5 @@ mod tests {
         assert!((dark.row_fill.a - 0.16).abs() < 0.01);
         let light = unread_ink(false);
         assert!((light.row_fill.a - 0.11).abs() < 0.01);
-    }
-
-    #[test]
-    fn the_show_spring_settles_inside_a_second() {
-        let settle = SHOW_SPRING.settling_time(0.01);
-        assert!(settle > 0.2 && settle < 1.0);
     }
 }

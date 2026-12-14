@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Platform, StyleSheet } from "react-native";
-import { ARRIVAL_COVER_ID, forgetNativeHosting, notePageActivated, notePageHosted, OPENING_COVER_ID, pageCoverHidden, pageDrawn, pageHostedNatively, pageOpenFailed, pageStateChanged, pageToneChanged, swipedPastHistory } from "../../state/browse/store";
+import { ARRIVAL_COVER_ID, forgetNativeHosting, notePageActivated, notePageHosted, OPENING_COVER_ID, pageCoverHidden, pageDrawn, pageHostedNatively, pageOpenFailed, pageStateChanged, pageToneChanged } from "../../state/browse/store";
 import { useArrivalCover, useNavigation, useOpeningCover, usePageArriving, usePageCovered, usePageTone, usePageVeiled } from "../../state/browse/hooks";
 import { shownTone } from "../../lib/pageTone";
 import { destinationPageFailed, useDestinationCover } from "../../state/browse/destination";
@@ -8,7 +8,6 @@ import { pageNavigation, registerPageHandle, type PageState, type PageTone } fro
 import { tabSavedState } from "../../state/tabs/store";
 import { useMiniPlayerRoom } from "../../state/media/store";
 import { useToastRoom } from "../../state/toasts/store";
-import { useCanReopen } from "../../state/tabs/hooks";
 import type { BrowserTab } from "../../state/tabs/tabModels";
 import { usePreferences } from "../../state/settings/hooks";
 import { pageSwipe } from "../../state/settings/settingsRules";
@@ -26,7 +25,6 @@ export function PageSurface({ tab, toneBottom, toneSamplingPaused, obscured, fit
   const summaryLook = useMemo(() => ({ ...nativeLookColors(look, theme.dark), dark: theme.dark }), [look, theme.dark]);
   const id = tab.id;
   const swipe = usePreferences((p) => p.swipeNavigation);
-  const canReopen = useCanReopen();
   const veiled = usePageVeiled(id);
   const covered = usePageCovered(id);
   const arriving = usePageArriving(id);
@@ -47,7 +45,6 @@ export function PageSurface({ tab, toneBottom, toneSamplingPaused, obscured, fit
   const onSystemBackStripYielded = useCallback(() => {
     if (!tab.isPrivate) countUsage("page_swipes_system_back_yielded");
   }, [tab.isPrivate]);
-  const onSwipedPastHistory = useCallback((direction: "back" | "forward") => swipedPastHistory(id, direction), [id]);
   const onPageState = useCallback((state: PageState) => pageStateChanged(id, state), [id]);
   const onPageTone = useCallback((next: PageTone) => pageToneChanged(id, next), [id]);
   const onPageDrawn = useCallback((document?: number) => pageDrawn(id, document), [id]);
@@ -113,9 +110,8 @@ export function PageSurface({ tab, toneBottom, toneSamplingPaused, obscured, fit
       parked={parked}
       primed={primed}
       swipeNavigation={pageSwipe(swipe)}
-      closesOnSwipeBack
-      reopensOnSwipeForward={canReopen}
-      onSwipedPastHistory={onSwipedPastHistory}
+      closesOnSwipeBack={false}
+      reopensOnSwipeForward={false}
       onSystemBackStripYielded={onSystemBackStripYielded}
       pullToRefresh
       surfaceColor={pageTheme.canvas}

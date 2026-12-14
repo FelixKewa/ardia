@@ -1,25 +1,23 @@
 import { controlSize, shape, space, stroke, type ColorRoles } from "../ui";
 
-export const pageMenuInkFrom = (roles: Pick<ColorRoles, "groupedBackground" | "groupedCell" | "rowPressed" | "separator" | "tertiaryFill">) => ({
+export const pageMenuInkFrom = (roles: Pick<ColorRoles, "groupedBackground" | "groupedCell" | "rowPressed" | "separator">) => ({
   solid: roles.groupedBackground,
   cell: roles.groupedCell,
   rowPressed: roles.rowPressed,
   separator: roles.separator,
-  stepper: roles.tertiaryFill,
 });
 
 export const pageMenuCards = {
   padding: space.m,
-  sectionGap: space.l,
+  sectionGap: space.m,
   groupRadius: shape.card,
   navigationRadius: shape.card,
-  stepperRadius: shape.control,
   barHeight: 46,
   barButton: controlSize.hitTarget,
   barGlyph: 19,
-  tileRadius: 18,
-  tileGap: 10,
-  tileGlyph: 32,
+  tileRadius: shape.row,
+  tileGap: space.m,
+  tileGlyph: 26,
   tileLabelGap: 6,
   captionLines: 2,
   feedbackLines: 2,
@@ -28,16 +26,13 @@ export const pageMenuCards = {
   dockedAddressLines: 1,
   captionAdvance: 0.55,
   largeTextTileHeight: 64,
+  tileHeight: 56,
   rowHeight: 52,
   rowGlyph: 22,
   iconSlot: 30,
   rowInset: space.l,
   iconGap: 14,
   divider: stroke.hairline,
-  stepperHeight: 32,
-  stepperButton: controlSize.hitTarget,
-  stepperGlyph: 16,
-  stepperReset: 52,
   sendChevron: 14,
   sendMenuWidth: 250,
 } as const;

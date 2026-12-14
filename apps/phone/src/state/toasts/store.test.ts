@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { watchShareFailures } from "../sync/shareFailures.ts";
-import { dismissToast, holdToast, noteToastHostSettings, noteToastHostVisible, showToast, TOAST_ACTION_DURATION_MS, TOAST_DURATION_MS, TOAST_RELEASE_MS, toastDuration, updateToast, useToasts } from "./store.ts";
+import { dismissToast, holdToast, noteToastHostSettings, noteToastHostVisible, showToast, tapToast, TOAST_ACTION_DURATION_MS, TOAST_DURATION_MS, TOAST_RELEASE_MS, toastDuration, updateToast, useToasts } from "./store.ts";
 
 test("the same message shown again keeps the toast and only extends its time, as Compose's ToastCenter does", () => {
   mock.timers.enable({ apis: ["setTimeout"] });
@@ -28,11 +28,11 @@ test("the same message shown again keeps the toast and only extends its time, as
 test("a finger on the toast holds it, and letting go gives it 1.2 s more", () => {
   mock.timers.enable({ apis: ["setTimeout"] });
   try {
-    showToast("Tab from MacBook Pro", "laptop", 2400);
-    holdToast(true);
+    const id = showToast("Tab from MacBook Pro", "laptop", 2400);
+    holdToast(true, id);
     mock.timers.tick(10_000);
     assert.ok(useToasts.getState().toast);
-    holdToast(false);
+    holdToast(false, id);
     mock.timers.tick(TOAST_RELEASE_MS - 1);
     assert.ok(useToasts.getState().toast);
     mock.timers.tick(1);
@@ -41,6 +41,77 @@ test("a finger on the toast holds it, and letting go gives it 1.2 s more", () =>
     dismissToast();
     mock.timers.reset();
   }
+});
+
+test("a replacement for a held toast dismisses on its own schedule", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => dismissToast());
+  const firstId = showToast({ title: "First" });
+  holdToast(true, firstId);
+  const currentId = showToast({ title: "Second" });
+
+  t.mock.timers.tick(TOAST_DURATION_MS - 1);
+  assert.equal(useToasts.getState().toast?.id, currentId);
+  t.mock.timers.tick(1);
+  assert.equal(useToasts.getState().toast, null);
+});
+
+test("a delayed release leaves the replacement toast held", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => dismissToast());
+  const firstId = showToast({ title: "First" });
+  holdToast(true, firstId);
+  const currentId = showToast({ title: "Second" });
+  holdToast(true, currentId);
+
+  holdToast(false, firstId);
+  t.mock.timers.tick(TOAST_DURATION_MS);
+  assert.equal(useToasts.getState().toast?.id, currentId);
+
+  holdToast(false, currentId);
+  t.mock.timers.tick(TOAST_RELEASE_MS - 1);
+  assert.equal(useToasts.getState().toast?.id, currentId);
+  t.mock.timers.tick(1);
+  assert.equal(useToasts.getState().toast, null);
+});
+
+test("a delayed tap leaves the replacement toast and its action alone", (t) => {
+  t.after(() => dismissToast());
+  const first = t.mock.fn();
+  const second = t.mock.fn();
+  const tappedId = showToast({ title: "First", action: { label: "Open", run: first } });
+  const currentId = showToast({ title: "Second", action: { label: "Open", run: second } });
+
+  tapToast(tappedId);
+  assert.equal(first.mock.callCount(), 0);
+  assert.equal(second.mock.callCount(), 0);
+  assert.equal(useToasts.getState().toast?.id, currentId);
+
+  tapToast(currentId);
+  assert.equal(second.mock.callCount(), 1);
+  assert.equal(useToasts.getState().toast, null);
+});
+
+test("a delayed swipe dismisses only its own expired toast", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => dismissToast());
+  const sendingId = showToast({ key: "send-tab:1", stage: "sending", title: "Sending to Mac…", icon: "sent" });
+  t.mock.timers.tick(TOAST_DURATION_MS);
+  assert.equal(useToasts.getState().toast, null);
+
+  dismissToast(sendingId);
+  assert.equal(updateToast(sendingId, { key: "send-tab:1", stage: "sent", title: "Sent to Mac", icon: "sent" }), false);
+  assert.equal(useToasts.getState().toast, null);
+
+  const replacementId = showToast({ key: "send-tab:2", stage: "sending", title: "Sending to Mac…", icon: "sent" });
+  dismissToast(sendingId);
+  assert.equal(useToasts.getState().toast?.id, replacementId);
+
+  t.mock.timers.tick(TOAST_DURATION_MS);
+  assert.equal(useToasts.getState().toast, null);
+  dismissToast(sendingId);
+  assert.equal(updateToast(replacementId, { key: "send-tab:2", stage: "sent", title: "Sent to Mac", icon: "sent" }), true);
+  assert.equal(useToasts.getState().toast?.id, replacementId);
 });
 
 test("an old single-string toast becomes a card whose title is the message, on a neutral icon tile, with no detail", () => {

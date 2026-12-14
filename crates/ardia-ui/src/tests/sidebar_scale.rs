@@ -5,12 +5,12 @@ use ardia_state::actions::PageUpdate;
 use ardia_state::group_panel::PanelTab;
 use ardia_state::model::TabLayout;
 use ardia_state::{Action, BrowserState, NewTab, TabId};
+use gpui::AppContext;
 use gpui::{
-    AnyView, AnyWindowHandle, AppContext, IntoElement, Render, SharedString, TestAppContext,
-    WindowAppearance,
+    AnyView, AnyWindowHandle, IntoElement, Render, SharedString, TestAppContext, WindowAppearance,
 };
 
-use super::support::Browser;
+use super::support::{Browser, SteppedClock, id_selector as selector};
 use crate::host::UiHost;
 use crate::look::Look;
 use crate::msg::Emit;
@@ -26,31 +26,12 @@ use crate::sidebar::tab_switcher;
 const WARMUP: usize = 3;
 const FRAMES: usize = 15;
 
-struct SteppedClock;
-
-impl SteppedClock {
-    fn start() -> Self {
-        motion_clock::step_by_hand();
-        Self
-    }
-}
-
-impl Drop for SteppedClock {
-    fn drop(&mut self) {
-        motion_clock::run_freely();
-    }
-}
-
 struct PanelHost(AnyView);
 
 impl Render for PanelHost {
     fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
         self.0.clone()
     }
-}
-
-fn selector(prefix: &str, id: &str) -> &'static str {
-    Box::leak(format!("{prefix}:{id}").into_boxed_str())
 }
 
 fn median_frame(cx: &mut TestAppContext, window: AnyWindowHandle) -> Duration {
@@ -465,10 +446,15 @@ fn tab_switcher_400_tabs_virtualizes_cards_and_rows_and_commits_scrolled_pick(
     let prev_bounds = browser
         .bounds(cx, selector("switcher-card", moved.ids[199].as_str()))
         .expect("previous card is mounted");
-    let stride = f32::from(target_bounds.origin.x) - f32::from(prev_bounds.origin.x);
+    let target_center = f32::from(target_bounds.center().x);
+    let prev_center = f32::from(prev_bounds.center().x);
     assert!(
-        (stride - (tab_switcher::CARD + tab_switcher::GAP)).abs() < 0.5,
-        "card stride preserved with leading spacer: {stride}"
+        target_center > prev_center,
+        "focused deck card sits to the right of its predecessor: {prev_center} -> {target_center}"
+    );
+    assert!(
+        f32::from(target_bounds.origin.y) < f32::from(prev_bounds.origin.y),
+        "focused deck card sits elevated above its receded neighbor"
     );
     assert!(
         browser

@@ -7,7 +7,7 @@ import YAML from "yaml";
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
 const WORKFLOWS = join(REPO, ".github/workflows");
-const GITHUB_FREE = new Set(["ubuntu-latest", "ubuntu-24.04", "macos-26", "macos-15", "windows-latest", "windows-11-arm"]);
+const GITHUB_FREE = new Set(["ubuntu-latest", "ubuntu-24.04", "ubuntu-24.04-arm", "macos-26", "macos-15", "windows-latest", "windows-11-arm"]);
 const BLACKSMITH_ALLOWED = {
   "android-release.yml": { release: "blacksmith-16vcpu-ubuntu-2404" },
   "engine-ci.yml": {
@@ -22,11 +22,16 @@ const BLACKSMITH_ALLOWED = {
     lint: "blacksmith-16vcpu-ubuntu-2404",
     linux: "blacksmith-32vcpu-ubuntu-2404",
     macos: "blacksmith-12vcpu-macos-27",
-    bundle: "blacksmith-12vcpu-macos-27",
+    bundle: "blacksmith-6vcpu-macos-27",
+    "windows-lint": "blacksmith-16vcpu-ubuntu-2404",
+    "windows-build": "blacksmith-16vcpu-windows-2025",
+    windows: "blacksmith-8vcpu-windows-2025",
   },
   "ios.yml": { app: "blacksmith-6vcpu-macos-27", packages: "blacksmith-6vcpu-macos-27" },
+  "mobile-core.yml": { xcframework: "blacksmith-6vcpu-macos-27" },
   "ios-release.yml": { release: "blacksmith-12vcpu-macos-27" },
   "linux.yml": { "gpui-x64": "blacksmith-32vcpu-ubuntu-2404" },
+  "windows.yml": { "gpui-x64": "blacksmith-8vcpu-windows-2025" },
   "release.yml": {
     "checks-macos": "blacksmith-6vcpu-macos-27",
     build: "blacksmith-12vcpu-macos-27",

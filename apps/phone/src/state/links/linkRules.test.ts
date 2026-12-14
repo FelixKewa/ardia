@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ALL_COVERS, coversToClose, heldAfterOnboarding, keptLinks, linkAction, opensLaunchTray, replayed, restoredLinks, type IncomingLink, type LinkState } from "./linkRules.ts";
+import { ALL_COVERS, coversToClose, heldAfterOnboarding, keptLinks, linkAction, opensLaunchTray, queueHeldLink, replayed, restoredLinks, type IncomingLink, type LinkState } from "./linkRules.ts";
 
 const kinds: Record<string, "open" | "private" | "archived"> = { t1: "open", p1: "private", a1: "archived" };
 const browsing: LinkState = { onboarding: false, syncEnabled: true, canSearchByVoice: false, sharesAsShare: false, tabKind: (id) => kinds[id] ?? null };
@@ -30,6 +30,7 @@ test("a link held through onboarding or kept across a failed start is no longer 
 test("every kind of link survives being kept across a failed start", () => {
   const everyKind: { [Kind in IncomingLink["kind"]]: Extract<IncomingLink, { kind: Kind }> } = {
     open: { kind: "open", url: "https://example.com/", source: "web" },
+    add: { kind: "add", url: "https://example.com/", title: "Example", key: "k1", space: "work", source: "share" },
     search: { kind: "search", query: "otters", source: "intent" },
     voiceSearch: { kind: "voiceSearch", source: "extension" },
     incognito: { kind: "incognito" },
@@ -121,6 +122,15 @@ test("while onboarding is up a link waits, except the inbox, and only the last o
   assert.deepEqual(heldAfterOnboarding([]), []);
 });
 
+test("during onboarding a deliberate second Share Open of the first page replaces the intervening page", () => {
+  const first: IncomingLink = { kind: "open", url: "https://example.com/first", source: "share" };
+  const second: IncomingLink = { kind: "open", url: "https://example.com/second", source: "share" };
+  const latest = { ...first };
+  const held = heldAfterOnboarding([first, second, latest].reduce<IncomingLink[]>(queueHeldLink, []));
+  assert.equal(held.length, 1);
+  assert.equal(held[0], latest);
+});
+
 test("a link waiting at the end of onboarding is what shows, not the launch tray", () => {
   assert.equal(opensLaunchTray(true, []), true);
   assert.equal(opensLaunchTray(false, []), false);
@@ -190,4 +200,18 @@ test("links kept across launches come back as they were, at most ten, newest kep
   assert.deepEqual(restoredLinks("{"), []);
   const many = Array.from({ length: 14 }, (_, i) => ({ kind: "open", url: `https://example.com/${i}`, source: "web" }));
   assert.deepEqual(restoredLinks(keptLinks(many as never)).map((link) => (link as { url: string }).url), many.slice(4).map((link) => link.url));
+});
+
+test("onboarding replays every distinct Share Add in FIFO order and keeps the last ordinary link", () => {
+  const one = { kind: "add", url: "https://example.com/one", title: "One", key: "one", source: "share" } as const;
+  const two = { kind: "add", url: "https://example.com/two", title: "Two", key: "two", space: "work", source: "share" } as const;
+  const oneMore = { ...one, key: "one-more" };
+  const early = { kind: "open", url: "https://example.com/early" } as const;
+  const last = { kind: "open", url: "https://example.com/last" } as const;
+  const incoming = [one, early, two, one, oneMore, last];
+  for (const link of incoming) assert.deepEqual(linkAction(link, { ...browsing, onboarding: true }), { kind: "hold" });
+  const delivered = heldAfterOnboarding(incoming.reduce<IncomingLink[]>(queueHeldLink, []));
+  assert.deepEqual(delivered, [one, two, oneMore, last]);
+  assert.deepEqual(delivered.map((link) => linkAction(replayed(link), browsing).kind), ["addTab", "addTab", "addTab", "openUrl"]);
+  assert.equal(opensLaunchTray(true, [one, two]), false);
 });

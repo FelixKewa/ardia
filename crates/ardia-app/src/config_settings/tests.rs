@@ -1,14 +1,22 @@
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 use ardia_engine::{BrowserEngine, MockBrowserEngine};
+#[cfg(target_os = "macos")]
 use ardia_state::ids::IdGen;
+#[cfg(target_os = "macos")]
 use ardia_state::persistence::session::{LoadOptions, SessionData};
+#[cfg(target_os = "macos")]
 use ardia_state::settings::SettingsPatch;
+#[cfg(target_os = "macos")]
 use ardia_state::{Action, BrowserState};
 use serde_json::json;
 
 use super::*;
+#[cfg(target_os = "macos")]
 use crate::coordinator::{AppCoordinator, CoordinatorConfig};
 
 fn read_doc(doc: Value) -> ConfigSettings {
@@ -26,13 +34,14 @@ fn each_setting_is_checked_with_the_old_apps_words() {
         "searchEngine": "altavista",
         "profileSwitcherIcons": true,
         "keepTopAppsRunning": true,
+        "compactCliPill": true,
         "warnBeforeQuitting": true
     }}));
     assert_eq!(read.problems.len(), 5, "{:?}", read.problems);
     assert!(
         read.values
             .iter()
-            .all(|(key, _)| key != "keepTopAppsRunning"),
+            .all(|(key, _)| key != "keepTopAppsRunning" && key != "compactCliPill"),
         "a retired setting is skipped quietly"
     );
     for expected in [
@@ -135,6 +144,7 @@ fn omnibox_providers_keep_their_good_entries_and_name_the_bad_ones() {
     assert_eq!(entries[1]["rows"].as_array().unwrap().len(), 1);
 }
 
+#[cfg(target_os = "macos")]
 fn pump(app: &AppCoordinator) {
     for _ in 0..12 {
         if app.pump().rounds == 0 && app.poll_parked() == 0 {
@@ -143,6 +153,7 @@ fn pump(app: &AppCoordinator) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn until(app: &AppCoordinator, what: &str, done: impl Fn(&AppCoordinator) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !done(app) {
@@ -237,19 +248,38 @@ fn config_settings_apply_at_start_win_when_the_file_changes_and_report_problems(
 }
 
 #[test]
-fn restore_session_is_read_from_the_file_at_launch() {
+fn launch_restore_choices_are_read_from_the_file_at_launch() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(launch_restore_session(dir.path()), None);
-    std::fs::write(
-        dir.path().join("config.json"),
-        r#"{"settings":{"restoreSession":false}}"#,
-    )
-    .unwrap();
-    assert_eq!(launch_restore_session(dir.path()), Some(false));
-    std::fs::write(
-        dir.path().join("config.json"),
-        r#"{"settings":{"restoreSession":"no"}}"#,
-    )
-    .unwrap();
-    assert_eq!(launch_restore_session(dir.path()), None);
+    let read = |text: &str| {
+        std::fs::write(dir.path().join("config.json"), text).unwrap();
+        let options = launch_load_options(dir.path());
+        (options.restore_session, options.restore_tabs_unloaded)
+    };
+    let none = launch_load_options(dir.path());
+    assert_eq!(
+        (none.restore_session, none.restore_tabs_unloaded),
+        (None, None)
+    );
+    assert_eq!(
+        read(r#"{"settings":{"restoreSession":false}}"#),
+        (Some(false), None)
+    );
+    assert_eq!(
+        read(r#"{"settings":{"restoreSession":true}}"#),
+        (Some(true), None)
+    );
+    assert_eq!(
+        read(r#"{"settings":{"restoreSession":true,"restoreTabsUnloaded":true}}"#),
+        (Some(true), Some(true))
+    );
+    assert_eq!(
+        read(r#"{"settings":{"restoreTabsUnloaded":false}}"#),
+        (None, Some(false))
+    );
+    assert_eq!(
+        read(r#"{"settings":{"restoreSession":"no","restoreTabsUnloaded":"yes"}}"#),
+        (None, None)
+    );
+    assert_eq!(read(r#"{"settings":[]}"#), (None, None));
+    assert_eq!(read("not json"), (None, None));
 }

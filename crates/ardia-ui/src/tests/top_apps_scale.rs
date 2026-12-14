@@ -7,7 +7,7 @@ use gpui::{
     size,
 };
 
-use super::support::Browser;
+use super::support::{Browser, tab_selector as selector};
 use crate::msg::Msg;
 use crate::sidebar::drag::{TilePart, tile_part, tile_slot, with_drag};
 use crate::sidebar::pinned_grid::{DeviceScale, fitted_grid, pin_grid};
@@ -18,10 +18,6 @@ impl Drop for ScaleReset {
     fn drop(&mut self) {
         crate::scale::set(1.0);
     }
-}
-
-fn selector(prefix: &str, tab: &TabId) -> &'static str {
-    Box::leak(format!("{prefix}:{}", tab.as_str()).into_boxed_str())
 }
 
 fn top_apps_at(
@@ -256,7 +252,7 @@ fn a_tab_dragged_over_top_apps_previews_at_the_drawn_tile_width(cx: &mut TestApp
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
     visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     drag_through(&mut visual, from, over);
-    let (over_tiles, target) = with_drag(&window, |s| (s.over_tiles, s.tile_target));
+    let (over_tiles, target) = with_drag(&window, |s| (s.aim.over_tiles, s.tile_target));
     let drawn: Vec<f32> = tile_bounds(&browser, cx, &tiles)
         .iter()
         .map(|b| f32::from(b.size.width) / crate::scale::current())

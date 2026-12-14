@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use ardia_state::windows::WindowKind;
-use gpui::{Focusable, TestAppContext, VisualTestContext, WindowHandle};
+use gpui::Focusable;
+use gpui::{TestAppContext, VisualTestContext, WindowHandle};
 
-use super::support::Browser;
+use super::support::{Browser, bar_open};
 use crate::omnibox::key_loss::BarKeyLoss;
 use crate::window::browser_window::BrowserWindowView;
 use crate::{OpenWindowTarget, UiHost, open_browser_window};
@@ -11,10 +12,6 @@ use crate::{OpenWindowTarget, UiHost, open_browser_window};
 fn held(cx: &mut TestAppContext) -> Vec<ardia_state::WindowId> {
     cx.update(|cx| cx.try_global::<BarKeyLoss>().map(BarKeyLoss::held))
         .unwrap_or_default()
-}
-
-fn bar_open(browser: &Browser, cx: &mut TestAppContext) -> bool {
-    browser.view(cx, |view| view.panel().is_open())
 }
 
 fn field_focused(handle: WindowHandle<BrowserWindowView>, cx: &mut TestAppContext) -> bool {

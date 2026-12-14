@@ -6,8 +6,8 @@ export const LOAD_WASH = {
   trickleReach: 0.1,
   trickleCeiling: 0.9,
   trickleMs: 1600,
-  finishMs: 140,
-  fadeOutMs: 240,
+  finishMs: 200,
+  fadeOutMs: 280,
   clearMs: 90,
   longestFrameMs: 64,
   settleShare: 0.001,
@@ -17,9 +17,9 @@ export type WashPhase = "idle" | "waiting" | "showing" | "finishing" | "fading" 
 
 export type WashInput = { progress: number; loading: boolean; snap: number; trickles: boolean; reduced: boolean };
 
-export type WashState = { phase: WashPhase; clock: number; fill: number; velocity: number; creep: number; alpha: number; from: number; fromAlpha: number; snap: number; revealed: boolean };
+export type WashState = { phase: WashPhase; clock: number; loadAge: number | null; fill: number; velocity: number; creep: number; alpha: number; from: number; fromAlpha: number; snap: number; revealed: boolean };
 
-export const IDLE_WASH: WashState = { phase: "idle", clock: 0, fill: 0, velocity: 0, creep: 0, alpha: 0, from: 0, fromAlpha: 0, snap: 0, revealed: false };
+export const IDLE_WASH: WashState = { phase: "idle", clock: 0, loadAge: null, fill: 0, velocity: 0, creep: 0, alpha: 0, from: 0, fromAlpha: 0, snap: 0, revealed: false };
 
 export const IDLE_WASH_INPUT: WashInput = { progress: 0, loading: false, snap: 0, trickles: true, reduced: false };
 
@@ -104,7 +104,7 @@ export function stepWash(was: WashState, input: WashInput, elapsedMs: number): W
     return { ...state, phase: "finishing", clock: 0, alpha, from: state.fill, velocity: 0 };
   }
   if (state.phase === "finishing") {
-    if (input.loading) return { ...state, phase: "clearing", clock: 0, fromAlpha: state.alpha };
+    if (input.loading) return { ...state, phase: "clearing", clock: 0, loadAge: 0, fromAlpha: state.alpha };
     const clock = state.clock + dt;
     const t = Math.min(1, clock / LOAD_WASH.finishMs);
     const fill = state.from + (1 - state.from) * easeOutCubic(t);
@@ -112,15 +112,20 @@ export function stepWash(was: WashState, input: WashInput, elapsedMs: number): W
     return t >= 1 ? { ...state, phase: "fading", clock: 0, fill: 1, alpha, fromAlpha: alpha } : { ...state, clock, fill, alpha };
   }
   if (state.phase === "fading") {
-    if (input.loading) return { ...state, phase: "clearing", clock: 0, fromAlpha: state.alpha };
+    if (input.loading) return { ...state, phase: "clearing", clock: 0, loadAge: 0, fromAlpha: state.alpha };
     const clock = state.clock + dt;
     const t = Math.min(1, clock / LOAD_WASH.fadeOutMs);
     return t >= 1 ? reset(state, "idle") : { ...state, clock, alpha: state.fromAlpha * (1 - smoothstep(t)) };
   }
   const clock = state.clock + dt;
+  const loadAge = !input.loading ? null : state.loadAge === null ? 0 : state.loadAge + dt;
   const t = Math.min(1, clock / LOAD_WASH.clearMs);
-  if (t >= 1) return reset(state, input.loading ? "waiting" : "idle");
-  return { ...state, clock, alpha: state.fromAlpha * (1 - t) };
+  if (t >= 1) {
+    if (loadAge === null) return reset(state, "idle");
+    const waiting = reset(state, "waiting");
+    return loadAge >= LOAD_WASH.revealDelayMs ? { ...waiting, phase: "showing", revealed: true } : { ...waiting, clock: loadAge };
+  }
+  return { ...state, clock, loadAge, alpha: state.fromAlpha * (1 - t) };
 }
 
 export function washRests(state: WashState, input: WashInput): boolean {

@@ -6,7 +6,7 @@ use gpui::{
     Pixels, Point, TestAppContext, point, px,
 };
 
-use super::support::{Browser, tab_row};
+use super::support::{Browser, order, tab_row};
 
 struct Split {
     browser: Browser,
@@ -548,14 +548,6 @@ fn a_release_on_a_full_split_divider_neither_replaces_nor_tears_off(cx: &mut Tes
     assert!(browser.state().split_of(loose.as_str()).is_none());
     assert_eq!(windows(&browser), windows_before, "no window tears off");
     assert_eq!(browser.tab_count(), tabs_before);
-}
-
-fn order(browser: &Browser) -> Vec<TabId> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .map(|w| w.tab_ids.clone())
-        .unwrap_or_default()
 }
 
 #[gpui::test]

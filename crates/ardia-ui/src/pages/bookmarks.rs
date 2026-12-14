@@ -14,9 +14,8 @@ use ardia_state::omnibox::url::resolve_input;
 use ardia_state::{BookmarkId, ProfileId, TabId, WindowId};
 use ardia_theme::tokens::{radius, space};
 use gpui::{
-    AnyElement, App, ElementId, Entity, FocusHandle, FontWeight, Hsla, IntoElement, MouseButton,
-    ParentElement, Pixels, Point, Render, RenderOnce, SharedString, Styled, Window, div,
-    prelude::*,
+    AnyElement, App, ElementId, Entity, FocusHandle, FontWeight, Hsla, MouseButton, Pixels, Point,
+    SharedString, Window, div, prelude::*,
 };
 
 use self::edits::RemovedBookmarks;
@@ -894,7 +893,7 @@ fn header(
             div()
                 .w(px(PAGE_SIDE_WIDTH))
                 .flex_none()
-                .text_size(px(22.))
+                .text_size(px(crate::primitives::tokens::type_size::display()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
                 .child(crate::i18n::t("Bookmarks")),
@@ -1485,7 +1484,8 @@ fn bookmark_row(
             this.hover(move |style| style.bg(p.row_hover))
         })
         .on_click(move |event, window, cx| {
-            if event.click_count() >= 2 {
+            let target = format!("bookmark-row:{}", id.as_str());
+            if crate::click_chain::click(&target, event, window) >= 2 {
                 if folder {
                     click.open_folder(id.clone(), cx);
                 } else if let Some(url) = url.as_deref() {
@@ -1536,6 +1536,7 @@ fn bookmark_row(
             div()
                 .flex_none()
                 .opacity(0.)
+                .when(row.selected, |style| style.opacity(1.))
                 .group_hover(group, |style| style.opacity(1.))
                 .child(
                     IconButton::new(("bookmark-more", row.index), Icon::Ellipsis, &p)

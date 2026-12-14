@@ -128,7 +128,9 @@ struct Seen {
 
 fn seen(scene: &Scene, visual: &mut VisualTestContext, y: f32) -> Seen {
     let window = scene.browser.window.as_str();
-    let (over, into, spot) = with_drag(window, |s| (s.over_tiles, s.into.clone(), s.spot.clone()));
+    let (over, into, spot) = with_drag(window, |s| {
+        (s.aim.over_tiles, s.aim.into.clone(), s.aim.spot.clone())
+    });
     let aim = match (&into, over, &spot) {
         (Some(group), _, _) => Aim::Into(scene.names.get(group).copied().unwrap_or("other")),
         (None, true, _) => Aim::TopApps,
@@ -544,7 +546,7 @@ fn a_row_dropped_on_the_centre_of_the_painted_seventh_slot_becomes_the_last_top_
     for _ in 0..6 {
         move_to(&mut lifted.visual, centre);
     }
-    let over = with_drag(scene.browser.window.as_str(), |s| s.over_tiles);
+    let over = with_drag(scene.browser.window.as_str(), |s| s.aim.over_tiles);
     let grid = lifted.visual.debug_bounds("pinned-grid");
     lifted
         .visual
@@ -672,13 +674,13 @@ fn a_top_app_held_over_a_collapsed_pinned_folder_keeps_its_row_face(cx: &mut Tes
         move_to(&mut visual, point(x, px(centre)));
         faces.push(with_drag(&window, |s| {
             (
-                s.into.clone(),
-                s.kind,
+                s.aim.into.clone(),
+                Some(s.kind),
                 crate::sidebar::drag::ghost_tile_face(
-                    s.over_tiles,
-                    s.into.is_some(),
-                    s.kind == Some(crate::sidebar::drag::DragKind::Tile),
-                    s.spot.as_ref(),
+                    s.aim.over_tiles,
+                    s.aim.into.is_some(),
+                    s.kind == crate::sidebar::drag::DragKind::Tile,
+                    s.aim.spot.as_ref(),
                 ),
             )
         }));
@@ -757,7 +759,7 @@ fn a_top_app_dragged_out_of_a_solo_last_row_opens_the_row_gap_under_the_pointer(
     let at = point(drag.from.x, row.top() + px(4.));
     walk(&mut drag.visual, drag.from + point(px(0.), px(12.)), at);
     hold(&mut drag.visual, at);
-    let spot = with_drag(&window, |s| s.spot.clone());
+    let spot = with_drag(&window, |s| s.aim.spot.clone());
     let grid = drag.visual.debug_bounds("pinned-grid");
     let Some(DropSpot::BeforeRow(target)) = spot.clone() else {
         panic!("the gap opens between list rows, not {spot:?}");
@@ -882,7 +884,7 @@ fn a_top_app_brought_back_onto_the_spare_slot_lands_there_not_in_the_folder_abov
     hold(&mut drag.visual, below);
     walk(&mut drag.visual, below, spare);
     hold(&mut drag.visual, spare);
-    let (spot, over) = with_drag(&window, |s| (s.spot.clone(), s.over_tiles));
+    let (spot, over) = with_drag(&window, |s| (s.aim.spot.clone(), s.aim.over_tiles));
     let shown = drag.visual.debug_bounds("pinned-grid");
     drop_at(&mut drag.visual, spare);
     let seen = format!("pointer {spare:?}, spot {spot:?}, over {over}, grid {shown:?}");
@@ -945,7 +947,7 @@ fn a_row_held_at_a_collapsed_folders_bottom_edge_keeps_inside_or_after(cx: &mut 
     assert_eq!(kyrra_members.len(), 2);
     let inside_of = |aim: &Aim| kyrra_members.contains(aim);
     let header_key = crate::sidebar::drag_motion::group_row_key(&scene.folders[0]);
-    let frames = with_drag(scene.browser.window.as_str(), |s| s.frames.clone());
+    let frames = with_drag(scene.browser.window.as_str(), |s| s.aim.frames.clone());
     let header = frames
         .iter()
         .find(|f| f.tab == header_key)
@@ -1165,7 +1167,7 @@ fn a_fast_jump_from_the_seventh_slot_deep_into_the_list_drops_where_the_pointer_
     let (mut lifted, slot) = hover_the_seventh_slot(&scene, cx);
     let at = point(slot.x, deep.y);
     move_to(&mut lifted.visual, at);
-    let spot = with_drag(&window, |s| s.spot.clone());
+    let spot = with_drag(&window, |s| s.aim.spot.clone());
     release_here(&mut lifted.visual, at);
     let first = crate::sidebar::drag_motion::group_row_key(&scene.folders[0]);
     let target = spot.as_ref().expect("a deep jump keeps a drop target");
@@ -1339,12 +1341,12 @@ fn leaving_kyrra_for_a_row_gap_right_after_it_lights_keeps_the_row_face(cx: &mut
     let away = point(slot.x, lit_at.y + px(24.0 * scale));
     same_frame_move(&mut lifted.visual, lit_at);
     let lit = (
-        with_drag(&window, |s| s.into.clone()),
+        with_drag(&window, |s| s.aim.into.clone()),
         lifted.visual.debug_bounds("drag-ghost-tile-face").is_some(),
     );
     same_frame_move(&mut lifted.visual, away);
     let left = (
-        with_drag(&window, |s| s.into.clone()),
+        with_drag(&window, |s| s.aim.into.clone()),
         lifted.visual.debug_bounds("drag-ghost-tile-face").is_some(),
         lifted.visual.debug_bounds("drag-ghost-row-face").is_some(),
     );

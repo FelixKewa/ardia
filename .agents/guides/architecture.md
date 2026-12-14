@@ -5,7 +5,10 @@ Ardia is a desktop and mobile browser aiming for full feature and visual parity 
 ## Stack
 
 - **macOS desktop app (`crates/`)**: Rust + GPUI (Zed's GPUI tracked directly in-tree under `third_party/gpui`). Public Linux and Windows GPUI builds are tracked in #5416.
-  - `ardia-app`: `ardia` binary, boot, windows, control socket (`control_protocol.rs`), plugins, sync, import, Sparkle updates, WebKit tabs (`src/webkit`), and WebKit page scripts (`assets/`).
+  - `ardia-app`: `ardia` binary, boot, windows, control socket (`control_protocol.rs`), plugins, sync integration, import, Sparkle updates, WebKit tab coordination and host adapters (`src/webkit`).
+  - `ardia-webkit`: native WebKit views, delegates, page scripts, content rules, site data and plugin bridge. Use `cargo test -p ardia-webkit --locked` for the standalone suite. Coordinator and UI integration tests stay in `ardia-app`.
+  - `ardia-sync` runs the desktop sync engine, adapters, vault, Drive transport and durable store. The app supplies `host::MainThread` and the platform `keys::KeyStore`. Run `cargo test -p ardia-sync --locked` for the standalone suite and the `sync_engine::` tests in `ardia-app` for coordinator, key store and cleanup integration.
+  - `ardia-fs` provides the shared file and directory handle operations used by sync, plugins and import readers.
   - `ardia-ui`: views, layout, motion, sidebar, command bar.
   - `ardia-state`: persistent store and models.
   - `ardia-theme`: design tokens and layout measurements.
@@ -14,9 +17,9 @@ Ardia is a desktop and mobile browser aiming for full feature and visual parity 
   - `ardia-shell`: Plugins v3 programmable shell, standalone of `ardia-ui`/`ardia-app`: a QuickJS VM per runtime on its own worker thread (100 ms turn watchdog, heap limit), in-process `oxc` TS/TSX transpile, the interned class-string/fluent style compiler, owned `Snapshot` arenas, the total `Snapshot` -> GPUI materializer (`ShellView`), `HostModule`s, the `NativeWidgetRegistry`, and the `ardia-shell.d.ts` generator.
   - `ardia-engine`: bridge to ArdiaCore (`build.rs` compiles `src/macos/bridge.mm` against `engine/ardiacore/src/ardia/core/public/ArdiaCore.h`; `commands.rs` call table; `events.rs` events; `src/page_script.js` Chromium page script). `--mock-engine` (`ARDIA_MOCK_ENGINE=1`) runs the UI without Chromium.
 - **ArdiaCore (`engine/`)**: Chromium framework with Ardia's native layer linked in. Chromium owns the process (`NSApp` is `BrowserCrApplication`) and the app runs inside its run loop. Passwords, autofill, extensions, zoom, and search engines call Chrome's services directly through `//chrome/browser/ardia` (`engine/chromium`), exported as plain C (`ac_*`); ArdiaCore's window/tab layer is `//ardia/core` (`engine/ardiacore`). Never script `chrome://` pages.
-- **Shared cores**: `packages/core` (pure TS omnibox parsing and suggestions, shared with phone), `packages/plugin-sdk`, `packages/sync`, and `packages/core-rs` (Rust cores for sync, import, update, migration linked by GPUI and phone).
+- **Shared cores**: `packages/core` (pure TS omnibox parsing and suggestions, shared with phone), `packages/sync`, and `packages/core-rs` (Rust cores for sync, import, update, migration linked by GPUI and phone).
 - **Phone (`apps/phone`, `packages/phone`)**: Expo app for iPhone and Android with its own lockfile and native Swift/Kotlin modules. See `apps/phone/AGENTS.md`.
-- **Site, docs, dashboard, videos**: `apps/site` (ardia.dev, Astro), `apps/docs` (docs.ardia.dev, Doccupine), `apps/dashboard` (telemetry and triage), `apps/videos` (Remotion), `infra/` (deploy configs), `extras/` (Raycast extension).
+- **Site, docs, dashboard, videos**: `apps/site` (ardia.dev, Astro), `apps/docs` (ardia.dev/docs, Doccupine), `apps/dashboard` (telemetry and triage), `apps/videos` (Remotion), `infra/` (deploy configs), `extras/` (Raycast extension).
 - **CLI**: the `ardia` command lives in `ardia-browser/plugins` (`plugins/cli`), pinned in `apps/browser/official-plugins.json` as the Command Line plugin.
 - **Patched npm dependencies**: live in `patches/` (`patchedDependencies` in `pnpm-workspace.yaml`). To edit one: `pnpm patch <pkg>@<version> --edit-dir <scratch>`, edit, then `scripts/agent/locked pod -- pnpm patch-commit <scratch>` and inspect the diff (drop bogus `deleted file` entries if pnpm emits them, then reinstall under the same lock).
 
@@ -47,7 +50,7 @@ Engine files live in `engine/ardiacore/src/ardia/core` (macOS calls through `cra
   1. Write `AC_PROFILE_CALL(ac_<domain>_<verb>)` (or `AC_ARGS_CALL`) in `engine/chromium/src/chrome/browser/ardia/ac_<domain>.cc` (add new files to `BUILD.gn`; `ac_engine.exports` exports every `ac_*`). Private-window calls carry `offTheRecord: true` and are refused unless marked `ardia::OffTheRecord::kAllow`.
   2. Rebuild incrementally (`scripts/agent/engine-build`).
   3. Wire into `crates/ardia-engine` (`commands.rs`, `src/macos/bridge.mm`, `desktop.rs`, `mock.rs`).
-- **Page scripts**: macOS Chromium uses `crates/ardia-engine/src/page_script.js`; macOS WebKit uses `crates/ardia-app/assets/webkit/*.js`; Linux engine copies `packages/ardiacore/ios/page_script.js` (`engine/ardiacore-linux/copies.tsv`, an engine-key input).
+- **Page scripts**: macOS Chromium uses `crates/ardia-engine/src/page_script.js`; macOS WebKit uses `crates/ardia-webkit/assets/webkit/*.js`; Linux engine copies `packages/ardiacore/ios/page_script.js` (`engine/ardiacore-linux/copies.tsv`, an engine-key input).
 - **Keyboard shortcuts**: macOS menu and defaults live in `crates/ardia-state/src/commands.rs`, `crates/ardia-ui/src/keybindings.rs`, and `crates/ardia-app/src/app_commands.rs`.
 - **High-contention shared files**: re-read right before editing and keep edits small and additive in `app_commands.rs`, `control_protocol.rs`, `settings.rs`, `ArdiaCore.h`, `ardiacore_*.mm`, `ac_browser*.mm`, `commands.ts`, `App.tsx`, `theme.ts`.
 

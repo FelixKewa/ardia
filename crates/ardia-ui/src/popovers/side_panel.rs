@@ -6,7 +6,6 @@ use gpui::{
     Styled, div, img, prelude::*,
 };
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -65,21 +64,8 @@ struct Appear {
     card: Option<SidePanelView>,
 }
 
-thread_local! {
-    static APPEARS: RefCell<HashMap<String, Appear>> = RefCell::new(HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &str) {
-    APPEARS
-        .with(|appears| crate::window::forget::drop_window_keys(&mut appears.borrow_mut(), window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![(
-        "popovers::side_panel::APPEARS",
-        APPEARS.with(|appears| crate::window::forget::count_window_keys(&appears.borrow(), window)),
-    )]
+crate::window::forget::window_state! {
+    static APPEARS: HashMap<String, Appear>;
 }
 
 impl Appear {
@@ -259,7 +245,7 @@ pub fn side_panel(
                 ),
         )
         .child(div().h(px(0.5)).flex_none().bg(p.divider))
-        .child(div().flex_1().min_h_0().bg(gpui::white()).children(body))
+        .child(div().flex_1().min_h_0().children(body))
         .child(
             div()
                 .id("side-panel-resize")
@@ -270,7 +256,7 @@ pub fn side_panel(
                 .w(px(7.))
                 .cursor(gpui::CursorStyle::ResizeLeftRight)
                 .on_click(move |event, window, cx| {
-                    if event.click_count() == 2 {
+                    if crate::click_chain::click("side-panel-resize", event, window) == 2 {
                         reset_emit.send(width_msg(DEFAULT_WIDTH), window, cx);
                     }
                 })

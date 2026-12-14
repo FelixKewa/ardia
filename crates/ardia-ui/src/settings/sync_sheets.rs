@@ -1117,7 +1117,7 @@ fn recovery_kit_sheet(
         .bg(gpui::white())
         .children(preview.map(|image| gpui::img(image).w(px(PREVIEW_WIDTH)).h(px(PREVIEW_HEIGHT))));
     Dialog::sheet("sync-kit-sheet", SheetSize::L, &p)
-        .on_dismiss(close_handler(view))
+        .on_dismiss(view.emit.dismiss(command("close")))
         .child(div().flex().gap(px(space::XL)).child(left).child(frame))
         .child(dialog_actions(
             Some(button(
@@ -1150,11 +1150,6 @@ fn recovery_kit_sheet(
             &p,
         ))
         .into_any_element()
-}
-
-fn close_handler(view: &SettingsWindowView) -> impl Fn(&mut Window, &mut gpui::App) + 'static {
-    let emit = view.emit.clone();
-    move |window, cx| emit.send(command("close"), window, cx)
 }
 
 pub fn word_counter(count: usize) -> String {
@@ -1304,7 +1299,7 @@ fn phrase_sheet(
             ))
         });
     Dialog::sheet("sync-phrase-sheet", SheetSize::M, &p)
-        .on_dismiss(close_handler(view))
+        .on_dismiss(view.emit.dismiss(command("close")))
         .child(sheet_title(
             "Connect with Recovery Phrase",
             Some("Enter your 24-word recovery phrase to sync with another device.".into()),
@@ -1423,7 +1418,7 @@ fn joined_sheet(view: &SettingsWindowView) -> AnyElement {
         ));
     }
     Dialog::sheet("sync-joined-sheet", SheetSize::L, &p)
-        .on_dismiss(close_handler(view))
+        .on_dismiss(view.emit.dismiss(command("close")))
         .child(sheet_title(
             format!("This {COMPUTER_TITLE} Is Syncing"),
             Some(subtitle.into()),
@@ -1542,7 +1537,7 @@ fn connect_sheet(
             }))
     });
     Dialog::sheet("sync-connect-sheet", SheetSize::L, &p)
-        .on_dismiss(close_handler(view))
+        .on_dismiss(view.emit.dismiss(command("close")))
         .child(sheet_title(
             "Connect Another Device",
             Some(connect_subtitle().into()),
@@ -1630,7 +1625,7 @@ pub fn delete_subtitle_on(platform: Platform) -> String {
 fn stop_sheet(view: &SettingsWindowView) -> AnyElement {
     let p = view.look.p;
     Dialog::sheet("sync-stop-sheet", SheetSize::S, &p)
-        .on_dismiss(close_handler(view))
+        .on_dismiss(view.emit.dismiss(command("close")))
         .child(sheet_title(
             "Stop Syncing This Device?",
             Some(stop_subtitle().into()),
@@ -1674,7 +1669,7 @@ fn delete_sheet(view: &SettingsWindowView, understood: bool, busy: bool) -> AnyE
     let p = view.look.p;
     let emit = view.emit.clone();
     Dialog::sheet("sync-delete-sheet", SheetSize::S, &p)
-        .on_dismiss(close_handler(view))
+        .on_dismiss(view.emit.dismiss(command("close")))
         .child(sheet_title(
             "Delete Sync Data?",
             Some(if view.sync_status.folder.as_deref().and_then(crate::sync_api::google_drive_account).is_some() {

@@ -296,7 +296,8 @@ impl CalendarHub {
             change(Arc::make_mut(&mut view));
         }
         self.wake_loop();
-        for listener in self.notify.lock().clone() {
+        let listeners = self.notify.lock().clone();
+        for listener in listeners {
             listener();
         }
         true
@@ -311,7 +312,8 @@ impl CalendarHub {
             let mut view = self.view.lock();
             Arc::make_mut(&mut view).loading = true;
         }
-        for listener in self.notify.lock().clone() {
+        let listeners = self.notify.lock().clone();
+        for listener in listeners {
             listener();
         }
     }
@@ -334,7 +336,8 @@ impl CalendarHub {
 
     fn announce(&self) {
         self.wake_loop();
-        for listener in self.notify.lock().clone() {
+        let listeners = self.notify.lock().clone();
+        for listener in listeners {
             listener();
         }
     }

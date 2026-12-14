@@ -57,6 +57,21 @@ impl Blast {
         }
     }
 
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Blast::Subprocesses => "terminal",
+            Blast::Filesystem => "folder",
+            Blast::Network => "network",
+            Blast::BrowserTabs => "macwindow",
+            Blast::Engine => "cpu",
+            Blast::Cdp => "wrench.and.screwdriver",
+            Blast::ChromeOverrides => "rectangle.3.group",
+            Blast::WebViewOrigins => "globe",
+            Blast::SecretsClipboard => "key",
+            Blast::PageScripts => "puzzlepiece.extension",
+        }
+    }
+
     pub const fn summary(self) -> &'static str {
         match self {
             Blast::Subprocesses => "Runs programs on this computer with your account's access.",

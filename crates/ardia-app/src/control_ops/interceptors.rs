@@ -102,7 +102,7 @@ pub fn validate_interceptor_args(params: &Value) -> Result<Map<String, Value>, C
     Ok(out)
 }
 
-fn with_tab(tab: &TabId, answer: Value) -> Value {
+pub(crate) fn with_tab(tab: &TabId, answer: Value) -> Value {
     let mut out = Map::new();
     out.insert("tab".into(), json!(tab.as_str()));
     if let Value::Object(fields) = answer {

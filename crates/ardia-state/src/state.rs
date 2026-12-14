@@ -10,10 +10,10 @@ use crate::model::{EffectiveLayout, Millis, PageKind, SidebarSide, TabLayout, Ta
 use crate::omnibox::engines::{SearchEngine, all_engines, engine_by_id, extension_engine_id};
 use crate::omnibox::suggest::SuggestionIndex;
 use crate::omnibox::typed_redirects::{TypedRedirect, TypedRedirects};
-use crate::persistence::migrations::SESSION_VERSION;
+use crate::persistence::migrations::WRITTEN_SESSION_VERSION;
 use crate::persistence::session::SessionData;
 use crate::profiles::Profile;
-use crate::settings::{AddressBar, Appearance, Settings, SettingsMeta};
+use crate::settings::{AddressBar, Appearance, OnLaunch, Settings, SettingsMeta};
 use crate::shortcuts::{Platform, ShortcutMap, default_sources};
 use crate::splits::{MAX_SPLIT_PANES, SplitView};
 use crate::tabs::Tab;
@@ -135,12 +135,17 @@ pub fn section_rank(tab: &Tab, pinned_members: &HashSet<TabId>) -> u8 {
 }
 
 pub fn order_sections(ids: &[TabId], tabs: &TabMap, groups: &Groups) -> Vec<TabId> {
-    let members = groups::pinned_group_members(groups);
-    let rank = |id: &TabId| tabs.get(id).map_or(2, |t| section_rank(t, &members));
     let mut out: Vec<TabId> = ids.to_vec();
-    out.sort_by_key(rank);
+    sort_sections(&mut out, tabs, &groups::pinned_group_members(groups));
     out
 }
+
+fn sort_sections(ids: &mut [TabId], tabs: &TabMap, pinned: &HashSet<TabId>) {
+    ids.sort_by_key(|id| tabs.get(id).map_or(2, |t| section_rank(t, pinned)));
+}
+
+mod restore_order;
+use restore_order::restore_order;
 
 fn sanitized_splits(splits: IndexMap<SplitId, SplitView>, tabs: &TabMap) -> (SplitMap, usize) {
     let panes = |count: usize| count + 1;
@@ -183,6 +188,20 @@ fn sanitized_splits(splits: IndexMap<SplitId, SplitView>, tabs: &TabMap) -> (Spl
 }
 
 impl BrowserState {
+    pub fn tab_diff_snapshot(&self) -> Self {
+        static EMPTY: std::sync::LazyLock<BrowserState> =
+            std::sync::LazyLock::new(BrowserState::default);
+        Self {
+            windows: self.windows.clone(),
+            window_order: self.window_order.clone(),
+            focus_order: self.focus_order.clone(),
+            tabs: self.tabs.clone(),
+            groups: self.groups.clone(),
+            closed: self.closed.clone(),
+            ..EMPTY.clone()
+        }
+    }
+
     pub fn same_apart_from_library(&self, other: &BrowserState) -> bool {
         self.same_apart_from(other, false)
     }
@@ -277,56 +296,52 @@ impl BrowserState {
             .map(|(id, g)| (id, Arc::new(g)))
             .collect();
         let mut windows = WindowMap::default();
-        for (id, mut w) in data.windows {
-            let mut members: Vec<TabId> = Vec::with_capacity(w.tab_ids.len());
-            for t in &w.tab_ids {
-                if tabs.get(t).is_some_and(|tab| tab.window_id == w.id) && !members.contains(t) {
-                    members.push(t.clone());
+        let pinned = groups::pinned_group_members(&groups_in);
+        let mut listed_in = vec![None; tabs.len()];
+        for (index, (id, mut w)) in data.windows.into_iter().enumerate() {
+            let saved_len = w.tab_ids.len();
+            w.tab_ids.retain(|t| {
+                let Some((slot, _, tab)) = tabs.get_full(t) else {
+                    return false;
+                };
+                if tab.window_id != w.id || listed_in[slot] == Some(index) {
+                    return false;
                 }
-            }
-            discarded += w.tab_ids.len() - members.len();
-            let tab_ids = order_sections(&members, &tabs, &groups_in);
-            let Some(first) = tab_ids.first() else {
+                listed_in[slot] = Some(index);
+                true
+            });
+            discarded += saved_len - w.tab_ids.len();
+            sort_sections(&mut w.tab_ids, &tabs, &pinned);
+            let Some(first) = w.tab_ids.first() else {
                 discarded += 1;
                 continue;
             };
-            w.active_tab_ids
-                .retain(|p, t| tab_ids.contains(t) && &tabs[&*t].profile_id == p);
+            w.active_tab_ids.retain(|p, t| {
+                tabs.get_full(&*t).is_some_and(|(slot, _, tab)| {
+                    listed_in[slot] == Some(index) && &tab.profile_id == p
+                })
+            });
             if !profiles.contains_key(&w.profile_id)
-                || !tab_ids.iter().any(|t| tabs[t].profile_id == w.profile_id)
+                || !w.tab_ids.iter().any(|t| tabs[t].profile_id == w.profile_id)
             {
                 w.profile_id = tabs[first].profile_id.clone();
             }
             let profile = w.profile_id.clone();
             if !w.active_tab_ids.contains_key(&profile)
-                && let Some(t) = tab_ids.iter().find(|t| tabs[*t].profile_id == profile)
+                && let Some(t) = w.tab_ids.iter().find(|t| tabs[*t].profile_id == profile)
             {
                 w.active_tab_ids.insert(profile, t.clone());
             }
-            w.tab_ids = tab_ids;
             w.kind = WindowKind::Main;
             windows.insert(id, Arc::new(w));
         }
-        let listed: HashSet<&TabId> = windows.values().flat_map(|w| w.tab_ids.iter()).collect();
-        let unlisted = tabs.keys().filter(|t| !listed.contains(t)).count();
-        discarded += unlisted;
-        if unlisted > 0 {
-            let listed: HashSet<TabId> = listed.into_iter().cloned().collect();
-            tabs.retain(|id, _| listed.contains(id));
+        if listed_in.contains(&None) {
+            let saved_len = tabs.len();
+            let mut slots = listed_in.into_iter();
+            tabs.retain(|_, _| slots.next().flatten().is_some());
+            discarded += saved_len - tabs.len();
         }
-        let mut window_order: Vec<WindowId> = Vec::with_capacity(windows.len());
-        for id in data.window_order {
-            if windows.contains_key(&id) && !window_order.contains(&id) {
-                window_order.push(id);
-            } else {
-                discarded += 1;
-            }
-        }
-        for id in windows.keys() {
-            if !window_order.contains(id) {
-                window_order.push(id.clone());
-            }
-        }
+        let window_order = restore_order(data.window_order, &windows, &mut discarded);
         let mut groups = Groups::new();
         for (id, g) in groups_in {
             let tab_ids: Vec<TabId> = g
@@ -355,12 +370,10 @@ impl BrowserState {
         let nested = groups::nest_groups(&groups);
         for (id, before) in &groups {
             match nested.get(id) {
+                Some(after) if Arc::ptr_eq(before, after) => {}
                 Some(after) => {
-                    discarded += before
-                        .tab_ids
-                        .iter()
-                        .filter(|t| !after.tab_ids.contains(t))
-                        .count()
+                    let kept: HashSet<_> = after.tab_ids.iter().collect();
+                    discarded += before.tab_ids.iter().filter(|t| !kept.contains(*t)).count()
                 }
                 None => discarded += before.tab_ids.len() + 1,
             }
@@ -371,19 +384,7 @@ impl BrowserState {
         }
         let (splits, split_losses) = sanitized_splits(data.splits, &tabs);
         discarded += split_losses;
-        let mut profile_order: Vec<ProfileId> = Vec::with_capacity(profiles.len());
-        for id in data.profile_order {
-            if profiles.contains_key(&id) && !profile_order.contains(&id) {
-                profile_order.push(id);
-            } else {
-                discarded += 1;
-            }
-        }
-        for id in profiles.keys() {
-            if !profile_order.contains(id) {
-                profile_order.push(id.clone());
-            }
-        }
+        let profile_order = restore_order(data.profile_order, &profiles, &mut discarded);
         let mut settings = data.settings;
         if !profiles.contains_key(settings.default_profile_id.as_str()) {
             settings.default_profile_id = profile_order[0].to_string();
@@ -450,10 +451,9 @@ impl BrowserState {
             ..BrowserState::default()
         };
         let state = state.placed_at_load(now);
-        let state = if state.settings.restore_session {
-            state
-        } else {
-            state.closed_for_launch(now)
+        let state = match state.settings.on_launch() {
+            OnLaunch::KeepWindowsAndTabs | OnLaunch::KeepTabsUnloaded => state,
+            OnLaunch::StartFresh => state.closed_for_launch(now),
         };
         (state.settled_at_load(now), discarded)
     }
@@ -544,6 +544,12 @@ impl BrowserState {
             .get(&peek.tab_id)
             .is_some_and(|t| t.live.peek && t.profile_id == w.profile_id);
         (source_shown && own).then_some(peek)
+    }
+
+    pub fn shown_page(&self, window: &str) -> Option<&Arc<Tab>> {
+        self.shown_peek(window)
+            .and_then(|peek| self.tab(peek.tab_id.as_str()))
+            .or_else(|| self.active_tab(window))
     }
 
     pub fn peek_source_of(&self, tab: &TabId) -> Option<&TabId> {
@@ -806,7 +812,7 @@ impl BrowserState {
         if !empty_card && self.pinned_items_remain_without(tab) {
             return self.closing_closes_window(tab);
         }
-        if !self.new_tab_opens_bar() || w.kind == WindowKind::Incognito || empty_card {
+        if !self.new_tab_opens_bar() || empty_card {
             return false;
         }
         self.closing_closes_window(tab)
@@ -1373,7 +1379,7 @@ impl BrowserState {
         for (key, value) in &self.persisted.extra {
             out.entry(key.clone()).or_insert_with(|| value.clone());
         }
-        out.insert("version".into(), SESSION_VERSION.into());
+        out.insert("version".into(), WRITTEN_SESSION_VERSION.into());
         Value::Object(out)
     }
 

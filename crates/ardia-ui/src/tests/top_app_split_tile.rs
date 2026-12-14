@@ -4,12 +4,8 @@ use ardia_state::{Action, TabId};
 use ardia_theme::layout::sidebar;
 use gpui::{TestAppContext, px};
 
-use super::support::Browser;
+use super::support::{Browser, id_selector as selector};
 use crate::sidebar::row_look;
-
-fn selector(prefix: &str, id: &str) -> &'static str {
-    Box::leak(format!("{prefix}:{id}").into_boxed_str())
-}
 
 fn top_apps(browser: &Browser, cx: &mut TestAppContext, urls: &[&str]) -> Vec<TabId> {
     let tiles: Vec<TabId> = urls.iter().map(|url| browser.new_tab(cx, url)).collect();

@@ -2,128 +2,34 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ardia_engine::NativeViewHandle;
 use ardia_shell::{
     DirectorySource, HostModule, MountSpec, Node, Responder, RuntimeConfig, ShellRuntime,
     ShellView, Signature, Snapshot,
 };
+use ardia_state::TabId;
 use ardia_state::windows::WindowKind;
-use ardia_state::{Action, BrowserState, NewTab, TabId, WindowId};
 use ardia_ui::chrome_slots::{self, Composition, SlotId, view_contribution};
 use ardia_ui::shell_widgets::ardia_widgets;
-use ardia_ui::{
-    BrowserWindowView, MockUiHost, OpenWindowTarget, UiHost, bind_global_keybindings,
-    open_browser_window,
-};
-use gpui::{
-    AppContext, Bounds, Entity, Pixels, TestAppContext, VisualTestContext, WindowHandle, px, size,
-};
+use gpui::AppContext;
+use gpui::{Bounds, Entity, Pixels, TestAppContext, px, size};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+
+mod common;
+
+use common::{Opened, handle_of};
 
 const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const OWNER: &str = "plugin:zen-tiling-shell";
 const PAGE_A: usize = 0x5100;
 const PAGE_B: usize = 0x5200;
 
-struct Opened {
-    host: Arc<MockUiHost>,
-    window: WindowId,
-    handle: WindowHandle<BrowserWindowView>,
-}
-
 impl Opened {
     fn open(cx: &mut TestAppContext) -> Opened {
-        cx.update(bind_global_keybindings);
-        let host = MockUiHost::fresh();
-        let window = host
-            .open_window(WindowKind::Main, Some("https://example.com/zen"))
-            .expect("a window");
-        host.enable_page_slots();
-        let shared: Arc<dyn UiHost> = host.clone();
-        let handle = cx
-            .update(|cx| {
-                open_browser_window(
-                    shared,
-                    OpenWindowTarget {
-                        window_id: window.clone(),
-                        ..OpenWindowTarget::default()
-                    },
-                    cx,
-                )
-            })
-            .expect("the window opens")
-            .downcast::<BrowserWindowView>()
-            .expect("a browser window");
-        handle
-            .update(cx, |_, window, _| window.activate_window())
-            .expect("the window is open");
-        cx.run_until_parked();
-        Opened {
-            host,
-            window,
-            handle,
-        }
+        Opened::launch(cx, WindowKind::Main, "https://example.com/zen", |host| {
+            host.enable_page_slots()
+        })
     }
-
-    fn state(&self) -> Arc<BrowserState> {
-        self.host.store().snapshot()
-    }
-
-    fn active(&self) -> TabId {
-        self.state()
-            .active_tab(self.window.as_str())
-            .map(|tab| tab.id.clone())
-            .expect("an active tab")
-    }
-
-    fn new_tab(&self, cx: &mut TestAppContext, url: &str) -> TabId {
-        let outcome = self
-            .host
-            .store()
-            .dispatch(Action::NewTab {
-                window: self.window.clone(),
-                tab: NewTab {
-                    url: Some(url.to_owned()),
-                    background: true,
-                    ..NewTab::default()
-                },
-            })
-            .expect("a new tab");
-        cx.run_until_parked();
-        outcome.tab.expect("a tab id")
-    }
-
-    fn settle(&self, cx: &mut TestAppContext) {
-        for _ in 0..3 {
-            self.handle
-                .update(cx, |_, window, cx| {
-                    window.refresh();
-                    cx.notify();
-                })
-                .expect("the window is open");
-            cx.run_until_parked();
-        }
-    }
-
-    fn visual(&self, cx: &mut TestAppContext) -> VisualTestContext {
-        VisualTestContext::from_window(self.handle.into(), cx)
-    }
-
-    fn bounds(&self, cx: &mut TestAppContext, selector: &str) -> Option<Bounds<Pixels>> {
-        let selector: &'static str = Box::leak(selector.to_owned().into_boxed_str());
-        self.visual(cx).debug_bounds(selector)
-    }
-
-    fn report(&self, cx: &mut TestAppContext) -> ardia_ui::window::viewports::ViewportReport {
-        self.handle
-            .read_with(cx, |view, _| view.viewport_report())
-            .expect("the window is open")
-    }
-}
-
-fn handle_of(raw: usize) -> NativeViewHandle {
-    NativeViewHandle(raw as *mut std::ffi::c_void)
 }
 
 fn plugin_dir() -> PathBuf {

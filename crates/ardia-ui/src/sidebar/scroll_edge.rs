@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -14,7 +13,6 @@ use crate::window::chrome::Chrome;
 use crate::window::layout::ChromeLayout;
 use ardia_state::model::EffectiveLayout;
 
-pub const EDGE_GAP: f32 = 4.0;
 pub const EDGE_INSET: f32 = 1.0;
 pub const EDGE_FADE: Duration = Duration::from_millis(ardia_theme::motion::SCROLL_EDGE_FADE_MS);
 pub const SCROLLED_PAST: f32 = 0.5;
@@ -122,42 +120,14 @@ impl EdgeFade {
     }
 }
 
-thread_local! {
-    static HANDLES: RefCell<HashMap<String, ScrollHandle>> = RefCell::new(HashMap::new());
-    static EDGES: RefCell<HashMap<String, EdgeFade>> = RefCell::new(HashMap::new());
+crate::window::forget::window_state! {
+    static HANDLES: HashMap<String, ScrollHandle>;
+    static EDGES: HashMap<String, EdgeFade> where edge_of;
 }
 
 fn edge_of(key: &str, window: &str) -> bool {
     crate::window::forget::owns_after(key, "edge-top:", window)
         || crate::window::forget::owns_after(key, "edge-bottom:", window)
-}
-
-pub(crate) fn forget_window(window: &str) {
-    HANDLES
-        .with(|handles| crate::window::forget::drop_window_keys(&mut handles.borrow_mut(), window));
-    EDGES.with(|edges| edges.borrow_mut().retain(|key, _| !edge_of(key, window)));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![
-        (
-            "scroll_edge::HANDLES",
-            HANDLES.with(|handles| {
-                crate::window::forget::count_window_keys(&handles.borrow(), window)
-            }),
-        ),
-        (
-            "scroll_edge::EDGES",
-            EDGES.with(|edges| {
-                edges
-                    .borrow()
-                    .keys()
-                    .filter(|key| edge_of(key, window))
-                    .count()
-            }),
-        ),
-    ]
 }
 
 pub fn handle(key: &str) -> ScrollHandle {

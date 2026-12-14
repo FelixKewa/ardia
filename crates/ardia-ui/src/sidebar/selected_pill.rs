@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -189,20 +188,8 @@ struct PillState {
     woken_for: Option<Instant>,
 }
 
-thread_local! {
-    static PILLS: RefCell<HashMap<String, PillState>> = RefCell::new(HashMap::new());
-}
-
-pub(crate) fn forget_window(window: &str) {
-    PILLS.with(|cell| crate::window::forget::drop_window_keys(&mut cell.borrow_mut(), window));
-}
-
-#[cfg(test)]
-pub(crate) fn kept_for(window: &str) -> Vec<(&'static str, usize)> {
-    vec![(
-        "selected_pill::PILLS",
-        PILLS.with(|cell| crate::window::forget::count_window_keys(&cell.borrow(), window)),
-    )]
+crate::window::forget::window_state! {
+    static PILLS: HashMap<String, PillState>;
 }
 
 pub fn enter_progress(t: f32) -> (f32, f32) {
@@ -438,6 +425,8 @@ pub fn selected_row_pill(c: &Chrome) -> Option<AnyElement> {
     } + travel * scale;
     let marks = row_look::row_marks(c.state, &tab);
     let favicon = c.favicon(&tab);
+    let lift =
+        row_look::favicon_lift_on(c.look, &favicon, row_look::surfaces_under(c.look, &[fill]));
     let reveal_handle = handle;
     let reveal_key = window_key;
     let reveal_tab = listed.unwrap_or_else(|| tab.id.clone());
@@ -480,7 +469,11 @@ pub fn selected_row_pill(c: &Chrome) -> Option<AnyElement> {
         })
         .child(
             div()
-                .when(marks.faded, |d| d.opacity(row_look::SLEEPING_ICON_OPACITY))
+                .relative()
+                .when(marks.icon_dimmed(), |d| {
+                    d.opacity(marks.icon_opacity(&lift))
+                })
+                .children(row_look::favicon_chip(&lift, ICON))
                 .child(render_favicon(&favicon, ICON, c.p)),
         )
         .child(
@@ -530,7 +523,7 @@ pub fn reveal_offset(
     }
 }
 
-fn reveal(handle: &gpui::ScrollHandle, window_key: &str, tab: &TabId) {
+pub(crate) fn reveal(handle: &gpui::ScrollHandle, window_key: &str, tab: &TabId) {
     let Some(top) = list_motion::row_top(window_key, tab) else {
         return;
     };

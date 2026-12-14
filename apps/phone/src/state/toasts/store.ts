@@ -157,6 +157,7 @@ export function showToast(messageOrCard: string | ToastCard, icon: ToastIcon = "
   const id = next;
   measureDeckBar?.();
   const made = toastFromCard(card, id);
+  held = false;
   useToasts.setState({ toast: made });
   scheduleDismissal(id, made.durationMs);
   return id;
@@ -180,24 +181,28 @@ export function updateToast(id: number, card: ToastCard): boolean {
   return true;
 }
 
-export function holdToast(holding: boolean) {
-  const showing = useToasts.getState().toast;
-  if (!showing) return;
+export function holdToast(holding: boolean, id: number) {
+  if (useToasts.getState().toast?.id !== id) return;
   held = holding;
   if (holding) {
     if (timer) clearTimeout(timer);
     timer = null;
-  } else scheduleDismissal(showing.id, TOAST_RELEASE_MS);
+  } else scheduleDismissal(id, TOAST_RELEASE_MS);
 }
 
-export function tapToast() {
+export function tapToast(id: number) {
   const toast = useToasts.getState().toast;
+  if (toast?.id !== id) return;
   expiredId = null;
   useToasts.setState({ toast: null });
-  toast?.action?.run();
+  toast.action?.run();
 }
 
-export const dismissToast = () => {
+export const dismissToast = (id?: number) => {
+  if (id !== undefined && useToasts.getState().toast?.id !== id) {
+    if (expiredId === id) expiredId = null;
+    return;
+  }
   held = false;
   expiredId = null;
   if (timer) clearTimeout(timer);

@@ -262,11 +262,11 @@ public final class PhoneSyncHost {
         self.trackView(current)
       }
     }
-    if let store = SystemStore.shared { exporter.export(widget, into: store) }
+    if let store = SystemStore.shared { exporter.export(ShareDemo.shaped(widget), into: store) }
   }
 
   private func exportWidget() {
     guard let store = SystemStore.shared else { return }
-    exporter.export(WidgetExporter.snapshot(sync: service, colorChoice: widgetColorChoice), into: store)
+    exporter.export(ShareDemo.shaped(WidgetExporter.snapshot(sync: service, colorChoice: widgetColorChoice)), into: store)
   }
 }

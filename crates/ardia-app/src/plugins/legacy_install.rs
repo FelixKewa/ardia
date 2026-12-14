@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::os_fs::{FileLock, TryLock, process_live_since};
+#[cfg(unix)]
+use super::os_fs::process_live_since;
+use super::os_fs::{FileLock, TryLock};
 
 pub const KNOWN_ROOTS: [&str; 2] = [
     "Library/Application Support/Ardia/CLI",
@@ -421,7 +423,7 @@ mod os {
     }
 
     fn entries_at(dir: RawFd) -> Vec<String> {
-        let copy = unsafe { libc::dup(dir) };
+        let copy = crate::posix::listing_copy(dir);
         if copy < 0 {
             return Vec::new();
         }
@@ -430,7 +432,6 @@ mod os {
             unsafe { libc::close(copy) };
             return Vec::new();
         }
-        unsafe { libc::rewinddir(stream) };
         let mut names = Vec::new();
         loop {
             let entry = unsafe { libc::readdir(stream) };

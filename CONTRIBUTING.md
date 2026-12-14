@@ -48,6 +48,32 @@ open or claim its issue, and update its row in the same PR.
 
 ## Getting it running
 
+### Preview a Rust desktop view
+
+Run `scripts/ui-preview.mjs --watch` from the checkout with Node 24 and the pinned Rust toolchain.
+It opens the real GPUI onboarding view on an in-memory host. It needs the usual native GPUI build
+dependencies (Xcode or Command Line Tools on macOS, X11 and Vulkan on Linux). It skips Chromium,
+the app bundle and browser profiles.
+
+```sh
+scripts/ui-preview.mjs --watch layout fresh
+scripts/ui-preview.mjs --watch browser
+scripts/ui-preview.mjs settings
+```
+
+Use `--help` for onboarding steps. An optional source such as `arc` applies the usual preset, which
+can skip questions. Use `fresh` to see the full set. Omit `--watch` for one launch.
+
+The first build prepares the cache. Keep the same checkout, `CARGO_TARGET_DIR` and compiler flags.
+With `--watch`, saving a Rust file in `crates/ardia-ui` or `crates/ardia-theme` starts an incremental
+build. A successful build restarts the preview at the requested step and source. In-window edits
+reset on restart. A failed build leaves the previous window running. Ctrl-C stops the watcher.
+
+This preview is for layout and interaction work. Use the full app for page content, plugins,
+system integrations, persistence and performance measurements.
+
+### Full app
+
 You need an Apple Silicon Mac on macOS 14 or later, Xcode, CocoaPods, Node and pnpm 12.
 
 ```sh
@@ -82,7 +108,7 @@ Where things live:
 | `apps/browser` | Repo conventions, security boundary table, and official plugins pin |
 | `packages/ardiacore` | Prebuilt engine index, fetch/strip scripts, and engine fixtures |
 | `packages/core` | Omnibox parsing and suggestions, pure TypeScript with tests |
-| `packages/core-rs`, `packages/sync`, `packages/plugin-sdk` | Shared Rust cores, iCloud sync, plugin SDK |
+| `packages/core-rs`, `packages/sync` | Shared Rust cores, iCloud sync |
 | `engine/` | Our patches to Chromium and our Chrome-side code |
 | `apps/site` | ardia.dev (Astro) |
 | `infra/<service>` | Deploy setups, one folder per service |

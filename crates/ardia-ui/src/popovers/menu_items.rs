@@ -29,7 +29,7 @@ fn hint_when(on: bool, state: &BrowserState, id: &str) -> Option<String> {
     if on { hint(state, id) } else { None }
 }
 
-fn plural(n: usize, word: &str) -> String {
+pub(crate) fn plural(n: usize, word: &str) -> String {
     if n == 1 {
         format!("1 {word}")
     } else {
@@ -39,9 +39,9 @@ fn plural(n: usize, word: &str) -> String {
 
 pub fn copied_link_message(url: &str) -> &'static str {
     if clean_url(url) != url {
-        "Copied a clean link without trackers"
+        crate::i18n::t("Copied a clean link without trackers")
     } else {
-        "Copied Current URL"
+        crate::i18n::t("Copied Current URL")
     }
 }
 
@@ -469,11 +469,11 @@ pub fn with_symbols(entries: Vec<MenuEntry>, table: &[(&str, &'static str)]) -> 
         .map(|entry| match entry {
             MenuEntry::Item(item) => MenuEntry::Item(item_with_symbol(item, table)),
             MenuEntry::Submenu(mut sub) => {
-                if let Some(symbol) = symbol_for(&sub.key, table) {
-                    sub.symbol = Some(SharedString::new_static(symbol));
+                sub.children = with_symbols(std::mem::take(&mut sub.children), table);
+                match symbol_for(&sub.key, table) {
+                    Some(symbol) => MenuEntry::Submenu(sub).symbol(symbol),
+                    None => MenuEntry::Submenu(sub),
                 }
-                sub.children = with_symbols(sub.children, table);
-                MenuEntry::Submenu(sub)
             }
             other => other,
         })
@@ -729,13 +729,15 @@ fn mute_items(state: &BrowserState, tab: &Tab) -> Vec<MenuEntry> {
     let item = MenuItem::new("mute", ardia_state::mute::mute_title(mute))
         .icon(mute_icon)
         .msg(Msg::Stores(ardia_state::mute::toggle_mute(state, tab)));
-    if mute == Some(ardia_state::mute::MuteState::Site) {
+    if mute == Some(ardia_state::mute::MuteState::Site)
+        || ardia_state::omnibox::url::host_of(&tab.url).is_empty()
+    {
         return vec![item.entry()];
     }
     let site = MenuItem::new("muteSite", ardia_state::mute::site_mute_title(mute))
         .icon(Icon::SpeakerSlash)
         .msg(Msg::Stores(ardia_state::mute::toggle_site_mute(state, tab)));
-    vec![item.alternate(site).entry()]
+    vec![item.entry(), site.entry()]
 }
 
 fn grouping_items(
@@ -1370,7 +1372,7 @@ const GROUP_COLOR_ORDER: [GroupColor; 9] = [
     GroupColor::Orange,
 ];
 
-fn color_name(color: GroupColor) -> &'static str {
+pub(crate) fn color_name(color: GroupColor) -> &'static str {
     match color {
         GroupColor::Grey => "Grey",
         GroupColor::Blue => "Blue",

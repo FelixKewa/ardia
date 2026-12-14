@@ -209,9 +209,14 @@ pub fn start(data_dir: &Path, scratch: bool, has_saved_session: bool) {
         ardia_profile::notify_consent_change();
     });
     warm_off_main();
-    let mut launch_props = launch_props(recorded_engine_match().as_deref());
     #[cfg(unix)]
-    launch_props.extend(crate::native_messaging::launch_props());
+    let launch_props = {
+        let mut props = launch_props(recorded_engine_match().as_deref());
+        props.extend(crate::native_messaging::launch_props());
+        props
+    };
+    #[cfg(not(unix))]
+    let launch_props = launch_props(recorded_engine_match().as_deref());
     ardia_telemetry::start_probing_launch(
         Config {
             data_dir: data_dir.to_path_buf(),
@@ -384,10 +389,6 @@ pub fn replace_install_id(dir: &Path) -> Option<String> {
         .map(|client| ardia_telemetry::reset_anonymous_id(&client))
 }
 
-pub fn note_plugin_state_events(sent: usize) {
-    counts::add("plugin_state_events", sent as u64);
-}
-
 pub fn session_ending_captures() {
     crate::telemetry_snapshot::session_ending();
     crate::telemetry_events::session_ending();
@@ -472,33 +473,9 @@ fn note_update(seen: &mut Seen, state: &BrowserState) {
 pub(crate) mod test_client {
     use std::sync::Arc;
 
-    use parking_lot::{Mutex, MutexGuard};
     use serde_json::{Map, json};
 
-    static SERIAL: Mutex<()> = Mutex::new(());
-
-    thread_local! {
-        static COUNTING_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
-    pub(crate) fn quiet_unless_counting() -> Option<ardia_telemetry::counts::CountingNothing> {
-        (!COUNTING_HERE.with(std::cell::Cell::get)).then(ardia_telemetry::counts::counting_nothing)
-    }
-
-    pub(crate) struct Started {
-        pub client: Arc<ardia_telemetry::Client>,
-        _dir: tempfile::TempDir,
-        _serial: MutexGuard<'static, ()>,
-        _scope: Option<ardia_telemetry::scope::Entered>,
-    }
-
-    impl Drop for Started {
-        fn drop(&mut self) {
-            ardia_telemetry::client::stop();
-            COUNTING_HERE.with(|here| here.set(false));
-        }
-    }
-
+    pub(crate) use ardia_telemetry::test_client::*;
     #[test]
     fn launches_say_which_engine_the_app_was_built_against_only_by_the_known_names() {
         for known in ["exact", "nearest", "local", "unknown"] {
@@ -716,51 +693,6 @@ pub(crate) mod test_client {
                 clean.get("activity").and_then(serde_json::Value::as_str),
                 Some(expected.as_str())
             );
-        }
-    }
-
-    pub(crate) fn serial() -> MutexGuard<'static, ()> {
-        SERIAL.lock()
-    }
-
-    pub(crate) fn start_isolated(sharing: bool) -> Started {
-        start(sharing)
-    }
-
-    pub(crate) fn start(sharing: bool) -> Started {
-        let scope = ardia_telemetry::scope::isolated();
-        let mut started = start_shared(sharing);
-        started._scope = Some(scope);
-        started
-    }
-
-    pub(crate) fn start_shared(sharing: bool) -> Started {
-        let serial = serial();
-        COUNTING_HERE.with(|here| here.set(true));
-        ardia_telemetry::counts::drop_counts();
-        let dir = tempfile::tempdir().expect("dir");
-        std::fs::write(
-            dir.path().join("telemetry.json"),
-            json!({"version": 2, "sharing": sharing, "installId": "11111111-2222-4333-8444-555555555555", "decidedAt": 1, "askDoneAt": 1, "epoch": "app-test-period"}).to_string(),
-        )
-        .expect("doc");
-        let (client, _) = ardia_telemetry::client::start(ardia_telemetry::Config {
-            data_dir: dir.path().to_path_buf(),
-            info: ardia_telemetry::AppInfo {
-                isolated: true,
-                ..ardia_telemetry::AppInfo::default()
-            },
-            url: None,
-            poster: None,
-            continuing: true,
-            launch_props: Map::new(),
-        });
-        let _ = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
-        Started {
-            client,
-            _dir: dir,
-            _serial: serial,
-            _scope: None,
         }
     }
 }

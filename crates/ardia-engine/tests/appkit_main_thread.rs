@@ -477,8 +477,12 @@ mod appkit {
 
     fn workspace_stays_put_in_background(_: MainThreadMarker) -> Result<(), String> {
         ensure(
-            platform::open_external_url("mailto:nobody@ardia.dev") == Ok(false),
-            "no mail app opens",
+            platform::open_external_url("mailto:nobody@ardia.dev").try_take() == Some(Ok(false)),
+            "no mail app opens, and the caller hears so at once",
+        )?;
+        ensure(
+            platform::open_path(&PathBuf::from("/tmp")).try_take() == Some(Ok(false)),
+            "no file opens, and the caller hears so at once",
         )?;
         ensure(
             platform::reveal_in_finder(&[PathBuf::from("/tmp")]) == Ok(false),
@@ -663,19 +667,17 @@ mod appkit {
         )
     }
 
-    fn a_reveal_reaches_finder_only_after_the_callers_stack_unwinds(
-        _: MainThreadMarker,
-    ) -> Result<(), String> {
+    fn the_child_check_passes(flag: &str, what: &str) -> Result<(), String> {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
         const MOST_WAIT: Duration = Duration::from_secs(60);
         let this_binary = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = Command::new(this_binary)
-            .arg(REVEAL_CHECK_CHILD)
+            .arg(flag)
             .env_remove("ARDIA_BACKGROUND")
             .stdin(Stdio::null())
             .spawn()
-            .map_err(|e| format!("the reveal check process didn't start: {e}"))?;
+            .map_err(|e| format!("the {what} check process didn't start: {e}"))?;
         let deadline = Instant::now() + MOST_WAIT;
         let status = loop {
             if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -685,15 +687,217 @@ mod appkit {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "the reveal check process finished within {MOST_WAIT:?}"
+                    "the {what} check process finished within {MOST_WAIT:?}"
                 ));
             }
             std::thread::sleep(Duration::from_millis(20));
         };
         ensure(
             status.success(),
-            format!("the reveal check process passed ({status}); its problem is printed above"),
+            format!("the {what} check process passed ({status}); its problem is printed above"),
         )
+    }
+
+    fn a_reveal_reaches_finder_only_after_the_callers_stack_unwinds(
+        _: MainThreadMarker,
+    ) -> Result<(), String> {
+        the_child_check_passes(REVEAL_CHECK_CHILD, "reveal")
+    }
+
+    const OPEN_CHECK_CHILD: &str = "--open-path-child";
+    const OPEN_TARGET: &str = "/private/tmp/ardia-open-check.txt";
+
+    mod launch_services_stand_in {
+        use std::ffi::c_void;
+        use std::sync::{Condvar, Mutex, PoisonError};
+        use std::time::Duration;
+
+        use objc2::MainThreadMarker;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyObject, Bool, Imp, Sel};
+        use objc2::{msg_send, sel};
+        use objc2_foundation::NSString;
+
+        const MOST_HOLD: Duration = Duration::from_secs(10);
+
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum Seen {
+            Returned,
+            Asked {
+                on_the_main_thread: bool,
+                path: String,
+            },
+            Released,
+            HeldUntilItGaveUp,
+        }
+
+        static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+        static RELEASED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+        pub fn note(seen: Seen) {
+            SEEN.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(seen);
+        }
+
+        pub fn seen() -> Vec<Seen> {
+            SEEN.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+
+        pub fn release() {
+            let (released, wake) = &RELEASED;
+            *released.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            wake.notify_all();
+        }
+
+        fn hold(url: *mut AnyObject) {
+            let path: Option<Retained<NSString>> = unsafe { msg_send![url, path] };
+            note(Seen::Asked {
+                on_the_main_thread: MainThreadMarker::new().is_some(),
+                path: path.map(|path| path.to_string()).unwrap_or_default(),
+            });
+            let (released, wake) = &RELEASED;
+            let waiting = released.lock().unwrap_or_else(PoisonError::into_inner);
+            let (waiting, waited) = wake
+                .wait_timeout_while(waiting, MOST_HOLD, |released| !*released)
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(waiting);
+            note(if waited.timed_out() {
+                Seen::HeldUntilItGaveUp
+            } else {
+                Seen::Released
+            });
+        }
+
+        #[repr(C)]
+        pub struct Answer {
+            isa: *const c_void,
+            flags: i32,
+            reserved: i32,
+            invoke: unsafe extern "C" fn(*mut Answer, *mut AnyObject, *mut AnyObject),
+        }
+
+        type OpenWithAnswer = unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            *mut AnyObject,
+            *mut Answer,
+        );
+        type OpenAtOnce = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool;
+
+        unsafe extern "C-unwind" fn open_with_answer(
+            _: *mut AnyObject,
+            _: Sel,
+            url: *mut AnyObject,
+            _: *mut AnyObject,
+            answer: *mut Answer,
+        ) {
+            hold(url);
+            if let Some(block) = unsafe { answer.as_mut() } {
+                let invoke = block.invoke;
+                unsafe { invoke(block, std::ptr::null_mut(), std::ptr::null_mut()) };
+            }
+        }
+
+        unsafe extern "C-unwind" fn open_at_once(
+            _: *mut AnyObject,
+            _: Sel,
+            url: *mut AnyObject,
+        ) -> Bool {
+            hold(url);
+            Bool::YES
+        }
+
+        pub fn install_for_the_process() -> Result<(), String> {
+            let workspace: *mut AnyObject =
+                unsafe { msg_send![objc2::class!(NSWorkspace), sharedWorkspace] };
+            let workspace = unsafe { workspace.as_ref() }.ok_or("no shared NSWorkspace")?;
+            let with_answer =
+                unsafe { std::mem::transmute::<OpenWithAnswer, Imp>(open_with_answer) };
+            let at_once = unsafe { std::mem::transmute::<OpenAtOnce, Imp>(open_at_once) };
+            for (selector, stand_in) in [
+                (sel!(openURL:configuration:completionHandler:), with_answer),
+                (sel!(openURL:), at_once),
+            ] {
+                let method = workspace
+                    .class()
+                    .instance_method(selector)
+                    .ok_or("NSWorkspace can't open files")?;
+                unsafe { method.set_implementation(stand_in) };
+                let answered = workspace
+                    .class()
+                    .instance_method(selector)
+                    .map(|method| method.implementation());
+                if !answered.is_some_and(|answered| std::ptr::fn_addr_eq(answered, stand_in)) {
+                    return Err(
+                        "Launch Services couldn't be stood in for, so nothing was opened".into(),
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn open_path_child(_: MainThreadMarker) -> Result<(), String> {
+        use launch_services_stand_in::Seen;
+        const MOST_PUMPS: usize = 2000;
+        ensure(
+            std::env::var_os("ARDIA_BACKGROUND").is_none(),
+            "the open check process runs outside background mode",
+        )?;
+        launch_services_stand_in::install_for_the_process()?;
+        ensure(
+            !platform::background_guard_installed(),
+            "the open check process has no background guard",
+        )?;
+        let mut reply = platform::open_path(&PathBuf::from(OPEN_TARGET));
+        launch_services_stand_in::note(Seen::Returned);
+        launch_services_stand_in::release();
+        let mut pumps = 0;
+        let answer = loop {
+            if let Some(answer) = reply.try_take() {
+                break answer;
+            }
+            ensure(
+                pumps < MOST_PUMPS,
+                format!(
+                    "Launch Services answered the open: {:?}",
+                    launch_services_stand_in::seen()
+                ),
+            )?;
+            unhides::pump(0.01);
+            pumps += 1;
+        };
+        let seen = launch_services_stand_in::seen();
+        let returned = seen.iter().position(|seen| *seen == Seen::Returned);
+        let released = seen.iter().position(|seen| *seen == Seen::Released);
+        ensure(
+            returned
+                .zip(released)
+                .is_some_and(|(returned, released)| returned < released),
+            format!("the caller got its answer back only after Launch Services let go: {seen:?}"),
+        )?;
+        let asked: Vec<&Seen> = seen
+            .iter()
+            .filter(|seen| matches!(seen, Seen::Asked { .. }))
+            .collect();
+        ensure(
+            asked
+                == [&Seen::Asked {
+                    on_the_main_thread: false,
+                    path: OPEN_TARGET.to_owned(),
+                }],
+            format!("Launch Services was asked exactly once, off the main thread: {seen:?}"),
+        )?;
+        ensure(
+            answer == Ok(true),
+            format!("the open was answered as opened ({answer:?})"),
+        )
+    }
+
+    fn an_open_returns_before_launch_services_answers(_: MainThreadMarker) -> Result<(), String> {
+        the_child_check_passes(OPEN_CHECK_CHILD, "open")
     }
 
     mod pane_tabs {
@@ -1487,19 +1691,28 @@ mod appkit {
             eprintln!("appkit checks need the main thread");
             return 1;
         };
-        if std::env::args().nth(1).as_deref() == Some(REVEAL_CHECK_CHILD) {
-            return match reveal_in_finder_child(mtm) {
+        let child: Option<(&str, Check)> = match std::env::args().nth(1).as_deref() {
+            Some(REVEAL_CHECK_CHILD) => Some(("reveal", reveal_in_finder_child)),
+            Some(OPEN_CHECK_CHILD) => Some(("open", open_path_child)),
+            _ => None,
+        };
+        if let Some((what, check)) = child {
+            return match check(mtm) {
                 Ok(()) => 0,
                 Err(problem) => {
-                    eprintln!("reveal check process FAILED: {problem}");
+                    eprintln!("{what} check process FAILED: {problem}");
                     1
                 }
             };
         }
-        let checks: [(&str, Check); 20] = [
+        let checks: [(&str, Check); 21] = [
             (
                 "a reveal reaches Finder only after the caller's stack unwinds",
                 a_reveal_reaches_finder_only_after_the_callers_stack_unwinds,
+            ),
+            (
+                "an open returns before Launch Services answers",
+                an_open_returns_before_launch_services_answers,
             ),
             (
                 "a hosted quit asks the host with no app delegate and after one is set",

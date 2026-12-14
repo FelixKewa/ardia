@@ -2,26 +2,7 @@ use ardia_state::model::TabPin;
 use ardia_state::{Action, GroupId, TabId};
 use gpui::{Bounds, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
-
-fn selector(prefix: &str, tab: &TabId) -> &'static str {
-    Box::leak(format!("{prefix}:{}", tab.as_str()).into_boxed_str())
-}
-
-fn pin_of(browser: &Browser, tab: &TabId) -> Option<TabPin> {
-    browser
-        .state()
-        .tab(tab.as_str())
-        .and_then(|t| t.pin.clone())
-}
-
-fn order(browser: &Browser) -> Vec<TabId> {
-    browser
-        .state()
-        .window(browser.window.as_str())
-        .map(|w| w.tab_ids.clone())
-        .unwrap_or_default()
-}
+use super::support::{Browser, hover, order, pin_of, tab_selector as selector};
 
 fn pinned_rows(browser: &Browser) -> Vec<TabId> {
     order(browser)
@@ -87,15 +68,8 @@ fn lift(visual: &mut VisualTestContext, from: Point<Pixels>) {
     visual.run_until_parked();
 }
 
-fn hover(visual: &mut VisualTestContext, at: Point<Pixels>) {
-    for _ in 0..3 {
-        visual.simulate_mouse_move(at, MouseButton::Left, gpui::Modifiers::none());
-        visual.run_until_parked();
-    }
-}
-
 fn pins_a_row(browser: &Browser) -> bool {
-    let spot = crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s.spot.clone());
+    let spot = crate::sidebar::drag::with_drag(browser.window.as_str(), |s| s.aim.spot.clone());
     match spot {
         Some(crate::sidebar::drag::DropSpot::BeforeRow(t))
         | Some(crate::sidebar::drag::DropSpot::AfterRow(t)) => {

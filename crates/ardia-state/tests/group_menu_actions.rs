@@ -1,6 +1,7 @@
 mod common;
 
 use ardia_state::actions::Action;
+use ardia_state::model::{Orientation, TabPage};
 use common::{World, check_invariants};
 
 fn grouped(w: &mut World) -> (ardia_state::WindowId, ardia_state::GroupId) {
@@ -60,6 +61,55 @@ fn duplicating_a_group_copies_its_tabs_and_look() {
             "https://b.com"
         ]
     );
+    check_invariants(&w.state);
+}
+
+#[test]
+fn duplicating_a_group_leaves_the_original_split_live_and_the_copies_idle() {
+    let mut w = World::new();
+    let (win, group) = grouped(&mut w);
+    let sources = w.state.groups[&group].tab_ids.clone();
+    w.act(Action::SplitTabs {
+        tabs: sources.clone(),
+        orientation: Orientation::Horizontal,
+    });
+    w.act(Action::RenameTab {
+        tab: sources[0].clone(),
+        title: Some("Reference".into()),
+    });
+    w.act(Action::SetMuted {
+        tab: sources[1].clone(),
+        muted: true,
+    });
+    let active = w.active(&win);
+    let splits = w.state.splits.clone();
+    let copy = w.act(Action::DuplicateGroup { group }).group.unwrap();
+    let copies = w.state.groups[&copy].tab_ids.clone();
+    assert_eq!(w.active(&win), active);
+    assert_eq!(w.state.splits, splits);
+    assert_eq!(copies.len(), sources.len());
+    for (source, copy) in sources.iter().zip(&copies) {
+        let original = &w.state.tabs[source];
+        let copied = &w.state.tabs[copy];
+        assert!(original.page.has_page());
+        assert_eq!(copied.page, TabPage::IDLE);
+        assert!(copied.unseen);
+        assert_eq!(copied.restored_at, None);
+        let mut expected = original.snapshot();
+        expected.last_active_at = Some(w.now);
+        assert_eq!(copied.snapshot(), expected);
+    }
+
+    w.act(Action::Navigate {
+        tab: copies[0].clone(),
+        input: "https://next.example/".into(),
+    });
+    assert_eq!(
+        w.state.tabs[&copies[0]].page.navigation(),
+        Some("https://next.example/")
+    );
+    assert_eq!(w.state.tabs[&copies[1]].page, TabPage::IDLE);
+    assert_eq!(w.active(&win), active);
     check_invariants(&w.state);
 }
 

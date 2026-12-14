@@ -2,6 +2,7 @@ pub mod bridge;
 pub mod bridge_resources;
 pub mod bridge_shim;
 pub mod capabilities;
+pub mod commands;
 pub mod contributions;
 pub mod crash_guard;
 pub mod crx;
@@ -34,13 +35,15 @@ pub mod style_shim;
 pub mod suspension;
 pub mod themes;
 pub mod ui;
-pub mod url_match;
+pub use ardia_webkit::url_match;
 pub mod webkit_bridge;
 
 #[cfg(test)]
 mod bridge_tests;
 #[cfg(test)]
 mod bridge_wire_tests;
+#[cfg(test)]
+mod commands_tests;
 #[cfg(test)]
 mod confine_tests;
 #[cfg(test)]
@@ -78,6 +81,9 @@ mod theme_bell_tests;
 #[cfg(test)]
 mod zen_tests;
 
+#[cfg(all(test, unix))]
+pub(crate) use official::tests::{archive as command_line_archive, entry as command_line_entry};
+
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,6 +94,7 @@ use ardia_state::{BrowserState, BrowserStore, Interest, Subscription, Topics, Wi
 use futures::task::AtomicWaker;
 use gpui::WindowAppearance;
 
+pub use ardia_ui::settings::extras::CONTROL_PLUGIN;
 pub use manager::{Manager, ManagerConfig};
 
 use crate::coordinator::AppCoordinator;
@@ -219,7 +226,8 @@ pub fn start_in_background(manager: &Arc<Manager>, safe_mode: Option<safe_mode::
 pub fn deliver_official_in_background(
     manager: &Arc<Manager>,
     name: &str,
-) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    turn_on: bool,
+) -> futures::channel::oneshot::Receiver<Result<bool, String>> {
     let (answer, reply) = futures::channel::oneshot::channel();
     let cancel = manager.begin_official_install(name);
     let cancel_for_thread = Arc::clone(&cancel);
@@ -235,7 +243,7 @@ pub fn deliver_official_in_background(
                     &crate::plugins::official::HttpDownload,
                     Arc::clone(&cancel_for_thread),
                 )
-                .map(|_| ());
+                .map(|_| turn_on && worker.turn_on_installed_official(&plugin, None));
             worker.end_official_install(&plugin, &cancel_for_thread);
             worker.notify_changed();
             let _ = answer.send(delivered);

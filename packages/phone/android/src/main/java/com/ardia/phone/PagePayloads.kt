@@ -41,6 +41,7 @@ object PagePayloads {
         "security" to security(state.security),
         "failure" to state.failure?.let { failure(context, it) },
         "pageZoom" to state.pageZoom,
+        "navigationGeneration" to state.navigationGeneration.toDouble(),
         "isDesktopSite" to state.isDesktopSite,
         "scrollDirection" to if (state.scrollDirection == ScrollDirection.Down) "down" else "up",
         "isScrolledToTop" to state.isScrolledToTop,

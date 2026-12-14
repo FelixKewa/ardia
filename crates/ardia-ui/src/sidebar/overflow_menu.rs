@@ -1,3 +1,4 @@
+use crate::popovers::menu_items::plural;
 use ardia_state::windows::BrowserWindow;
 use ardia_state::{Action, BrowserState};
 
@@ -10,14 +11,6 @@ use crate::sidebar::model::sections as sections_of;
 
 pub const CLOSED_SHOWN: usize = 15;
 pub const CLEANED_SHOWN: usize = 20;
-
-fn plural(n: usize, word: &str) -> String {
-    if n == 1 {
-        format!("1 {word}")
-    } else {
-        format!("{n} {word}s")
-    }
-}
 
 fn snapshot_title(tab: &ardia_state::tabs::TabSnapshot) -> String {
     [

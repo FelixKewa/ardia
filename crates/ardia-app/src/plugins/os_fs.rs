@@ -71,27 +71,7 @@ impl Drop for FileLock {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EntryKind {
-    Folder,
-    File,
-    Other,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EntryStamp {
-    pub kind: EntryKind,
-    pub writable: bool,
-    pub executable: Option<bool>,
-    pub stamp: [u64; 9],
-}
-
-impl EntryStamp {
-    pub fn same_object(&self, other: &EntryStamp) -> bool {
-        self.stamp[..3] == other.stamp[..3]
-    }
-}
-
+pub use ardia_fs::fs_modes::{EntryKind, EntryStamp};
 pub fn is_real_folder(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_reparse(&meta))
 }

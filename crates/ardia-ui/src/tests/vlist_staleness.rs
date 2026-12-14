@@ -3,10 +3,10 @@ use std::sync::Arc;
 use ardia_state::downloads::{Download, DownloadState};
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::Popover;
-use ardia_state::{Action, DownloadId, ProfileId};
+use ardia_state::{Action, DownloadId};
 use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext, point, px};
 
-use super::support::Browser;
+use super::support::{Browser, active_profile as profile};
 use crate::UiHost;
 use crate::mock::MockUiHost;
 use crate::pages::bookmarks::edits;
@@ -15,15 +15,6 @@ use crate::primitives::virtual_list;
 use crate::settings::SettingsWindowView;
 use crate::settings::rows::Pane;
 use crate::{bind_global_keybindings, open_settings_window};
-
-fn profile(browser: &Browser) -> ProfileId {
-    browser
-        .state()
-        .tab(browser.active().as_str())
-        .unwrap()
-        .profile_id
-        .clone()
-}
 
 fn sample_download(id: &str, name: &str, state: DownloadState) -> Download {
     Download {

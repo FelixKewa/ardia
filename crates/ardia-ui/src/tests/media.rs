@@ -4,10 +4,11 @@ use gpui::AppContext as _;
 use gpui::TestAppContext;
 
 use super::support::MacGlass;
-use crate::UiHost;
+use super::support::leaked;
 use crate::media::session::{MediaAction, NowPlaying};
 use crate::mock::HostCall;
 use crate::tests::support::Browser;
+use crate::{HostCommand, UiHost};
 
 fn playing() -> NowPlaying {
     NowPlaying::sanitized(&serde_json::json!({
@@ -104,7 +105,7 @@ fn dismissing_the_player_hides_it_without_pausing(cx: &mut TestAppContext) {
     browser.redraw(cx);
     assert!(browser.bounds(cx, "sidebar-player").is_some());
 
-    browser.host.dismiss_player(music.clone());
+    browser.host.send(HostCommand::DismissPlayer(music.clone()));
     browser.redraw(cx);
     assert!(browser.bounds(cx, "sidebar-player").is_none());
     assert!(
@@ -226,7 +227,7 @@ fn only_pinned_tabs_with_media_controls_get_the_mini_player(cx: &mut TestAppCont
     assert!(browser.host.shows_mini_player(&music));
     browser
         .host
-        .media_action(music.clone(), MediaAction::Toggle);
+        .send(HostCommand::Media(music.clone(), MediaAction::Toggle));
     assert!(browser.host.calls().contains(&HostCall::MediaAction {
         tab: music,
         action: MediaAction::Toggle,
@@ -270,15 +271,14 @@ fn a_shared_tab_shows_the_share_bar_until_dismissed(cx: &mut TestAppContext) {
     let tab = browser.active();
     let capturer = browser.new_tab(cx, "https://meet.example/room");
     browser.act(cx, Action::ActivateTab { tab: tab.clone() });
-    browser.host.set_share_bar(
-        &tab,
-        &capturer,
-        crate::media::share::TabShare {
-            captured: tab.clone(),
-            origin: "https://meet.example".into(),
-            dismissed: Default::default(),
-        },
-    );
+    let share = crate::media::share::TabShare {
+        id: 1,
+        switchable: true,
+        captured: tab.clone(),
+        origin: "https://meet.example".into(),
+        dismissed: Default::default(),
+    };
+    browser.host.set_share_bar(&tab, &capturer, share.clone());
     for _ in 0..3 {
         browser.redraw(cx);
     }
@@ -287,6 +287,7 @@ fn a_shared_tab_shows_the_share_bar_until_dismissed(cx: &mut TestAppContext) {
         .host
         .screen_share_command(crate::host::ScreenShareCommand::DismissBar {
             capturer: capturer.clone(),
+            share,
             tab: tab.clone(),
         });
     browser.redraw(cx);
@@ -352,6 +353,8 @@ fn share_into(
         shared,
         capturer,
         crate::media::share::TabShare {
+            id: 1,
+            switchable: true,
             captured: shared.clone(),
             origin: "https://meet.example".into(),
             dismissed: Default::default(),
@@ -828,10 +831,6 @@ fn on_a_call(browser: &Browser, tab: &ardia_state::TabId) {
     );
 }
 
-fn leaked(text: String) -> &'static str {
-    Box::leak(text.into_boxed_str())
-}
-
 #[gpui::test]
 fn a_call_card_trades_pause_and_skips_for_the_tabs_mute(cx: &mut TestAppContext) {
     let sharing = super::page_chrome_counts::sharing_on("call-card");
@@ -1204,4 +1203,43 @@ fn moving_new_tab_to_the_top_moves_the_docked_shared_card_on_that_same_frame(
         room,
         "the first frame after New Tab moves to the top",
     );
+}
+
+#[test]
+fn a_share_cards_double_click_never_spans_two_pickers() {
+    let mut chain = crate::click_chain::Chain::default();
+    let window = gpui::WindowId::from(1);
+    let first = crate::media::share::share_card_chain("request-1", "tab:shared");
+    let second = crate::media::share::share_card_chain("request-2", "tab:shared");
+    assert_eq!(chain.count(1, window, &first, 1), 1);
+    assert_eq!(chain.count(2, window, &second, 2), 1);
+}
+
+#[gpui::test]
+fn the_share_bar_offers_share_this_tab_instead_only_for_a_switchable_share(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    let capturer = browser.new_tab(cx, "https://meet.example/room");
+    let shared = browser.new_tab(cx, "https://docs.example/");
+    browser.act(cx, Action::ActivateTab { tab: tab.clone() });
+    for switchable in [true, false] {
+        browser.host.set_share_bar(
+            &tab,
+            &capturer,
+            crate::media::share::TabShare {
+                id: 1,
+                switchable,
+                captured: shared.clone(),
+                origin: "https://meet.example".into(),
+                dismissed: Default::default(),
+            },
+        );
+        for _ in 0..3 {
+            browser.redraw(cx);
+        }
+        assert!(browser.bounds(cx, "share-bar").is_some());
+        assert_eq!(browser.bounds(cx, "share-instead").is_some(), switchable);
+    }
 }

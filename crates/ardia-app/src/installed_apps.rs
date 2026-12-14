@@ -73,9 +73,13 @@ impl AppCoordinator {
         installed_app_matching(&folder, &page.url, Instant::now())
     }
 
-    pub(crate) fn open_installed_app(&self, app: &InstalledApp) -> bool {
+    pub(crate) fn open_installed_app(
+        &self,
+        app: &InstalledApp,
+        failed: impl FnOnce(&AppCoordinator) + 'static,
+    ) -> bool {
         let path = app.path.to_string_lossy().to_string();
-        self.open_file_path(&path)
+        self.open_file_path_or(&path, failed)
     }
 }
 

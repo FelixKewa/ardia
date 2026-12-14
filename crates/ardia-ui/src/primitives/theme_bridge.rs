@@ -417,6 +417,23 @@ fn mean_grain(treatment: &WindowTreatment) -> Option<AxialFill> {
 }
 
 pub fn themed_fill(treatment: &WindowTreatment, size: [f32; 2], panel: Rgba) -> ThemedFill {
+    themed_fill_layers(treatment, size, panel, true)
+}
+
+pub fn themed_fill_without_grain(
+    treatment: &WindowTreatment,
+    size: [f32; 2],
+    panel: Rgba,
+) -> ThemedFill {
+    themed_fill_layers(treatment, size, panel, false)
+}
+
+fn themed_fill_layers(
+    treatment: &WindowTreatment,
+    size: [f32; 2],
+    panel: Rgba,
+    include_mean_grain: bool,
+) -> ThemedFill {
     let under = over(rgba(treatment.base_tint), panel);
     let gradients = backdrop_gradients(treatment, size);
     let layers = match (&treatment.custom, gradients.base) {
@@ -458,7 +475,7 @@ pub fn themed_fill(treatment: &WindowTreatment, size: [f32; 2], panel: Rgba) -> 
             base_layer
                 .into_iter()
                 .chain(overlay_layer)
-                .chain(mean_grain(treatment))
+                .chain(include_mean_grain.then(|| mean_grain(treatment)).flatten())
                 .collect()
         }
         _ => {

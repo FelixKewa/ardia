@@ -8,14 +8,12 @@ use ardia_state::{TabId, WindowId};
 use ardia_theme::motion::CubicBezier;
 use gpui::{AnyElement, IntoElement, Styled, canvas};
 
-use crate::sidebar::strip_layout::{EDGE_FADE, TabWidths};
+use crate::sidebar::strip_layout::TabWidths;
 
 pub const SLIDE: Duration = Duration::from_millis(200);
 pub const APPEAR: Duration = Duration::from_millis(170);
 pub const GHOST_FADE: Duration = Duration::from_millis(140);
 pub const TOGGLE: Duration = Duration::from_millis(180);
-pub const TUCK_FADE: Duration = Duration::from_millis(120);
-pub const EDGE_FADE_FLOOR: f32 = 0.25;
 pub const EDGE_FADE_ONSET: f32 = 24.0;
 
 pub fn slide_ease(t: f32) -> f32 {
@@ -102,7 +100,7 @@ pub struct StripMotion {
     pub placed: HashMap<String, HashMap<String, (f32, f32)>>,
     pub chip_widths: HashMap<String, Toggle>,
     pub slid_at: Option<Instant>,
-    pub drawn_xs: HashMap<String, f32>,
+    pub drawn_bounds: HashMap<String, (f32, f32)>,
     pub slides: HashMap<String, Slide>,
     pub appears: HashMap<String, Instant>,
     pub ghosts: Vec<Ghost>,
@@ -146,20 +144,20 @@ pub struct Was {
 }
 
 #[derive(Debug, Default, PartialEq)]
-pub struct Plan {
-    pub moved: Vec<String>,
-    pub appeared: Vec<String>,
-    pub closed: Vec<String>,
-    pub stepped: bool,
+struct Plan {
+    moved: Vec<String>,
+    appeared: Vec<String>,
+    closed: Vec<(String, f32, f32)>,
+    stepped: bool,
 }
 
-pub struct Before<'a> {
-    pub xs: &'a HashMap<String, (f32, f32)>,
-    pub was: &'a HashMap<String, Was>,
-    pub tabs: &'a TabMap,
-}
-
-pub fn plan(before: Before, after: &[Shot], tabs: &TabMap, viewport: (f32, f32)) -> Plan {
+fn plan(
+    before: &StripMotion,
+    after: &[Shot],
+    tabs: &TabMap,
+    viewport: (f32, f32),
+    now: Instant,
+) -> Plan {
     let seen = |x: f32, w: f32| x + w > viewport.0 - 48.0 && x < viewport.1 + 48.0;
     let gone = |t: &TabId| !tabs.contains_key(t);
     let new = |t: &TabId| !before.tabs.contains_key(t);
@@ -220,7 +218,10 @@ pub fn plan(before: Before, after: &[Shot], tabs: &TabMap, viewport: (f32, f32))
         .collect();
     let closed = closed
         .into_iter()
-        .filter(|k| before.xs.get(k).is_some_and(|(x, w)| seen(*x, *w)))
+        .filter_map(|key| {
+            let (x, width) = before.shown_bounds(&key, now);
+            seen(x, width).then_some((key, x, width))
+        })
         .collect();
     Plan {
         moved,
@@ -231,6 +232,15 @@ pub fn plan(before: Before, after: &[Shot], tabs: &TabMap, viewport: (f32, f32))
 }
 
 impl StripMotion {
+    fn shown_bounds(&self, key: &str, now: Instant) -> (f32, f32) {
+        let (x, width) = self
+            .drawn_bounds
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| self.xs[key]);
+        (x + self.offset(key, now), width)
+    }
+
     pub fn advance(
         &mut self,
         shots: Vec<Shot>,
@@ -248,16 +258,7 @@ impl StripMotion {
             self.appears.clear();
             self.ghosts.clear();
         } else {
-            let plan = plan(
-                Before {
-                    xs: &self.xs,
-                    was: &self.was,
-                    tabs: &self.tabs,
-                },
-                &shots,
-                tabs,
-                viewport,
-            );
+            let plan = plan(self, &shots, tabs, viewport, now);
             if plan != Plan::default() && self.slides.values().any(|s| !s.done(now)) {
                 ardia_telemetry::counts::count("tab_strip_motion_interrupts");
             }
@@ -271,8 +272,7 @@ impl StripMotion {
                 let Some(new) = shots.iter().find(|s| s.key == key) else {
                     continue;
                 };
-                let old = self.drawn_xs.get(&key).copied().unwrap_or(self.xs[&key].0);
-                let shown = old + self.slides.get(&key).map_or(0.0, |s| s.offset(now));
+                let (shown, _) = self.shown_bounds(&key, now);
                 self.slides.insert(
                     key,
                     Slide {
@@ -286,11 +286,10 @@ impl StripMotion {
                 self.appears.insert(key, now);
             }
             ardia_telemetry::counts::add("tab_strip_close_motions", plan.closed.len() as u64);
-            for key in plan.closed {
-                let (x, width) = self.xs[&key];
+            for (key, x, width) in plan.closed {
                 if let Some((title, favicon)) = self.last.get(&key).cloned() {
                     self.ghosts.push(Ghost {
-                        key: key.clone(),
+                        key,
                         x,
                         width,
                         title,
@@ -455,12 +454,6 @@ pub fn edge_strength(scroll: f32, viewport: f32, content: f32) -> (f32, f32) {
         (scroll / EDGE_FADE_ONSET).clamp(0.0, 1.0),
         ((last - scroll) / EDGE_FADE_ONSET).clamp(0.0, 1.0),
     )
-}
-
-pub fn edge_mask_at(x: f32, width: f32, strength: (f32, f32)) -> f32 {
-    let from_left = (1.0 - x / EDGE_FADE).clamp(0.0, 1.0) * strength.0;
-    let from_right = (1.0 - (width - x) / EDGE_FADE).clamp(0.0, 1.0) * strength.1;
-    1.0 - (1.0 - EDGE_FADE_FLOOR) * (from_left + from_right).min(1.0)
 }
 
 pub fn frame_driver(running: bool) -> AnyElement {
@@ -771,8 +764,35 @@ mod tests {
         assert_eq!(edge_strength(0.0, 500.0, 500.0), (0.0, 0.0));
         let s = edge_strength(100.0, 500.0, 1000.0);
         assert_eq!(s, (1.0, 1.0));
-        assert!((edge_mask_at(0.0, 500.0, s) - EDGE_FADE_FLOOR).abs() < 1e-6);
-        assert_eq!(edge_mask_at(250.0, 500.0, s), 1.0);
+    }
+
+    fn shots(ids: &[&str]) -> Vec<Shot> {
+        ids.iter()
+            .enumerate()
+            .map(|(i, k)| shot(k, i as f32 * 177.0))
+            .collect()
+    }
+
+    #[test]
+    fn interrupted_close_clips_the_fade_at_the_sliding_position() {
+        let start = Instant::now();
+        for (elapsed, left, expected) in [
+            (SLIDE / 4, 0.0, None),
+            (SLIDE / 4, 410.0, Some(276.5625)),
+            (SLIDE / 2, 0.0, Some(221.25)),
+            (SLIDE, 0.0, Some(177.0)),
+        ] {
+            let mut m = StripMotion::default();
+            let viewport = (left, left + 220.0);
+            let mut step = |ids: &[&str], at| {
+                m.advance(shots(ids), &tabs(ids), 220.0, viewport, at, false);
+            };
+            step(&["a", "b", "c", "d", "e", "f"], start);
+            step(&["a", "c", "d", "e", "f"], start);
+            step(&["a", "d", "e", "f"], start + elapsed);
+            let fade = m.ghosts.iter().find(|g| g.key == "c");
+            assert_eq!(fade.map(|g| g.x), expected, "{elapsed:?} at {left}");
+        }
     }
 
     #[test]
@@ -781,12 +801,7 @@ mod tests {
         let now = Instant::now();
         let mut m = StripMotion::default();
         let step = |m: &mut StripMotion, ids: &[&str], at: Instant| {
-            let shots = ids
-                .iter()
-                .enumerate()
-                .map(|(i, k)| shot(k, i as f32 * 177.0))
-                .collect();
-            m.advance(shots, &tabs(ids), 900.0, (0.0, 900.0), at, false);
+            m.advance(shots(ids), &tabs(ids), 900.0, (0.0, 900.0), at, false);
         };
         step(&mut m, &["a", "b", "c", "d"], now);
         step(&mut m, &["a", "c", "d"], now);

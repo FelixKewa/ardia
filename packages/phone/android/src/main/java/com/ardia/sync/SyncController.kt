@@ -292,9 +292,10 @@ class SyncController(
         }
     }
 
-    fun selectProfile(profileSyncId: String?) = submit {
+    fun selectProfile(profileSyncId: String?, sequence: Int? = null) = submit {
+        if (sequence != null && sequence < state.value.selectionSequence) return@submit
         device.selectedProfileId = profileSyncId
-        publish()
+        publish(sequence)
     }
 
     fun check(phrase: String): PhraseCheck = SyncJoin.check(phrase)
@@ -399,13 +400,13 @@ class SyncController(
         }
     }
 
-    private fun publish() {
+    private fun publish(selectionSequence: Int? = null) {
         val current = device
         val fresh = current.snapshot
         val selected = current.selectedProfileId
         val skippedOversized = current.skippedOversized
         synchronized(lock) {
-            base = current.toSyncState(selected, skippedOversized, timers)
+            base = current.toSyncState(selected, skippedOversized, timers, selectionSequence ?: base.selectionSequence)
             mutableSnapshot.value = fresh
             emit()
         }

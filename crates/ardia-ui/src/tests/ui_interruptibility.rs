@@ -7,7 +7,7 @@ use gpui::{
     point, px,
 };
 
-use super::support::Browser;
+use super::support::{Browser, swipe_event};
 use crate::msg::Msg;
 use crate::popovers::closing::SitePanelMotion;
 use crate::popovers::toast::{ToastHold, ToastStack, toast_pose_now};
@@ -62,19 +62,6 @@ fn step_ms(cx: &mut TestAppContext, browser: &Browser, millis: u64) {
     cx.executor().advance_clock(Duration::from_millis(millis));
     cx.run_until_parked();
     browser.redraw(cx);
-}
-
-fn swipe_event(
-    at: gpui::Point<gpui::Pixels>,
-    dx: f32,
-    phase: gpui::ScrollPhase,
-) -> gpui::ScrollEvent {
-    gpui::ScrollEvent {
-        position: at,
-        delta: gpui::ScrollDelta::Pixels(point(px(dx), px(0.))),
-        gesture_phase: phase,
-        ..gpui::ScrollEvent::default()
-    }
 }
 
 fn two_profile_browser(cx: &mut TestAppContext) -> (Browser, TabId, ProfileId, ProfileId) {
@@ -498,10 +485,9 @@ fn sidebar_scroll_interrupt_still_runs_the_hover_card_leave_hook(cx: &mut TestAp
     );
     browser.redraw(cx);
     assert_eq!(left.get(), 1, "the leave hook runs exactly once");
-    assert!(
-        hover_card::kept_for(browser.window.as_str())
-            .iter()
-            .all(|(name, count)| *name != "hover_card::PENDING_LEAVES" || *count == 0)
+    assert_eq!(
+        crate::window::forget::kept_named(browser.window.as_str(), "hover_card::PENDING_LEAVES"),
+        0
     );
 }
 
