@@ -657,7 +657,7 @@ globalThis.fetch = (input, options) => {
       return { folder, frozen: JSON.parse(readFileSync(join(folder, 'plan.json'))) };
     };
     return {
-      work, token, credential, realGit, isolated, git, engineCommit, engineKeys, personal, feedHead, newestPublished, unpublished, personalRepository, upstreamRepository,
+      commit, engineFiles, work, token, credential, realGit, isolated, git, engineCommit, engineKeys, personal, feedHead, newestPublished, unpublished, personalRepository, upstreamRepository,
       requests, releaseBodies, releases, apiCalls, hooks, calls, pipeline, printed: () => printed, bare, revision, signedFor, planned, described, feed, controller, close,
     };
   } catch (error) {
@@ -712,6 +712,25 @@ test('prepare and publish authenticate every GitHub git call, as a throttled hos
     assert.deepEqual([capped.candidate === capped.personal, capped.upstream], [true, newestPublished]);
     const reached = await planned('reached', { PERSONAL_UPSTREAM: fourth });
     assert.equal(reached.upstream, fourth);
+  } finally {
+    fixture.close();
+  }
+});
+
+test('an upstream merge that conflicts fails the plan in red, names the files and changes nothing', async () => {
+  const fixture = await githubFixture();
+  const { commit, engineFiles, engineKeys, git, personal, feedHead, upstreamRepository, revision } = fixture;
+  try {
+    git('checkout', '--quiet', 'upstream');
+    engineFiles(engineKeys[3], [engineKeys[0], engineKeys[1], engineKeys[3]]);
+    const clash = commit('personal', 'upstream rewrote this file');
+    git('push', '--quiet', upstreamRepository, 'upstream:main');
+    const output = await fixture.pipeline.fails('prepare', join(fixture.work, 'clash'));
+    const named = `Upstream ${clash.slice(0, 12)} conflicts with ${config.branch} in 1 file(s): personal. Merge it into ${config.branch} by hand and push; no source branch, release or feed changed.`;
+    assert.ok(output.includes(`::error title=Upstream merge needs a hand merge::${named}`), output);
+    assert.equal(revision(`refs/heads/${config.branch}`), personal);
+    assert.equal(revision('refs/heads/personal-updates'), feedHead);
+    assert.equal(revision('refs/tags/personal-1002'), null);
   } finally {
     fixture.close();
   }
