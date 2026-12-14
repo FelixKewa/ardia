@@ -314,6 +314,7 @@ jobs:
     if: inputs.dry_run != true
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    environment: personal-publish
     permissions:
       contents: write
     steps:
@@ -342,6 +343,7 @@ jobs:
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
+          PERSONAL_PUBLISH_DEPLOY_KEY: ${{ secrets.PERSONAL_PUBLISH_DEPLOY_KEY }}
         run: node scripts/personal/pipeline.mjs publish "$RUNNER_TEMP/signed" "$RUNNER_TEMP/plan" "$RUNNER_TEMP/proof/update-proof.json"
   retry:
     needs: [plan, build, gate, sign, proof, publish]
