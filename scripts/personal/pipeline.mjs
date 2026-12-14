@@ -130,8 +130,12 @@ async function prepare(folder) {
     console.log(`Upstream target ${upstream.slice(0, 12)} has its engine ${target.key.slice(0, 12)} published; ${target.newerSkipped} newer upstream commit(s) without one are left out.`);
     try { git(source, ['merge', '--no-ff', '--no-edit', upstream]); }
     catch (error) {
-      if (git(source, ['diff', '--name-only', '--diff-filter=U'])) return skip('Upstream merge needs review. No source branch, release or feed changed.');
-      throw error;
+      const conflicted = git(source, ['diff', '--name-only', '--diff-filter=U']).split('\n').filter(Boolean);
+      if (!conflicted.length) throw error;
+      const message = `Upstream ${upstream.slice(0, 12)} conflicts with ${sourceBranch} in ${conflicted.length} file(s): ${conflicted.join(', ')}. Merge it into ${sourceBranch} by hand and push; no source branch, release or feed changed.`;
+      console.log(`::error title=Upstream merge needs a hand merge::${message}`);
+      summary(message);
+      throw new Error(message, { cause: error });
     }
   } else summary(target.held ? 'This run was told to merge no upstream commit.' : target.ahead ? `Upstream is ${target.ahead} commit(s) ahead, but none has its exact engine published, so nothing is merged.` : 'The source already contains every upstream commit this run may merge.');
   if (git(source, ['status', '--porcelain'])) throw new Error('The candidate merge is not clean. Conflicts require review.');
