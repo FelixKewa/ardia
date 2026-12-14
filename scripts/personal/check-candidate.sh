@@ -20,4 +20,5 @@ expect_tests -p ardia-app --lib webkit::page::tests
 expect_tests -p ardia-webkit --lib page::tests
 expect_tests -p ardia-app --lib updater
 expect_tests -p ardia-ui --lib settings_webkit_extensions
+expect_tests -p ardia-ui --lib full_screen_sidebar
 expect_tests -p ardia-app --test webkit_extensions
