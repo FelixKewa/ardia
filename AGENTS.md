@@ -18,6 +18,20 @@ stress tests on his Mac. Fix the problem, run only the one test that covers the 
 This overrides every line in this file or its guides that asks for a full suite, a matrix or a final full pass. When more
 evidence seems necessary, ask Felix first.
 
+Compiling on Felix's Mac (2026-12-15): recompiling heats his Mac, so Rust work there stays small and one at a time.
+- Cargo is capped at 4 parallel jobs (`~/.cargo/config.toml`: `[build] jobs = 4`), and `~/.config/ardia/owner-mac` gives
+  `scripts/agent/locked`'s cargo slots 4 and 2 jobs. Never raise them with `-j`, `CARGO_BUILD_JOBS`, `AC_CARGO_BUILD_SLOTS`
+  or by removing the marker.
+- One compile at a time on the whole Mac: when `pgrep -x cargo` shows one running, wait for it (with a deadline) instead of
+  starting another, and never run two of your own in parallel.
+- Prefer `cargo check -p <crate>` for the crates you changed. Compile tests only for the one test that covers the change:
+  no `--all-targets`, clippy, `--release` or app builds there; CI runs those.
+- Reuse the target folder that is already warm. A fresh `CARGO_TARGET_DIR` or a new worktree's `target/` recompiles every
+  crate, because sccache keys on the path.
+
+This overrides every line in this file or its guides that asks for parallel builds, per-agent target folders, or local
+clippy and test passes.
+
 ## Knowledge & Anti-Scatter Rule
 
 - **Everything that helps any contributor or agent belongs in this repo**, never in private scratch files or local agent memory:
