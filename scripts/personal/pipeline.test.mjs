@@ -413,7 +413,7 @@ test('the plan job reads the signing environment with a read-only workflow token
   assert.match(step, /run: node scripts\/personal\/pipeline\.mjs prepare /);
   assert.equal(jobs.plan.match(/GH_TOKEN|github\.token/g).length, 2);
   assert.doesNotMatch(jobs.plan, /secrets\.|environment:|: write|write-all/);
-  assert.deepEqual(Object.keys(jobs).filter(name => /GH_TOKEN|github\.token/.test(jobs[name])), ['plan', 'publish', 'retry']);
+  assert.deepEqual(Object.keys(jobs).filter(name => /GH_TOKEN|github\.token/.test(jobs[name])), ['plan', 'publish']);
 });
 
 test('release assets upload with the declared length GitHub requires and a wrong digest is refused', async () => {
@@ -862,36 +862,40 @@ test('a nightly whose Mac jobs GitHub dropped for lack of runners is re-run, and
   await assert.rejects(retryDropped('48825242729', fake({ path: '.github/workflows/personal-proof.yml', jobs, notes: {} }).options), /not the personal nightly on main/);
   await assert.rejects(retryDropped('48825242729', fake({ branch: 'codex/gpui-kimchi', jobs, notes: {} }).options), /not the personal nightly on main/);
   for (const bad of ['', '12', '0123456', '48825242729; rm -rf /', '4882524272900000']) await assert.rejects(retryDropped(bad, fake({ jobs, notes: {} }).options), /is not a workflow run id/, bad);
+
+  const alreadyRetried = fake({ attempt: 4, jobs, notes: { 2: dropped } });
+  assert.equal(await retryDropped('48825242729', { ...alreadyRetried.options, attempt: '3' }), 'nothing', 'an attempt that was already retried is left alone');
+  assert.ok(!reran(alreadyRetried.calls));
+  const latest = fake({ jobs, notes: { 2: dropped } });
+  assert.equal(await retryDropped('48825242729', { ...latest.options, attempt: '3' }), 'retried');
+  assert.ok(reran(latest.calls));
+  for (const bad of ['0', '-1', '3; rm -rf /', '12345', '']) await assert.rejects(retryDropped('48825242729', { ...fake({ jobs, notes: {} }).options, attempt: bad }), /is not a run attempt/, bad);
 });
 
-test('the nightly hands only runner drops to the retry workflow, which can re-run nothing but the nightly', () => {
+test('a finished nightly with runner drops goes to the retry workflow, which can re-run nothing but the nightly', () => {
   const read = name => readFileSync(new URL(`../../.github/workflows/${name}`, import.meta.url), 'utf8');
   const nightly = read('personal-nightly.yml');
   const retry = read('personal-retry.yml');
   const jobs = Object.fromEntries([...nightly.split('\njobs:\n')[1].matchAll(/^  ([a-z]+):\n([\s\S]*?)(?=^  [a-z]+:\n|$(?![\s\S]))/gm)].map(match => [match[1], match[2]]));
-  assert.deepEqual(Object.keys(jobs), ['plan', 'build', 'gate', 'sign', 'proof', 'publish', 'retry']);
-  assert.match(jobs.retry, /^    needs: \[plan, build, gate, sign, proof, publish\]$/m);
-  assert.match(jobs.retry, /^    if: always\(\) && needs\.plan\.outputs\.ready == 'true' && \(contains\(needs\.\*\.result, 'cancelled'\) \|\| contains\(needs\.\*\.result, 'failure'\)\)$/m);
-  assert.match(jobs.retry, /^    runs-on: ubuntu-latest$/m);
-  assert.match(jobs.retry, /^    permissions:\n      actions: write\n    steps:$/m);
-  assert.equal(jobs.retry.split(/^      - /m).length - 1, 1);
-  assert.match(jobs.retry, /^        run: gh workflow run personal-retry\.yml --repo "\$GITHUB_REPOSITORY" --ref main -f run="\$GITHUB_RUN_ID"$/m);
-  assert.doesNotMatch(jobs.retry, /secrets\.|environment:|contents: write|uses: |\$\{\{ inputs\./);
-  for (const name of ['plan', 'build', 'gate', 'sign', 'proof', 'publish']) assert.doesNotMatch(jobs[name], /actions: write/, name);
+  assert.deepEqual(Object.keys(jobs), ['plan', 'build', 'gate', 'sign', 'proof', 'publish']);
+  for (const name of Object.keys(jobs)) assert.doesNotMatch(jobs[name], /actions: write|personal-retry/, name);
+  assert.match(nightly, /^name: Ardia Personal nightly\n/);
   assert.match(nightly.split('\njobs:\n')[0], /\n  schedule:\n    - cron: '17 17 \* \* \*'\n/);
 
   const head = retry.split('\njobs:\n')[0];
-  assert.match(head, /^on:\n  workflow_dispatch:\n    inputs:\n      run:\n        description: [^\n]+\n        type: string\n        required: true\n\npermissions:\n  contents: read\n/m);
-  assert.deepEqual(head.match(/^on:\n(?:  [a-z_]+:\n)/m)[0], 'on:\n  workflow_dispatch:\n');
+  assert.match(head, /^on:\n  workflow_run:\n    workflows: \[Ardia Personal nightly\]\n    types: \[completed\]\n  workflow_dispatch:\n    inputs:\n      run:\n        description: [^\n]+\n        type: string\n        required: true\n\npermissions:\n  contents: read\n/m);
   const job = retry.split('\njobs:\n')[1];
-  assert.match(job, /^    if: github\.repository == 'FelixKewa\/ardia' && github\.ref == 'refs\/heads\/main'$/m);
+  assert.match(job, /^    if: github\.repository == 'FelixKewa\/ardia' && github\.ref == 'refs\/heads\/main' && \(github\.event_name == 'workflow_dispatch' \|\| github\.event\.workflow_run\.conclusion == 'failure'\)$/m);
   assert.match(job, /^    runs-on: ubuntu-latest$/m);
   assert.match(job, /^    permissions:\n      contents: read\n      actions: write$/m);
-  assert.doesNotMatch(retry, /secrets\.|environment:|contents: write|write-all|continue-on-error|schedule:|workflow_run|pull_request|gh release|git push/);
+  assert.doesNotMatch(retry, /secrets\.|environment:|contents: write|write-all|continue-on-error|schedule:|pull_request|gh release|git push/);
   const steps = job.split(/^      - /m).slice(1).map(step => step.trimEnd());
-  assert.match(steps[0], /RETRY_RUN: \$\{\{ inputs\.run \}\}\n        run: '\[\[ "\$RETRY_RUN" =~ \^\[1-9\]\[0-9\]\{5,14\}\$ \]\]'$/);
-  assert.match(steps.at(-1), /run: node scripts\/personal\/retry-dropped\.mjs "\$RETRY_RUN"$/);
-  for (const step of steps) assert.doesNotMatch(step.split(/^ {8}run: /m).slice(1).join('\n'), /\$\{\{ inputs\./, 'inputs reach shell only through env');
+  const eventEnv = /^ {10}RETRY_RUN: \$\{\{ inputs\.run \|\| github\.event\.workflow_run\.id \}\}\n {10}RETRY_ATTEMPT: \$\{\{ github\.event\.workflow_run\.run_attempt \}\}\n {8}run: /m;
+  assert.match(steps[0], eventEnv);
+  assert.match(steps[0], /run: '\[\[ "\$RETRY_RUN" =~ \^\[1-9\]\[0-9\]\{5,14\}\$ && \( -z "\$RETRY_ATTEMPT" \|\| "\$RETRY_ATTEMPT" =~ \^\[1-9\]\[0-9\]\{0,3\}\$ \) \]\]'$/);
+  assert.match(steps.at(-1), eventEnv);
+  assert.match(steps.at(-1), /run: node scripts\/personal\/retry-dropped\.mjs "\$RETRY_RUN" \$\{RETRY_ATTEMPT:\+"\$RETRY_ATTEMPT"\}$/);
+  for (const step of steps) assert.doesNotMatch(step.split(/^ {8}run: /m).slice(1).join('\n'), /\$\{\{/, 'event values reach the shell only through env');
   const pinned = text => [...text.matchAll(/uses: ([\w./-]+@[0-9a-f]{40})$/gm)].map(match => match[1]);
   assert.ok(pinned(retry).every(action => pinned(nightly).includes(action)) && retry.match(/uses: /g).length === pinned(retry).length);
   const listed = JSON.parse(readFileSync(new URL('./controller-files.json', import.meta.url), 'utf8'));
