@@ -139,6 +139,7 @@ test('the candidate tests run in their own macOS job that must pass before signi
     'expect_tests -p ardia-webkit --lib page::tests',
     'expect_tests -p ardia-app --lib updater',
     'expect_tests -p ardia-ui --lib settings_webkit_extensions',
+    'expect_tests -p ardia-ui --lib full_screen_sidebar',
     'expect_tests -p ardia-app --test webkit_extensions',
   ]);
 });
@@ -153,7 +154,7 @@ test('each candidate test line needs a test that ran and none ignored', { skip: 
     };
     const passed = result(3, 0);
     assert.equal(passed.status, 0, passed.stdout + passed.stderr);
-    assert.equal(passed.stdout.match(/^check-candidate: cargo test/gm).length, 8);
+    assert.equal(passed.stdout.match(/^check-candidate: cargo test/gm).length, 9);
     for (const [lines, status] of [[['ok the extension loads', '12 passed, 0 failed'], 0], [['skipped: WebKit extensions need macOS 15.4'], 1], [['0 passed, 0 failed'], 1], [['restore: 2 passed, 0 failed'], 1]]) {
       writeFileSync(join(work, 'bin/cargo'), `#!/bin/sh\nprintf '%s\\n' ${lines.map(line => `'${line}'`).join(' ')} >&2\n`, { mode: 0o700 });
       assert.equal(spawnSync('bash', [fileURLToPath(new URL('./check-candidate.sh', import.meta.url)), work], { timeout: 60000, env: { PATH: `${join(work, 'bin')}:${process.env.PATH}` } }).status, status, lines.join(' | '));
