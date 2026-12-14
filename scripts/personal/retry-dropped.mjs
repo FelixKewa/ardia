@@ -25,8 +25,16 @@ export async function droppedForRunners(job, { call = api, wait = pause, noteTri
 }
 
 export async function retryDropped(run, options = {}) {
-  const { call = api, log = console.log } = options;
+  const { call = api, log = console.log, attempt } = options;
   if (!/^[1-9][0-9]{5,14}$/.test(String(run))) throw new Error(`${JSON.stringify(String(run))} is not a workflow run id.`);
+  if (attempt !== undefined && !/^[1-9][0-9]{0,3}$/.test(String(attempt))) throw new Error(`${JSON.stringify(String(attempt))} is not a run attempt.`);
+  if (attempt !== undefined) {
+    const current = await call(`actions/runs/${run}`);
+    if (current.run_attempt > Number(attempt)) {
+      log(`Run ${run} is already on attempt ${current.run_attempt}, so attempt ${attempt} needs no retry.`);
+      return 'nothing';
+    }
+  }
   const found = await settledRun(run, options);
   if (found.path !== nightlyPath || found.head_branch !== 'main') throw new Error(`Run ${run} is ${found.path} on ${found.head_branch}, not the personal nightly on main.`);
   if (found.status !== 'completed') {
@@ -60,7 +68,7 @@ export async function retryDropped(run, options = {}) {
 
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   try {
-    const outcome = await retryDropped(process.argv[2]);
+    const outcome = await retryDropped(process.argv[2], process.argv[3] === undefined ? {} : { attempt: process.argv[3] });
     if (outcome === 'unsettled' || outcome === 'exhausted') process.exitCode = 1;
   } catch (error) {
     console.log(`::error title=Retry refused::${String(error.message).replace(/[\r\n]+/g, ' ')}`);
