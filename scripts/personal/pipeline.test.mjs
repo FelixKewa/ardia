@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { api, uploadAsset } from './pipeline.mjs';
+import { api, deployKeyGit, githubKnownHosts, uploadAsset } from './pipeline.mjs';
 import { maxAttempts, nightlyPath, retryDropped } from './retry-dropped.mjs';
 import { assertPublishable, buildFloor, entitlementsKept, hasPublishedEngine, installedKind, nextBuild, runsExactEngine, upstreamLimit, validatePlan, validateRelease, verifySignedFeed } from './release-policy.mjs';
 
@@ -101,7 +101,13 @@ test('workflow keeps signing and publication on separate workers with immutable 
   assert.match(jobs.plan, /PERSONAL_NIGHTLY_ENABLED/);
   assert.match(jobs.sign, /environment: personal-signing/);
   assert.equal((jobs.sign.match(/secrets\./g) ?? []).length, 3);
-  for (const name of ['plan', 'build', 'gate', 'proof', 'publish']) assert.doesNotMatch(jobs[name], /secrets\.|environment: personal-signing/);
+  for (const name of ['plan', 'build', 'gate', 'proof']) assert.doesNotMatch(jobs[name], /secrets\.|environment:/);
+  assert.doesNotMatch(jobs.publish, /environment: personal-signing/);
+  assert.match(jobs.publish, /^    environment: personal-publish$/m);
+  assert.deepEqual(jobs.publish.match(/secrets\.[A-Z_]+/g), ['secrets.PERSONAL_PUBLISH_DEPLOY_KEY']);
+  assert.match(jobs.publish, /^          PERSONAL_PUBLISH_DEPLOY_KEY: \$\{\{ secrets\.PERSONAL_PUBLISH_DEPLOY_KEY \}\}\n        run: node scripts\/personal\/pipeline\.mjs publish /m);
+  assert.equal(source.split('PERSONAL_PUBLISH_DEPLOY_KEY').length - 1, 2, 'only the publish step sees the deploy key');
+  assert.equal(source.split('personal-publish\n').length - 1, 1);
   for (const name of ['plan', 'build', 'gate', 'sign', 'proof']) assert.doesNotMatch(jobs[name], /contents: write/);
   assert.match(jobs.publish, /contents: write/);
   assert.doesNotMatch(jobs.sign + jobs.publish, /materialize|check-candidate|webkit-smoke|npm |pnpm |uses: \.\//);
@@ -130,6 +136,7 @@ test('the candidate tests run in their own macOS job that must pass before signi
     'expect_tests -p ardia-app --lib webkit::extensions',
     'expect_tests -p ardia-app --lib personal',
     'expect_tests -p ardia-app --lib webkit::page::tests',
+    'expect_tests -p ardia-webkit --lib page::tests',
     'expect_tests -p ardia-app --lib updater',
     'expect_tests -p ardia-ui --lib settings_webkit_extensions',
     'expect_tests -p ardia-app --test webkit_extensions',
@@ -146,7 +153,7 @@ test('each candidate test line needs a test that ran and none ignored', { skip: 
     };
     const passed = result(3, 0);
     assert.equal(passed.status, 0, passed.stdout + passed.stderr);
-    assert.equal(passed.stdout.match(/^check-candidate: cargo test/gm).length, 7);
+    assert.equal(passed.stdout.match(/^check-candidate: cargo test/gm).length, 8);
     for (const [lines, status] of [[['ok the extension loads', '12 passed, 0 failed'], 0], [['skipped: WebKit extensions need macOS 15.4'], 1], [['0 passed, 0 failed'], 1], [['restore: 2 passed, 0 failed'], 1]]) {
       writeFileSync(join(work, 'bin/cargo'), `#!/bin/sh\nprintf '%s\\n' ${lines.map(line => `'${line}'`).join(' ')} >&2\n`, { mode: 0o700 });
       assert.equal(spawnSync('bash', [fileURLToPath(new URL('./check-candidate.sh', import.meta.url)), work], { timeout: 60000, env: { PATH: `${join(work, 'bin')}:${process.env.PATH}` } }).status, status, lines.join(' | '));
@@ -889,4 +896,15 @@ test('the nightly hands only runner drops to the retry workflow, which can re-ru
   assert.ok(pinned(retry).every(action => pinned(nightly).includes(action)) && retry.match(/uses: /g).length === pinned(retry).length);
   const listed = JSON.parse(readFileSync(new URL('./controller-files.json', import.meta.url), 'utf8'));
   for (const file of ['.github/workflows/personal-retry.yml', 'scripts/personal/retry-dropped.mjs']) assert.ok(listed.includes(file), file);
+});
+
+test('the publish push goes through the deploy key over SSH and checks GitHub against its published host keys', () => {
+  const pushed = deployKeyGit(['push', '--atomic', 'https://github.com/FelixKewa/ardia.git', 'abc:refs/tags/personal-1008'], "/tmp/key dir/it's/id", '/tmp/hosts');
+  assert.deepEqual(pushed.args, ['push', '--atomic', 'git@github.com:FelixKewa/ardia.git', 'abc:refs/tags/personal-1008']);
+  assert.equal(pushed.env.GIT_SSH_COMMAND, "ssh -i '/tmp/key dir/it'\\''s/id' -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='/tmp/hosts' -o GlobalKnownHostsFile=/dev/null");
+  const quoted = spawnSync('sh', ['-c', `printf '%s\\n' ${pushed.env.GIT_SSH_COMMAND.slice(4)}`], { encoding: 'utf8' }).stdout.split('\n');
+  assert.equal(quoted[1], "/tmp/key dir/it's/id", 'the shell reads the key path back unchanged');
+  const ed25519 = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl';
+  assert.equal(githubKnownHosts({ ssh_keys: [ed25519, 'ssh-ed25519 AAAA\ngithub.com ssh-rsa EVIL', 'evil.example ssh-ed25519 AAAA'] }), `github.com ${ed25519}\n`);
+  for (const meta of [{}, { ssh_keys: [] }, { ssh_keys: ['not a key'] }, null]) assert.throws(() => githubKnownHosts(meta), /published no SSH host keys/);
 });

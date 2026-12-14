@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertPublishable, buildFloor, feedBranch, hasPublishedEngine, hexCommit, macApp, nextBuild, repository, sha256, sourceBranch, upstreamLimit, validatePlan, validateRelease, verifySignedFeed } from './release-policy.mjs';
@@ -19,6 +20,37 @@ const githubGit = (cwd, args) => {
   const credential = Buffer.from(`x-access-token:${process.env.GH_TOKEN}`).toString('base64');
   return git(cwd, args, { env: { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `http.${github}.extraheader`, GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${credential}` } });
 };
+const sshRemote = `git@github.com:${repository}.git`;
+const shellQuote = text => `'${String(text).replace(/'/g, `'\\''`)}'`;
+export function deployKeyGit(args, keyFile, knownHosts) {
+  return {
+    args: args.map(arg => arg === remote ? sshRemote : arg),
+    env: { GIT_SSH_COMMAND: `ssh -i ${shellQuote(keyFile)} -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${shellQuote(knownHosts)} -o GlobalKnownHostsFile=/dev/null` },
+  };
+}
+export function githubKnownHosts(meta) {
+  const keys = (Array.isArray(meta?.ssh_keys) ? meta.ssh_keys : []).filter(key => /^(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]+$/.test(key));
+  if (!keys.length) throw new Error('GitHub published no SSH host keys to check the publish push against.');
+  return keys.map(key => `github.com ${key}`).join('\n') + '\n';
+}
+async function publishGit(cwd, args) {
+  const key = process.env.PERSONAL_PUBLISH_DEPLOY_KEY;
+  if (!key) return githubGit(cwd, args);
+  const response = await fetch('https://api.github.com/meta', { headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' }, signal: AbortSignal.timeout(60000) });
+  if (!response.ok) throw new Error(`GitHub GET meta failed (${response.status}).`);
+  const knownHosts = githubKnownHosts(await response.json());
+  const folder = mkdtempSync(join(tmpdir(), 'ardia-publish-key-'));
+  try {
+    const keyFile = join(folder, 'id');
+    const hostsFile = join(folder, 'known_hosts');
+    writeFileSync(keyFile, key.endsWith('\n') ? key : `${key}\n`, { mode: 0o600 });
+    writeFileSync(hostsFile, knownHosts, { mode: 0o600 });
+    const command = deployKeyGit(args, keyFile, hostsFile);
+    return git(cwd, command.args, { env: command.env });
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
 const json = path => JSON.parse(readFileSync(path, 'utf8'));
 const save = (path, value) => writeFileSync(path, JSON.stringify(value, null, 2) + '\n');
 const summary = message => {
@@ -173,7 +205,7 @@ async function undoPublication(tag, candidate) {
   if (live) done.push(`kept ${tag} because release ${live.id} is published`);
   else if (releases) {
     try {
-      githubGit(root, ['push', `--force-with-lease=refs/tags/${tag}:${candidate}`, remote, `:refs/tags/${tag}`]);
+      await publishGit(root, ['push', `--force-with-lease=refs/tags/${tag}:${candidate}`, remote, `:refs/tags/${tag}`]);
       done.push(`deleted ${tag}`);
     } catch (error) { problems.push(`could not delete ${tag} (${reason(error)})`); }
   }
@@ -204,10 +236,10 @@ async function publish(folder, planFolder, proofFile) {
   git(root, ['fetch', join(planFolder, 'candidate.bundle'), 'personal-candidate:refs/heads/personal-release-candidate']);
   git(root, ['merge-base', '--is-ancestor', plan.personal, plan.candidate]);
   try {
-    githubGit(root, ['push', '--atomic', `--force-with-lease=refs/heads/${sourceBranch}:${plan.personal}`, remote,
+    await publishGit(root, ['push', '--atomic', `--force-with-lease=refs/heads/${sourceBranch}:${plan.personal}`, remote,
       `${plan.candidate}:refs/heads/${sourceBranch}`, `${plan.candidate}:refs/tags/${release.tag}`]);
   } catch (error) {
-    if (/refusing to allow[\s\S]*workflow|workflow[\s\S]*(?:permission|scope)/i.test(error.stderr?.toString() ?? '')) return skip('GitHub requires an owner-approved source merge for changed workflow files. Push that reviewed merge to the personal branch, then retry. Atomic publication stopped before any release or feed changed.');
+    if (/refusing to allow[\s\S]*workflow|workflow[\s\S]*(?:permission|scope)/i.test(error.stderr?.toString() ?? '')) throw new Error(`GitHub refused to push ${release.tag} because its source changes workflow files, and this push had no PERSONAL_PUBLISH_DEPLOY_KEY. Nothing was published; no release or feed changed.`);
     throw error;
   }
   try {
