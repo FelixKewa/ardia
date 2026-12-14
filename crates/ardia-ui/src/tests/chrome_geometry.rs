@@ -39,7 +39,6 @@ fn base(layout: EffectiveLayout, (width, height): (f32, f32), inset: f32) -> Lay
         page_full_screen: false,
         has_sidebar: true,
         field_hidden: false,
-        profile_indicator: false,
         window_radius: WINDOW_CORNER_RADIUS,
         window_edge_radius: WINDOW_CORNER_RADIUS,
     }

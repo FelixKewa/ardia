@@ -1,6 +1,4 @@
-use ardia_state::model::PageEngine;
-use ardia_state::windows::WindowKind;
-use ardia_state::{Action, NewTab, ProfileId, TabId};
+use ardia_state::{Action, NewTab, TabId};
 use gpui::{App, Window};
 
 use crate::host_data::ExtensionItem;
@@ -38,17 +36,20 @@ pub fn cast_source_entries(c: &Chrome, tab: &TabId) -> Vec<MenuEntry> {
     ]
 }
 
-pub const MANAGE_WEBKIT: &str = "Manage WebKit Extensions…";
-
-fn listed_entries(c: &Chrome, items: &[&ExtensionItem]) -> Vec<MenuEntry> {
+pub fn overflow_entries(c: &Chrome) -> Vec<MenuEntry> {
+    if let Some(entries) = crate::personal::webkit_menus::overflow_entries(c) {
+        return entries;
+    }
+    let list = c.host.extensions(&c.window.id);
+    let enabled = list.menu();
     let tab = c.active.map(|tab| tab.id.clone());
-    items
+    let listed: Vec<MenuEntry> = enabled
         .iter()
         .map(|item| {
             let mut row = MenuItem::new(format!("extension:{}", item.id), item.name.clone())
                 .icon(Icon::PuzzleExtension);
             row.image = item.icon.clone();
-            row.trailing_icon = (item.pinned && !item.webkit).then_some(Icon::PinFill);
+            row.trailing_icon = item.pinned.then_some(Icon::PinFill);
             match &tab {
                 Some(tab) => row
                     .msg(Msg::Extension {
@@ -59,40 +60,7 @@ fn listed_entries(c: &Chrome, items: &[&ExtensionItem]) -> Vec<MenuEntry> {
                 None => row.enabled(false).entry(),
             }
         })
-        .collect()
-}
-
-fn webkit_profile<'a>(c: &Chrome<'a>) -> Option<&'a ProfileId> {
-    c.active
-        .filter(|tab| {
-            ardia_state::engines::tab_engine(c.state, tab.id.as_str()) == PageEngine::Webkit
-        })
-        .map(|tab| &tab.profile_id)
-}
-
-fn webkit_entries(c: &Chrome, profile: &ProfileId) -> Vec<MenuEntry> {
-    if c.window.kind == WindowKind::Incognito || profile.is_incognito() {
-        return Vec::new();
-    }
-    let list = c.host.extensions(&c.window.id);
-    let loaded: Vec<&ExtensionItem> = list.menu().into_iter().filter(|item| item.webkit).collect();
-    sections(vec![
-        listed_entries(c, &loaded),
-        vec![
-            MenuItem::new("manage", MANAGE_WEBKIT)
-                .symbol("puzzlepiece.extension")
-                .msg(Msg::ProfileSettings(profile.clone()))
-                .entry(),
-        ],
-    ])
-}
-
-pub fn overflow_entries(c: &Chrome) -> Vec<MenuEntry> {
-    if let Some(profile) = webkit_profile(c) {
-        return webkit_entries(c, profile);
-    }
-    let list = c.host.extensions(&c.window.id);
-    let listed = listed_entries(c, &list.menu());
+        .collect();
     sections(vec![
         listed,
         vec![
@@ -141,7 +109,7 @@ pub fn extension_entries(c: &Chrome, extension: &str) -> Vec<MenuEntry> {
         return Vec::new();
     };
     if item.webkit {
-        return webkit_profile(c).map_or_else(Vec::new, |profile| webkit_entries(c, profile));
+        return crate::personal::webkit_menus::overflow_entries(c).unwrap_or_default();
     }
     let mut first = Vec::new();
     if let Some(options) = item.options_url.clone().filter(|_| item.enabled) {

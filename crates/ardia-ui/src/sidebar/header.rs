@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use crate::scale::px;
-use ardia_state::BrowserState;
-use ardia_state::windows::{BrowserWindow, Popover, WindowKind};
+use ardia_state::windows::{Popover, WindowKind};
 use ardia_theme::layout::{lights, sidebar};
 use gpui::{
     AnyElement, App, Element, FontWeight, GlobalElementId, InspectorElementId, LayoutId,
@@ -86,7 +85,9 @@ pub fn indicator_shape(room: f32, text_width: f32, wanted: bool) -> IndicatorSha
 }
 
 pub fn downloads_in_footer(c: &Chrome) -> bool {
-    c.layout.sidebar_shows_address() || c.layout.header_collapsed || header_actions_crowded(c)
+    c.layout.sidebar_shows_address()
+        || crate::personal::collapsed_header::is_collapsed(c.layout)
+        || header_actions_crowded(c)
 }
 
 fn header_menu_room(c: &Chrome) -> f32 {
@@ -423,11 +424,6 @@ pub fn indicator_wanted(c: &Chrome) -> bool {
         crate::content::toolbar::IncognitoCuePlacement::SidebarHeader
             | crate::content::toolbar::IncognitoCuePlacement::TabStrip
     ) || (c.window.kind != WindowKind::Incognito && c.state.profile_order.len() >= 2)
-}
-
-pub fn indicator_in_header(state: &BrowserState, window: &BrowserWindow) -> bool {
-    !ardia_theme::theme_look::hides("profile")
-        && (window.kind == WindowKind::Incognito || state.profile_order.len() >= 2)
 }
 
 pub fn profile_indicator(c: &Chrome, room: f32) -> AnyElement {
@@ -874,7 +870,7 @@ pub fn header(c: &Chrome) -> AnyElement {
             })
             .into_any_element();
     }
-    if c.layout.header_collapsed {
+    if crate::personal::collapsed_header::is_collapsed(c.layout) {
         return base.into_any_element();
     }
     let profile_shown = !ardia_theme::theme_look::hides("profile");

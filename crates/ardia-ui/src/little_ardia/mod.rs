@@ -1369,7 +1369,6 @@ impl LittleArdiaWindowView {
             page_full_screen: false,
             has_sidebar: false,
             field_hidden: false,
-            profile_indicator: false,
             window_radius,
             window_edge_radius: window_corner.current,
         });

@@ -4421,12 +4421,11 @@ impl BrowserWindowView {
             field_hidden: self.state.minimalism_in(id)
                 || ardia_theme::theme_look::hides("addressField")
                 || ardia_theme::theme_look::address_field_bottom(),
-            profile_indicator: self.state.window(id).is_some_and(|window| {
-                crate::sidebar::header::indicator_in_header(&self.state, window)
-            }),
             window_radius: corner.windowed,
             window_edge_radius: corner.current,
         });
+        let computed =
+            crate::personal::collapsed_header::apply(computed, self.has_sidebar(), &self.state, id);
         self.layout = Some(computed);
         computed
     }
