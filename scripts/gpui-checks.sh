@@ -37,7 +37,7 @@ export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null
 . "$repo/scripts/lib/runtime-shaders.sh"
 refuse_old_copy "$0"
 cd "$repo"
-all_crates=(ardia-app ardia-app-host ardia-state ardia-sync-merge ardia-omnibox ardia-content-rules ardia-engine ardia-ui ardia-theme ardia-telemetry ardia-profile ardia-shell ardia-import-readers ardia-fs ardia-sync ardia-webkit)
+all_crates=(ardia-app ardia-app-host ardia-state ardia-sync-merge ardia-sync-protocol ardia-omnibox ardia-content-rules ardia-engine ardia-ui ardia-theme ardia-telemetry ardia-profile ardia-shell ardia-import-readers ardia-fs ardia-sync ardia-webkit)
 rust_inputs=(crates third_party/gpui Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml clippy.toml)
 
 package_flags() {
@@ -294,7 +294,9 @@ if not scripts:
     sys.exit("gpui-checks: cargo reported no build script for ardia-app, so the translation shim can't be checked")
 if not all("translate_shim" in message.get("cfgs", []) for message in scripts):
     sys.exit("gpui-checks: ardia-app built without the translation shim (swiftc failed in crates/ardia-app/build.rs), so page translation would be off")
-print("==> the translation shim is built and linked")
+if not all("popover_shim" in message.get("cfgs", []) for message in scripts):
+    sys.exit("gpui-checks: ardia-app built without the native popovers (swiftc failed in crates/ardia-app/build.rs), so they would fall back to the built-in panels")
+print("==> the translation shim and the native popovers are built and linked")
 PY
         else
           cargo test --locked --no-run "${flags[@]}"

@@ -13,7 +13,7 @@ use ardia_omnibox::suggest::{
 };
 use ardia_omnibox::url::{InputKind as InnerKind, classify, resolve_input};
 use ardia_omnibox::{Millis, TabId};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::cancel::CancelToken;
 use crate::core::Inner;
@@ -186,7 +186,8 @@ impl Default for Pending {
 pub(crate) struct OmniboxState {
     config: RwLock<Config>,
     bangs: RwLock<Option<Arc<Bangs>>>,
-    index: Mutex<Option<Arc<IncrementalIndex>>>,
+    index: RwLock<Option<IncrementalIndex>>,
+    build_lock: Mutex<()>,
     pending: Mutex<Pending>,
     scheduled: AtomicBool,
     closed: AtomicBool,
@@ -206,12 +207,18 @@ impl OmniboxState {
                 switch_to_open_tab: true,
             }),
             bangs: RwLock::new(None),
-            index: Mutex::new(None),
+            index: RwLock::new(None),
+            build_lock: Mutex::new(()),
             pending: Mutex::new(Pending::Rebuild),
             scheduled: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             core: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn engines(&self) -> (Vec<SearchEngine>, SearchEngine) {
+        let config = self.config.read();
+        (config.engines.clone(), config.engine.clone())
     }
 
     pub(crate) fn attach(&self, core: &Arc<Inner>) {
@@ -244,14 +251,25 @@ impl OmniboxState {
 
     pub(crate) fn release(&self) {
         *self.pending.lock() = Pending::Rebuild;
-        if let Some(mut slot) = self.index.try_lock() {
+        if let Some(mut slot) = self.index.try_write() {
             *slot = None;
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock_build(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.build_lock.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn index_is(&self, other: &IncrementalIndex) -> bool {
+        self.index.read().as_ref() == Some(other)
+    }
+
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        *self.index.lock() = None;
+        let _build = self.build_lock.lock();
+        *self.index.write() = None;
     }
 
     fn schedule(&self) {
@@ -266,7 +284,7 @@ impl OmniboxState {
         }
         let worker_core = Arc::clone(&core);
         if !core.worker.spawn(move || {
-            let _ = current_index(&worker_core);
+            let _ = refresh_index(&worker_core);
         }) {
             self.scheduled.store(false, Ordering::Release);
         }
@@ -309,7 +327,7 @@ fn page_row(row: &HistoryRow) -> PageRow<'_> {
     }
 }
 
-fn build_index(inner: &Inner) -> CoreResult<IncrementalIndex> {
+pub(crate) fn build_index(inner: &Inner) -> CoreResult<IncrementalIndex> {
     let history = inner.store.history_summary(INDEXED_HISTORY)?;
     let marks = inner.store.bookmark_urls(INDEXED_BOOKMARKS)?;
     Ok(IncrementalIndex::build(
@@ -324,37 +342,76 @@ fn build_index(inner: &Inner) -> CoreResult<IncrementalIndex> {
     ))
 }
 
-fn patched_index(
-    inner: &Inner,
-    mut index: Arc<IncrementalIndex>,
-    urls: &[String],
-) -> CoreResult<Arc<IncrementalIndex>> {
-    let limit = usize::try_from(INDEXED_HISTORY).unwrap_or(usize::MAX);
-    let patched = Arc::make_mut(&mut index);
-    for url in urls {
-        let row = inner.store.history_summary_of(url)?;
-        if !patched.update_history(url, row.as_ref().map(page_row), limit) {
-            return Ok(Arc::new(build_index(inner)?));
-        }
-    }
-    Ok(index)
+type IndexSlot<'a> = RwLockWriteGuard<'a, Option<IncrementalIndex>>;
+
+fn installed(inner: &Inner, index: IncrementalIndex) -> IndexSlot<'_> {
+    let mut slot = inner.omnibox.index.write();
+    *slot = Some(index);
+    slot
 }
 
-pub(crate) fn current_index(inner: &Inner) -> CoreResult<Arc<IncrementalIndex>> {
+fn patched<'a>(inner: &'a Inner, urls: &[String]) -> CoreResult<IndexSlot<'a>> {
+    let rows = urls
+        .iter()
+        .map(|url| Ok((url.as_str(), inner.store.history_summary_of(url)?)))
+        .collect::<CoreResult<Vec<_>>>()?;
+    let limit = usize::try_from(INDEXED_HISTORY).unwrap_or(usize::MAX);
+    let mut slot = inner.omnibox.index.write();
+    if let Some(index) = slot.as_mut()
+        && rows
+            .iter()
+            .all(|(url, row)| index.update_history(url, row.as_ref().map(page_row), limit))
+    {
+        return Ok(slot);
+    }
+    drop(slot);
+    Ok(installed(inner, build_index(inner)?))
+}
+
+fn refreshed(inner: &Inner) -> CoreResult<RwLockReadGuard<'_, Option<IncrementalIndex>>> {
     let state = &inner.omnibox;
-    let mut slot = state.index.lock();
+    let _build = state.build_lock.lock();
     state.scheduled.store(false, Ordering::Release);
     if state.closed.load(Ordering::Acquire) {
         return Err(CoreError::Closed);
     }
     let pending = std::mem::take(&mut *state.pending.lock());
-    let index = match (slot.take(), pending) {
-        (Some(index), Pending::Pages(urls)) if urls.is_empty() => index,
-        (Some(index), Pending::Pages(urls)) => patched_index(inner, index, &urls)?,
-        _ => Arc::new(build_index(inner)?),
+    let warm = state.index.read().is_some();
+    let slot = match pending {
+        Pending::Pages(urls) if warm => patched(inner, &urls),
+        _ => build_index(inner).map(|index| installed(inner, index)),
     };
-    *slot = Some(Arc::clone(&index));
-    Ok(index)
+    let slot = match slot {
+        Ok(slot) => slot,
+        Err(error) => {
+            *state.index.write() = None;
+            *state.pending.lock() = Pending::Rebuild;
+            return Err(error);
+        }
+    };
+    if state.closed.load(Ordering::Acquire) {
+        return Err(CoreError::Closed);
+    }
+    Ok(RwLockWriteGuard::downgrade(slot))
+}
+
+pub(crate) fn refresh_index(inner: &Inner) -> CoreResult<()> {
+    refreshed(inner).map(drop)
+}
+
+fn with_index<R>(inner: &Inner, read: impl FnOnce(&IncrementalIndex) -> R) -> CoreResult<R> {
+    let state = &inner.omnibox;
+    if state.closed.load(Ordering::Acquire) {
+        return Err(CoreError::Closed);
+    }
+    {
+        let slot = state.index.read();
+        if let Some(index) = slot.as_ref() {
+            return Ok(read(index));
+        }
+    }
+    let slot = refreshed(inner)?;
+    slot.as_ref().map(read).ok_or(CoreError::Closed)
 }
 
 #[uniffi::export]
@@ -474,6 +531,21 @@ impl Omnibox {
         Ok(etag)
     }
 
+    #[must_use]
+    pub fn suggest_warm(&self, query: String, options: SuggestOptions) -> Option<SuggestResult> {
+        let state = &self.inner.omnibox;
+        if state.closed.load(Ordering::Acquire) || self.inner.worker.ensure_open().is_err() {
+            return None;
+        }
+        let slot = state.index.try_read()?;
+        let Some(index) = slot.as_ref() else {
+            drop(slot);
+            state.schedule();
+            return None;
+        };
+        Some(suggest_with_index(&self.inner, &query, &options, index))
+    }
+
     pub async fn suggest(
         &self,
         query: String,
@@ -484,43 +556,24 @@ impl Omnibox {
         self.inner
             .worker
             .run_cancellable(cancel, move |token| {
-                suggest_now(&inner, &query, &options, token)
+                with_index(&inner, |index| {
+                    if token.is_cancelled() {
+                        return Err(CoreError::Cancelled);
+                    }
+                    Ok(suggest_with_index(&inner, &query, &options, index))
+                })?
             })
             .await
     }
 }
 
-fn suggest_now(
+fn suggest_with_index(
     inner: &Inner,
     query: &str,
     options: &SuggestOptions,
-    token: &CancelToken,
-) -> CoreResult<SuggestResult> {
+    index: &IncrementalIndex,
+) -> SuggestResult {
     let query = clamp_text(query, LONGEST_QUERY);
-    let index = current_index(inner)?;
-    if token.is_cancelled() {
-        return Err(CoreError::Cancelled);
-    }
-    let snapshot = inner.store.snapshot();
-    let ids: Vec<TabId> = snapshot
-        .open
-        .iter()
-        .chain(snapshot.privates.iter())
-        .map(|tab| TabId::new(&tab.id))
-        .collect();
-    let tabs: Vec<OpenTabRow<'_>> = snapshot
-        .open
-        .iter()
-        .chain(snapshot.privates.iter())
-        .zip(ids.iter())
-        .map(|(tab, id)| OpenTabRow {
-            id,
-            url: &tab.url,
-            title: &tab.title,
-            custom_title: None,
-            favicon: tab.favicon_url.as_deref(),
-        })
-        .collect();
     let bangs = inner.omnibox.bangs();
     let config = inner.omnibox.config.read();
     let current_tab = options.current_tab_id.as_deref().map(TabId::new);
@@ -531,13 +584,11 @@ fn suggest_now(
         .take(MOST_REMOTE)
         .map(|site| (site.url.clone(), site.title.clone()))
         .collect();
-    let remote: Vec<String> = options
+    let remote = options
         .remote
         .queries
-        .iter()
-        .take(MOST_REMOTE)
-        .cloned()
-        .collect();
+        .get(..MOST_REMOTE)
+        .unwrap_or(&options.remote.queries);
     let mut inner_options = InnerOptions::new(&config.engine, Millis::from(options.now_ms));
     inner_options.limit = usize::try_from(options.limit.clamp(1, MOST_SUGGESTIONS)).unwrap_or(8);
     inner_options.website_first = config.website_first;
@@ -545,12 +596,33 @@ fn suggest_now(
     inner_options.prevent_inline = options.prevent_inline;
     inner_options.current_tab = current_tab.as_ref();
     inner_options.current_url = options.current_url.as_deref();
-    inner_options.remote = &remote;
+    inner_options.remote = remote;
     inner_options.remote_sites = &remote_sites;
     inner_options.bangs = Some(&bangs);
-    let result = build_suggestions(&query, &index.ranking, &tabs, &inner_options);
-    Ok(SuggestResult {
+    let result = inner.store.with_tabs(|data| {
+        let ids: Vec<TabId> = data
+            .open
+            .iter()
+            .chain(data.privates.iter())
+            .map(|tab| TabId::new(&tab.id))
+            .collect();
+        let tabs: Vec<OpenTabRow<'_>> = data
+            .open
+            .iter()
+            .chain(data.privates.iter())
+            .zip(ids.iter())
+            .map(|(tab, id)| OpenTabRow {
+                id,
+                url: &tab.url,
+                title: &tab.title,
+                custom_title: None,
+                favicon: tab.favicon_url.as_deref(),
+            })
+            .collect();
+        build_suggestions(&query, &index.ranking, &tabs, &inner_options)
+    });
+    SuggestResult {
         items: result.items.into_iter().filter_map(suggestion).collect(),
         completion: result.completion,
-    })
+    }
 }

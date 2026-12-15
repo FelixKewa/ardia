@@ -100,6 +100,7 @@ fn counter(find: &FindState, c: &Chrome, live: bool) -> Option<AnyElement> {
 }
 
 pub fn with_shortcut(title: &str, hint: Option<String>) -> SharedString {
+    let title = crate::i18n::tr(title);
     match hint {
         Some(hint) if !hint.is_empty() => SharedString::from(format!("{title} ({hint})")),
         _ => SharedString::from(title.to_owned()),
@@ -610,7 +611,7 @@ pub fn find_bar(
     .flex_col()
     .overflow_hidden()
     .text_color(p.text)
-    .child(rows)
+    .child(crate::chrome_surfaces::find(c, pane.tab, rows))
     .with_animation(
         SharedString::from(format!("find-bar-appear:{}", pane.tab)),
         Animation::new(FIND_APPEAR)

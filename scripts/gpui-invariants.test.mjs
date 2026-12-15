@@ -343,7 +343,7 @@ test("the wall-clock pattern catches sleeps, elapsed reads and Instant::now", ()
 });
 
 test("the tour, onboarding and top-strip motion tests step the motion clock instead of the wall clock", () => {
-  const paths = [`${ui}/onboarding/tour.rs`, `${ui}/tests/tool_tour.rs`, `${ui}/tests/onboarding_swipe.rs`, `${ui}/tests/pinned_folder_minus.rs`, `${ui}/tests/strip_modes.rs`];
+  const paths = [`${ui}/onboarding/tour.rs`, `${ui}/tests/tool_tour.rs`, `${ui}/tests/onboarding_swipe.rs`, `${ui}/tests/pinned_folder_minus.rs`, `${ui}/tests/split_pane_replace.rs`, `${ui}/tests/strip_modes.rs`];
   const offenders = paths.filter((path) => wallClock.test(withoutComments(read(path))));
   assert.deepEqual(offenders, [], "use motion_clock::step_by_hand and motion_clock::advance so a loaded machine cannot move the card between a click's aim and its press");
 });
@@ -579,16 +579,15 @@ const siteLetterCallers = (source) => {
     .filter((name, at, all) => all.indexOf(name) === at);
 };
 const siteLetterOwners = {
-  [`${ui}/sidebar/tile_letters.rs`]: ["site_letter_of"],
-  [`${ui}/shell_widgets/tab_faces.rs`]: ["tile_element"],
+  [`${ui}/sidebar/tile_letters.rs`]: ["pinned_site_letter"],
 };
 
-test("a Top App's letter names its pinned site through site_letter_of, never the tab's current address", () => {
+test("a Top App's letter names its pinned site through pinned_site_letter, never the tab's current address", () => {
   const offenders = rust(ui).flatMap((path) =>
     siteLetterCallers(read(path))
       .filter((name) => !(siteLetterOwners[path] ?? []).includes(name))
       .map((name) => `${path}::${name}`));
-  assert.deepEqual(offenders, [], "draw a tab's tile letter with tile_letters::tile_letters_of or site_letter_of so a tile sent to a sign-in site keeps its pinned site's letter (#8648)");
+  assert.deepEqual(offenders, [], "draw a tab's tile letter with tile_letters::tile_letters_of or pinned_site_letter so a tile sent to a sign-in site keeps its pinned site's letter (#8648)");
   assert.deepEqual(Object.entries(siteLetterOwners).flatMap(([path, names]) =>
     names.filter((name) => !siteLetterCallers(read(path)).includes(name)).map((name) => `${path}::${name}`)), [], "remove unused site letter owners");
 });
@@ -1303,6 +1302,97 @@ test("unknown thresholds and disabled or missing Clippy lints fail the wiring ch
   assert.deepEqual(unwiredClippyKeys(keys.map((key) => `${key} = 1`).join("\n"), manifest), keys);
 });
 
+const ratchetedClippyLints = ["too_many_arguments", "missing_safety_doc"];
+
+function clippySuppressionCounts(source, lints = ratchetedClippyLints) {
+  const code = maskLiterals(production(source));
+  const counts = Object.fromEntries(lints.map((lint) => [lint, 0]));
+  for (const match of code.matchAll(/#!?\[/g)) {
+    let depth = 0;
+    let at = match.index + match[0].length - 1;
+    for (; at < code.length; at++) {
+      if (code[at] === "[") depth++;
+      else if (code[at] === "]" && --depth === 0) break;
+    }
+    const body = code.slice(match.index + match[0].length, at);
+    for (const call of body.matchAll(/\b(?:allow|expect)\s*\(/g)) {
+      const list = expressionAt(body, call.index + call[0].length - 1);
+      for (const lint of lints) {
+        counts[lint] += list.match(new RegExp(String.raw`\bclippy\s*::\s*${lint}\b`, "g"))?.length ?? 0;
+      }
+    }
+  }
+  return counts;
+}
+
+function checkClippySuppressions(paths, ceilings, source = read) {
+  const testRoots = [];
+  const candidates = [];
+  for (const path of paths) {
+    if (/^crates\/ardia-mobile(?:[-/]|$)/.test(path)) continue;
+    if (/\/(?:tests|race_lab|fixtures)\/|[/_]tests?\.rs$/.test(path)) continue;
+    const text = source(path);
+    if (/^\s*#!\[cfg\(test\)\]/.test(text)) continue;
+    const uncommented = withoutComments(text);
+    testRoots.push(...outOfLineTestRoots(path, uncommented, maskLiterals(uncommented)));
+    candidates.push({ path, text });
+  }
+  const violations = [];
+  for (const { path, text } of candidates) {
+    if (testRoots.some((root) => path === `${root}.rs` || path.startsWith(`${root}/`))) continue;
+    const counts = clippySuppressionCounts(text);
+    for (const lint of ratchetedClippyLints) {
+      const allowed = ceilings[lint]?.[path] ?? 0;
+      if (counts[lint] > allowed) {
+        violations.push(`${path} clippy::${lint} ${counts[lint]} exceeds ${allowed}`);
+      }
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    "refactor long parameter lists into typed structs instead of adding clippy::too_many_arguments or clippy::missing_safety_doc suppressions",
+  );
+}
+
+test("desktop crates never add clippy::too_many_arguments or clippy::missing_safety_doc suppressions", () => {
+  const paths = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "crates/*.rs"], { cwd: root, encoding: "utf8" })
+    .split("\0").filter(Boolean).sort();
+  checkClippySuppressions(paths, baseline.clippySuppressions);
+});
+
+test("the Clippy suppression ratchet rejects new allows, expects and cfg_attr suppressions while ignoring tests and literals", () => {
+  const path = "crates/demo/src/lib.rs";
+  const empty = { too_many_arguments: {}, missing_safety_doc: {} };
+  const check = (text, ceilings = empty) => checkClippySuppressions([path], ceilings, () => text);
+  check("fn clean(a: i32) {}\n");
+  check('const S: &str = "#[allow(clippy::too_many_arguments)]";\n#[cfg(test)]\nmod tests {\n    #[allow(clippy::too_many_arguments)]\n    fn t() {}\n}\n');
+  checkClippySuppressions(
+    [path, "crates/demo/src/suite.rs"],
+    empty,
+    (file) => file === path ? "#[cfg(test)]\nmod suite;\n" : "#[allow(clippy::too_many_arguments)]\nfn t() {}\n",
+  );
+  checkClippySuppressions(
+    ["crates/ardia-mobile/src/lib.rs"],
+    empty,
+    () => "#[allow(clippy::too_many_arguments)]\nfn m() {}\n",
+  );
+  assert.throws(() => check("#[allow(clippy::too_many_arguments)]\nfn f() {}\n"), /clippy::too_many_arguments 1 exceeds 0/);
+  assert.throws(() => check("#[expect(clippy::too_many_arguments)]\nfn f() {}\n"), /clippy::too_many_arguments 1 exceeds 0/);
+  assert.throws(
+    () => check('#[cfg_attr(target_os = "macos", allow(dead_code, clippy::too_many_arguments))]\nfn f() {}\n'),
+    /clippy::too_many_arguments 1 exceeds 0/,
+  );
+  assert.throws(() => check("#![allow(non_snake_case, clippy::missing_safety_doc)]\n"), /clippy::missing_safety_doc 1 exceeds 0/);
+  const capped = { too_many_arguments: { [path]: 1 }, missing_safety_doc: {} };
+  check("#[allow(clippy::too_many_arguments)]\nfn f() {}\n", capped);
+  check("fn f() {}\n", capped);
+  assert.throws(
+    () => check("#[allow(clippy::too_many_arguments)]\nfn a() {}\n#[allow(clippy::too_many_arguments)]\nfn b() {}\n", capped),
+    /clippy::too_many_arguments 2 exceeds 1/,
+  );
+});
+
 const tracked = (...paths) => execFileSync("git", ["ls-files", "-z", "--", ...paths], { cwd: root, encoding: "utf8", maxBuffer: 1 << 30 }).split("\0").filter(Boolean);
 const wholesaleDeadCode = (text) => /#!\[\s*(?:allow|expect|cfg_attr\s*\([^\]]*?\b(?:allow|expect))\s*\([^)\]]*\bdead_code\b/.test(withoutComments(text));
 const publicItem = /^[ \t]*pub(?:\((?:crate|super)\))?\s+(?:(?:const|async|unsafe)\s+)*(?:fn|struct|enum|const|static|type|trait)\s+([A-Za-z_]\w*)/gm;
@@ -1509,34 +1599,24 @@ test("the accept rule rejects a polled listener whose accepted stream stays non-
   assert.deepEqual(nonblockingAccepts("fn serve(l: &TcpListener) {\n    l.set_nonblocking(true).unwrap();\n}\n#[cfg(test)]\nmod tests {\n    fn t(l: &TcpListener) { let _ = l.accept(); }\n}"), []);
 });
 
-const uncomposedSlots = {
-  SidebarRoot: "only embedded as a portal inside a replaced window.root (#8079)",
-  TabStripRoot: "only embedded as a portal inside a replaced window.root (#8079)",
-  ...Object.fromEntries([
-    "SidebarHeader", "SidebarPinned", "SidebarTabs", "SidebarGroupRow",
-    "TabStripTab", "TabStripLeading", "TabStripTrailing",
-    "ToolbarRoot", "ToolbarLeading", "ToolbarOmnibox", "ToolbarTrailing", "ToolbarExtensions",
-    "OmniboxPopup", "OmniboxResultRow", "OmniboxInput",
-    "ContentRoot", "ContentTopBar", "ContentBottomBar", "ContentStatusBar", "ContentSplitDivider",
-    "NewTabRoot", "MenusTab", "MenusGroup", "MenusPage", "MenusToolbar",
-  ].map((slot) => [slot, "accepted but not yet composed or reserved (#8079)"])),
-};
-
 const slotSource = (source) => maskLiterals(production(source));
 
 function composedSlots(declared, code) {
   const composed = new Set(matches(code, /\bcompose(?:_covered)?\(\s*(?:(?:crate::)?chrome_slots::)?SlotId::(\w+)/g));
-  const composesDock = fnBodies(code).some(({ body }) => matches(body, /\blet\s+(\w+)\s*=\s*(?:(?:crate::)?chrome_slots::)?SlotId::dock\(/g)
+  const bodies = fnBodies(code);
+  const composesDock = bodies.some(({ body }) => matches(body, /\blet\s+(\w+)\s*=\s*(?:(?:crate::)?chrome_slots::)?SlotId::dock\(/g)
     .some((name) => new RegExp(String.raw`\bcompose(?:_covered)?\(\s*${name}\b`).test(body)));
   if (composesDock) for (const slot of declared.filter((name) => /^Dock[A-Z]/.test(name))) composed.add(slot);
+  const routes = bodies.find(({ name }) => name === "menu_slot");
+  const placesMenu = bodies.some(({ body }) => /target\.and_then\(menu_slot\)/.test(body) && /\bcompose\(slot,/.test(body));
+  if (routes && placesMenu) for (const slot of matches(routes.body, /SlotId::(Menus\w+|ProfileSwitcher)/g)) composed.add(slot);
   return composed;
 }
 
-test("every declared chrome slot is composed where its chrome renders, or listed as not yet composed", () => {
+test("every declared chrome slot is composed where its chrome renders", () => {
   const declared = matches(block(read(`${ui}/chrome_slots.rs`), /\bslots!\s*\{([\s\S]*?)\n\}/, "the slots! list"), /^\s*(\w+)\s*=/gm);
   const composed = composedSlots(declared, rust(ui).map((path) => slotSource(read(path))).join("\n"));
-  requireParity(declared, composed, uncomposedSlots);
-  assert.deepEqual(Object.keys(uncomposedSlots).filter((slot) => !declared.includes(slot)), [], "remove uncomposedSlots entries for slots that no longer exist");
+  requireParity(declared, composed);
 });
 
 test("the chrome slot rule rejects a declared slot nothing composes", () => {
@@ -1548,6 +1628,14 @@ test("the chrome slot rule rejects a declared slot nothing composes", () => {
   assert.deepEqual([...composedSlots(declared, slotSource("fn f() { let note = \"compose(SlotId::SidebarFooter, w, None, d)\"; let raw = r#\"compose(SlotId::WindowRoot, w, None, d)\"#; }"))], []);
   assert.deepEqual([...composedSlots(declared, slotSource("fn f() { let label = \"footer\"; compose(SlotId::SidebarFooter, label, None, d) }"))], ["SidebarFooter"]);
   assert.deepEqual([...composedSlots(declared, "fn dock(edge: E) -> SlotId { SlotId::dock(edge) }\npub fn compose(slot: SlotId) -> El { compose_covered(slot, w, None, d, None) }")], []);
+});
+
+test("menu slots require a target route and a renderer that consumes it", () => {
+  const route = "fn menu_slot(target: &MenuTarget) { (SlotId::MenusTab, None) }";
+  const place = "fn placed_menu() { if let Some((slot, key)) = target.and_then(menu_slot) { compose(slot, window, key, stock) } }";
+  assert.deepEqual([...composedSlots([], route)], []);
+  assert.deepEqual([...composedSlots([], place)], []);
+  assert.deepEqual([...composedSlots([], route + place)], ["MenusTab"]);
 });
 
 const extensionTabHosts = {
@@ -1595,19 +1683,20 @@ const guardsBefore = (body, value, parts, before, joinedBy = "&&") => {
 function extensionTabHomeBreaks(sources) {
   const code = Object.fromEntries(Object.entries(sources).map(([os, text]) => [os, withoutComments(text).replace(/\s+/g, " ")]));
   const linuxCreate = hostBody(code.linux, /\bvoid CreateTab\(base::DictValue args, uint64_t parent, AppReply reply\) \{/);
-  const linuxAdopt = linuxCreate.slice(linuxCreate.indexOf("content::WebContents* offered = FindOffered(adopt);"), linuxCreate.indexOf("offers_.erase(*adopt_id);"));
+  const linuxAdopt = linuxCreate.slice(linuxCreate.indexOf("content::WebContents* offered = FindOffered(adopt);"), linuxCreate.indexOf("core_.EraseOffer(*adopt_id);"));
   const linuxStays = hostBody(code.linux, /\bbool StaysWhereOpened\(content::WebContents\* contents, uint64_t parent\) \{/);
   const linuxPlace = hostBody(code.linux, /\bbool PlaceTabInParent\(content::WebContents\* contents, uint64_t parent, const std::string& key\) \{/);
   const windowsPlace = hostBody(code.windows, /\bbool Host::PlaceTab\(content::WebContents\* contents, HWND parent\) \{/);
   const windowsCreate = hostBody(code.windows, /\bvoid Host::CreateTab\(base::DictValue args, HWND parent, Reply reply\) \{/);
   const windowsAdopt = windowsCreate.slice(windowsCreate.indexOf("existing = FindOffered(adopt);"), windowsCreate.indexOf("std::string profile_name"));
+  const windowsBinding = windowsAdopt.split('result.Set("tab", TabState::TabIdOf(existing));');
   const macAdopt = hostBody(code.mac, /- \(ArdiaCoreAdoption\)adoptTab:\(ArdiaCoreTab\*\)tab \{/);
   const macCanAdopt = hostBody(code.mac, /- \(ArdiaCoreAdoption\)canAdoptTab:\(ArdiaCoreTab\*\)tab \{/);
   const macStrip = hostBody(code.macStrip, /\bvoid WindowHost::OnTabStripModelChanged\([^)]*\) \{/);
   const rules = {
     "linux: an offered tab first stays where it opened": /\bif \( ?!StaysWhereOpened\(offered, parent\) && !PlaceTabInParent\(offered, parent, key\) ?\)/.test(linuxAdopt),
     "linux: an adopted offer keeps the id Chromium gave it":
-      /^content::WebContents\* offered = FindOffered\(adopt\);.*\btabs_\[key\] = offered; .*result\.Set\("tab", AppTabObserver::TabIdOf\(offered\)\);/.test(linuxAdopt + linuxCreate.slice(linuxCreate.indexOf("offers_.erase(*adopt_id);"), linuxCreate.indexOf("reply.SendDict", linuxCreate.indexOf("offers_.erase(*adopt_id);")))),
+      /^content::WebContents\* offered = FindOffered\(adopt\);.*\bcore_\.SetTab\(key, offered\); .*result\.Set\("tab", AppTabObserver::TabIdOf\(offered\)\);/.test(linuxAdopt + linuxCreate.slice(linuxCreate.indexOf("core_.EraseOffer(*adopt_id);"), linuxCreate.indexOf("reply.SendDict", linuxCreate.indexOf("core_.EraseOffer(*adopt_id);")))),
     "linux: StaysWhereOpened keeps a tab only in a hosted Browser of its window and profile":
       guardsBefore(linuxStays, "false", ["found == hosted_.end()", "found->second.parent != parent", "found->second.profile != Profile::FromBrowserContext(contents->GetBrowserContext())"], "GetTabStripModel()", "||"),
     "linux: PlaceTabInParent leaves a tab already in its window and profile's Browser":
@@ -1615,7 +1704,8 @@ function extensionTabHomeBreaks(sources) {
     "windows: PlaceTab leaves a tab already in its window and profile's Browser":
       guardsBefore(windowsPlace, "true", ["current->second.parent == parent", "current->second.profile == profile"], "BrowserFor(parent, profile)"),
     "windows: an adopted offer keeps the id Chromium gave it":
-      /^existing = FindOffered\(adopt\);.*\btabs_\[key\] = existing; .*\bif \(!PlaceTab\(existing, parent\)\).*result\.Set\("tab", TabState::IdOf\(existing\)\);/.test(windowsAdopt),
+      windowsBinding.length === 2 && windowsBinding[0].startsWith("existing = FindOffered(adopt);") &&
+      windowsBinding[0].includes("core_.SetTab(key, existing);") && windowsBinding[0].includes("if (!PlaceTab(existing, parent))"),
     "windows: PlaceTab never moves a tab into the Browser it lives in":
       guardsBefore(windowsPlace, "true", ["from == target"], "MoveTab(contents, from, target)"),
     "macos: adoptTab never moves a tab out of the Browser it lives in":
@@ -1634,7 +1724,9 @@ const extensionTabReverts = [
   ["linux", "linux: StaysWhereOpened keeps a tab only in a hosted Browser of its window and profile", /found->second\.parent != parent \|\|\s*/],
   ["linux", "linux: PlaceTabInParent leaves a tab already in its window and profile's Browser", /current->second\.parent == parent &&\s*\(current->second\.owner_key == key \|\| \(bound && bound->key\(\) == key\)\)/, "current->second.owner_key == key"],
   ["windows", "windows: PlaceTab leaves a tab already in its window and profile's Browser", /current->second\.parent == parent &&\s*/],
-  ["windows", "windows: an adopted offer keeps the id Chromium gave it", /result\.Set\("tab", TabState::IdOf\(existing\)\);(\s*std::move\(reply\)\.Run\(std::move\(result\)\);\s*return;\s*\}\s*std::string profile_name)/, 'result.Set("tab", 0);$1'],
+  ["windows", "windows: an adopted offer keeps the id Chromium gave it", /core_\.SetTab\(key, existing\);/],
+  ["windows", "windows: an adopted offer keeps the id Chromium gave it", /!PlaceTab\(existing, parent\)/, "false"],
+  ["windows", "windows: an adopted offer keeps the id Chromium gave it", /result\.Set\("tab", TabState::TabIdOf\(existing\)\);(\s*std::move\(reply\)\.Run\(std::move\(result\)\);\s*return;\s*\}\s*std::string profile_name)/, 'result.Set("tab", 0);$1'],
   ["windows", "windows: PlaceTab never moves a tab into the Browser it lives in", /if \(from == target\) \{\s*return true;\s*\}\s*/],
   ["mac", "macos: adoptTab never moves a tab out of the Browser it lives in", /if \(from == to\) \{\s*return ArdiaCoreAdoptionAdopted;\s*\}\s*/],
   ["mac", "macos: canAdoptTab accepts a tab already in its window's Browser for its profile", /if \(_host->ExistingBrowserFor\(profile\) == from\) \{\s*return ArdiaCoreAdoptionAdopted;\s*\}\s*/],
@@ -1652,6 +1744,10 @@ test("the extension tab home rule rejects every guard it targets when that guard
     assert.match(sources[os], guard, `the ${rule} guard moved; update its revert`);
     assert.deepEqual(extensionTabHomeBreaks({ ...sources, [os]: sources[os].replace(guard, replacement) }), [rule]);
   }
+  const bind = "core_.SetTab(key, existing);";
+  const afterPlacement = sources.windows.replace(bind, "").replace('result.Set("tab", TabState::TabIdOf(existing));', (result) => bind + " " + result);
+  assert.notEqual(afterPlacement, sources.windows);
+  assert.deepEqual(extensionTabHomeBreaks({ ...sources, windows: afterPlacement }), []);
   const either = sources.windows.replace(/current->second\.parent == parent &&/, "current->second.parent == parent ||");
   assert.deepEqual(extensionTabHomeBreaks({ ...sources, windows: either }), ["windows: PlaceTab leaves a tab already in its window and profile's Browser"]);
   const bothKeys = sources.linux.replace(/current->second\.owner_key == key \|\| \(bound && bound->key\(\) == key\)/, "current->second.owner_key == key && (bound && bound->key() == key)");
@@ -1787,4 +1883,43 @@ test("the window app id rule rejects a hardcoded, missing or bundle app id", () 
   assert.deepEqual(unclassedWindows(titled("        app_id: Some(crate::window::WindowClass::Main.app_id()),\n")), []);
   assert.deepEqual(unclassedWindows(titled("        app_id: Some(spec.class.app_id()),\n")), []);
   assert.deepEqual(unclassedWindows("fn pill() -> WindowOptions {\n    WindowOptions {\n        titlebar: None,\n        ..WindowOptions::default()\n    }\n}\n"), []);
+});
+
+function occludingHoverCardBodies(source) {
+  const code = maskLiterals(production(source));
+  return [...code.matchAll(/\b(?:glass_panel|popover)\s*\(|\.\s*occlude\s*\(/g)].map((m) => m[0].replace(/\s+/g, ""));
+}
+
+test("hover card bodies never occlude the hover_card shell that dismisses them on leave", () => {
+  const groupPanel = read(`${ui}/sidebar/group_list/panel.rs`);
+  assert.deepEqual(
+    occludingHoverCardBodies(groupPanel),
+    [],
+    "GroupPanel renders inside hover_card::card_shell, so an inner .occlude() or glass_panel() blocks card_hover and leaves the collapsed folder preview stuck on screen (#9302); use hover_glass_panel",
+  );
+  assert.match(
+    production(groupPanel),
+    /\bhover_glass_panel\s*\(/,
+    "GroupPanel renders its glass/fallback shell through hover_glass_panel",
+  );
+  const bodies = [
+    { path: `${ui}/media/mini_player.rs`, fn: "hover_player" },
+    { path: `${ui}/live/views.rs`, fn: "calendar_card" },
+  ];
+  for (const { path, fn } of bodies) {
+    const body = fnBodies(maskLiterals(production(read(path)))).find(({ name }) => name === fn)?.body;
+    assert.ok(body, `expected ${fn} in ${path}`);
+    assert.deepEqual(
+      occludingHoverCardBodies(body),
+      [],
+      `${path}#${fn} renders inside hover_card::card_for and must not occlude its parent's card_hover`,
+    );
+  }
+});
+
+test("the hover card occlusion rule rejects glass_panel, popover and .occlude inside a hover card body", () => {
+  assert.deepEqual(occludingHoverCardBodies('glass_panel("group-panel", p.glass, r, &p)'), ["glass_panel("]);
+  assert.deepEqual(occludingHoverCardBodies('popover("p", p.glass, w, &p)'), ["popover("]);
+  assert.deepEqual(occludingHoverCardBodies('div().occlude()'), [".occlude("]);
+  assert.deepEqual(occludingHoverCardBodies('hover_glass_panel("group-panel", p.glass, r, &p)'), []);
 });

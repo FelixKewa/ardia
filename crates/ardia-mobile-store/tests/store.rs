@@ -77,6 +77,26 @@ fn archive_inactive_tabs_defaults_to_one_day() {
 }
 
 #[test]
+fn explicit_default_setting_choice_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = open_store(dir.path());
+        store
+            .set_setting(SettingKey::AppLinks, &SettingValue::Text("app".into()))
+            .unwrap();
+        store.close().unwrap();
+    }
+    let store = open_store(dir.path());
+    let entry = store
+        .all_settings()
+        .into_iter()
+        .find(|(key, _, _)| *key == SettingKey::AppLinks)
+        .unwrap();
+    assert_eq!(entry.1, SettingValue::Text("app".into()));
+    assert!(entry.2);
+}
+
+#[test]
 fn private_tabs_and_visits_never_reach_disk() {
     let dir = tempfile::tempdir().unwrap();
     {
@@ -215,11 +235,25 @@ fn expo_db(path: &Path) {
          INSERT INTO visits VALUES (2, 'file:///etc/passwd', 'nope', 41, NULL, 'typed');
          INSERT INTO preferences VALUES ('browsing.swipeNavigation', 'edges');
          INSERT INTO preferences VALUES ('tabs.autoArchiveInterval', 'day');
+         INSERT INTO preferences VALUES ('settings.materialYou', 'true');
          INSERT INTO preferences VALUES ('unknown.key', 'x');
          PRAGMA user_version = 2;",
     )
     .unwrap();
+    for preference in EXPO_LOOK {
+        conn.execute("INSERT INTO preferences VALUES (?1, ?2)", preference)
+            .unwrap();
+    }
 }
+
+const EXPO_THEME: &str = r#"{"stops":[{"color":{"r":0.8,"g":0.2,"b":0.3,"a":1},"x":0.2,"y":0.4},{"color":{"r":0.1,"g":0.3,"b":0.8,"a":1},"x":0.7,"y":0.6}],"intensity":0.6,"grain":0,"texture":"grain","translucency":1,"mode":"auto"}"#;
+
+const EXPO_LOOK: [[&str; 2]; 4] = [
+    ["settings.interfaceStyle", "classic"],
+    ["settings.color", "custom"],
+    ["settings.customTheme", EXPO_THEME],
+    ["settings.presetThemes", "{}"],
+];
 
 #[test]
 fn the_expo_database_imports_once_and_is_never_deleted() {
@@ -248,6 +282,25 @@ fn the_expo_database_imports_once_and_is_never_deleted() {
     assert_eq!(
         store.setting(SettingKey::AutoArchiveInterval),
         SettingValue::Text("day".into())
+    );
+    assert_eq!(
+        store.setting(SettingKey::MaterialYou),
+        SettingValue::Bool(true)
+    );
+    assert_eq!(
+        store.setting(SettingKey::InterfaceStyle),
+        SettingValue::Text("classic".into())
+    );
+    assert_eq!(
+        store.setting(SettingKey::Color),
+        SettingValue::Text("custom".into())
+    );
+    let SettingValue::Text(theme) = store.setting(SettingKey::CustomTheme) else {
+        panic!("expected the Expo theme");
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&theme).unwrap(),
+        serde_json::from_str::<serde_json::Value>(EXPO_THEME).unwrap()
     );
     assert_eq!(
         store.import_legacy(&source, 200).unwrap(),
@@ -292,6 +345,15 @@ fn a_corrupt_or_newer_or_missing_expo_database_is_left_alone() {
         ImportOutcome::Unreadable
     );
     assert!(corrupt.exists());
+    std::fs::write(&corrupt, []).unwrap();
+    Connection::open(&corrupt)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 4; CREATE TABLE preferences(key TEXT, value TEXT);")
+        .unwrap();
+    assert!(matches!(
+        store.import_legacy(&corrupt, 2).unwrap(),
+        ImportOutcome::Imported(_)
+    ));
 
     let newer = legacy.path().join("newer.db");
     Connection::open(&newer)
@@ -562,4 +624,64 @@ fn redelivery_after_close_and_archive_clear_does_not_reopen_a_received_tab() {
     let again = open_store(dir.path());
     assert!(again.apply(action(), 4000).unwrap().opened.is_none());
     again.close().unwrap();
+}
+
+#[test]
+fn write_behind_commits_persist_after_flush_without_id_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let capture = Arc::clone(&seen);
+    let store = Store::open(
+        dir.path(),
+        true,
+        Arc::new(move |event| capture.lock().push(event)),
+    )
+    .unwrap();
+    let tab = open_tab(&store, "https://start.example/", false);
+    let first = store
+        .commit_navigation(commit(&tab, 1, "https://one.example/", ""))
+        .unwrap();
+    let id1 = first.visit_id.unwrap();
+    let amended = store
+        .commit_navigation(commit(&tab, 1, "https://one.example/final", "Final One"))
+        .unwrap();
+    assert_eq!(amended.visit_id, Some(id1));
+    let direct = store
+        .record_visit(&VisitInput {
+            url: "https://direct.example/".into(),
+            title: "Direct".into(),
+            transition: Transition::Typed,
+            space_id: None,
+            visited_ms: 2500,
+            is_private: false,
+        })
+        .unwrap()
+        .unwrap();
+    let second = store
+        .commit_navigation(commit(&tab, 2, "https://two.example/", "Two"))
+        .unwrap();
+    let id2 = second.visit_id.unwrap();
+    assert!(id1 < direct.id && direct.id < id2);
+    assert!(seen.lock().iter().any(|e| matches!(
+        e,
+        StoreEvent::HistoryChanged {
+            change: ardia_mobile_store::history::HistoryChange::Amended {
+                visit,
+                previous_url,
+            }
+        } if visit.id == id1 && visit.url == "https://one.example/final" && previous_url == "https://one.example/"
+    )));
+    store.flush().unwrap();
+    store.close().unwrap();
+    let reopened = open_store(dir.path());
+    let persisted = visits(&reopened);
+    assert_eq!(persisted.len(), 3);
+    assert!(persisted.contains(&("https://one.example/final".into(), "Final One".into())));
+    assert!(persisted.contains(&("https://direct.example/".into(), "Direct".into())));
+    assert!(persisted.contains(&("https://two.example/".into(), "Two".into())));
+    let third = reopened
+        .commit_navigation(commit(&tab, 3, "https://three.example/", "Three"))
+        .unwrap();
+    assert!(third.visit_id.unwrap() > id2);
+    reopened.close().unwrap();
 }

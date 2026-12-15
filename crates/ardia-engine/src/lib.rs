@@ -14,6 +14,7 @@ pub mod policy;
 pub mod reply;
 pub mod services;
 pub mod types;
+mod wire_engine;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -308,6 +309,8 @@ pub trait BrowserEngine {
     fn devtools_layout(&self, tab: EngineTabId, size: Size) -> EngineResult<DevToolsLayout>;
 
     fn call_service(&self, name: &str, profile_dir: &str, args_json: &str) -> Reply<Value>;
+
+    fn call_service_raw(&self, name: &str, profile_dir: &str, args_json: &str) -> Reply<Vec<u8>>;
 
     fn call_service_secret(
         &self,

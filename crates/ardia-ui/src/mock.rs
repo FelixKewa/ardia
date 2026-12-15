@@ -118,6 +118,7 @@ pub enum HostCall {
     },
     StopFinding(TabId),
     DevTools(TabId),
+    DevToolsTool(TabId, crate::host::DevToolsTool),
     DevToolsPanel(TabId, crate::host::DevToolsPanel),
     JumpToSelection(TabId),
     AppCommand {
@@ -208,6 +209,9 @@ pub enum HostCall {
         container: ardia_state::ContainerId,
     },
     ShowMenu(Vec<NativeMenuItem>),
+    ShowPopover(String),
+    UpdatePopover(String),
+    ClosePopover,
     SetDownloads {
         profiles: Vec<ProfileId>,
         folder: Option<String>,
@@ -367,6 +371,8 @@ struct Recorded {
     retiring_pages: HashMap<TabId, (usize, bool)>,
     resize_acks: HashMap<TabId, std::time::Duration>,
     devtools_layouts: HashMap<TabId, ardia_engine::DevToolsLayout>,
+    #[cfg(test)]
+    devtools_sizes: Vec<[f32; 2]>,
     page_focus_refused: std::collections::HashSet<TabId>,
     page_focus_asks: Vec<TabId>,
     pages_to_refocus: Vec<(WindowId, TabId)>,
@@ -384,9 +390,9 @@ struct Recorded {
     imports: u64,
     sync: SyncStatus,
     browsers: Option<Vec<crate::host_data::ImportBrowser>>,
-    favicons: HashMap<String, Arc<Image>>,
+    favicons: HashMap<String, Arc<gpui::RenderImage>>,
     artworks: HashMap<String, Arc<Image>>,
-    page_favicons: HashMap<String, Arc<Image>>,
+    page_favicons: HashMap<String, Arc<gpui::RenderImage>>,
     inkers: HashMap<String, crate::primitives::favicon::FaviconInker>,
     backdrop: Option<Arc<gpui::RenderImage>>,
     retired_backdrops: Vec<Arc<gpui::RenderImage>>,
@@ -410,6 +416,8 @@ struct Recorded {
     menu_pick: Option<Option<String>>,
     held_menus: Option<Vec<futures::channel::oneshot::Sender<Option<String>>>>,
     native_menu_open: bool,
+    popover_events:
+        Option<futures::channel::mpsc::UnboundedSender<crate::native_popover::PopoverEvent>>,
     prompt_answer: Option<Option<String>>,
     arc_themes: Vec<crate::host::ArcThemeChoice>,
     open_when_done: Vec<String>,
@@ -444,6 +452,7 @@ pub struct MockUiHost {
     display: Mutex<HashMap<TabId, crate::media::share::DisplayRequest>>,
     shares: Mutex<HashMap<TabId, (TabId, crate::media::share::TabShare)>>,
     unlock_refused: Mutex<bool>,
+    native_popovers: Mutex<bool>,
 }
 
 thread_local! {
@@ -730,6 +739,7 @@ impl MockUiHost {
             display: Mutex::new(HashMap::new()),
             shares: Mutex::new(HashMap::new()),
             unlock_refused: Mutex::new(false),
+            native_popovers: Mutex::new(false),
         })
     }
 
@@ -987,6 +997,11 @@ impl MockUiHost {
         };
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_devtools_sizes(&self) -> Vec<[f32; 2]> {
+        std::mem::take(&mut self.recorded.lock().devtools_sizes)
+    }
+
     pub fn set_devtools_layout(&self, tab: TabId, layout: Option<ardia_engine::DevToolsLayout>) {
         let mut recorded = self.recorded.lock();
         match layout {
@@ -1182,6 +1197,16 @@ impl MockUiHost {
         self.recorded.lock().menu_pick = pick;
     }
 
+    pub fn set_native_popovers(&self, on: bool) {
+        *self.native_popovers.lock() = on;
+    }
+
+    pub fn popover_event(&self, event: crate::native_popover::PopoverEvent) {
+        if let Some(events) = &self.recorded.lock().popover_events {
+            let _ = events.unbounded_send(event);
+        }
+    }
+
     pub fn hold_menus(&self) {
         self.recorded.lock().held_menus = Some(Vec::new());
     }
@@ -1251,7 +1276,7 @@ impl MockUiHost {
         self.recorded.lock().inkers.insert(url.to_owned(), inker);
     }
 
-    pub fn set_favicon_image(&self, url: &str, image: Arc<Image>) {
+    pub fn set_favicon_image(&self, url: &str, image: Arc<gpui::RenderImage>) {
         self.recorded.lock().favicons.insert(url.to_owned(), image);
     }
 
@@ -1259,7 +1284,7 @@ impl MockUiHost {
         self.recorded.lock().artworks.insert(url.to_owned(), image);
     }
 
-    pub fn set_page_favicon(&self, page: &str, image: Arc<Image>) {
+    pub fn set_page_favicon(&self, page: &str, image: Arc<gpui::RenderImage>) {
         self.recorded
             .lock()
             .page_favicons
@@ -1862,12 +1887,9 @@ impl UiHost for MockUiHost {
     }
 
     fn pop_out_top_app(&self, source: Arc<ardia_state::tabs::Tab>) {
-        let open = crate::host::top_app_popout(&source, source.url.clone());
-        if self.store.dispatch(open).is_ok_and(|out| out.tab.is_some()) {
-            self.act(Action::ReturnToPinnedUrl {
-                tab: source.id.clone(),
-            });
-        }
+        self.act(Action::PopOutTopApp {
+            tab: source.id.clone(),
+        });
     }
 
     fn send(&self, cmd: HostCommand) {
@@ -1916,6 +1938,7 @@ impl UiHost for MockUiHost {
                 all,
             }),
             HostCommand::StopFinding(tab) => self.record(HostCall::StopFinding(tab)),
+            HostCommand::DevToolsTool(tab, tool) => self.record(HostCall::DevToolsTool(tab, tool)),
             HostCommand::ToggleDevTools(tab) => self.record(HostCall::DevTools(tab)),
             HostCommand::ShowDevToolsPanel(tab, panel) => {
                 self.record(HostCall::DevToolsPanel(tab, panel))
@@ -2086,6 +2109,8 @@ impl UiHost for MockUiHost {
         tab_id: TabId,
         _size: [f32; 2],
     ) -> Option<ardia_engine::DevToolsLayout> {
+        #[cfg(test)]
+        self.recorded.lock().devtools_sizes.push(_size);
         self.recorded.lock().devtools_layouts.get(&tab_id).copied()
     }
 
@@ -2533,7 +2558,7 @@ impl UiHost for MockUiHost {
         crate::sync_api::answered(answer)
     }
 
-    fn favicon_image(&self, _profile: &ProfileId, url: &str) -> Option<Arc<Image>> {
+    fn favicon_image(&self, _profile: &ProfileId, url: &str) -> Option<Arc<gpui::RenderImage>> {
         self.recorded.lock().favicons.get(url).cloned()
     }
 
@@ -2570,7 +2595,7 @@ impl UiHost for MockUiHost {
         self.recorded.lock().inkers.get(url).cloned()
     }
 
-    fn page_favicon(&self, _profile: &ProfileId, url: &str) -> Option<Arc<Image>> {
+    fn page_favicon(&self, _profile: &ProfileId, url: &str) -> Option<Arc<gpui::RenderImage>> {
         self.recorded.lock().page_favicons.get(url).cloned()
     }
 
@@ -2733,6 +2758,35 @@ impl UiHost for MockUiHost {
 
     fn native_menu_open(&self) -> bool {
         self.recorded.lock().native_menu_open
+    }
+
+    fn native_popovers(&self) -> bool {
+        *self.native_popovers.lock()
+    }
+
+    fn show_popover(
+        &self,
+        json: String,
+    ) -> Option<futures::channel::mpsc::UnboundedReceiver<crate::native_popover::PopoverEvent>>
+    {
+        if !*self.native_popovers.lock() {
+            return None;
+        }
+        let mut recorded = self.recorded.lock();
+        let (events, reply) = futures::channel::mpsc::unbounded();
+        recorded.popover_events = Some(events);
+        recorded.calls.push(HostCall::ShowPopover(json));
+        Some(reply)
+    }
+
+    fn update_popover(&self, json: String) {
+        self.record(HostCall::UpdatePopover(json));
+    }
+
+    fn close_popover(&self) {
+        let mut recorded = self.recorded.lock();
+        recorded.popover_events = None;
+        recorded.calls.push(HostCall::ClosePopover);
     }
 
     fn prompt_in_window(

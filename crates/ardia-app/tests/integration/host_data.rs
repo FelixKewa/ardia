@@ -16,6 +16,7 @@ use ardia_state::settings::SettingsPatch;
 use ardia_state::tabs::FindState;
 use ardia_state::windows::{Popover, WindowKind};
 use ardia_state::{PageUpdate, ProfileId, TabId, WindowId};
+use ardia_ui::host::ExtensionCommand;
 use ardia_ui::host_data::{
     CastDeviceState, ExtensionList, HostSubscription, HostTopics, ImportPlan, StageState,
     SyncFolderState,
@@ -559,6 +560,127 @@ fn incognito_popup_reorder_and_side_panel_extensions() {
     assert!(h.app.side_panel(&window).is_none());
 }
 
+fn delayed_extension_tab() -> (Harness, WindowId, TabId) {
+    let h = Harness::new(
+        CoordinatorConfig {
+            delays_new_tab_pages: true,
+            ..Default::default()
+        },
+        |engine| {
+            extensions_engine(engine);
+            engine.set_extension_popup("alpha", Some("chrome-extension://alpha/popup.html"));
+            engine.set_side_panel_on_action_click("bravo", true);
+        },
+    );
+    let window = h.window();
+    h.app.dispatch(Action::UpdateSettings {
+        patch: SettingsPatch::new().set("newTabOpens", "commandBar"),
+        from_sync: false,
+    });
+    h.loaded_extensions(&window);
+    let tab = h.new_tab(NewTab::default());
+    assert_eq!(h.active(), tab);
+    assert!(h.app.engine_tab(&tab).is_none());
+    (h, window, tab)
+}
+
+#[test]
+fn new_tab_extension_actions_use_the_blank_tabs_own_page_and_keep_it_selected() {
+    let (h, window, tab) = delayed_extension_tab();
+    let click = |id: &str| {
+        h.app.extension_command(ExtensionCommand::ExecuteAction {
+            tab: tab.clone(),
+            extension_id: id.into(),
+        });
+        h.app.pump();
+    };
+    let count = h.app.store().snapshot().tabs.len();
+    click("alpha");
+    assert_eq!(
+        h.app.extension_popup(&window).unwrap().extension_id,
+        "alpha"
+    );
+    let page = h.app.engine_tab(&tab).unwrap();
+    assert!(
+        h.engine
+            .calls()
+            .contains(&MockCall::ExtensionActionStates(page))
+    );
+    click("alpha");
+    assert!(h.app.extension_popup(&window).is_none());
+    click("bravo");
+    assert_eq!(h.app.side_panel(&window).unwrap().extension_id, "bravo");
+    assert_eq!(h.app.engine_tab(&tab), Some(page));
+    let state = h.app.store().snapshot();
+    assert_eq!(state.tabs.len(), count);
+    assert!(state.tab(tab.as_str()).unwrap().shows_new_tab());
+    assert_eq!(h.active(), tab);
+}
+
+#[test]
+fn new_tab_extension_panel_menu_waits_for_chromium_and_toggles_once() {
+    let (h, window, tab) = delayed_extension_tab();
+    h.engine.defer_tab_opens(true);
+    let toggle = || {
+        h.app.extension_command(ExtensionCommand::ToggleSidePanel {
+            window: window.clone(),
+            extension_id: "bravo".into(),
+        });
+        h.app.pump();
+    };
+    toggle();
+    assert!(h.app.side_panel(&window).is_none());
+    let page = h.app.engine_tab(&tab).expect("the menu requests a page");
+    h.engine.finish_tab_open(page);
+    h.app.pump();
+    assert_eq!(h.app.side_panel(&window).unwrap().extension_id, "bravo");
+    toggle();
+    assert!(h.app.side_panel(&window).is_none());
+}
+
+#[test]
+fn new_tab_extension_shortcut_targets_the_shown_tab_instead_of_the_last_web_page() {
+    let (h, window, _) = delayed_extension_tab();
+    let web = h.new_tab(NewTab {
+        url: Some("https://previous.example/".into()),
+        ..Default::default()
+    });
+    let previous = h.app.engine_tab(&web).unwrap();
+    let blank = h.new_tab(NewTab::default());
+    assert!(h.app.engine_tab(&blank).is_none());
+    h.engine.emit(EngineEvent::ExtensionActionShortcut {
+        tab: Some(previous),
+        shortcut: json!({ "extensionId": "alpha" }),
+    });
+    h.app.pump();
+    assert_eq!(
+        h.app.extension_popup(&window).unwrap().extension_id,
+        "alpha"
+    );
+    assert_ne!(h.app.engine_tab(&blank).unwrap(), previous);
+    assert_eq!(h.active(), blank);
+}
+
+#[test]
+fn new_tab_extension_action_does_not_follow_a_switch_while_chromium_is_opening() {
+    let (h, window, tab) = delayed_extension_tab();
+    h.engine.defer_tab_opens(true);
+    h.app.extension_command(ExtensionCommand::ExecuteAction {
+        tab: tab.clone(),
+        extension_id: "bravo".into(),
+    });
+    let page = h.app.engine_tab(&tab).expect("the click requests a page");
+    h.engine.defer_tab_opens(false);
+    let next = h.new_tab(NewTab {
+        url: Some("https://next.example/".into()),
+        ..Default::default()
+    });
+    h.engine.finish_tab_open(page);
+    h.app.pump();
+    assert_eq!(h.active(), next);
+    assert!(h.app.side_panel(&window).is_none());
+}
+
 #[test]
 fn a_toolbar_click_whose_popup_the_engine_cannot_host_leaves_the_clicked_page_active() {
     let h = Harness::new(CoordinatorConfig::default(), |engine| {
@@ -826,6 +948,61 @@ fn extension_install_signals_refresh_the_menu_toolbar_and_settings_before_regist
             json!([])
         );
     }
+}
+
+#[test]
+fn extension_registry_batches_refresh_only_the_source_profile_and_keep_settings_detailed() {
+    let h = Harness::new(CoordinatorConfig::default(), extensions_engine);
+    let window = h.window();
+    let personal = ProfileId::default_profile();
+    let work = h
+        .app
+        .dispatch_action(Action::CreateProfile {
+            name: "Work".into(),
+            color: None,
+            icon: None,
+        })
+        .unwrap()
+        .profile
+        .unwrap();
+    h.loaded_extensions(&window);
+    let personal_dir = h.app.service_profile_dir(&personal).unwrap();
+    let personal_query = SettingsQuery::Extensions(personal);
+    h.pump_until(|app| app.settings_value(&personal_query).is_some());
+    h.app
+        .dispatch_action(Action::SwitchProfile {
+            window: window.clone(),
+            profile: work.clone(),
+        })
+        .unwrap();
+    h.app.pump();
+    h.loaded_extensions(&window);
+    let work_query = SettingsQuery::Extensions(work);
+    h.pump_until(|app| app.settings_value(&work_query).is_some());
+    let before = h.engine.calls().len();
+    h.engine.emit(EngineEvent::Service(ServiceEvent {
+        topic: "extensions.changed".into(),
+        profile: Some(personal_dir.clone()),
+        off_the_record: false,
+        payload: json!({"changes": [{"id": "alpha", "event": "loaded"}, {"id": "bravo", "event": "loaded"}]}),
+    }));
+    h.app.pump();
+    assert!(h.app.extensions(&window).loaded);
+    let mut summaries = Vec::new();
+    for call in h.engine.calls().into_iter().skip(before) {
+        if let MockCall::Service {
+            name,
+            profile_dir,
+            args,
+        } = call
+            && name == "ac_extensions_list"
+        {
+            assert_eq!(profile_dir, personal_dir);
+            summaries.push(args.get("summary").and_then(Value::as_bool));
+        }
+    }
+    summaries.sort();
+    assert_eq!(summaries, [None, Some(true)]);
 }
 
 #[test]

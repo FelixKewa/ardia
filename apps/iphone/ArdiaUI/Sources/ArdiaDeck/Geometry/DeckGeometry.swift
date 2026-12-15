@@ -32,13 +32,13 @@ nonisolated public struct DeckGeometry: Hashable, Sendable {
 
   public static let liftResistance: CGFloat = 0.12
   public static let liftFade: CGFloat = 120
-  public static let tapSlop: CGFloat = 10
   public static let headerGap: CGFloat = 8
 
   public let width: CGFloat
   public let height: CGFloat
   public let safeTop: CGFloat
   public let safeSide: CGFloat
+  let keyboardBottom: CGFloat
   public let cardWidth: CGFloat
   public let cardHeight: CGFloat
   public let spacing: CGFloat
@@ -50,10 +50,10 @@ nonisolated public struct DeckGeometry: Hashable, Sendable {
   public let screenCorner: CGFloat
   public let insets: BarInsets
 
-  public init(screen: CGSize, safeTop: CGFloat, safeSide: CGFloat = 0, insets: BarInsets? = nil) {
+  public init(screen: CGSize, safeTop: CGFloat, safeSide: CGFloat = 0, safeBottom: CGFloat = 0, keyboardBottom: CGFloat = 0, insets: BarInsets? = nil) {
     let w = max(screen.width.isFinite ? screen.width : 1, 1)
     let h = max(screen.height.isFinite ? screen.height : 1, 1)
-    let insets = insets ?? BarInsets(screen: CGSize(width: w, height: h))
+    let insets = insets ?? BarInsets(screen: CGSize(width: w, height: h), safeBottom: safeBottom)
     let barCenter = insets.barCenterFromBottom
     let bandTop = safeTop + Band.chromeHeight + Band.chromeGap + Band.headerHeight
     let bandBottom = h - barCenter - Band.belowBar
@@ -68,6 +68,7 @@ nonisolated public struct DeckGeometry: Hashable, Sendable {
     self.height = h
     self.safeTop = safeTop
     self.safeSide = safeSide
+    self.keyboardBottom = keyboardBottom
     self.insets = insets
     self.cardWidth = cardWidth
     self.cardHeight = cardHeight
@@ -135,12 +136,6 @@ nonisolated public struct DeckGeometry: Hashable, Sendable {
     return min(max(Int((scroll - travel).rounded(.toNearestOrAwayFromZero)), 0), count - 1)
   }
 
-  public func settleVelocity(scroll: CGFloat, target: CGFloat, velocityX: CGFloat) -> CGFloat {
-    let distance = target - scroll
-    guard abs(distance) > 0.001 else { return 0 }
-    return min(max(-velocityX / spacing / distance, -30), 30)
-  }
-
   public static func shouldClose(translation: CGFloat, velocity: CGFloat, cardHeight: CGFloat) -> Bool {
     guard translation < 0 else { return false }
     if velocity < -500 { return true }
@@ -166,7 +161,7 @@ nonisolated public struct DeckGeometry: Hashable, Sendable {
   }
 
   public static func openingScroll(index: Int, count: Int) -> CGFloat {
-    index < count - 1 ? CGFloat(index) : CGFloat(max(0, min(index - 1, count - 1)))
+    CGFloat(min(max(index, 0), max(count - 1, 0)))
   }
 
   public static func scrollAfterChange(was: [String], next: [String], scroll: CGFloat) -> CGFloat {
@@ -184,10 +179,6 @@ nonisolated public struct DeckGeometry: Hashable, Sendable {
   private static func clampTail(_ position: CGFloat, was: [String], next: [String]) -> CGFloat {
     let onlyTail = next.count < was.count && next.indices.allSatisfy { next[$0] == was[$0] }
     return onlyTail ? min(position, initialScroll(count: next.count)) : position
-  }
-
-  public static func isTap(dx: CGFloat, dy: CGFloat) -> Bool {
-    hypot(dx, dy) < tapSlop
   }
 
   public func cardIndex(at point: CGPoint, count: Int, scroll: CGFloat, mountedAround: Int? = nil) -> Int? {

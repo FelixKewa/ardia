@@ -461,6 +461,7 @@ impl AppCoordinator {
         self.sync_global_hotkey();
         self.apply_command_scroll_zoom(state.settings.command_scroll_zoom);
         self.apply_mouse_gestures(state.settings.mouse_gestures);
+        self.apply_middle_click_autoscroll(state.settings.middle_click_autoscroll);
         self.apply_page_scroll_bars(state.settings.page_scroll_bars);
     }
 
@@ -2271,7 +2272,7 @@ impl AppCoordinator {
         self.mark_dirty();
     }
 
-    fn materialize(
+    pub(crate) fn materialize(
         &self,
         state: &BrowserState,
         tab: &TabId,
@@ -7685,7 +7686,11 @@ mod tests {
             runtime.engine = crate::coordinator::EngineTabState {
                 applied: Some(Default::default()),
                 devtools_open: true,
+                devtools_tool: Some(ardia_ui::DevToolsTool::Network),
                 pending_restore: Some(1),
+                pending_extension: Some(Box::new(crate::extensions::PendingExtension::Action(
+                    "a".into(),
+                ))),
                 new_tab: true,
                 theme_stale: true,
             };

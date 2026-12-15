@@ -42,6 +42,7 @@ string_enum!(Appearance { Auto = "auto", Light = "light", Dark = "dark" } defaul
 string_enum!(PageScrollBars { System = "system", Thin = "thin" } default System);
 string_enum!(AddressBar { Toolbar = "toolbar", Sidebar = "sidebar" } default Toolbar);
 string_enum!(AddressBarButtons { Hover = "hover", Always = "always" } default Hover);
+string_enum!(AddressBarAction { CopyLink = "copyLink", Bookmark = "bookmark", Share = "share", FindOnPage = "findOnPage" } default CopyLink);
 string_enum!(MinimalismPinnedIcons { Letters = "letters", Logos = "logos" } default Letters);
 string_enum!(CommandBarPlacement { Field = "field", Centred = "centred", CentredOnClick = "centredOnClick" } default Field);
 string_enum!(PressMotion { Still = "still", Bounce = "bounce" } default Still);
@@ -286,26 +287,8 @@ fn empty_array() -> Value {
     Value::Array(Vec::new())
 }
 
-fn normalize_numbers(value: Value) -> Value {
-    match value {
-        Value::Number(n) => n
-            .as_f64()
-            .filter(|f| n.is_f64() && crate::json::is_integral(*f))
-            .map_or(Value::Number(n), crate::json::js_number),
-        Value::Array(list) => Value::Array(list.into_iter().map(normalize_numbers).collect()),
-        Value::Object(fields) => Value::Object(
-            fields
-                .into_iter()
-                .map(|(k, v)| (k, normalize_numbers(v)))
-                .collect(),
-        ),
-        other => other,
-    }
-}
-
-pub fn to_json<T: Serialize>(value: &T) -> Value {
-    normalize_numbers(serde_json::to_value(value).unwrap_or(Value::Null))
-}
+mod serialization;
+pub use serialization::to_json;
 
 fn parse_value<T: DeserializeOwned>(value: &Value, valid: fn(&T) -> bool) -> Option<T> {
     T::deserialize(value).ok().filter(valid)
@@ -328,6 +311,20 @@ macro_rules! settings {
         pub struct Settings {
             $(pub $field: $ty,)+
             pub extra: Fields,
+        }
+
+        impl Serialize for Settings {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(None)?;
+                $(map.serialize_entry($key, &to_json(&self.$field))?;)+
+                for (key, value) in &self.extra {
+                    if !matches!(key.as_str(), $($key)|+) {
+                        map.serialize_entry(key, value)?;
+                    }
+                }
+                map.end()
+            }
         }
 
         impl Default for Settings {
@@ -478,6 +475,7 @@ settings! {
     address_bar: "addressBar" => AddressBar = AddressBar::Toolbar, any, true;
     compact_toolbar: "compactToolbar" => bool = false, any, true;
     address_bar_buttons: "addressBarButtons" => AddressBarButtons = AddressBarButtons::Hover, any, true;
+    address_bar_action: "addressBarAction" => AddressBarAction = AddressBarAction::CopyLink, any, true;
     container_indicator: "containerIndicator" => ContainerIndicator = ContainerIndicator::Tint, any, true;
     page_frame: "pageFrame" => f64 = f64::from(PAGE_FRAME_DEFAULT), page_frame, true;
     borderless_mode: "borderlessMode" => bool = false, any, true;
@@ -499,6 +497,7 @@ settings! {
     shortcuts: "shortcuts" => IndexMap<String, Vec<String>> = IndexMap::new(), any, true;
     mouse_shortcuts: "mouseShortcuts" => IndexMap<String, Vec<String>> = IndexMap::new(), any, true;
     mouse_gestures: "mouseGestures" => bool = false, any, true;
+    middle_click_autoscroll: "middleClickAutoscroll" => bool = false, any, true;
     open_links_in_little_ardia: "openLinksInLittleArdia" => bool = true, any, false;
     little_ardia_opens_new_tab_links: "littleArdiaOpensNewTabLinks" => bool = true, any, true;
     little_ardia_shortcut_from_any_app: "littleArdiaShortcutFromAnyApp" => bool = false, any, false;
@@ -925,7 +924,7 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), SETTINGS.len());
         assert_eq!(Settings::from_value(Some(&Value::Object(fields))), defaults);
-        assert_eq!(SETTINGS.len(), 146);
+        assert_eq!(SETTINGS.len(), 148);
         assert_eq!(SETTINGS.iter().filter(|s| !s.config_file).count(), 18);
     }
 

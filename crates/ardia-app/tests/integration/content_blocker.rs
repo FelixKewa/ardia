@@ -239,6 +239,10 @@ impl SlowLaunch {
                 return Ok(Some(json!({"value": Value::Null})));
             }
             let read = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            if read == 1 {
+                assert!(code.contains("selectedFilterLists.includes(ublock.userFiltersPath)"));
+                assert!(code.contains("userFilters: text"));
+            }
             let asleep = wakes.lock().is_some_and(|at| *clock.lock() < at);
             if read < threshold.load(Ordering::SeqCst) || asleep {
                 return Ok(Some(
@@ -385,31 +389,31 @@ fn settings_shows_a_blocker_that_answers_only_after_the_launch_read_timed_out() 
 }
 
 #[test]
-fn a_blocker_that_wakes_after_a_rosetta_cold_start_reaches_settings_from_the_launch_read() {
+fn waking_past_the_launch_deadline_skips_a_queued_read() {
+    let launch = SlowLaunch::start(usize::MAX);
+    launch.wait_for_failed_read(1);
+    assert!(launch.wait_for_next_launch_read().is_some());
+    launch.advance(LAUNCH_READ_FOR + Duration::from_secs(14));
+    launch.wait_for_launch_read_to_end();
+    assert_eq!(launch.reads(), 1);
+}
+
+#[test]
+fn settings_recovers_a_slow_blocker_after_background_reads_have_stopped() {
+    let wake_after = LAUNCH_READ_FOR + Duration::from_secs(44);
     let launch = SlowLaunch::start(0);
-    launch.wakes_after(Duration::from_secs(60));
+    launch.wakes_after(wake_after);
     let timeline = launch.run_launch_read();
-    let reads: Vec<String> = timeline
-        .iter()
-        .map(|(at, ready)| {
-            format!(
-                "{}s:{}",
-                at.as_secs(),
-                if *ready { "ready" } else { "unavailable" }
-            )
-        })
-        .collect();
-    eprintln!("launch read timeline: {}", reads.join(" "));
-    let (last, ready) = *timeline.last().expect("read at least once");
     assert!(
-        ready,
-        "the launch read gave up at {}s with uBlock Origin ready at 60s: {reads:?}",
-        last.as_secs()
+        timeline
+            .iter()
+            .all(|(at, ready)| *at < LAUNCH_READ_FOR && !ready)
     );
-    assert!(
-        last >= Duration::from_secs(60) && last <= Duration::from_secs(68),
-        "{reads:?}"
-    );
+    launch.wait_for_launch_read_to_end();
+    launch.advance(wake_after);
+    assert_eq!(launch.reads(), timeline.len());
+    launch.app.refresh_content_blocker();
+    launch.wait_until_ready();
     assert!(launch.settings_available());
     assert_eq!(
         launch.features_status()["adBlocker"]["settingsAvailable"],
@@ -424,16 +428,17 @@ fn the_launch_read_stops_asking_a_blocker_that_never_answers() {
     let timeline = launch.run_launch_read();
     let (last, ready) = *timeline.last().expect("read at least once");
     assert!(!ready);
-    assert!(last >= LAUNCH_READ_FOR, "gave up at {}s", last.as_secs());
+    assert!(last < LAUNCH_READ_FOR);
     assert!(
-        last < LAUNCH_READ_FOR + LAUNCH_READ_LONGEST_WAIT,
+        last + LAUNCH_READ_LONGEST_WAIT >= LAUNCH_READ_FOR,
         "gave up at {}s",
         last.as_secs()
     );
     launch.wait_for_launch_read_to_end();
     let reads = launch.reads();
     assert_eq!(reads, timeline.len());
-    assert!(reads <= 30, "{reads} reads in {}s", last.as_secs());
+    let max_reads = (LAUNCH_READ_FOR.as_secs() / LAUNCH_READ_LONGEST_WAIT.as_secs() + 4) as usize;
+    assert!(reads <= max_reads, "{reads} reads in {}s", last.as_secs());
     assert_eq!(
         launch.features_status()["adBlocker"]["error"],
         "unavailable"
@@ -449,10 +454,222 @@ fn the_launch_read_stops_asking_a_blocker_that_never_answers() {
 }
 
 #[test]
+fn a_launch_deadline_spent_warming_still_marks_the_blocker_unavailable() {
+    let engine = Arc::new(MockBrowserEngine::started());
+    let started = Instant::now();
+    let now = Arc::new(parking_lot::Mutex::new(started));
+    let clock = Arc::clone(&now);
+    engine.set_evaluator(move |_, code| {
+        if !code.contains("chrome-extension://") {
+            return Ok(None);
+        }
+        *clock.lock() = started + LAUNCH_READ_FOR;
+        Ok(Some(json!({"value": Value::Null})))
+    });
+    let shared: Arc<dyn BrowserEngine> = engine;
+    let app = AppCoordinator::new(
+        Arc::new(fresh_store("blocker-warm-timeout")),
+        shared,
+        CoordinatorConfig::default(),
+    );
+    let reading = Arc::clone(&now);
+    app.set_clock(move || *reading.lock());
+    let extension = scratch_extension();
+    app.set_content_blocker_extension(Some(extension_path(&extension)));
+    app.start();
+    pump_until(&app, |app| {
+        app.poll_parked();
+        app.content_blocker()
+            .is_some_and(|view| view.stats.error.as_deref() == Some("the launch read timed out"))
+    });
+    let method = ardia_app::control_ops::table::find("features.status").expect("listed");
+    let status = ardia_app::control_ops::table::answer_now(&app, 0, method, &json!({}))
+        .expect("features.status answers");
+    assert_eq!(status["adBlocker"]["loaded"], true);
+    assert_eq!(status["adBlocker"]["error"], "unavailable");
+}
+
+#[test]
 fn a_build_without_ublock_still_tells_settings_why_at_launch() {
     let launch = SlowLaunch::with_extension(0, None);
     launch.wait(|view| view.stats.error.as_deref() == Some("not loaded"));
     launch.advance(Duration::from_secs(60));
     launch.wait_for_launch_read_to_end();
     assert_eq!(launch.reads(), 0);
+}
+
+#[test]
+fn a_dropped_blank_page_evaluation_retries_on_a_fresh_tab_before_timing_out() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let engine = Arc::new(MockBrowserEngine::started());
+    let state_calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&state_calls);
+    engine.set_evaluator(move |_, code| {
+        if !code.contains("chrome-extension://") {
+            return Ok(None);
+        }
+        if code.contains("fetch('/assets/assets.json')") {
+            let attempt = seen.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                return Ok(None);
+            }
+            return Ok(Some(json!({"value": {
+                "lists": [{"id": "easylist", "title": "EasyList", "group": "ads", "enabled": true, "filters": 10}],
+                "networkFilters": 10, "cosmeticFilters": 2, "enabled": true,
+                "allowedHosts": []
+            }})));
+        }
+        Ok(Some(json!({"value": Value::Null})))
+    });
+    let shared: Arc<dyn BrowserEngine> = engine;
+    let app = AppCoordinator::new(
+        Arc::new(fresh_store("blocker-drop")),
+        shared,
+        CoordinatorConfig::default(),
+    );
+    let extension = scratch_extension();
+    app.set_content_blocker_extension(Some(extension_path(&extension)));
+    app.start();
+    app.pump();
+
+    app.refresh_content_blocker();
+    pump_until(&app, |app| {
+        app.poll_parked();
+        app.content_blocker().is_some()
+    });
+    let view = app.content_blocker().expect("a state");
+    assert!(
+        view.stats.ready && view.stats.error.is_none(),
+        "dropped evaluation should retry and recover instead of failing immediately: {view:?}"
+    );
+    assert!(state_calls.load(Ordering::SeqCst) >= 2);
+}
+
+#[test]
+fn a_stale_hidden_blocker_window_recovers_on_try_again() {
+    let (engine, app, _extension) = harness();
+    app.refresh_content_blocker();
+    pump_until(&app, |app| app.content_blocker().is_some());
+
+    let window = engine
+        .calls()
+        .iter()
+        .find_map(|call| match call {
+            MockCall::Window(window, ardia_engine::WindowCommand::SetInternal { on: true }) => {
+                Some(*window)
+            }
+            _ => None,
+        })
+        .expect("a hidden blocker window");
+    engine
+        .close_window(window)
+        .expect("engine drops the hidden window before events are pumped");
+    engine.set_evaluator(|_, code| {
+        if !code.contains("chrome-extension://") {
+            return Ok(None);
+        }
+        if code.contains("fetch('/assets/assets.json')") {
+            return Ok(Some(json!({"value": {
+                "lists": [{"id": "easylist", "title": "EasyList Refreshed", "group": "ads", "enabled": true, "filters": 25}],
+                "networkFilters": 25, "cosmeticFilters": 4, "enabled": true,
+                "allowedHosts": []
+            }})));
+        }
+        Ok(Some(json!({"value": Value::Null})))
+    });
+
+    app.refresh_content_blocker();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_parked();
+        let windows = engine
+            .calls()
+            .iter()
+            .filter(|call| {
+                matches!(
+                    call,
+                    MockCall::Window(_, ardia_engine::WindowCommand::SetInternal { on: true })
+                )
+            })
+            .count();
+        if windows >= 2
+            && app.content_blocker().is_some_and(|view| {
+                view.stats.ready
+                    && view.stats.error.is_none()
+                    && view
+                        .lists
+                        .first()
+                        .is_some_and(|list| list.title == "EasyList Refreshed")
+            })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stale hidden blocker window did not recover without WindowClosed: {:?}",
+            app.content_blocker()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let view = app.content_blocker().expect("recovered state");
+    assert!(view.stats.ready && view.stats.error.is_none(), "{view:?}");
+    assert_eq!(view.lists[0].title, "EasyList Refreshed");
+}
+
+#[test]
+fn a_slow_webkit_user_filters_read_does_not_delay_settings_state() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let engine = Arc::new(MockBrowserEngine::started());
+    let shared: Arc<dyn BrowserEngine> = engine.clone();
+    let app = AppCoordinator::new(
+        Arc::new(fresh_store("blocker-webkit")),
+        shared,
+        CoordinatorConfig::default(),
+    );
+    let extension = scratch_extension();
+    app.set_content_blocker_extension(Some(extension_path(&extension)));
+
+    let saw_ready_before_user_filters = Arc::new(AtomicBool::new(false));
+    let saw_user_filters = Arc::new(AtomicBool::new(false));
+    let flag_ready = Arc::clone(&saw_ready_before_user_filters);
+    let flag_called = Arc::clone(&saw_user_filters);
+    let weak = Arc::downgrade(&app);
+    engine.set_evaluator(move |_, code| {
+        if !code.contains("chrome-extension://") {
+            return Ok(None);
+        }
+        if code.contains("fetch('/assets/assets.json')") {
+            return Ok(Some(json!({"value": {
+                "lists": [{"id": "easylist", "title": "EasyList", "group": "ads", "enabled": true, "filters": 10}],
+                "networkFilters": 10, "cosmeticFilters": 2, "enabled": true,
+                "allowedHosts": []
+            }})));
+        }
+        if code.contains("selectedFilterLists.includes(ublock.userFiltersPath)") {
+            flag_called.store(true, Ordering::SeqCst);
+            if weak
+                .upgrade()
+                .and_then(|app| app.content_blocker())
+                .is_some_and(|view| view.stats.ready && view.stats.error.is_none())
+            {
+                flag_ready.store(true, Ordering::SeqCst);
+            }
+            return Ok(Some(json!({"value": ""})));
+        }
+        Ok(Some(json!({"value": Value::Null})))
+    });
+    app.start();
+    app.pump();
+
+    app.refresh_content_blocker();
+    pump_until(&app, |app| {
+        app.poll_parked();
+        saw_user_filters.load(Ordering::SeqCst)
+    });
+    assert!(
+        saw_ready_before_user_filters.load(Ordering::SeqCst),
+        "settings view must publish before the WebKit user filters read runs"
+    );
 }

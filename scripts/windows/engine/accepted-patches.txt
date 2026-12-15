@@ -43,6 +43,7 @@ chromium-tpm-metrics-off.patch
 chromium-component-extension-restricted-urls.patch
 chromium-component-extension-disk-messages.patch
 chromium-helium-ublock-off.patch
+chromium-component-loader-parsed-manifest.patch
 chromium-helium-onboarding-off.patch
 chromium-helium-services-page-off.patch
 chromium-helium-behavior-switches-off.patch
@@ -50,6 +51,7 @@ chromium-helium-search-assets-off.patch
 chromium-helium-bangs-off.patch
 chromium-helium-web-push-off.patch
 chromium-helium-translate-providers-off.patch
+chromium-spellcheck-dictionary-downloads.patch
 chromium-helium-rlz-for-cdm-storage-id.patch
 chromium-helium-ntp-third-party.patch
 chromium-helium-context-menu-cast.patch
@@ -114,6 +116,7 @@ chromium-lean-mode-loader-hook.patch
 chromium-ardia-container-partitions.patch
 chromium-adaptive-dark-web-content.patch
 chromium-hidden-document-pip-focus.patch
+chromium-extension-tab-opener.patch
 chromium-hidden-window-navigate.patch
 chromium-win-rtl-unittest-domsub.patch
 chromium-win-mac-host-sdk-any-toolchain.patch

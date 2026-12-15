@@ -12,6 +12,8 @@ struct MiniPlayer: View {
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.haptics) private var haptics
+  @Environment(\.glassClarity) private var clarity
+  @Environment(\.mediaPreferences) private var preferences
   @State private var swipe = SpringAnimator(0, scale: 100)
   @State private var swipeBase: Double?
   @State private var threshold = HapticThreshold()
@@ -52,7 +54,7 @@ struct MiniPlayer: View {
           }
           .dynamicTypeSize(...DynamicTypeSize.xxLarge)
           .padding(.leading, 10)
-          .padding(.trailing, 4)
+          .padding(.trailing, Spacing.hairline)
           .frame(maxWidth: .infinity, alignment: .leading)
         }
         .contentShape(.rect)
@@ -68,15 +70,15 @@ struct MiniPlayer: View {
         controls(back: false, forward: false, pip: false)
       }
     }
-    .padding(.leading, 8)
+    .padding(.leading, Spacing.tight)
     .padding(.trailing, 6)
     .frame(width: width, height: Self.height)
-    .glassEffect(.regular.interactive(), in: .capsule)
+    .clarityGlass(GlassTokens.glass(clarity: clarity, interactive: true, tint: nil, incognito: tab.isPrivate), clarity: clarity, in: .capsule)
     .accessibilityElement(children: .contain)
     .accessibilityLabel(String(localized: "Now Playing"))
     .accessibilityAction(.magicTap) { tab.send(isPlaying ? .pause : .play) }
-    .accessibilityAction(named: String(localized: "Back 15 seconds")) { tab.send(.skipBack) }
-    .accessibilityAction(named: String(localized: "Forward 15 seconds")) { tab.send(.skipForward) }
+    .accessibilityAction(named: skipBackLabel) { tab.send(.skipBack) }
+    .accessibilityAction(named: skipForwardLabel) { tab.send(.skipForward) }
   }
 
   private func swipeAway(width: CGFloat) -> some Gesture {
@@ -122,6 +124,9 @@ struct MiniPlayer: View {
     action()
   }
 
+  private var skipBackLabel: String { String(localized: "Back \(Int(preferences.skipSeconds)) seconds") }
+  private var skipForwardLabel: String { String(localized: "Forward \(Int(preferences.skipSeconds)) seconds") }
+
   private var artwork: some View {
     Favicon(image: nil, pageURL: tab.state.url?.absoluteString, size: 40)
     .clipShape(UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20, bottomTrailingRadius: 10, topTrailingRadius: 10, style: .continuous))
@@ -130,12 +135,18 @@ struct MiniPlayer: View {
 
   private func controls(back: Bool, forward: Bool, pip: Bool) -> some View {
     HStack(spacing: 0) {
-      if back { control("gobackward.15", String(localized: "Back 15 seconds"), size: 15.7) { unlessSwiped { tab.send(.skipBack) } } }
+      if back { control(preferences.skipBackSymbol, skipBackLabel, size: 15.7) { unlessSwiped { tab.send(.skipBack) } } }
       control(isPlaying ? "pause.fill" : "play.fill", isPlaying ? String(localized: "Pause") : String(localized: "Play"), size: 18) {
         unlessSwiped { tab.send(isPlaying ? .pause : .play) }
       }
-      if forward { control("goforward.15", String(localized: "Forward 15 seconds"), size: 15.7) { unlessSwiped { tab.send(.skipForward) } } }
-      if pip { control("pip.enter", String(localized: "Picture in Picture"), size: 15.7) { unlessSwiped { tab.send(.pictureInPicture) } } }
+      if forward { control(preferences.skipForwardSymbol, skipForwardLabel, size: 15.7) { unlessSwiped { tab.send(.skipForward) } } }
+      if pip {
+        control(
+          media.inPictureInPicture ? "pip.exit" : "pip.enter",
+          media.inPictureInPicture ? String(localized: "Exit Picture in Picture") : String(localized: "Picture in Picture"),
+          size: 15.7
+        ) { unlessSwiped { tab.send(.pictureInPicture) } }
+      }
       control("xmark", String(localized: "Close Mini Player"), size: 15, secondary: true) { unlessSwiped { tab.closeMiniPlayer() } }
     }
     .fixedSize()
@@ -160,12 +171,13 @@ struct MiniPlayer: View {
 struct MiniPlayerBeside: View {
   let tab: WebTab
   let media: MediaReport
+  @Environment(\.glassClarity) private var clarity
 
   var body: some View {
     let playing = media.state == .playing
-    HStack(spacing: 4) {
+    HStack(spacing: Spacing.hairline) {
       Favicon(image: nil, pageURL: tab.state.url?.absoluteString, size: 22)
-        .clipShape(.rect(cornerRadius: 6))
+        .clipShape(.rect(cornerRadius: Radius.badge))
       Button {
         tab.send(playing ? .pause : .play)
       } label: {
@@ -180,8 +192,8 @@ struct MiniPlayerBeside: View {
       .accessibilityLabel(playing ? String(localized: "Pause") : String(localized: "Play"))
     }
     .padding(.leading, 6)
-    .frame(width: 64, height: 30)
-    .glassEffect(.regular, in: .capsule)
+    .frame(width: BarGeometry.besideWidth, height: BarGeometry.pillHeight)
+    .clarityGlass(GlassTokens.glass(clarity: clarity, interactive: false, tint: nil, incognito: tab.isPrivate), clarity: clarity, in: .capsule)
   }
 }
 #endif

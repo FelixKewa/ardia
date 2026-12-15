@@ -1,4 +1,5 @@
 use super::{
+    frame_drawable::{Acquisition, IMMEDIATE_DRAWABLE_WAIT},
     layout_writes::{self, Writer},
     liquid_glass::transparent_class,
 };
@@ -93,6 +94,7 @@ pub(super) struct GroupLayer {
     group: PreparedGroup,
     layer: Retained<CAMetalLayer>,
     in_use: DrawablesInUse,
+    acquisition: Acquisition,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -155,7 +157,9 @@ struct CompositedLayer {
     content: Retained<NSView>,
     layer: Retained<CAMetalLayer>,
     in_use: DrawablesInUse,
+    acquisition: Acquisition,
     applied: Option<ContainerPlacement>,
+    placed_parent: *const NSView,
     prepared: u64,
 }
 
@@ -195,15 +199,16 @@ impl CompositedLayer {
             content,
             layer,
             in_use: DrawablesInUse::default(),
+            acquisition: Acquisition::default(),
             applied: None,
+            placed_parent: std::ptr::null(),
             prepared: 0,
         }
     }
 
     fn place(&mut self, placement: ContainerPlacement, host: &NSView, gpui_view: &NSView) {
-        if unsafe { self.container.superview() }
-            .is_none_or(|superview| !std::ptr::eq(&*superview, host))
-        {
+        if !std::ptr::eq(self.placed_parent, host) {
+            self.placed_parent = host;
             host.addSubview_positioned_relativeTo(
                 &self.container,
                 NSWindowOrderingMode::Above,
@@ -238,6 +243,7 @@ impl CompositedLayer {
         if unsafe { self.container.superview() }.is_some() {
             self.container.removeFromSuperview();
         }
+        self.placed_parent = std::ptr::null();
         self.applied = None;
     }
 }
@@ -325,6 +331,7 @@ impl CompositedHost {
                         pixels,
                     },
                     layer: layer.clone(),
+                    acquisition: self.layers[index].acquisition.clone(),
                     in_use,
                 })
             })
@@ -393,25 +400,34 @@ pub(super) fn prepare(
     scene: &Scene,
     acquire: impl FnOnce(&[CompositedGroup]) -> Vec<GroupLayer>,
 ) -> Prepared {
+    if scene.groups.is_empty() {
+        return Prepared::none();
+    }
     let groups = scene.composited_groups();
     if groups.is_empty() {
         return Prepared::none();
     }
     let layers = acquire(&groups);
     let mut prepared = Prepared::none();
+    let started = std::time::Instant::now();
     for GroupLayer {
         group,
         layer,
         in_use,
+        acquisition,
     } in layers
     {
         if !in_use.has_free_drawable(layer.maximumDrawableCount()) {
             continue;
         }
-        let Some(drawable) = layer.nextDrawable() else {
+        let Some(wait) = IMMEDIATE_DRAWABLE_WAIT.checked_sub(started.elapsed()) else {
+            break;
+        };
+        let format = layer.pixelFormat();
+        let Some(drawable) = acquisition.acquire(layer, wait) else {
             continue;
         };
-        if !drawable_fits(&drawable.texture(), group.pixels, layer.pixelFormat()) {
+        if !drawable_fits(&drawable.texture(), group.pixels, format) {
             continue;
         }
         prepared

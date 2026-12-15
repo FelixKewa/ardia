@@ -80,6 +80,9 @@ Ardia never creates the folder. `ardia config init` does, or the user does.
 - `mouseGestures` (`false`) turns on Edge-style mouse gestures on the Mac: hold the right button over a page and draw
   (← Back, → Forward, ↑↓ Reload, ↓→ Close Tab, ←↑ Reopen Closed Tab, →↑ New Tab, ↑← Previous Tab, ↑→ Next Tab). A
   right-click that doesn't draw still opens the page's menu, on release.
+- `middleClickAutoscroll` (`false`) turns on Chromium's middle-click autoscroll on the Mac, as Chrome has on Windows
+  and Linux: press the middle button on a page, then move the pointer to scroll. The engine reads it only at launch,
+  so a change takes effect after Ardia quits and reopens.
 - `launchActions` is a list of up to 20 Ardia command ids (`"newTab"`, or `"selectTab:2"` for a variant) that the app
   runs itself, once per launch, after the session is restored and the first window is up, in the focused window: no
   CLI control and no LaunchAgent needed. `"launchActions": ["newTab"]` keeps your tabs and lands on a new tab.
@@ -96,6 +99,13 @@ Ardia never creates the folder. `ardia config init` does, or the user does.
   when macOS is set to show scroll bars Always)
   and `bookmarksImportDismissed` have no row in Settings. They keep a choice made in 0.2.46, whose Settings had
   them (the last as `hideBookmarksBarImport`); this file is the way to change them now.
+- `addressBarAction` (`"copyLink"` by default, or `"bookmark"`, `"share"`, `"findOnPage"`) is Settings ›
+  Appearance › Toolbar › Address bar quick action. It sets what the button at the end of the address bar does.
+  In Site Controls, Customize address bar shows the current choice and opens this setting.
+  `bookmark` falls back to Copy Link when `showBookmarks` is false; `share` and `findOnPage` fall back
+  to Copy Link on pages with no site origin, and `share` also off the Mac, which has the only share sheet.
+  Copy Link, Share and Find on Page act on an open Peek, as their commands do. Both layouts (toolbar and
+  sidebar address bar) follow it.
 - Unknown keys inside `settings` are reported and ignored. Other top-level keys are ignored.
 
 ### Address bar providers

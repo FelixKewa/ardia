@@ -70,10 +70,12 @@ const LAYOUTS: &[Layout] = &[
         controls: &[
             ("Hide Tabs", Some("toggleSidebar")),
             ("Go Back", Some("back")),
-            ("Go Forward", Some("forward")),
+            ("Refresh", Some("reload")),
             ("Site Controls", None),
             ("Bookmark This Page", Some("bookmarkPage")),
-            ("Extensions", None),
+            ("Alpha", None),
+            ("Bravo", None),
+            ("Charlie", None),
         ],
         unlabelled: &[],
         page_below: "content-card",
@@ -150,6 +152,7 @@ fn open_with_history(cx: &mut TestAppContext, layout: &Layout, history: bool) ->
     let mut patch = SettingsPatch::new()
         .set("windowButtons", "native")
         .set("addressBarButtons", "always")
+        .set("addressBarAction", "bookmark")
         .set("compactToolbar", layout.compact);
     for (key, value) in layout.settings {
         patch = patch.set(key, *value);

@@ -45,6 +45,77 @@ fn report(name: &str, n: usize, cost: Duration) {
     println!("PERF\t{name}\t{n}\t{:.1}", cost.as_secs_f64() * 1e6);
 }
 
+#[gpui::test]
+#[ignore = "@mantrakp04 until 2027-02-28: opt-in sidebar timing measurement, #9472"]
+fn list_perf_favicon(cx: &mut TestAppContext) {
+    use base64::Engine as _;
+    let completed = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = completed.clone();
+    cx.update(|cx| {
+        crate::primitives::favicon::start_data_uri_decoder(cx, move |_, _| {
+            seen.set(seen.get() + 1);
+        });
+    });
+    let browser = Browser::open(cx);
+    cx.simulate_window_resize(
+        browser.handle.into(),
+        gpui::size(gpui::px(1200.), gpui::px(4600.)),
+    );
+    cx.run_until_parked();
+    for i in 0..100u8 {
+        let uri = if i % 2 == 0 {
+            format!(
+                "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='15' fill='#{i:02x}20dc'/></svg>"
+            )
+        } else {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(32, 32, image::Rgba([i, 32, 220, 255]))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+            )
+        };
+        let tab = browser
+            .host
+            .store()
+            .dispatch(Action::NewTab {
+                window: browser.window.clone(),
+                tab: ardia_state::NewTab {
+                    url: Some(format!("https://site{i}.example/")),
+                    ..Default::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .unwrap();
+        browser.host.dispatch(Action::UpdatePage {
+            tab,
+            update: ardia_state::PageUpdate {
+                favicon: Some(Some(uri)),
+                ..Default::default()
+            },
+        });
+    }
+    let start = Instant::now();
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.on_store(ardia_state::Topics::ALL, window, cx);
+        })
+        .unwrap();
+    cx.update_window(browser.handle.into(), |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        report("sidebar", 100, start.elapsed());
+    })
+    .unwrap();
+    assert_eq!(completed.get(), 0);
+    cx.run_until_parked();
+    assert_eq!(completed.get(), 100);
+}
+
 fn download(i: usize) -> Download {
     let name = format!("file-{i}.pdf");
     Download {
@@ -327,7 +398,7 @@ fn list_perf_settings(cx: &mut TestAppContext) {
     report("whats-sent", 239, cost);
 }
 
-fn omnibox_browser(cx: &mut TestAppContext, n: usize) -> Browser {
+fn omnibox_browser(cx: &mut TestAppContext, n: usize, bookmarks: usize) -> Browser {
     let browser = Browser::open(cx);
     let profile = profile(&browser);
     super::support::setting(&browser, cx, "newTabOpens", "commandBar");
@@ -342,7 +413,7 @@ fn omnibox_browser(cx: &mut TestAppContext, n: usize) -> Browser {
             },
         });
     }
-    for i in 0..1000 {
+    for i in 0..bookmarks {
         browser.host.dispatch(Action::AddBookmark {
             profile: profile.clone(),
             parent: None,
@@ -368,7 +439,7 @@ fn omnibox_browser(cx: &mut TestAppContext, n: usize) -> Browser {
 #[ignore = "@mantrakp04 until 2027-02-28: opt-in omnibox timing measurement, #9248"]
 fn list_perf_omnibox(cx: &mut TestAppContext) {
     let n = 100_000;
-    let browser = omnibox_browser(cx, n);
+    let browser = omnibox_browser(cx, n, 1000);
     let window = browser.handle.into();
     let press = |cx: &mut TestAppContext, name, key| {
         let os = cx.read(|cx| cx.platform_info().os);
@@ -406,6 +477,52 @@ fn list_perf_omnibox(cx: &mut TestAppContext) {
         browser.view(cx, |v| v.panel().typed().to_owned()),
         "site420"
     );
+    for (name, url, key) in [
+        ("new-host", "https://fresh.example.net/page", "1"),
+        ("bookmark", "https://docs.example.org/book/25", "2"),
+        ("revisit-bookmark", "https://docs.example.org/book/25", "3"),
+    ] {
+        let at = Instant::now();
+        browser.act(
+            cx,
+            Action::RecordVisit {
+                profile: profile(&browser),
+                url: url.into(),
+                title: "Visited guide".into(),
+                favicon: None,
+            },
+        );
+        press_without_workers(&browser, cx, key);
+        cx.run_until_parked();
+        report(name, n, at.elapsed());
+        assert!(browser.view(cx, |v| v.panel().typed().ends_with(key)));
+    }
+    for (prefix, key, query) in [("c", "o", "co"), ("a ", "b", "a b")] {
+        browser.keys(cx, "cmd-a");
+        browser.typed(cx, prefix);
+        press(cx, query, key);
+        cx.run_until_parked();
+        assert_eq!(browser.view(cx, |v| v.panel().typed().to_owned()), query);
+    }
+}
+
+#[gpui::test]
+#[ignore = "@mantrakp04 until 2027-02-28: opt-in cold omnibox timing measurement, #9469"]
+fn list_perf_omnibox_first(cx: &mut TestAppContext) {
+    let browser = omnibox_browser(cx, 1800, 0);
+    browser.keys(cx, "cmd-t");
+    let at = Instant::now();
+    press_without_workers(&browser, cx, "s");
+    report("cold-first", 1800, at.elapsed());
+    cx.run_until_parked();
+    assert!(browser.view(cx, |v| !v.panel().shown_completion().is_empty()));
+    browser.keys(cx, "cmd-a");
+    let at = Instant::now();
+    for ch in ["!", "g", "h"] {
+        browser.typed(cx, ch);
+    }
+    report("first-bang", 1800, at.elapsed());
+    assert_eq!(browser.view(cx, |v| v.panel().typed().to_owned()), "!gh");
 }
 
 fn cold_omnibox(cx: &mut TestAppContext) -> Browser {
@@ -496,4 +613,92 @@ fn a_pending_site_keyword_keeps_text_typed_after_the_space(cx: &mut TestAppConte
             "site1.example.org"
         );
     });
+}
+
+#[gpui::test]
+#[ignore = "@mantrakp04 until 2027-02-28: opt-in list timing measurement, cargo test --release -p ardia-ui -- --ignored, #9470"]
+fn list_perf_tab_strip(cx: &mut TestAppContext) {
+    use crate::sidebar::{motion_clock, strip_motion};
+    use gpui::{InputEvent, ScrollDelta, ScrollEvent, point, px};
+
+    let _clock = super::support::SteppedClock::start();
+    let (browser, _) = super::sidebar_scale::open_400_tabs(cx, true, false);
+    browser.settle_strip(cx);
+    let scroll = crate::sidebar::tab_strip::scroll_handle(&browser.window);
+    assert!(scroll.max_offset().x > px(96.));
+    let position = scroll.bounds().center();
+    let window = browser.handle.into();
+    for case in ["strip-scroll", "strip-hover", "strip-close"] {
+        let mut samples = Vec::new();
+        for i in 0..FRAMES + 6 {
+            motion_clock::advance(super::support::FRAME);
+            let direction = if i % 2 == 0 { -1. } else { 1. };
+            let close = case == "strip-close";
+            if close {
+                let state = browser.state();
+                let ids = &state.window(browser.window.as_str()).unwrap().tab_ids;
+                assert_eq!(ids.len(), 400);
+                browser.host.dispatch(Action::CloseTabs {
+                    tabs: vec![ids[2].clone()],
+                    last_closes_window: false,
+                });
+                browser
+                    .handle
+                    .update(cx, |view, w, cx| {
+                        view.on_store(ardia_state::Topics::ALL, w, cx)
+                    })
+                    .unwrap();
+            }
+            let prior = scroll.offset().x;
+            let elapsed = cx
+                .update_window(window, |_, w, cx| {
+                    match case {
+                        "strip-scroll" => {
+                            let event = ScrollEvent {
+                                position,
+                                delta: ScrollDelta::Pixels(point(px(direction * 96.), px(0.))),
+                                touch_phase: gpui::TouchPhase::Moved,
+                                source: gpui::ScrollSource::Pointer,
+                                ..Default::default()
+                            };
+                            w.dispatch_event(event.to_platform_input(), cx);
+                        }
+                        "strip-hover" => w.simulate_mouse_move(
+                            position + point(px(direction * 100.), px(0.)),
+                            cx,
+                        ),
+                        _ => {}
+                    }
+                    w.refresh();
+                    let at = Instant::now();
+                    w.draw(cx).clear(cx);
+                    at.elapsed()
+                })
+                .unwrap();
+            if case == "strip-scroll" {
+                assert_ne!(scroll.offset().x, prior);
+            }
+            if i >= 6 {
+                samples.push(elapsed);
+            }
+            if close {
+                strip_motion::with(&browser.window, |m| assert_eq!(m.ghosts.len(), 1));
+                browser.act(
+                    cx,
+                    Action::NewTab {
+                        window: browser.window.clone(),
+                        tab: ardia_state::NewTab {
+                            background: true,
+                            url: Some(format!("https://extra{i}.example/")),
+                            ..Default::default()
+                        },
+                    },
+                );
+                motion_clock::advance(strip_motion::SLIDE);
+                browser.redraw(cx);
+            }
+        }
+        samples.sort();
+        report(case, 400, samples[samples.len() / 2]);
+    }
 }

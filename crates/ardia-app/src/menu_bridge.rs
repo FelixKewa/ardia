@@ -211,21 +211,19 @@ impl AppCoordinator {
     ) -> Result<CommandOutcome, String> {
         let state = self.store().snapshot();
         let window = window.ok_or("there's no window")?;
-        let profile = state
-            .window(window.as_str())
-            .map(|w| w.profile_id.clone())
-            .ok_or("there's no window")?;
+        let win = state.window(window.as_str()).ok_or("there's no window")?;
         let (Some(engine), Some(engine_window), Some(engine_profile)) = (
             self.engine(),
             self.engine_window(&window),
-            self.engine_profile(&profile),
+            self.engine_profile(&win.profile_id),
         ) else {
             return Err("the page isn't open in the engine".into());
         };
-        engine
-            .execute_chrome_command(engine_window, command, engine_profile)
-            .map_err(|e| e.to_string())
-            .map(|_| CommandOutcome::Ran)
+        match engine.execute_chrome_command(engine_window, command, engine_profile) {
+            Ok(true) => Ok(CommandOutcome::Ran),
+            Ok(false) => Err("the window can't do that right now".into()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn toggle_setting(&self, key: &str) -> Result<CommandOutcome, String> {
@@ -373,12 +371,7 @@ impl AppCoordinator {
             .filter(|aimed| front_page.as_ref() != Some(*aimed))
             .cloned();
         *on_peek = untargeted && peek_page.is_some();
-        let tab = target_tab.or(peek_page).or_else(|| {
-            window
-                .as_ref()
-                .and_then(|w| state.active_tab(w.as_str()))
-                .map(|t| t.id.clone())
-        });
+        let tab = target_tab.or(front_page);
         let run_window = window.clone();
         let need_window = || window.clone().ok_or_else(|| "there's no window".to_owned());
         let need_tab = || tab.clone().ok_or_else(|| "there's no tab".to_owned());
@@ -499,6 +492,10 @@ impl AppCoordinator {
             }),
             BridgeCommand::App(Command::ToggleOpenLinksInLittleArdia) => {
                 self.toggle_setting("openLinksInLittleArdia")
+            }
+            BridgeCommand::App(Command::SearchWithLittleArdia) => {
+                self.toggle_little_search();
+                ran
             }
             BridgeCommand::App(Command::CloseTab) => {
                 let window = need_window()?;
@@ -843,6 +840,7 @@ impl AppCoordinator {
                 }
                 ran
             }
+            BridgeCommand::App(Command::PlaybackSpeed) if !untargeted => self.step_speed(tab, arg),
             BridgeCommand::App(Command::Downloads) => {
                 self.toggle_popover(need_window()?, Popover::Downloads)
             }
@@ -1059,8 +1057,7 @@ impl AppCoordinator {
     }
 
     pub fn check_for_updates_now(&self) {
-        let (scratch, background) = (self.config().scratch, self.config().background);
-        crate::updater::with(scratch, background, |updater| updater.check_now());
+        crate::updater::check_for_updates_from_menu(self);
     }
 
     fn open_in_tab(&self, url: &str) -> Result<(), String> {
@@ -2167,6 +2164,17 @@ mod tests {
             bounced.is_empty(),
             "app commands sent back to the window, which would loop: {bounced:?}"
         );
+    }
+
+    #[test]
+    fn chrome_command_reports_false_engine_result_as_not_run() {
+        let app = routed_app();
+        let window = app.focused_window();
+        assert_eq!(
+            app.chrome_command(window.clone(), IDC_TASK_MANAGER),
+            Ok(CommandOutcome::Ran)
+        );
+        assert!(app.chrome_command(window, 0).is_err());
     }
 
     #[cfg(target_os = "macos")]

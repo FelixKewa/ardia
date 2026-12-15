@@ -220,6 +220,21 @@ impl Browser {
         cx.run_until_parked();
     }
 
+    pub fn run(&self, cx: &mut TestAppContext, command: &'static str) {
+        self.handle
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(
+                    Box::new(crate::keybindings::RunCommand {
+                        id: command.into(),
+                        shortcut_modifiers: None,
+                    }),
+                    cx,
+                )
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+    }
+
     pub fn typed(&self, cx: &mut TestAppContext, text: &str) {
         cx.simulate_input(self.handle.into(), text);
         cx.run_until_parked();
@@ -336,6 +351,27 @@ impl Browser {
         let mut visual = VisualTestContext::from_window(self.handle.into(), cx);
         visual.simulate_click(bounds.center(), modifiers);
         visual.run_until_parked();
+    }
+
+    pub fn pick_from_menu(
+        &self,
+        cx: &mut TestAppContext,
+        opener: &'static str,
+        pick: Option<&str>,
+    ) -> Vec<crate::host::NativeMenuItem> {
+        self.host.set_menu_pick(Some(pick.map(str::to_owned)));
+        let before = self.host.calls().len();
+        self.click(cx, opener);
+        cx.run_until_parked();
+        self.host
+            .calls()
+            .into_iter()
+            .skip(before)
+            .find_map(|call| match call {
+                crate::mock::HostCall::ShowMenu(items) => Some(items),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{opener} shows a native menu"))
     }
 
     pub fn click_at(&self, cx: &mut TestAppContext, at: gpui::Point<Pixels>) {

@@ -64,9 +64,10 @@ impl Tx<'_> {
             .get(&first.window_id)
             .map(|w| w.tab_ids.clone())
             .unwrap_or_default();
+        let gone: HashSet<TabId> = members.iter().cloned().collect();
         group.tab_ids = order
             .iter()
-            .filter(|t| members.contains(t))
+            .filter(|t| gone.contains(*t))
             .cloned()
             .collect();
         let container = groups::common_group(&self.s.groups, &members);
@@ -85,7 +86,6 @@ impl Tx<'_> {
             }
             None => group.pinned = had_rows || pinned,
         }
-        let gone: HashSet<TabId> = members.iter().cloned().collect();
         let left = groups::leave_groups_keeping(&self.s.groups, &gone, &keep);
         if left != *self.s.groups {
             self.set_groups(left);
@@ -93,14 +93,11 @@ impl Tx<'_> {
         if group.pinned {
             self.home_pinned_members(&members);
         }
+        let block = group.tab_ids.clone();
+        self.s.lookups.reset_groups();
         Arc::make_mut(&mut self.s.groups).insert(id.clone(), Arc::new(group));
         self.out.changes.note(Topics::GROUPS, false);
         push_unique(&mut self.out.changes.groups, &id);
-        let block: Vec<TabId> = order
-            .iter()
-            .filter(|t| members.contains(t))
-            .cloned()
-            .collect();
         if let Some(w) = self.window_mut(&first.window_id) {
             w.tab_ids = groups::place_block(&w.tab_ids, &block);
         }
@@ -446,7 +443,10 @@ impl Tx<'_> {
             .get(&g.window_id)
             .is_some_and(|w| w.kind == WindowKind::Incognito);
         if !private && tabs.iter().any(|t| !t.url.is_empty()) {
-            let nested = groups::descendants(&self.s.groups, g.id.as_str())
+            let descendants = groups::descendants(&self.s.groups, g.id.as_str());
+            let subtree = std::iter::once(&g.id).chain(&descendants);
+            let extra = TabGroup::closed_chromium_ids(&self.s.groups, subtree);
+            let nested = descendants
                 .iter()
                 .filter_map(|id| self.s.groups.get(id))
                 .map(|c| crate::closed::NestedGroupSnapshot {
@@ -497,7 +497,7 @@ impl Tx<'_> {
                     .first()
                     .and_then(|f| self.s.profile_index(&g.window_id, &g.profile_id, f)),
                 closed_at: self.now,
-                extra: Default::default(),
+                extra,
             };
             if deleted {
                 self.closed_mut().deleted_groups.push(entry);
@@ -619,15 +619,9 @@ impl Tx<'_> {
                 .cloned()
                 .zip(made.iter().cloned()),
         );
-        let fresh = |taken: &groups::Groups, id: &GroupId, ids: &IdGen| {
-            if taken.contains_key(id) {
-                ids.group()
-            } else {
-                id.clone()
-            }
-        };
         let mut groups = (*self.s.groups).clone();
-        let gid = fresh(&groups, &entry.group.id, self.ids);
+        let mut restore_token = TabGroup::chromium_id_restorer(&groups, &entry.extra);
+        let gid = TabGroup::reopened_id(&groups, &entry.group.id, self.ids);
         let parent = entry.group.parent_id.clone().filter(|p| {
             groups
                 .get(p)
@@ -643,6 +637,7 @@ impl Tx<'_> {
         root.name = entry.group.name.clone();
         root.icon = entry.group.icon.clone();
         root.color = entry.group.color;
+        restore_token(&mut root, &entry.group.id);
         let pinned = parent
             .as_ref()
             .and_then(|p| groups.get(p))
@@ -686,7 +681,7 @@ impl Tx<'_> {
             if members.is_empty() {
                 continue;
             }
-            let id = fresh(&groups, &n.id, self.ids);
+            let id = TabGroup::reopened_id(&groups, &n.id, self.ids);
             let mut child = TabGroup::new(
                 id.clone(),
                 window.clone(),
@@ -697,6 +692,7 @@ impl Tx<'_> {
             child.name = n.name.clone();
             child.icon = n.icon.clone();
             child.color = n.color;
+            restore_token(&mut child, &n.id);
             child.collapsed = n.collapsed;
             child.pinned = pinned;
             child.parent_id = Some(parent);
@@ -753,6 +749,9 @@ impl Tx<'_> {
         let g = self
             .group_mut(&group)
             .ok_or_else(|| ActionError::NoGroup(group.to_string()))?;
+        if let Some(id) = patch.chromium_group_id {
+            g.set_chromium_group_id(id);
+        }
         if let Some(name) = patch.name {
             g.name = name.trim().to_owned();
         }
@@ -764,6 +763,9 @@ impl Tx<'_> {
         }
         if let Some(collapsed) = patch.collapsed {
             g.collapsed = collapsed;
+        }
+        if let Some(auto_ungroup) = patch.auto_ungroup {
+            g.auto_ungroup = auto_ungroup;
         }
         let hides_shown = patch.shown_tab_ids.as_ref().is_some_and(Vec::is_empty);
         if let Some(shown) = patch.shown_tab_ids {
@@ -778,12 +780,12 @@ impl Tx<'_> {
             .groups
             .get(&group)
             .is_some_and(|g| g.parent_id.is_some());
+        let tree: Vec<GroupId> = std::iter::once(group.clone())
+            .chain(groups::descendants(&self.s.groups, group.as_str()))
+            .collect();
         if let Some(pinned) = patch.pinned.filter(|_| !nested) {
-            let tree: Vec<GroupId> = std::iter::once(group.clone())
-                .chain(groups::descendants(&self.s.groups, group.as_str()))
-                .collect();
-            for id in tree {
-                if let Some(g) = self.group_mut(&id) {
+            for id in &tree {
+                if let Some(g) = self.group_mut(id) {
                     g.pinned = pinned;
                 }
             }
@@ -791,6 +793,7 @@ impl Tx<'_> {
         }
         if let Some(before) = before {
             self.with_mirrors_unpinned(&before, &group);
+            self.dissolve_lone_groups(&tree);
         }
         Ok(())
     }

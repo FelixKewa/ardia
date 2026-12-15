@@ -1,39 +1,114 @@
-# Ardia for Android (native)
+# Ardia for Android
 
-A native Android build of the phone app: Kotlin and Jetpack Compose for the interface, the system WebView for pages,
-and the shared Rust core (`crates/ardia-mobile`, through UniFFI) for tabs, history, bookmarks, downloads, settings and
-the omnibox. It runs beside the production Expo app as its own app, `com.shivamhwp.ardiarust` ("Ardia Rust"), and
-is never published to a store.
-
-## Modules
-
-| Module | What it is |
-| --- | --- |
-| `:app` | The Compose app: start page, page with the floating Material bar, search sheet, tab deck, Archive, Library, Settings. |
-| `:engine` | The Expo app's page engine (`packages/phone/android`, packages `com.ardia.browser` and `com.ardia.browsing`, plus content blocking, `PageGestures` and `MotionPlan`), shared at build time, never copied into this folder. `PageFrame` wraps its gestures (edge swipes, pull to refresh) for Compose. Saved passwords are not wired, so `com.ardia.logins` here is the no-passwords variant. |
-| `:design` | The phone's Compose design module (`apps/phone/android/ardia-design`): symbols, logo, profile looks. |
-| `:ardia-mobile` | `packages/mobile-core/android`: `libardia_mobile.so` and the generated Kotlin (`com.ardia.mobile`). |
-
-Colours come from `apps/phone/src/lib/material/schemes.ts` (generated into `SeededSchemes.kt` at build time) or the
-wallpaper on Android 12 and later, the same choice the Expo app makes. The launcher icon is the phone app's.
-
-## Trying the development build
-
-Use a test profile. The separate application ID means this build starts with an empty store and cannot import the
-installed Expo app's data. For Sync, enter a recovery phrase and choose a folder through the system file picker.
-QR pairing, Google Drive transport and password filling are unavailable.
-
-Onboarding and Site Settings control the same filters. The page menu can turn blocking off for one site. Private
-exceptions last until the last private tab closes. Reader shows plain text. Browse for Me and Pinch to Summarize
-use Gemini Nano when available and fall back to excerpts. ChatGPT sign-in and Talk to Me are unavailable.
+The native app uses Compose, WebView and the Rust mobile core. The default build installs as Ardia Rust
+(`com.shivamhwp.ardiarust`) alongside Expo. The release workflow still ships Expo.
 
 ## Build
 
+From the repository root, run `cd apps/android`, then
+`./gradlew :app:assembleDebug :app:testDebugUnitTest :ardia-mobile:testDebugUnitTest`.
+Use `-Pardia.core.abis=arm64-v8a` for a phone or `-Pardia.core.abis=x86_64` for an Intel emulator.
+`-PardiaBuildRoot=<absolute-directory>` redirects Gradle output.
+
+The engine and app share Kotlin sources, the design module (`ardia-design`), the launcher, system and shortcut
+resources (`res-launcher`, `res-system`, `res-shortcuts`) and the development key from `packages/phone/android`.
+The seeded Material palettes come from `packages/phone/src/materialSchemes.ts`. The build reads nothing from
+`apps/phone`.
+
+## Test an upgrade
+
+Use a disposable profile. Install an Expo development build as `com.ardia.browser.android.dev`, create
+tabs, history and settings, then build with `-PardiaUpgradeTarget=dev` and install the APK as an update.
+That build signs with the public Android debug key in `packages/phone/android/debug.keystore`, the same key
+as the Expo development build, so Android accepts the update. Default and store builds don't use it.
+Uninstalling first deletes the data under test.
+
+The native app reads a staged copy of `files/SQLite/browser.db` and its journal. It imports open and
+archived tabs, tab state, history and supported preferences. It also carries over blocking preferences
+and copies tab pictures. A newer schema stops the upgrade. An interrupted import needs its source
+to finish. A corrupt source can be retried after repair.
+
+If Expo runs again, the next native launch checks the database and its journals for changes.
+It recovers newer tabs, their saved state, visits and supported settings that still match the
+previous import in the native app. It keeps native edits and ignores changes to older Expo tabs.
+Recovery uses creation times and visit IDs, so a clock change or a restored older tab can leave
+records behind. Native changes never flow back to Expo. Both apps can change WebView cookies and
+site storage. Keep a separate copy of the original profile. A downgrade is not a supported backup.
+
+A readable Expo pairing carries over its device ID, folder or Drive account, encrypted state and
+pending journal. The native app keeps the original files and folder grants. If the two copies
+diverge, the inbox has unapplied work or a safe handoff cannot be verified, sync pauses. The
+browser remains usable. A lost key can require pairing again, which cannot recover unsent edits.
+Use a disposable pairing to test this. Check the device list and pending changes after a restart.
+
+With usage sharing enabled on a store release, compare `legacy_sync_migrated` with
+`legacy_sync_held`, `legacy_sync_lost` and `legacy_sync_retiring` in the daily counts.
+These count migration outcomes and retries, so they do not measure unique phones.
+
+## Optional features
+
+- Pair by scanning a Mac code or entering a recovery phrase. Select a sync folder or configure Drive with
+  `ARDIA_RUST_GOOGLE_DRIVE_ANDROID_CLIENT_ID` for the development build. Register the exact package and
+  signing certificate in the same Google project as the Mac client.
+- Password filling requires a compatible WebView, synced logins and device authentication.
+- Browse for Me and Pinch to Summarize can use a connected ChatGPT plan. Reader supports images, text
+  sizes, typefaces and themes.
+- To enable Talk to Me, run `scripts/phonon/build-phonon-android --abi arm64-v8a --print-dir` from
+  the repository root. Pass the printed directory as `-PardiaPhononDir=<directory>` and select the same
+  ABI when building. The APK includes the engine and its third-party notices.
+- Usage sharing is optional. Only a release build with the store package can send reports. General
+  settings lists the fields under What's Sent.
+
+## System entry points
+
+The share sheet, Quick Settings tiles, the Search and Mac Tabs widgets and `ardia://` links match the Expo app.
+Links signed with the key in `no_backup/link-key` act right away. Unsigned `ardia://` links only open the search
+field. The Mac Tabs widget and `ardia://mac-tabs` follow `ardia_sync_offered`. The share sheet and widgets read
+`files/System/snapshot.json`. Sends the sheet couldn't finish stay in the `ardia-share-sends` preferences and retry
+when sync next connects, for up to a day. Expo's snapshot, queue and pinned page shortcuts carry over.
+
+## Release
+
+`-PardiaUpgradeTarget=store` selects `com.ardia.browser.android` and disables debug builds and debug signing.
+It needs `-PardiaVersionName`, `-PardiaVersionCode` and `-PardiaCommit`, the Phonon directory and the matching ABIs,
+and produces an unsigned release APK stamped with the commit and release version. For Drive use
+`ARDIA_GOOGLE_DRIVE_ANDROID_CLIENT_ID`.
+
+Releases go through the Android Release workflow with `app: native`. It keeps the Expo app's distribution
+contract, so the installed Expo app offers the build as an update and Android installs it over that app:
+
+- `scripts/release-plan` turns the version into the versionName and versionCode with
+  `apps/android/scripts/android-version.ts` and refuses any version at or below a published `android-v` tag. Stable
+  installs are offered only stable releases, so the first native release that reaches them is a stable above the
+  newest published one.
+- `scripts/build-release-apk` builds a clean checkout of one commit with Talk to Me's engine.
+- `apps/android/scripts/sign-release-apk` signs it with the release key from the workflow's secrets.
+- `scripts/check-release-apk` checks the signer, package, version, minimum SDK, launcher, link handling, native
+  libraries, 16 KB alignment and stamps against what phones on the Expo app already have. A draft also needs
+  `REQUEST_INSTALL_PACKAGES` for the in-app updater; a dry run only reports it.
+- The workflow attaches `Ardia-<version>.apk`, `.apk.txt` and `.apk.sha256` to a draft prerelease
+  `android-v<version>`. Only the owner publishes it.
+
+To build and check a release locally, start from a clean checkout of the commit:
+
 ```sh
-cd apps/android
-./gradlew :app:assembleDebug -Pardia.core.abis=arm64-v8a,x86_64
+apps/android/scripts/build-release-apk /tmp/ardia-android --version 1.1.0
+apps/android/scripts/sign-release-apk /tmp/ardia-android/android-1.1.0.apk /tmp/ardia-android/Ardia-1.1.0.apk
+python3 -I apps/android/scripts/check-release-apk /tmp/ardia-android/Ardia-1.1.0.apk --commit "$(git rev-parse HEAD)" \
+  --version 1.1.0 --signer <certificate SHA-256> --updater optional
 ```
 
-Use `-PardiaBuildRoot=<absolute-directory>` to redirect build output. The first build runs
-`scripts/mobile/build-android-core.sh` for each ABI, which takes several minutes; later builds skip it when the Rust
-inputs are unchanged. Release builds are signed with the debug key and are for side-loading only.
+Sign a local build only with a throwaway key, never the release key. Verify migration, pairing and rollback on a
+disposable profile before publishing an update.
+
+## In-app updates
+
+Store builds update themselves the way the Expo app does. A build checks GitHub for a newer `android-v` release
+when its `ardia_release_version` string is stamped and it isn't a debug build. A stable install only takes stable
+releases. Settings › About shows the update. Tapping Download hands the APK to DownloadManager. Before installing,
+Ardia checks the APK against the release's `.sha256` file and GitHub's digest, then asks Android's installer to
+confirm. The download, checksum and install code is the Expo app's `AppUpdateHandoff.kt` and
+`AppUpdateInstaller.kt`, shared from `packages/phone/android`. `REQUEST_INSTALL_PACKAGES` and the install receiver
+are declared only in `src/store/AndroidManifest.xml`, so default and dev builds can't install packages.
+
+With usage sharing on, the `app_update_*` daily counts are the same as the Expo app's.

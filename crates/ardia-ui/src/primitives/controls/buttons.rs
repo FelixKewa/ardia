@@ -121,8 +121,8 @@ fn interactive(
     instant: bool,
 ) -> (Stateful<Div>, Interaction) {
     let state = press_state(&id, window, cx);
-    let interaction = resolve_interaction(&state, shown, instant, window, cx);
-    let element = track_press(div().id(id), &state, press_scale, cx)
+    let interaction = resolve_interaction(&state, press_scale, shown, instant, window, cx);
+    let element = track_press(div().id(id), &state)
         .child(crate::primitives::hover_fill::bounds_probe(&state));
     (element, interaction)
 }
@@ -323,8 +323,8 @@ impl IconButton {
     }
 }
 
-impl RenderOnce for IconButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+impl IconButton {
+    fn stock(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let enabled = !self.disabled;
         let ink = self.ink();
         let toggled = self.toggled.filter(|_| enabled);
@@ -536,8 +536,8 @@ impl TextButton {
     }
 }
 
-impl RenderOnce for TextButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+impl TextButton {
+    fn stock(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let enabled = !self.disabled;
         let plate = self.plate;
         let bounce = press_motion(cx) == PressMotion::Bounce;
@@ -761,8 +761,8 @@ impl PillButton {
     }
 }
 
-impl RenderOnce for PillButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+impl PillButton {
+    fn stock(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let chip = self.tone == PillTone::Chip;
         let enabled = chip || !self.disabled;
         let (height, corner) = self.metrics();
@@ -889,8 +889,8 @@ impl StepperButton {
     }
 }
 
-impl RenderOnce for StepperButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+impl StepperButton {
+    fn stock(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let enabled = !self.disabled;
         let p = self.p;
         let (element, shown) = interactive(
@@ -992,8 +992,8 @@ impl CloseButton {
     }
 }
 
-impl RenderOnce for CloseButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+impl CloseButton {
+    fn stock(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = self.p;
         let look = self.look;
         let (element, shown) = interactive(
@@ -1222,68 +1222,7 @@ impl Badge {
     }
 }
 
-impl RenderOnce for Badge {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let (height, size, weight_token) = self.size.metrics();
-        let (look_fill, look_ink) = badge_look(&self.p, self.tone);
-        let ink = self
-            .color
-            .unwrap_or(if self.outline { look_fill } else { look_ink });
-        let features = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
-        let font_size = size.points();
-        let (pad, scale) = match self.fit {
-            Some(room) => {
-                let mut font = window.text_style().font();
-                font.weight = weight(weight_token);
-                font.features = features.clone();
-                let run = TextRun {
-                    len: self.text.len(),
-                    font,
-                    color: ink,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let measured = window
-                    .text_system()
-                    .shape_line(self.text.clone(), px(font_size), &[run], None)
-                    .width;
-                badge_fit(
-                    crate::scale::points(measured),
-                    room,
-                    space::XS,
-                    space::XXS,
-                    BADGE_FITTED_MIN_SCALE,
-                )
-            }
-            None => (space::XS, 1.0),
-        };
-        div()
-            .flex_none()
-            .h(px(height))
-            .min_w(px(height))
-            .rounded(px(capsule(height)))
-            .px(px(pad))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(!self.outline, |this| {
-                this.bg(self.fill.unwrap_or(look_fill))
-            })
-            .map(|this| match (self.outline, self.ring) {
-                (true, _) => this.border(px(hairline::PANEL)).border_color(ink),
-                (false, Some(ring)) => this.border(px(1.0)).border_color(ring),
-                (false, None) => this,
-            })
-            .text_size(px(font_size * scale))
-            .line_height(px(size.line_height()))
-            .font_weight(weight(weight_token))
-            .font_features(features)
-            .text_color(ink)
-            .whitespace_nowrap()
-            .child(self.text)
-    }
-}
+mod slots;
 
 pub fn badge(text: impl Into<SharedString>, p: &Palette) -> Badge {
     Badge::new(text, p)
@@ -1469,8 +1408,8 @@ impl PushButton {
     }
 }
 
-impl RenderOnce for PushButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+impl PushButton {
+    fn stock(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let enabled = !self.disabled;
         let kind = self.kind;
         let look = push_look(&self.p, kind);
@@ -1622,6 +1561,7 @@ pub struct KeyCap {
     editing: bool,
     empty: bool,
     hovered: bool,
+    hover_group: Option<SharedString>,
     scale: f32,
     p: Palette,
 }
@@ -1633,6 +1573,7 @@ impl KeyCap {
             editing: false,
             empty: false,
             hovered: false,
+            hover_group: None,
             scale: 1.0,
             p: *p,
         }
@@ -1645,6 +1586,11 @@ impl KeyCap {
 
     pub fn empty(mut self, empty: bool) -> Self {
         self.empty = empty;
+        self
+    }
+
+    pub fn hover_group(mut self, group: SharedString) -> Self {
+        self.hover_group = Some(group);
         self
     }
 
@@ -1704,6 +1650,13 @@ impl RenderOnce for KeyCap {
             .text_color(ink)
             .whitespace_nowrap()
             .child(self.keys)
+            .map(|cap| match self.hover_group {
+                Some(group) if !self.editing => cap
+                    .id("key-cap")
+                    .group_hover(group, |style| style.bg(self.p.control_hover))
+                    .into_any_element(),
+                _ => cap.into_any_element(),
+            })
     }
 }
 

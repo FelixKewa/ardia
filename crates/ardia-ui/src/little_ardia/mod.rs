@@ -31,6 +31,7 @@ use crate::window::page_overlays::{PaneOverlayMsg, PaneOverlays};
 
 pub mod find;
 pub mod gestures;
+mod page_focus;
 mod panel;
 pub mod small_chrome;
 
@@ -39,6 +40,7 @@ use small_chrome::{
     SMALL_INSET, SmallButton, TRAFFIC_LIGHT_PITCH, buttons_width, page_label, small_button,
 };
 
+pub(crate) const WINDOW_TITLE: &str = "Little Ardia";
 pub const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1400);
 pub const LITTLE_ARDIA_TOP_RADIUS: f32 = 6.0;
 
@@ -73,6 +75,7 @@ pub fn handles_command(id: &str) -> bool {
             | "zoomReset"
             | "nextProfile"
             | "previousProfile"
+            | "searchWithLittleArdia"
     ) || id.starts_with("switchProfile:")
         || runs_in_the_app(id)
         || ardia_state::commands::Command::parse_id(id).is_some_and(|(command, arg)| {
@@ -121,6 +124,7 @@ pub struct LittleArdiaWindowView {
     _store: StoreLink,
     _host_link: crate::host_data::HostLink,
     full_screen_counts: crate::window::page_full_screen::EntryCounts,
+    title: String,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -177,7 +181,9 @@ impl LittleArdiaWindowView {
         );
         let host_link = crate::host_data::HostLink::new(
             host.host_signal(),
-            crate::host_data::HostTopics::PAGE | crate::host_data::HostTopics::SITE,
+            crate::host_data::HostTopics::PAGE
+                | crate::host_data::HostTopics::SITE
+                | crate::host_data::HostTopics::MENU_CLOSED,
             window,
             cx,
             Self::on_host_data,
@@ -225,6 +231,7 @@ impl LittleArdiaWindowView {
             _store: store,
             _host_link: host_link,
             full_screen_counts: Default::default(),
+            title: WINDOW_TITLE.to_owned(),
             _subscriptions: subscriptions,
         };
         view.backdrop.aim(
@@ -233,10 +240,6 @@ impl LittleArdiaWindowView {
             motion_clock::now(),
         );
         view.backdrop.apply(window, motion_clock::now());
-        view.backdrop.place_lights(
-            traffic_light_origin(ardia_theme::layout::lights::LITTLE_ARDIA_CENTER),
-            window,
-        );
         let initial_bar = view
             .state
             .window(view.window_id.as_str())
@@ -285,6 +288,14 @@ impl LittleArdiaWindowView {
             return;
         };
         self.sync_find(&little, cx);
+        if let Some((crate::msg::MenuTarget::UrlBar(tab, _), _)) = &self.menu
+            && self
+                .state
+                .tab(tab.as_str())
+                .is_none_or(|tab| tab.window_id != self.window_id)
+        {
+            self.menu = None;
+        }
         self.schedule_toasts(cx);
         let full_page = self
             .state
@@ -341,11 +352,17 @@ impl LittleArdiaWindowView {
         }
         let state = Arc::clone(&self.state);
         let own = self.window_id.clone();
-        self.natives.retain(
+        let closed_page_held_focus = self.natives.retain_handing_focus_to(
             self.gpui_window,
             |tab| state.tab(tab.as_str()).is_some_and(|t| t.window_id == own),
+            &self.focus,
+            window,
             cx,
         );
+        if closed_page_held_focus {
+            ardia_telemetry::counts::count("page_focus_released_by_closed_page");
+            self.page_focus_parked = true;
+        }
         cx.notify();
     }
 
@@ -425,52 +442,6 @@ impl LittleArdiaWindowView {
                 window: self.window_id.clone(),
                 toast: hint,
             });
-        }
-    }
-
-    fn return_focus_to_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self
-            .state
-            .active_tab(self.window_id.as_str())
-            .is_some_and(|tab| !tab.url.is_empty());
-        if shown && self.focus.is_focused(window) && !self.panel.is_open() {
-            ardia_telemetry::counts::count("page_focus_returns_to_page");
-            self.refocus_page(window, cx);
-        }
-    }
-
-    fn shows_current_page(&self, tab: &ardia_state::TabId) -> bool {
-        let page = self
-            .host
-            .tab_native_views(tab.clone())
-            .and_then(|views| views.page_view);
-        self.natives.shows_page(tab, page)
-    }
-
-    fn refocus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = self
-            .state
-            .active_tab(self.window_id.as_str())
-            .filter(|t| !t.url.is_empty())
-            .map(|t| t.id.clone());
-        match tab {
-            Some(tab) if self.shows_current_page(&tab) && self.natives.focus(&tab, window, cx) => {
-                let host = Arc::clone(&self.host);
-                let page_focus = self.natives.focus_handle(&tab, cx);
-                window.on_next_frame(move |window, _| {
-                    window.on_next_frame(move |window, _| {
-                        if page_focus
-                            .as_ref()
-                            .is_some_and(|handle| handle.is_focused(window))
-                        {
-                            host.focus_page(tab);
-                        }
-                    });
-                    window.refresh();
-                });
-                window.refresh();
-            }
-            _ => window.focus(&self.focus, cx),
         }
     }
 
@@ -755,6 +726,7 @@ impl LittleArdiaWindowView {
                     cx.notify();
                 }
             }
+            Msg::NativeMenuClosed => cx.notify(),
             Msg::Command(id) => self.run_command(&id, window, cx),
             Msg::Find(find) | Msg::FindIn(_, find) => self.find(find, window, cx),
             Msg::Site(msg) => self.site_msg(msg, window, cx),
@@ -851,7 +823,9 @@ impl LittleArdiaWindowView {
             }
             "littleArdia:copyLink" => self.copy_link(cx),
             "littleArdia:profileMenu" => {}
-            "std:undo:" | "std:redo:" => self.host.run_app_command(self.window_id.clone(), id),
+            "std:undo:" | "std:redo:" | "searchWithLittleArdia" => {
+                self.host.run_app_command(self.window_id.clone(), id)
+            }
             "copyUrl" => {
                 if let Some(toast) = self.panel.copy_highlighted_url(cx) {
                     ardia_telemetry::counts::count("little_ardia_url_copies");
@@ -1096,6 +1070,9 @@ impl LittleArdiaWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if topics.contains(crate::host_data::HostTopics::MENU_CLOSED) && self.page_focus_parked {
+            cx.notify();
+        }
         if topics.contains(crate::host_data::HostTopics::PAGE) {
             self.on_page_swipes(window, cx);
             self.redraw_for_replace_note(cx);
@@ -1262,6 +1239,10 @@ impl LittleArdiaWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        self.backdrop.place_lights(
+            traffic_light_origin(ardia_theme::layout::lights::LITTLE_ARDIA_CENTER),
+            window,
+        );
         self.backdrop.fit(&self.look, window);
         if self.backdrop.apply(window, motion_clock::now()) {
             window.request_animation_frame();
@@ -1380,6 +1361,14 @@ impl LittleArdiaWindowView {
             ..base
         };
         let active = state.active_tab(self.window_id.as_str()).cloned();
+        let title = active
+            .as_ref()
+            .map(|tab| tab.display_title())
+            .unwrap_or_else(|| WINDOW_TITLE.to_owned());
+        if title != self.title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
         self.history_menu
             .close_history_of(active.as_ref().map(|tab| &tab.id));
         let background = self.look.p.card;
@@ -1473,8 +1462,9 @@ impl LittleArdiaWindowView {
             None
         };
         let host = Arc::clone(&self.host);
-        let sections = crate::sidebar::model::Sections::default();
+        let sections = std::rc::Rc::new(crate::sidebar::model::Sections::default());
         let chrome = Chrome {
+            drag_source: Default::default(),
             state: &state,
             window: &browser,
             look: &self.look,

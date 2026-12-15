@@ -2,6 +2,7 @@ use crate::host::ProfileFlagKind as Flag;
 use crate::host::UtilityWindowKind;
 use crate::primitives::icons::Icon;
 use ardia_state::settings::{OnLaunch, Settings};
+use ardia_state::shortcuts::{Platform, key_text};
 #[cfg(test)]
 use std::collections::HashSet;
 
@@ -415,22 +416,8 @@ impl Row {
     }
 }
 
-pub const APP_ICON_PLACES: &str = if cfg!(target_os = "macos") {
-    "Shown in the Dock and the app switcher."
-} else {
-    "Shown on Ardia's windows, in the taskbar and the app switcher."
-};
-
-pub const AUTO_UPDATE_TITLE: &str = if cfg!(target_os = "linux") {
-    "Download updates automatically"
-} else {
-    "Install updates automatically"
-};
-const AUTO_UPDATE_EXPLAINS: &str = if cfg!(target_os = "linux") {
-    "Downloads updates in the background where Ardia can install them itself."
-} else {
-    "Installs updates on the next restart."
-};
+use super::platform_rows::{ADDRESS_BAR_ACTION, AUTO_UPDATE_EXPLAINS, MIDDLE_CLICK_AUTOSCROLL};
+pub use super::platform_rows::{APP_ICON_PLACES, AUTO_UPDATE_TITLE};
 
 const fn row(
     id: &'static str,
@@ -983,6 +970,15 @@ pub const ROWS: &[Row] = &[
     row("tabs.shareTabsAcrossWindows", Tabs, "New tabs", "Share tabs across windows", Toggle("shareTabsAcrossWindows"))
         .explains("Every window shows the same tabs, like Arc.")
         .keys("arc multiple windows same tabs sync windows shared sidebar unpinned"),
+    row("tabs.ctrlTab", Tabs, "Switching tabs", "⌃Tab goes to", CardChoice("tabSwitcherOrder", SWITCHER_ORDERS))
+        .says("Your most recent tabs first, or the next tab down the list.")
+        .keys("ctrl tab control tab alt tab tab switcher switch tabs switching tabs recent tabs recently used last tab previous tab next tab cycle tabs mru in order order tabbing arc dia chrome"),
+    row("tabs.tabSwitcherView", Tabs, "Switching tabs", "Tab switcher shows", CardChoice("tabSwitcherView", SWITCHER_VIEWS))
+        .says("Page previews, a compact list of titles, or nothing at all while you switch.")
+        .keys("tab switcher switcher compact list list thumbnails previews page previews pictures overlay hud none ctrl tab control tab"),
+    row("tabs.afterClosingTab", Tabs, "Switching tabs", "After closing a tab", Control::Custom(C::AfterClosing))
+        .says("Go back to the previously active tab, or to the tab above or below (to the left or right across the top).")
+        .keys("close tab closing closing tab closing a tab tab closing tab close after closing after close close behavior close behaviour cmd w next tab previous tab tab above tab to the left tab below tab to the right neighbour neighbor adjacent adjacent tab last used previously active focus select activate mru arc chrome firefox"),
     row("tabs.openLinksInLittleArdia", Tabs, "Links", "Open links from other apps in Little Ardia", Control::Custom(C::LinksInLittleArdia))
         .keys("little ardia little arc arc little window small window mini window external links links from other apps open links discord slack mail messages"),
     row("tabs.littleArdiaOpensNewTabLinks", Tabs, "Links", "Keep new-tab links inside a Little Ardia window", Toggle("littleArdiaOpensNewTabLinks"))
@@ -1059,15 +1055,6 @@ pub const ROWS: &[Row] = &[
         .says("Stronger text and icons in the sidebar.")
         .keys("contrast high contrast increase contrast grey text gray text light text faint readability readable low vision accessibility a11y wcag bold")
         .when(When::Sidebar, NEEDS_SIDEBAR),
-    row("appearance.ctrlTab", Appearance, "Switching tabs", "⌃Tab goes to", CardChoice("tabSwitcherOrder", SWITCHER_ORDERS))
-        .says("Your most recent tabs first, or the next tab down the list.")
-        .keys("ctrl tab control tab alt tab tab switcher switch tabs switching tabs recent tabs recently used last tab previous tab next tab cycle tabs mru in order order tabbing arc dia chrome"),
-    row("appearance.tabSwitcherView", Appearance, "Switching tabs", "Tab switcher shows", CardChoice("tabSwitcherView", SWITCHER_VIEWS))
-        .says("Page previews, a compact list of titles, or nothing at all while you switch.")
-        .keys("tab switcher switcher compact list list thumbnails previews page previews pictures overlay hud none ctrl tab control tab"),
-    row("appearance.afterClosingTab", Appearance, "Switching tabs", "After closing a tab", Control::Custom(C::AfterClosing))
-        .says("Go back to the previously active tab, or to the tab above or below (to the left or right across the top).")
-        .keys("close tab closing closing tab closing a tab tab closing tab close after closing after close close behavior close behaviour cmd w next tab previous tab tab above tab to the left tab below tab to the right neighbour neighbor adjacent adjacent tab last used previously active focus select activate mru arc chrome firefox"),
     row("appearance.addressBar", Appearance, "Toolbar", "Address bar", CardChoice("addressBar", ADDRESS_BAR))
         .says("In the toolbar or in the sidebar.")
         .keys("url bar location bar toolbar address bar address field omnibox url field address bar in sidebar arc dia")
@@ -1085,8 +1072,11 @@ pub const ROWS: &[Row] = &[
     row("appearance.addressBarButtons", Appearance, "Toolbar", "Address bar buttons", Popup("addressBarButtons", ADDRESS_BAR_BUTTONS))
         .explains("Show on hover hides them until you point at the address bar.")
         .keys("hover always show always visible site controls split view bookmark copy url buttons icons extensions pinned extensions clean arc url bar location bar"),
+    row("appearance.addressBarAction", Appearance, "Toolbar", "Address bar quick action", Popup("addressBarAction", ADDRESS_BAR_ACTION))
+        .explains("The button at the end of the address bar.")
+        .keys("address bar quick action customize address bar address bar button page action bookmark copy url share find on page find in page star copy link pick choose picker arc url bar location bar"),
     row("appearance.minimalismMode", Appearance, "Toolbar", "Minimalism mode", Toggle("minimalismMode"))
-        .explains("Just tabs and the page, no toolbar. ⌃⌘M toggles it.")
+        .explains("Just tabs and the page, no toolbar.")
         .keys("minimal minimalism minimalist clean compact zen simple distraction free no toolbar hide toolbar search browser quiet focus"),
     row("appearance.minimalismPinnedIcons", Appearance, "Toolbar", "Minimalism tiles", Popup("minimalismPinnedIcons", MINIMALISM_PINNED_ICONS))
         .explains("Letters or each site’s logo on Top Apps. With Letters, right-click a tile to change its letters.")
@@ -1203,6 +1193,10 @@ pub const ROWS: &[Row] = &[
     row("shortcuts.mouseGestures", Shortcuts, "Clicks", "Mouse gestures", Toggle("mouseGestures"))
         .explains("Hold the right button and draw on a page: ← Back, → Forward, ↑↓ Reload, ↓→ Close Tab, ←↑ Reopen Closed Tab, →↑ New Tab, ↑← and ↑→ switch tabs. A right-click without drawing still opens the menu.")
         .keys("mouse gesture gestures right click drag right drag draw edge vivaldi opera"),
+    row("shortcuts.middleClickAutoscroll", Shortcuts, "Clicks", "Middle-click autoscroll", Toggle("middleClickAutoscroll"))
+        .explains("Press the middle button on a page, then move the pointer to scroll. Click to stop. Takes effect after you quit and reopen Ardia.")
+        .keys("autoscroll auto scroll middle click middle button wheel click scroll pan panning windows linux firefox")
+        .when(MIDDLE_CLICK_AUTOSCROLL, ""),
     row("advanced.showFullUrl", Advanced, "Browsing", "Show full URL in the address bar", Toggle("showFullUrl"))
         .says("Instead of the site alone.")
         .keys("address url https"),
@@ -1311,35 +1305,31 @@ pub fn custom_new_tab_url(typed: &str) -> Option<String> {
     ardia_state::new_tab_home::home_address(typed)
 }
 
-pub fn keys_for(text: &str, platform: ardia_state::shortcuts::Platform) -> String {
+pub fn keys_for(text: &str, platform: Platform) -> String {
     if platform.is_mac() {
         return text.to_owned();
     }
     let text = text
         .replace("⌃Tab", "Ctrl+Tab")
+        .replace("⌃1–⌃9", "⌥1–⌥9")
         .replace("⌘Q", "Ctrl+Shift+Q");
-    ardia_state::shortcuts::key_text(&text, platform).into_owned()
+    key_text(&text, platform).into_owned()
 }
 
 pub fn shown_keys(text: &str) -> gpui::SharedString {
-    keys_for(
-        crate::i18n::tr(text),
-        ardia_state::shortcuts::Platform::current(),
-    )
-    .into()
+    keys_for(crate::i18n::tr(text), Platform::current()).into()
 }
 
 pub fn rows_for(pane: Pane) -> impl Iterator<Item = &'static Row> {
     ROWS.iter().filter(move |row| row.pane == pane)
 }
 
-pub const SETTING_ALIASES: &[(&str, &str)] = &[("plugins.commandLine", "plugins.cli")];
-
-pub fn resolve_id(id: &str) -> &str {
-    SETTING_ALIASES
+pub fn address_bar_choice(settings: &Settings) -> (&'static str, &'static str) {
+    ADDRESS_BAR_ACTION
         .iter()
-        .find(|(alias, _)| *alias == id)
-        .map_or(id, |(_, target)| target)
+        .copied()
+        .find(|(value, _)| *value == settings.address_bar_action.key())
+        .unwrap_or(ADDRESS_BAR_ACTION[0])
 }
 
 pub fn toggle_title(key: &str) -> Option<&'static str> {
@@ -1355,7 +1345,13 @@ pub fn toggle_title(key: &str) -> Option<&'static str> {
 }
 
 pub fn find(id: &str) -> Option<&'static Row> {
-    let id = resolve_id(id);
+    let id = match id {
+        "plugins.commandLine" => "plugins.cli",
+        "appearance.ctrlTab" => "tabs.ctrlTab",
+        "appearance.tabSwitcherView" => "tabs.tabSwitcherView",
+        "appearance.afterClosingTab" => "tabs.afterClosingTab",
+        _ => id,
+    };
     ROWS.iter().find(|row| row.id == id)
 }
 
@@ -1708,6 +1704,9 @@ mod tests {
         assert!(g.shown(&settings));
 
         for (query, id) in [
+            ("switching tabs", "tabs.ctrlTab"),
+            ("switching tabs", "tabs.tabSwitcherView"),
+            ("switching tabs", "tabs.afterClosingTab"),
             ("pinned url closed", "tabs.pinnedTabsReopenAtPinnedUrl"),
             ("reopen pinned", "tabs.pinnedTabsReopenAtPinnedUrl"),
             ("pinned", "tabs.pinnedTabsReopenAtPinnedUrl"),
@@ -1787,6 +1786,57 @@ mod tests {
         search_in(row.title, settings, system)
             .iter()
             .any(|hit| hit.id == row.id)
+    }
+
+    #[test]
+    fn middle_click_autoscroll_sits_under_clicks_and_is_found_only_on_macos() {
+        let r = row("shortcuts.middleClickAutoscroll");
+        assert_eq!(
+            (r.pane, r.section, r.title),
+            (Pane::Shortcuts, "Clicks", "Middle-click autoscroll")
+        );
+        assert_eq!(
+            (r.control, r.explained),
+            (Control::Toggle("middleClickAutoscroll"), true)
+        );
+        assert!(
+            r.description
+                .ends_with("Takes effect after you quit and reopen Ardia.")
+        );
+        let place = |id: &str| ROWS.iter().position(|row| row.id == id);
+        assert_eq!(
+            place(r.id),
+            place("shortcuts.mouseGestures").map(|at| at + 1)
+        );
+        let settings = Settings::default();
+        let offered = cfg!(target_os = "macos");
+        for system in [mac_system(), linux_system(), windows_system()] {
+            assert_eq!(r.available_in(&system), offered);
+            assert_eq!(r.shown_in(&settings, &system), offered);
+            for query in [
+                "autoscroll",
+                "middle click autoscroll",
+                "auto scroll",
+                "wheel click",
+                "panning",
+            ] {
+                assert_eq!(
+                    search_in(query, &settings, &system)
+                        .iter()
+                        .any(|hit| hit.id == r.id),
+                    offered,
+                    "{query}"
+                );
+            }
+        }
+        if offered {
+            assert_eq!(
+                search_in("autoscroll", &settings, &mac_system())
+                    .first()
+                    .map(|hit| hit.id),
+                Some(r.id)
+            );
+        }
     }
 
     #[test]
@@ -2135,12 +2185,12 @@ mod tests {
             assert_eq!(keys_for(translated, Linux), "使用 Ctrl+Shift+Q 退出时");
         });
         assert_eq!(
-            keys_for(row("appearance.ctrlTab").title, Linux),
+            keys_for(row("tabs.ctrlTab").title, Linux),
             "Ctrl+Tab goes to"
         );
         assert_eq!(
             keys_for(row("profiles.profiles").description, Windows),
-            "Pick one to edit it; drag to reorder. Win+1–Win+9 switch."
+            "Pick one to edit it; drag to reorder. Alt+1–Alt+9 switch."
         );
         assert_eq!(
             keys_for(row("advanced.commandScrollZoom").title, Linux),

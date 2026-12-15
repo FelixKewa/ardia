@@ -8,9 +8,10 @@ use std::collections::BinaryHeap;
 
 mod rows;
 
+use ardia_browsing_core::history::DAY_MS;
+pub use ardia_browsing_core::history::MAX_VISIT_TIMES;
+
 pub const MAX_ENTRIES: usize = 100_000;
-pub const MAX_VISIT_TIMES: usize = 50;
-const DAY_MS: i64 = 86_400_000;
 const TOP_K_HEAP_MAX: usize = 256;
 
 struct TopVisit<'a> {
@@ -185,6 +186,12 @@ pub struct History {
     entries: Rows,
 }
 
+#[derive(Default)]
+pub struct HistoryDelta<'a> {
+    pub changed: Vec<&'a HistoryEntry>,
+    pub removed: Vec<&'a str>,
+}
+
 impl History {
     pub fn from_entries(entries: impl IntoIterator<Item = HistoryEntry>) -> Self {
         let entries = entries.into_iter();
@@ -210,8 +217,13 @@ impl History {
         self.entries.get(url)
     }
 
-    pub fn changed_since<'a>(&'a self, old: &History) -> Option<Vec<&'a HistoryEntry>> {
+    pub fn changed_since<'a>(&'a self, old: &'a History) -> Option<HistoryDelta<'a>> {
         self.entries.changed_since(&old.entries)
+    }
+
+    pub fn upsert(&mut self, entry: HistoryEntry) {
+        self.entries.insert(entry);
+        self.trim();
     }
 
     pub fn record_visit(&mut self, url: &str, title: &str, favicon: Option<&str>, at: Millis) {

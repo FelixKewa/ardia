@@ -15,7 +15,7 @@ use crate::host::UiHost;
 use crate::look::Look;
 use crate::msg::Emit;
 use crate::primitives::favicon::Favicon;
-use crate::sidebar::group_list::panel::GroupPanel;
+use crate::sidebar::group_list::panel::{GroupPanel, PanelFavicons};
 use crate::sidebar::motion_clock;
 use crate::sidebar::strip_layout::{
     Entry, GAP, Measures, Member, NEW_TAB_ROOM, drop_lane, layout_strip, strip_entries, strip_fit,
@@ -127,7 +127,7 @@ fn strip_render_summary(
     })
 }
 
-fn open_400_tabs(
+pub(super) fn open_400_tabs(
     cx: &mut TestAppContext,
     top_strip: bool,
     with_groups: bool,
@@ -190,6 +190,36 @@ fn open_400_tabs(
     let created = tabs.into_inner();
     browser.redraw(cx);
     (browser, created)
+}
+
+#[gpui::test]
+fn top_strip_400_tabs_keeps_distant_chips_culled_during_a_close(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let (browser, tabs) = open_400_tabs(cx, true, false);
+    browser.settle_strip(cx);
+    let next = selector("strip-tab", tabs[2].as_str());
+    let before = browser.bounds(cx, next).unwrap();
+    browser.act(
+        cx,
+        Action::CloseTabs {
+            tabs: vec![tabs[1].clone()],
+            last_closes_window: false,
+        },
+    );
+    browser.redraw(cx);
+    assert_eq!(browser.bounds(cx, next).unwrap().left(), before.left());
+    crate::sidebar::strip_motion::with(&browser.window, |m| {
+        assert_eq!(m.ghosts.len(), 1);
+        assert_eq!(m.ghosts[0].title, "Tab Number 1");
+        assert!(m.offset(tabs[2].as_str(), motion_clock::now()) > 0.);
+    });
+    assert!(
+        browser
+            .bounds(cx, selector("strip-tab", tabs[350].as_str()))
+            .is_none()
+    );
+    browser.settle_strip(cx);
+    assert!(browser.bounds(cx, next).unwrap().left() < before.left());
 }
 
 #[gpui::test]
@@ -561,7 +591,10 @@ fn group_panel_400_tabs_uses_constant_time_favicon_lookup(cx: &mut TestAppContex
     let handle = cx.add_window(|window, cx| {
         let view = GroupPanel::build(
             rows,
-            favicon_map,
+            PanelFavicons {
+                shown: favicon_map,
+                ..Default::default()
+            },
             emit,
             (palette, None),
             ("bench-win".to_owned(), TabId::new("gp-key")),

@@ -14,7 +14,7 @@ use crate::primitives::controls::{ClickHandler, material_layer};
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::tokens::{
     Curve, HAIRLINE, ShadowLevel, SheetSize, Tween, capsule, duration, line_height, radius, shadow,
-    shadows, space, toast_layout, type_size,
+    shadows, space, spacing, toast_layout, type_size,
 };
 
 pub const DIALOG_REST_SCALE: f32 = 0.96;
@@ -38,10 +38,6 @@ pub fn panel_surface(p: &Palette, corner: f32, level: ShadowLevel) -> PageHoleSh
         },
         corner,
     )
-}
-
-struct DialogMotion {
-    appear: Tween,
 }
 
 enum SheetEscape {
@@ -207,7 +203,7 @@ pub(crate) type DismissHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 #[derive(IntoElement)]
 pub struct Dialog {
     id: ElementId,
-    width: SheetSize,
+    width: f32,
     pad: f32,
     animated: bool,
     max_height: Option<gpui::Length>,
@@ -222,8 +218,8 @@ impl Dialog {
     pub fn new(id: impl Into<ElementId>, width: SheetSize, p: &Palette) -> Self {
         Dialog {
             id: id.into(),
-            width,
-            pad: space::XXL,
+            width: width.width(),
+            pad: spacing(space::XXL),
             animated: false,
             max_height: None,
             backdrop_closes: true,
@@ -240,6 +236,11 @@ impl Dialog {
 
     pub fn pad(mut self, pad: f32) -> Self {
         self.pad = pad;
+        self
+    }
+
+    pub fn max_width(mut self, width: f32) -> Self {
+        self.width = self.width.min(width);
         self
     }
 
@@ -289,11 +290,9 @@ impl RenderOnce for Dialog {
             if animated {
                 appear.retarget(1.0, duration::BASE, Curve::Enter, now);
             }
-            DialogMotion { appear }
+            appear
         });
-        let (appear, running) = state.update(cx, |motion, _| {
-            (motion.appear.value(now), motion.appear.running(now))
-        });
+        let (appear, running) = state.update(cx, |tween, _| (tween.value(now), tween.running(now)));
         if running {
             window.request_animation_frame();
         }
@@ -315,7 +314,7 @@ impl RenderOnce for Dialog {
                 "surface".into(),
             ))
             .occlude()
-            .w(px(self.width.width()))
+            .w(px(self.width))
             .when_some(self.max_height, |this, max| this.max_h(max))
             .p(px(self.pad))
             .flex()
@@ -388,7 +387,7 @@ pub fn dialog_title(
         .when_some(subtitle, |this, subtitle| {
             this.child(
                 div()
-                    .mt(px(space::S))
+                    .mt(px(spacing(space::S)))
                     .text_size(px(type_size::small()))
                     .line_height(px(line_height::PROSE_SMALL))
                     .text_color(p.text_secondary)
@@ -401,7 +400,7 @@ pub fn dialog_title(
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(space::L))
+            .gap(px(spacing(space::L)))
             .child(leading)
             .child(text.flex_1().min_w_0()),
     }
@@ -432,8 +431,8 @@ pub fn dialog_actions(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(space::M))
-        .mt(px(space::XL))
+        .gap(px(spacing(space::M)))
+        .mt(px(spacing(space::XL)))
         .children(leading)
         .child(div().flex_1().when_some(note, |this, note| {
             this.text_size(px(type_size::caption()))
@@ -585,12 +584,12 @@ pub fn toast_card_lines(
     let two_actions = actions.len() > 1;
     toast_shell(p, radius::panel())
         .max_w(px(toast_width(room, two_actions)))
-        .px(px(space::XL))
-        .py(px(space::ML))
+        .px(px(spacing(space::XL)))
+        .py(px(spacing(space::ML)))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(space::ML))
+        .gap(px(spacing(space::ML)))
         .text_size(px(type_size::body()))
         .text_color(p.text)
         .children(glyph)
@@ -625,7 +624,7 @@ pub fn toast_card_lines(
                     .flex()
                     .flex_row()
                     .flex_none()
-                    .gap(px(space::ML))
+                    .gap(px(spacing(space::ML)))
                     .children(actions),
             )
         })
@@ -641,13 +640,13 @@ fn chip_base(
         .id(id.into())
         .flex_none()
         .h(px(TOAST_CHIP_HEIGHT))
-        .px(px(space::M))
+        .px(px(spacing(space::M)))
         .rounded(px(capsule(TOAST_CHIP_HEIGHT)))
         .bg(p.url_pill)
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(space::XS))
+        .gap(px(spacing(space::XS)))
         .text_size(px(type_size::small()))
         .font_weight(FontWeight::MEDIUM)
         .text_color(p.text)

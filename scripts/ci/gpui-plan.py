@@ -6,6 +6,10 @@ from pathlib import Path
 import re
 import runpy
 import subprocess
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE = (
@@ -40,13 +44,15 @@ READ_ON_EVERY_PLATFORM = (
     "engine/ardiacore/src/ardia/core/*.mm",
 )
 MAC_BUNDLE = (
-    "crates/ardia-app/*", "crates/ardia-ui/*", "crates/ardia-webkit/*", "crates/ardia-engine/*",
-    "third_party/gpui/gpui/*", "third_party/gpui/gpui_platform/*",
-    "third_party/gpui/gpui_macos/*", "third_party/gpui/gpui_apple/*", "scripts/build-gpui-macos*",
+    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "*/Cargo.toml",
+    "*/build.rs", "build.rs",
+    "scripts/build-gpui-macos*", "scripts/gpui-checks.sh", "scripts/lib/runtime-shaders.sh",
     "scripts/ci/metal-toolchain.sh", "scripts/ci/xcode-cache-build.sh", "scripts/lib/releases.sh",
     "scripts/release/gpui-*", "*/resources/*", "*/icons/*", "*.icns", "*.xcassets/*", "*.swift", "*.mm",
 )
 BACKENDS = {"linux": {"gpui_linux"}, "windows": {"gpui_windows"}, "macos": {"gpui_macos", "gpui_apple"}}
+MOBILE_ONLY = frozenset({"ardia-mobile", "ardia-mobile-store", "ardia-uniffi-bindgen"})
+MOBILE_ONLY_PATHS = ("crates/ardia-mobile/*", "crates/ardia-mobile-store/*", "crates/ardia-uniffi-bindgen/*")
 ALL_OS = frozenset(BACKENDS)
 WINDOWS_SHARDS = 4
 CFG = re.compile(r'#(!?)\[cfg\(([^\]]+)\)\]|\bcfg(?:_attr)?!?\(|CARGO_CFG_TARGET_(?:OS|FAMILY)\b[^\n]*')
@@ -58,12 +64,66 @@ OUTER_CFG = re.compile(r"#\[cfg\(([^\]]+)\)\]")
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 
 
-def cargo_packages():
+def cargo_packages(root=ROOT):
+    root = Path(root).resolve()
+    if tomllib is not None:
+        workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8")).get("workspace", {})
+        excluded = {
+            match.resolve()
+            for pattern in workspace.get("exclude", ())
+            for match in (root.glob(pattern) if any(ch in pattern for ch in "*?[") else [root / pattern])
+        }
+        ws_deps = {}
+        for dep_key, spec in workspace.get("dependencies", {}).items():
+            if isinstance(spec, dict) and spec.get("path"):
+                ws_deps[dep_key] = str((root / spec["path"]).resolve())
+        packages = {}
+        for pattern in workspace.get("members", ()):
+            matches_list = sorted(root.glob(pattern)) if any(ch in pattern for ch in "*?[") else [root / pattern]
+            for member_dir in matches_list:
+                member_dir = member_dir.resolve()
+                manifest = member_dir / "Cargo.toml"
+                if member_dir in excluded or not manifest.is_file():
+                    continue
+                data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+                pkg = data.get("package")
+                if not isinstance(pkg, dict) or "name" not in pkg:
+                    continue
+                dep_paths = set()
+                tables = [
+                    data.get("dependencies", {}),
+                    data.get("dev-dependencies", {}),
+                    data.get("build-dependencies", {}),
+                ]
+                for target_cfg in data.get("target", {}).values():
+                    if isinstance(target_cfg, dict):
+                        tables += [
+                            target_cfg.get("dependencies", {}),
+                            target_cfg.get("dev-dependencies", {}),
+                            target_cfg.get("build-dependencies", {}),
+                        ]
+                for table in tables:
+                    if not isinstance(table, dict):
+                        continue
+                    for dep_key, spec in table.items():
+                        if not isinstance(spec, dict):
+                            continue
+                        if spec.get("path"):
+                            dep_paths.add(str((member_dir / spec["path"]).resolve()))
+                        elif spec.get("workspace"):
+                            ws_key = spec.get("package") or dep_key
+                            if ws_key in ws_deps:
+                                dep_paths.add(ws_deps[ws_key])
+                packages[member_dir.relative_to(root).as_posix()] = {
+                    "name": pkg["name"],
+                    "dependencies": [{"path": path} for path in sorted(dep_paths)],
+                }
+        return packages
     metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT,
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=root,
     ))
     return {
-        Path(package["manifest_path"]).parent.relative_to(ROOT).as_posix(): package
+        Path(package["manifest_path"]).parent.relative_to(root).as_posix(): package
         for package in metadata["packages"]
         if package["id"] in metadata["workspace_members"]
     }
@@ -522,7 +582,9 @@ def input_roots(packages, path, platform):
 
 
 def plan(packages, paths, full=False, changes=None):
-    changes = changes or {}
+    packages = {path: pkg for path, pkg in packages.items() if pkg["name"] not in MOBILE_ONLY}
+    paths = [path for path in paths if not matches(path, MOBILE_ONLY_PATHS)]
+    changes = {path: platforms for path, platforms in (changes or {}).items() if not matches(path, MOBILE_ONLY_PATHS)}
     only = {path: platform_path(path) for path in paths}
     roots = {path: input_roots(packages, path, only[path]) for path in paths}
     shared = [path for path in paths if not only[path]]
@@ -535,7 +597,10 @@ def plan(packages, paths, full=False, changes=None):
     macos = workspace or gpui or "macos" in native or any(
         path.startswith(("crates/ardia-ui/", "crates/ardia-engine/", "crates/ardia-webkit/")) for path in shared
     )
-    bundle = full or any(only[path] in (None, "macos") and matches(path, MAC_BUNDLE) for path in paths)
+    bundle = full or any(
+        only[path] in (None, "macos") and not matches(path, ("*/tests/*",)) and matches(path, MAC_BUNDLE)
+        for path in paths
+    )
     windows = workspace or gpui or desktop_harness or "windows" in native
 
     def affected(inputs):
@@ -548,23 +613,38 @@ def plan(packages, paths, full=False, changes=None):
         excluded = set().union(*BACKENDS.values()) - BACKENDS[platform]
         return {packages[p]["name"] for p in scope} - excluded
 
-    selected = affected(paths)
+    dirty_all = set().union(*(roots[path] for path in paths)) if paths else set()
+
+    def unify_scope_for(scope):
+        dirty_outside = (dirty_all & packages.keys()) - scope
+        blocked = reverse_closure(packages, dirty_outside) if dirty_outside else set()
+        return (set(packages) - blocked) | scope
+
+    selected = affected(paths) if (full or paths) else set()
     linux_scope = affected(path for path in paths if only[path] != "windows") if linux else set()
     macos_scope = affected(path for path in paths if only[path] in (None, "macos")) if macos else set()
     windows_scope = affected(
         path for path in paths if only[path] == "windows" or "windows" in changes.get(path, ()) or gpui or desktop_harness
     ) if windows else set()
     linux_names = names_for("linux", linux_scope)
+    macos_names = names_for("macos", macos_scope)
     windows_names = names_for("windows", windows_scope)
     if windows:
         windows_names.update(pkg["name"] for pkg in packages.values() if pkg["name"] == "gpui_windows")
+    linux_unify_names = names_for("linux", unify_scope_for(linux_scope)) if linux else set()
+    macos_unify_names = names_for("macos", unify_scope_for(macos_scope)) if macos else set()
+    windows_unify_names = names_for("windows", unify_scope_for(windows_scope)) if windows else set()
+    windows_tests = "all" if full or "windows" in native else "focused" if windows else "none"
     return {
         "linux_crates_csv": ",".join(sorted(linux_names)),
-        "macos_crates_csv": ",".join(sorted(names_for("macos", macos_scope))),
+        "linux_unify_crates_csv": ",".join(sorted(linux_unify_names)),
+        "macos_crates_csv": ",".join(sorted(macos_names)),
+        "macos_unify_crates_csv": ",".join(sorted(macos_unify_names)),
         "windows_test_crates_csv": ",".join(sorted(windows_names)),
+        "windows_unify_crates_csv": ",".join(sorted(windows_unify_names)),
         "windows_lint_crates_csv": ",".join(sorted(name for name in windows_names if not name.startswith("gpui"))) or "none",
-        "windows_tests": "all" if full or "windows" in native else "focused" if windows else "none",
-        "windows_shards": list(range(1, WINDOWS_SHARDS + 1)) if full else [1],
+        "windows_tests": windows_tests,
+        "windows_shards": list(range(1, WINDOWS_SHARDS + 1)) if windows_tests == "all" else [1],
         "crates": sorted(packages[p]["name"] for p in selected),
         "crates_csv": ",".join(sorted(name for name in linux_names if not name.startswith("gpui"))) or "none",
         "full": workspace,
@@ -574,7 +654,7 @@ def plan(packages, paths, full=False, changes=None):
         "run_macos_bundle": bundle,
         "run_windows_lint": windows,
         "run_windows_tests": windows,
-        "macos_all_tests": full or not linux,
+        "macos_all_tests": macos and not linux,
         "macos_visual": full or any(path.startswith("crates/ardia-ui/") and only[path] in (None, "macos") for path in paths),
         "macos_attached": workspace or gpui or any(path.startswith("third_party/gpui/") and only[path] == "macos" for path in paths),
     }
@@ -603,7 +683,10 @@ def package_depth(platform, paths):
         build += ("crates/ardia-app/src/control_ops/windows.rs", "crates/ardia-app/src/hidden_windows.rs")
     relevant = [path for path in paths if platform_path(path) in (None, platform)]
     full = any(matches(path, release) for path in relevant)
-    return {"full": full, "build": full or any(platform_path(path) == platform or matches(path, build) for path in relevant)}
+    result = {"full": full, "build": full or any(platform_path(path) == platform or matches(path, build) for path in relevant)}
+    if platform == "linux":
+        result["arm64"] = any(path == "packages/ardiacore/prebuilt-engines-linux-arm64.tsv" for path in relevant)
+    return result
 
 
 def main():
@@ -620,7 +703,10 @@ def main():
         )
         paths = [os.fsdecode(path) for path in changed.split(b"\0") if path]
     if args.package:
-        print(json.dumps({"full": True, "build": True} if args.full else package_depth(args.package, paths)))
+        full_pkg = {"full": True, "build": True}
+        if args.package == "linux":
+            full_pkg["arm64"] = True
+        print(json.dumps(full_pkg if args.full else package_depth(args.package, paths)))
         return
     data = plan(cargo_packages(), paths, args.full, code_changes(args.base, paths) if args.base else {})
     print(json.dumps(data, indent=2))

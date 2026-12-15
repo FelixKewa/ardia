@@ -9,6 +9,7 @@ nonisolated public enum SettingsPage: Hashable, Sendable {
   case experimental
   case appearance
   case appIcon
+  case theme
   case siteSettings
   case filterLists
   case filterList(String)
@@ -24,6 +25,7 @@ nonisolated public enum SettingsPage: Hashable, Sendable {
   case licenses
   case whatsSent
   case notifications
+  case airTraffic
 
   public init?(name: String) {
     switch name {
@@ -35,6 +37,7 @@ nonisolated public enum SettingsPage: Hashable, Sendable {
     case "experimental": self = .experimental
     case "appearance": self = .appearance
     case "appIcon": self = .appIcon
+    case "theme": self = .theme
     case "siteSettings": self = .siteSettings
     case "filterLists": self = .filterLists
     case "trustedSites": self = .trustedSites
@@ -49,6 +52,7 @@ nonisolated public enum SettingsPage: Hashable, Sendable {
     case "licenses": self = .licenses
     case "whatsSent": self = .whatsSent
     case "notifications": self = .notifications
+    case "airTraffic": self = .airTraffic
     default: return nil
     }
   }
@@ -63,6 +67,7 @@ nonisolated public enum SettingsPage: Hashable, Sendable {
     case .experimental: String(localized: "Experimental")
     case .appearance: String(localized: "Appearance")
     case .appIcon: String(localized: "App Icon")
+    case .theme: String(localized: "Theme")
     case .siteSettings: String(localized: "Site Settings")
     case .filterLists: String(localized: "Filter Lists")
     case .filterList: String(localized: "Filter List")
@@ -78,6 +83,7 @@ nonisolated public enum SettingsPage: Hashable, Sendable {
     case .licenses: String(localized: "Open Source Licenses")
     case .whatsSent: String(localized: "What’s Sent")
     case .notifications: String(localized: "Notifications")
+    case .airTraffic: String(localized: "Air Traffic Control")
     }
   }
 
@@ -115,6 +121,7 @@ nonisolated public struct SettingsRootRow: Hashable, Sendable, Identifiable {
       ],
       [
         SettingsRootRow(page: .siteSettings, systemImage: "globe", tint: "teal"),
+        SettingsRootRow(page: .airTraffic, systemImage: "airplane", tint: "deepBlue"),
         SettingsRootRow(page: .experimental, systemImage: "sparkles", tint: "purple"),
       ],
     ]

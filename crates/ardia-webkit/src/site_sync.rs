@@ -83,7 +83,10 @@ pub fn known_sites(ledger: &Ledger, profile: &str, sites: &[String]) -> Vec<Stri
         }
     };
     for site in sites {
-        if p.sites.contains_key(site) {
+        if p.sites
+            .get(site)
+            .is_some_and(|entry| entry.at.get(PageEngine::Webkit).is_some())
+        {
             add(site);
         }
         for (name, entry) in &p.sites {
@@ -94,6 +97,32 @@ pub fn known_sites(ledger: &Ledger, profile: &str, sites: &[String]) -> Vec<Stri
     }
     found.truncate(MAX_KNOWN_SITES);
     found
+}
+
+pub fn site_uses_webkit(
+    settings: &Settings,
+    ledger: &Ledger,
+    profile: &str,
+    site: &str,
+    origin: &str,
+) -> bool {
+    background_carry_enabled(settings)
+        && (settings.engine_mode == EngineMode::Webkit
+            || settings.page_engine == PageEngine::Webkit
+            || ardia_state::engines::chosen_engine(settings, origin) == Some(PageEngine::Webkit)
+            || settings.website_engines.iter().any(|(rule, engine)| {
+                *engine == PageEngine::Webkit
+                    && site_data::site_of_host(&host_of_origin(rule)) == site
+            })
+            || ledger.get(profile).is_some_and(|p| {
+                p.sites
+                    .get(site)
+                    .is_some_and(|entry| entry.at.get(PageEngine::Webkit).is_some())
+                    || p.sites.values().any(|entry| {
+                        entry.at.get(PageEngine::Webkit).is_some()
+                            && entry.hops.iter().any(|hop| hop == site)
+                    })
+            }))
 }
 
 pub fn webkit_in_use(settings: &Settings, ledger: &Ledger, profile: &str) -> bool {
@@ -213,19 +242,25 @@ impl WebKitVisits {
         }
     }
 
+    pub fn revoke_checked(&mut self, profile: &str, origin: &str) -> u64 {
+        let visit = (profile.to_owned(), origin.to_owned());
+        let revision = self.revisions.entry(profile.to_owned()).or_default();
+        *revision += 1;
+        let next = *revision;
+        self.checked.remove(&visit);
+        for load in self.provisional_visits.values_mut() {
+            if load.visit == visit {
+                load.reconciled = false;
+            }
+        }
+        next
+    }
+
     pub fn begin_load(&mut self, tab: Option<&TabId>, profile: &str, origin: &str, now: Instant) {
         let visit = (profile.to_owned(), origin.to_owned());
         if !self.current.values().any(|current| current == &visit) {
-            *self.revisions.entry(profile.to_owned()).or_default() += 1;
-            self.checked.remove(&visit);
+            self.revoke_checked(profile, origin);
             self.recent.remove(&visit);
-            for load in self
-                .provisional_visits
-                .values_mut()
-                .filter(|load| load.visit == visit)
-            {
-                load.reconciled = false;
-            }
         }
         if let Some(tab) = tab {
             self.provisional_visits.insert(

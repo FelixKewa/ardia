@@ -186,6 +186,7 @@ impl PaneMenu {
         let tab = state.tab(self.tab.as_str())?;
         let active = state.active_tab(self.window.as_str())?;
         if state.split_of(self.tab.as_str()).map(|split| &split.id) != self.split.as_ref()
+            || (self.tools && !super::developer_bar::developer_mode_shown(state, &tab.url))
             || tab.window_id != self.window
             || self.active != (active.id == self.tab)
             || self.buttons.site_controls == tab.shows_new_tab()
@@ -254,9 +255,6 @@ pub fn pane_toolbar_menu(c: &crate::window::chrome::Chrome, menu: &PaneMenu) -> 
         (buttons.page, primary),
         (buttons.split, Command::OpenSplitPane),
         (buttons.reader, Command::ToggleReader),
-        (menu.tools, Command::JavaScriptConsole),
-        (menu.tools, Command::DevTools),
-        (menu.tools, Command::InspectElements),
     ] {
         if hidden {
             let key = command.id();
@@ -266,6 +264,9 @@ pub fn pane_toolbar_menu(c: &crate::window::chrome::Chrome, menu: &PaneMenu) -> 
             }
             page.push(entry.msg(Msg::FocusPanePage).msg(Msg::command(key)).entry());
         }
+    }
+    if menu.tools {
+        page.extend(super::developer_bar::tools(c, tab).map(|(_, item)| item.entry()));
     }
     if buttons.zoom {
         page.push(
@@ -447,19 +448,9 @@ pub fn split_menu(
         } else {
             Icon::Split
         })
-        .msg(Msg::Stores(vec![
-            Action::Unsplit {
-                split: split.id.clone(),
-            },
-            Action::SplitTabs {
-                tabs: split.tab_ids(),
-                orientation: if horizontal {
-                    Orientation::Vertical
-                } else {
-                    Orientation::Horizontal
-                },
-            },
-        ]))
+        .msg(store(Action::FlipSplit {
+            split: split.id.clone(),
+        }))
         .entry(),
     );
     let remove = MenuItem::new("remove", "Remove from Split View")

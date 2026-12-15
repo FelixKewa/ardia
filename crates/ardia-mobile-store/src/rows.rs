@@ -171,7 +171,7 @@ pub fn archive_page(
     }
     sql.push_str(" ORDER BY archived_at_ms DESC, id DESC LIMIT ?");
     values.push(i64::from(limit.min(1000)).into());
-    let mut statement = conn.prepare(&sql)?;
+    let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map(rusqlite::params_from_iter(values), tab_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
@@ -191,6 +191,12 @@ pub fn expired_archived_ids(
         |row| row.get(0),
     )?;
     Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+}
+
+pub fn received_receipts(conn: &Connection) -> StoreResult<std::collections::HashSet<String>> {
+    let mut statement = conn.prepare("SELECT receipt FROM received_tabs")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?)
 }
 
 pub fn known_received_keys(

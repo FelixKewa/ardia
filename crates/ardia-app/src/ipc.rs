@@ -130,11 +130,7 @@ impl AppCoordinator {
                     .map_err(|problem| ControlError::new("bad_request", problem))?;
                 let state = self.store().snapshot();
                 let window = match text(params, "window") {
-                    Some(
-                        special @ (crate::synthetic_input::SETTINGS_WINDOW
-                        | crate::synthetic_input::ONBOARDING_WINDOW
-                        | crate::synthetic_input::RECORDING_PILL_WINDOW),
-                    ) => WindowId::new(special),
+                    Some(id) if crate::shell::INPUT_WINDOWS.contains(&id) => WindowId::new(id),
                     Some(id) => state
                         .window(id)
                         .map(|w| w.id.clone())
@@ -538,7 +534,7 @@ impl AppCoordinator {
             "activeTab": active,
         });
         if crate::synthetic_input::enabled() {
-            status["mouseGesture"] = crate::mouse_gestures::test_report();
+            crate::synthetic_input::add_status(&mut status);
         }
         status
     }

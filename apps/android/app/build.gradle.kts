@@ -1,8 +1,19 @@
+import groovy.json.JsonSlurper
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val upgradeTarget = providers.gradleProperty("ardiaUpgradeTarget").orNull
+require(upgradeTarget in listOf(null, "dev", "store")) { "Expected ardiaUpgradeTarget=dev or store" }
+val storeUpgrade = upgradeTarget == "store"
+val nativePackage = when (upgradeTarget) {
+    "store" -> "com.ardia.browser.android"
+    "dev" -> "com.ardia.browser.android.dev"
+    else -> "com.shivamhwp.ardiarust"
+}
+val phoneShared = projectDir.resolve("../../../packages/phone")
 val phoneApp = projectDir.resolve("../../phone")
 
 abstract class GenerateSeededSchemes : DefaultTask() {
@@ -43,6 +54,17 @@ abstract class GenerateSeededSchemes : DefaultTask() {
 }
 
 abstract class ShareLauncherIcon : DefaultTask() {
+    @get:Input
+    abstract val targetPackage: Property<String>
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val shortcuts: RegularFileProperty
+
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val systemResources: DirectoryProperty
+
     @get:InputDirectory
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val source: DirectoryProperty
@@ -58,13 +80,30 @@ abstract class ShareLauncherIcon : DefaultTask() {
         files.sync {
             from(source) {
                 include(
-                    "mipmap-anydpi-v26/ic_launcher.xml",
-                    "mipmap-anydpi-v26/ic_launcher_round.xml",
-                    "drawable/ic_launcher_foreground.xml",
-                    "drawable/ic_launcher_monochrome.xml",
+                    "mipmap-anydpi-v26/ic_launcher*.xml",
+                    "drawable/ic_launcher_*.xml",
+                    "drawable-xxxhdpi/ic_launcher_*.webp",
                     "values/colors.xml",
                     "values-night/colors.xml",
                 )
+            }
+            from(systemResources) {
+                include(
+                    "drawable/shortcut_*.xml",
+                    "drawable/ic_shortcut_*.xml",
+                    "drawable/widget_*.xml",
+                    "drawable/ardia_logo*.xml",
+                    "layout/widget_*.xml",
+                    "xml/*_widget_info.xml",
+                    "values/strings.xml",
+                    "values/colors.xml",
+                )
+                rename("colors.xml", "system_colors.xml")
+            }
+            from(shortcuts) {
+                into("xml")
+                val target = targetPackage.get()
+                filter { line: String -> line.replace("android:targetPackage=\"com.ardia.browser.android\"", "android:targetPackage=\"$target\"") }
             }
             into(destination)
         }
@@ -72,11 +111,15 @@ abstract class ShareLauncherIcon : DefaultTask() {
 }
 
 val shareLauncherIcon = tasks.register<ShareLauncherIcon>("shareLauncherIcon") {
-    source.set(phoneApp.resolve("android/app/src/main/res"))
+    val shared = phoneShared.resolve("android")
+    source.set(shared.resolve("res-launcher"))
+    shortcuts.set(shared.resolve("res-shortcuts/xml/phone_shortcuts.xml"))
+    systemResources.set(shared.resolve("res-system"))
+    targetPackage.set(nativePackage)
     destination.set(layout.buildDirectory.dir("generated/launcher"))
 }
 
-abstract class ShareReadingSources : DefaultTask() {
+abstract class SharePhoneSources : DefaultTask() {
     @get:InputDirectory
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val source: DirectoryProperty
@@ -99,39 +142,235 @@ abstract class ShareReadingSources : DefaultTask() {
     }
 }
 
-val shareReadingSources = tasks.register<ShareReadingSources>("shareReadingSources") {
-    source.set(phoneApp.resolve("../../packages/phone/android/src/main/java/com/ardia"))
+val sharePhoneSources = tasks.register<SharePhoneSources>("sharePhoneSources") {
+    source.set(phoneShared.resolve("android/src/main/java/com/ardia"))
     shared.set(
         listOf(
+            "sync/GoogleDriveClient.kt",
+            "sync/core/SyncStorage.kt",
+            "sync/SyncJoin.kt",
+            "sync/core/RecoveryPhrase.kt",
+            "sync/core/Wordlist.kt",
+            "settings/SyncCodeReading.kt",
+            "settings/SyncCodeCamera.kt",
+            "chatgpt/ChatGPTAuth.kt",
+            "chatgpt/ChatGPTResponses.kt",
+            "research/EarListening.kt",
+            "research/SpokenAnswer.kt",
+            "talk/Phonon.kt",
+            "talk/TalkAudioRoute.kt",
+            "talk/TalkRecorder.kt",
+            "talk/TalkSpeaker.kt",
+            "talk/TalkSpeakerAndroid.kt",
+            "talk/TalkToMe.kt",
+            "talk/TalkToMeVoice.kt",
+            "talk/TalkVoiceDownload.kt",
+            "talk/TalkVoiceFiles.kt",
+            "talk/TalkVoiceFolder.kt",
+            "talk/TalkVoiceHttp.kt",
+            "talk/TalkVoicePack.kt",
             "research/ResearchAddressPolicy.kt",
             "research/ResearchFetch.kt",
             "research/ResearchSearch.kt",
             "research/ResearchDigest.kt",
             "research/ResearchAnswer.kt",
             "research/PageSummaryDigest.kt",
+            "phone/AppUpdateHandoff.kt",
+            "phone/AppUpdateInstaller.kt",
+            "phone/HostTrips.kt",
             "phone/OnDeviceWriter.kt",
             "phone/PagePinchWatcher.kt",
+            "phone/LinkKey.kt",
+            "appmodel/SystemLink.kt",
+            "design/FaviconPixels.kt",
+            "phone/AppIconChoices.kt",
         ),
     )
-    destination.set(layout.buildDirectory.dir("generated/reading"))
+    destination.set(layout.buildDirectory.dir("generated/phone"))
 }
 
 val generateSeededSchemes = tasks.register<GenerateSeededSchemes>("generateSeededSchemes") {
-    schemes.set(phoneApp.resolve("src/lib/material/schemes.ts"))
+    schemes.set(phoneShared.resolve("src/materialSchemes.ts"))
     destination.set(layout.buildDirectory.dir("generated/schemes"))
+}
+
+abstract class GenerateMaterialSymbols : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val symbolsJson: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val sfSymbolNames: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val destination: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        @Suppress("UNCHECKED_CAST")
+        val root = JsonSlurper().parse(symbolsJson.get().asFile) as Map<String, Any>
+        @Suppress("UNCHECKED_CAST")
+        val icons = root["icons"] as Map<String, Map<String, Any>>
+        @Suppress("UNCHECKED_CAST")
+        val jsToMat = root["javascript"] as Map<String, String>
+
+        val sfText = sfSymbolNames.get().asFile.readText()
+        val sfPair = Regex("""^\s*(\w+):\s*"([^"]+)"""", RegexOption.MULTILINE)
+        val sfToMat = linkedMapOf<String, String>()
+        for (match in sfPair.findAll(sfText)) {
+            val jsName = match.groupValues[1]
+            val sfName = match.groupValues[2]
+            val matName = jsToMat[jsName]
+            if (matName != null && matName in icons) {
+                sfToMat[sfName] = matName
+            }
+        }
+        val extraAliases = mapOf(
+            "archivebox.fill" to "archive",
+            "backward.fill" to "skip_previous_fill1",
+            "checkmark.circle.fill" to "check_circle",
+            "checkmark.shield.fill" to "verified_user",
+            "forward.fill" to "skip_next_fill1",
+            "gear" to "settings",
+            "hand.raised.fill" to "front_hand",
+            "hand.wave.fill" to "waving_hand",
+            "list.bullet.rectangle" to "list_alt_fill1",
+            "macbook" to "laptop_mac",
+            "macbook.and.iphone" to "devices",
+            "paperplane.fill" to "send",
+            "pause.fill" to "pause_fill1",
+            "play.fill" to "play_arrow_fill1",
+            "square.and.arrow.up.fill" to "share",
+        )
+        for ((sf, mat) in extraAliases) {
+            if (mat in icons && sf !in sfToMat) {
+                sfToMat[sf] = mat
+            }
+        }
+        for ((jsName, matName) in jsToMat) {
+            if (matName in icons && jsName !in sfToMat) {
+                sfToMat[jsName] = matName
+            }
+        }
+
+        fun quote(value: String): String = "\"${value.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$")}\""
+
+        val out = destination.get().asFile.resolve("com/ardia/android/ui")
+        out.mkdirs()
+        out.resolve("MaterialSymbols.kt").writeText(
+            buildString {
+                appendLine("package com.ardia.android.ui")
+                appendLine()
+                appendLine("import androidx.compose.ui.graphics.Color")
+                appendLine("import androidx.compose.ui.graphics.SolidColor")
+                appendLine("import androidx.compose.ui.graphics.vector.ImageVector")
+                appendLine("import androidx.compose.ui.graphics.vector.addPathNodes")
+                appendLine("import androidx.compose.ui.unit.dp")
+                appendLine("import java.util.concurrent.ConcurrentHashMap")
+                appendLine()
+                appendLine("private class MaterialIconData(val minX: Float, val minY: Float, val width: Float, val height: Float, val paths: List<String>)")
+                appendLine()
+                appendLine("object MaterialSymbols {")
+                appendLine("    private val cache = ConcurrentHashMap<String, ImageVector>()")
+                appendLine()
+                appendLine("    private val icons: Map<String, MaterialIconData> = mapOf(")
+                for ((name, data) in icons.toSortedMap()) {
+                    val vb = (data["viewBox"] as String).trim().split(Regex("\\s+")).map { it.toFloat() }
+                    @Suppress("UNCHECKED_CAST")
+                    val pathList = (data["paths"] as List<String>).joinToString(", ") { quote(it) }
+                    appendLine("        ${quote(name)} to MaterialIconData(${vb[0]}f, ${vb[1]}f, ${vb[2]}f, ${vb[3]}f, listOf($pathList)),")
+                }
+                appendLine("    )")
+                appendLine()
+                appendLine("    private val sfToMaterial: Map<String, String> = mapOf(")
+                for ((sf, mat) in sfToMat.toSortedMap()) {
+                    appendLine("        ${quote(sf)} to ${quote(mat)},")
+                }
+                appendLine("    )")
+                appendLine()
+                appendLine("    fun resolve(vector: ImageVector): ImageVector {")
+                appendLine("        val key = sfToMaterial[vector.name] ?: return vector")
+                appendLine("        return cache.computeIfAbsent(key, ::buildVector)")
+                appendLine("    }")
+                appendLine()
+                appendLine("    private fun buildVector(key: String): ImageVector {")
+                appendLine("        val icon = icons.getValue(key)")
+                appendLine("        val builder = ImageVector.Builder(")
+                appendLine("            name = \"material.\$key\",")
+                appendLine("            defaultWidth = 24.dp,")
+                appendLine("            defaultHeight = 24.dp,")
+                appendLine("            viewportWidth = icon.width,")
+                appendLine("            viewportHeight = icon.height,")
+                appendLine("        )")
+                appendLine("        builder.addGroup(translationX = -icon.minX, translationY = -icon.minY)")
+                appendLine("        for (path in icon.paths) {")
+                appendLine("            builder.addPath(pathData = addPathNodes(path), fill = SolidColor(Color.Black))")
+                appendLine("        }")
+                appendLine("        builder.clearGroup()")
+                appendLine("        return builder.build()")
+                appendLine("    }")
+                appendLine("}")
+            },
+        )
+    }
+}
+
+val generateMaterialSymbols = tasks.register<GenerateMaterialSymbols>("generateMaterialSymbols") {
+    symbolsJson.set(phoneApp.resolve("assets/material-symbols.json"))
+    sfSymbolNames.set(phoneApp.resolve("src/components/ui/sfSymbolNames.ts"))
+    destination.set(layout.buildDirectory.dir("generated/material-symbols"))
 }
 
 android {
     namespace = "com.ardia.android"
     compileSdk = 37
+    ndkVersion = "29.0.14206865"
+    val architectures = providers.gradleProperty("ardia.core.abis").orElse("arm64-v8a,x86_64").get().split(",")
+    val phonon = providers.gradleProperty("ardiaPhononDir").orNull?.let { file(it) }
+    if (storeUpgrade) requireNotNull(phonon) { "Build Talk to Me with scripts/phonon/build-phonon-android first" }
+    if (phonon != null) {
+        require(phonon.resolve("assets/phonon/THIRD_PARTY_NOTICES.txt").isFile())
+        architectures.forEach { abi -> require(phonon.resolve("jniLibs/$abi/libptts_ffi.so").isFile()) }
+        sourceSets.getByName("main") {
+            jniLibs.directories.add(phonon.resolve("jniLibs").path)
+            assets.directories.add(phonon.resolve("assets").path)
+        }
+        externalNativeBuild.cmake.path = file("CMakeLists.txt")
+    }
     defaultConfig {
-        applicationId = "com.shivamhwp.ardiarust"
+        applicationId = nativePackage
+        val clientVariable = if (storeUpgrade) "ARDIA_GOOGLE_DRIVE_ANDROID_CLIENT_ID" else "ARDIA_RUST_GOOGLE_DRIVE_ANDROID_CLIENT_ID"
+        val client = providers.environmentVariable(clientVariable).orElse("").get()
+        require(client.isEmpty() || client.matches(Regex("[0-9]+-[A-Za-z0-9_-]+[.]apps[.]googleusercontent[.]com"))) {
+            "$clientVariable must be a Google OAuth client ID"
+        }
+        buildConfigField("String", "ARDIA_GOOGLE_DRIVE_ANDROID_CLIENT_ID", "\"$client\"")
+        manifestPlaceholders["ardiaLabel"] = if (storeUpgrade) "Ardia" else "@string/app_name"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = if (storeUpgrade) providers.gradleProperty("ardiaVersionCode").get().toInt() else if (upgradeTarget == "dev") 2 else 1
+        versionName = if (storeUpgrade) providers.gradleProperty("ardiaVersionName").get() else "0.1.0"
+        if (storeUpgrade) {
+            val commit = providers.gradleProperty("ardiaCommit").orNull
+            require(commit != null && commit.matches(Regex("[0-9a-f]{40}"))) { "A store build needs -PardiaCommit=<the full commit it builds>" }
+            resValue("string", "ardia_build_commit", commit)
+            resValue("string", "ardia_release_version", versionName!!)
+        }
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += architectures
+        }
+    }
+    if (storeUpgrade) {
+        sourceSets.getByName("release") {
+            manifest.srcFile("src/store/AndroidManifest.xml")
+        }
+    }
+    if (upgradeTarget == "dev") {
+        val sharedDevKeystore = phoneShared.resolve("android/debug.keystore")
+        require(sharedDevKeystore.isFile()) { "Expected the shared development keystore at $sharedDevKeystore" }
+        signingConfigs.getByName("debug") {
+            storeFile = sharedDevKeystore
         }
     }
     buildTypes {
@@ -139,8 +378,10 @@ android {
             isMinifyEnabled = false
         }
         getByName("release") {
-            isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (!storeUpgrade) signingConfig = signingConfigs.getByName("debug")
         }
     }
     compileOptions {
@@ -150,6 +391,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        resValues = true
     }
     packaging {
         jniLibs {
@@ -173,21 +415,32 @@ tasks.withType<Test>().configureEach {
 }
 
 androidComponents {
+    beforeVariants(selector().withBuildType("debug")) { variant ->
+        if (storeUpgrade) variant.enable = false
+    }
     onVariants { variant ->
         variant.sources.java?.addGeneratedSourceDirectory(generateSeededSchemes, GenerateSeededSchemes::destination)
+        variant.sources.java?.addGeneratedSourceDirectory(generateMaterialSymbols, GenerateMaterialSymbols::destination)
         variant.sources.res?.addGeneratedSourceDirectory(shareLauncherIcon, ShareLauncherIcon::destination)
-        variant.sources.java?.addGeneratedSourceDirectory(shareReadingSources, ShareReadingSources::destination)
+        variant.sources.java?.addGeneratedSourceDirectory(sharePhoneSources, SharePhoneSources::destination)
     }
 }
 
 dependencies {
+    implementation("com.google.android.gms:play-services-auth:21.5.1")
+    implementation("androidx.glance:glance-appwidget:1.2.0")
+    implementation("androidx.camera:camera-core:1.6.0")
+    implementation("androidx.camera:camera-camera2:1.6.0")
+    implementation("androidx.camera:camera-lifecycle:1.6.0")
+    implementation("androidx.camera:camera-view:1.6.0")
+    implementation("com.google.zxing:core:3.5.4")
     implementation(project(":design"))
     implementation(project(":engine"))
     implementation(project(":ardia-mobile"))
     implementation(platform("androidx.compose:compose-bom:2026.06.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
-    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material3:material3:1.5.0")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
@@ -196,6 +449,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("com.google.mlkit:genai-prompt:1.0.0-beta4")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     testImplementation("net.java.dev.jna:jna:5.19.1")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
 }

@@ -219,7 +219,7 @@ fn check_hover_decode_budget(
     Ok(())
 }
 
-fn encoded_png(side: u32, r: u8, g: u8, b: u8) -> Arc<Image> {
+fn patterned_image(side: u32, r: u8, g: u8, b: u8) -> image::RgbaImage {
     let mut img = image::RgbaImage::new(side, side);
     for (x, y, pixel) in img.enumerate_pixels_mut() {
         let accent = ((x ^ y) & 0x1F) as u8;
@@ -230,6 +230,11 @@ fn encoded_png(side: u32, r: u8, g: u8, b: u8) -> Arc<Image> {
             255,
         ]);
     }
+    img
+}
+
+fn encoded_png(side: u32, r: u8, g: u8, b: u8) -> Arc<Image> {
+    let img = patterned_image(side, r, g, b);
     let mut bytes = Vec::new();
     img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
         .expect("png encodes");
@@ -758,8 +763,8 @@ fn chrome_surfaces_and_narrow_sidebar_never_overflow_or_clip(cx: &mut TestAppCon
                     let (fitting, _) =
                         crate::sidebar::header::nav_buttons_fitting(sidebar_w, true, false);
                     assert!(
-                        !fitting.is_empty(),
-                        "expected at least one Arc nav button at {sidebar_w}pt"
+                        fitting.contains(&crate::sidebar::header::HeaderButton::Reload),
+                        "expected Reload to remain visible at {sidebar_w}pt, got {fitting:?}"
                     );
                     for button in fitting {
                         let sel = match button {
@@ -1336,9 +1341,15 @@ fn hover_sweeps_trigger_zero_repeated_image_decodes_and_bounded_primitives(
     let mut tabs = Vec::new();
     for i in 0..8 {
         let favicon_url = format!("https://site{i}.example/favicon.png");
-        browser
-            .host
-            .set_favicon_image(&favicon_url, encoded_png(64, (i * 29) as u8, 120, 200));
+        browser.host.set_favicon_image(
+            &favicon_url,
+            crate::primitives::favicon::favicon_from_rgba(patterned_image(
+                64,
+                (i * 29) as u8,
+                120,
+                200,
+            )),
+        );
         let tab = browser.new_tab(cx, &format!("https://site{i}.example/"));
         browser.act(
             cx,

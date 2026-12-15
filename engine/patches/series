@@ -58,7 +58,7 @@ chromium chromium-tpm-metrics-off.patch
 chromium chromium-component-extension-restricted-urls.patch
 chromium chromium-component-extension-disk-messages.patch
 chromium chromium-helium-ublock-off.patch
-chromium chromium-component-loader-parsed-manifest.patch linux
+chromium chromium-component-loader-parsed-manifest.patch linux,win
 chromium chromium-helium-onboarding-off.patch
 chromium chromium-helium-services-page-off.patch
 chromium chromium-helium-behavior-switches-off.patch
@@ -66,6 +66,7 @@ chromium chromium-helium-search-assets-off.patch
 chromium chromium-helium-bangs-off.patch
 chromium chromium-helium-web-push-off.patch
 chromium chromium-helium-translate-providers-off.patch
+chromium chromium-spellcheck-dictionary-downloads.patch linux,win
 chromium chromium-helium-rlz-for-cdm-storage-id.patch
 chromium chromium-helium-ntp-third-party.patch
 chromium chromium-helium-context-menu-cast.patch
@@ -130,6 +131,7 @@ chromium chromium-webstore-icon-optional.patch
 chromium chromium-enterprise-context-info.patch
 chromium chromium-password-store-conditional-writes.patch
 chromium chromium-mac-passkey-configured-cached.patch mac
+chromium chromium-mac-window-restoration.patch mac
 chromium chromium-ardia-layer.patch mac
 chromium chromium-session-ending-hook.patch mac
 chromium chromium-ardia-linux-layer.patch linux
@@ -167,6 +169,7 @@ chromium chromium-page-window-drag-listeners.patch mac
 chromium chromium-ardia-container-partitions.patch
 chromium chromium-adaptive-dark-web-content.patch
 chromium chromium-hidden-document-pip-focus.patch
+chromium chromium-extension-tab-opener.patch
 chromium chromium-hidden-window-navigate.patch
 
 layer engine/chromium

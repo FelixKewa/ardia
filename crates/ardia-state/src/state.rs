@@ -24,6 +24,8 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
+pub type HistoryMap = IndexMap<String, Arc<History>>;
+pub type BookmarkMap = IndexMap<String, Arc<BookmarkTree>>;
 pub type ProfileMap = IndexMap<ProfileId, Arc<Profile>>;
 pub type WindowMap = IndexMap<WindowId, Arc<BrowserWindow>>;
 pub type TabMap = IndexMap<TabId, Arc<Tab>>;
@@ -34,6 +36,7 @@ type GroupLookup = OnceLock<(Arc<Groups>, HashMap<String, GroupId>)>;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FastLookups {
+    pub(crate) independent_tab_families: bool,
     splits: Arc<SplitLookup>,
     groups: Arc<GroupLookup>,
 }
@@ -67,6 +70,7 @@ pub struct BrowserState {
     pub window_order: Arc<Vec<WindowId>>,
     pub focus_order: Arc<Vec<WindowId>>,
     pub tabs: Arc<TabMap>,
+    pub(crate) frozen_count: usize,
     pub groups: Arc<Groups>,
     pub splits: Arc<SplitMap>,
     pub closed: Arc<ClosedLists>,
@@ -74,14 +78,15 @@ pub struct BrowserState {
     pub settings_meta: Arc<SettingsMeta>,
     pub last_profile_id: Option<ProfileId>,
     pub downloads: Arc<DownloadList>,
-    pub history: Arc<IndexMap<String, Arc<History>>>,
-    pub bookmarks: Arc<IndexMap<String, Arc<BookmarkTree>>>,
+    pub history: Arc<HistoryMap>,
+    pub bookmarks: Arc<BookmarkMap>,
     pub typed_redirects: Arc<TypedRedirects>,
     pub air_traffic: Arc<AirTrafficConfig>,
     pub cleared: Arc<IndexMap<WindowId, ClearedTabs>>,
     pub private_site_mutes: Arc<IndexMap<WindowId, IndexMap<String, bool>>>,
     pub persisted: Arc<Persisted>,
     pub deselected: Arc<crate::auto_clean_up::Deselected>,
+    pub last_tab_keeps_window: bool,
     pub(crate) lookups: FastLookups,
 }
 
@@ -92,6 +97,8 @@ pub struct LinkDecision {
     pub group_key: Option<String>,
     pub by: Option<RoutedBy>,
 }
+
+mod session;
 
 fn to_json<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
@@ -196,6 +203,7 @@ impl BrowserState {
             window_order: self.window_order.clone(),
             focus_order: self.focus_order.clone(),
             tabs: self.tabs.clone(),
+            frozen_count: self.frozen_count,
             groups: self.groups.clone(),
             closed: self.closed.clone(),
             ..EMPTY.clone()
@@ -243,6 +251,8 @@ impl BrowserState {
             persisted,
             deselected,
             lookups: _,
+            frozen_count: _,
+            last_tab_keeps_window,
         } = self;
         Arc::ptr_eq(profiles, &other.profiles)
             && Arc::ptr_eq(profile_order, &other.profile_order)
@@ -261,6 +271,7 @@ impl BrowserState {
             && Arc::ptr_eq(private_site_mutes, &other.private_site_mutes)
             && Arc::ptr_eq(persisted, &other.persisted)
             && Arc::ptr_eq(deselected, &other.deselected)
+            && *last_tab_keeps_window == other.last_tab_keeps_window
     }
 
     pub fn from_session(data: SessionData, now: Millis) -> BrowserState {
@@ -808,6 +819,9 @@ impl BrowserState {
         if w.kind == WindowKind::LittleArdia {
             return false;
         }
+        if self.last_tab_keeps_window {
+            return self.closing_closes_window(tab);
+        }
         let empty_card = self.is_empty_card_tab(listed);
         if !empty_card && self.pinned_items_remain_without(tab) {
             return self.closing_closes_window(tab);
@@ -1086,11 +1100,9 @@ impl BrowserState {
         let history = self.suggestion_history(profile);
         let bookmarks = self.suggestion_bookmarks(profile);
         let redirects = self.suggestion_redirects(profile);
-        SuggestionIndex::build(
-            history
-                .into_iter()
-                .flat_map(|h| h.rows())
-                .chain(redirects.iter().map(TypedRedirect::row)),
+        SuggestionIndex::build_with_redirects(
+            history.into_iter().flat_map(|h| h.rows()),
+            redirects.iter().map(TypedRedirect::row),
             bookmarks.into_iter().flat_map(|b| b.rows()),
         )
     }
@@ -1381,10 +1393,6 @@ impl BrowserState {
         }
         out.insert("version".into(), WRITTEN_SESSION_VERSION.into());
         Value::Object(out)
-    }
-
-    pub fn session_json(&self) -> String {
-        serde_json::to_string(&self.to_session_value()).unwrap_or_else(|_| "{}".to_owned())
     }
 
     pub fn profile_index(

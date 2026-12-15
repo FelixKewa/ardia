@@ -3,11 +3,12 @@ import CoreGraphics
 
 nonisolated public struct BarGeometry: Hashable, Sendable {
   public static let pillHeight: CGFloat = 30
-  public static let compactCenterFromBottom: CGFloat = 30
   public static let pillMaxWidth: CGFloat = 240
   public static let pillHitHeight: CGFloat = 44
   public static let foldScale: CGFloat = 0.62
-  public static let pageBottomSlot: CGFloat = 75
+  public static let pageSlotAboveBar: CGFloat = 12
+  public static let besideWidth: CGFloat = 64
+  public static let besideGap: CGFloat = 8
 
   public let screen: CGSize
   public let insets: BarInsets
@@ -15,9 +16,9 @@ nonisolated public struct BarGeometry: Hashable, Sendable {
   public let safeTrailing: CGFloat
   public let control: CGFloat
 
-  public init(screen: CGSize, safeLeading: CGFloat = 0, safeTrailing: CGFloat = 0, model: String? = nil, fontScale: CGFloat = 1) {
+  public init(screen: CGSize, safeLeading: CGFloat = 0, safeTrailing: CGFloat = 0, safeBottom: CGFloat = 0, model: String? = nil, fontScale: CGFloat = 1) {
     self.screen = screen
-    insets = BarInsets(screen: screen, model: model)
+    insets = BarInsets(screen: screen, safeBottom: safeBottom, model: model)
     self.safeLeading = safeLeading
     self.safeTrailing = safeTrailing
     control = Self.control(fontScale: fontScale)
@@ -64,7 +65,16 @@ nonisolated public struct BarGeometry: Hashable, Sendable {
 
   public func pill(width contentWidth: CGFloat, shift: CGFloat = 0) -> CGRect {
     let width = min(max(contentWidth, Self.pillHeight), Self.pillMaxWidth)
-    return CGRect(x: (screen.width - width) / 2 + shift, y: screen.height - Self.compactCenterFromBottom - Self.pillHeight / 2, width: width, height: Self.pillHeight)
+    return CGRect(x: (screen.width - width) / 2 + shift, y: screen.height - insets.bottom - Self.pillHeight, width: width, height: Self.pillHeight)
+  }
+
+  public static func pillShift(besideShowing: Bool) -> CGFloat {
+    besideShowing ? -(besideWidth + besideGap) / 2 : 0
+  }
+
+  public func beside(pillWidth: CGFloat) -> CGRect {
+    let pill = pill(width: pillWidth, shift: Self.pillShift(besideShowing: true))
+    return CGRect(x: pill.maxX + Self.besideGap, y: pill.minY, width: Self.besideWidth, height: Self.pillHeight)
   }
 
   public var sideSlide: CGFloat { control + gap }
@@ -72,4 +82,6 @@ nonisolated public struct BarGeometry: Hashable, Sendable {
   public var barTop: CGFloat { row.minY }
 
   public var toastAnchorBottom: CGFloat { insets.bottom + control }
+
+  public var pageBottomSlot: CGFloat { insets.barTopFromBottom + Self.pageSlotAboveBar }
 }

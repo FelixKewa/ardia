@@ -1,5 +1,17 @@
 use super::*;
 
+impl NewTab {
+    pub const PROFILE_MOVED: &'static str = "the window shows another profile now";
+
+    pub fn restoring(snapshot: TabSnapshot) -> Self {
+        NewTab {
+            profile: Some(snapshot.profile_id.clone()),
+            snapshot: Some(Box::new(snapshot)),
+            ..NewTab::default()
+        }
+    }
+}
+
 impl Tx<'_> {
     pub(crate) fn new_tab(
         &mut self,
@@ -25,6 +37,7 @@ impl Tx<'_> {
                 .filter(|p| self.s.profiles.contains_key(p))
                 .unwrap_or_else(|| w.profile_id.clone())
         };
+        spec.background |= spec.by_page && profile != w.profile_id;
         if spec.opener.is_some() && !spec.background {
             self.forget_openers(window, &profile);
         }
@@ -33,7 +46,6 @@ impl Tx<'_> {
             .as_ref()
             .filter(|_| !spec.background)
             .and_then(|id| self.shown_top_app(id));
-        let link_opener = spec.opener.clone().filter(|_| !spec.background);
         let id = self.ids.tab();
         let opener = spec
             .opener
@@ -86,10 +98,24 @@ impl Tx<'_> {
             }
         }
         tab.opener_id = spec.opener.clone();
-        tab.link_opener_id = spec.opener;
+        tab.link_opener_id = spec.opener.clone();
         tab.live.opened_by_page = spec.by_page;
         tab.close_return_to = shown_top_app.filter(|_| tab.pin.is_none());
         tab.unseen = spec.background;
+        let adjacent = self.batch_tail.take().filter(|(tail, index)| {
+            spec.index.is_none()
+                && spec.after.as_ref() == Some(tail)
+                && w.tab_ids.get(*index) == Some(tail)
+                && !tab.pin.as_ref().is_some_and(TabPin::is_tile)
+                && self
+                    .s
+                    .tabs
+                    .get(tail)
+                    .is_some_and(|prev| prev.profile_id == profile && prev.pin == tab.pin)
+        });
+        if let Some((_, index)) = adjacent {
+            spec.index = Some(index + 1);
+        }
         let index =
             spec.index.unwrap_or_else(|| {
                 let same_profile =
@@ -120,6 +146,7 @@ impl Tx<'_> {
                     self.insertion_index(&w, &tab, spec.background)
                 }
             });
+        drop(w);
         Arc::make_mut(&mut self.s.tabs).insert(id.clone(), Arc::new(tab));
         self.note_tab(&id, Topics::TABS, false);
         if let Some(w) = self.window_mut(window) {
@@ -132,10 +159,14 @@ impl Tx<'_> {
         if let Some(opener) = opener {
             self.group_with_opener(&id, &opener, spec.background && !spec.opens_split);
         }
-        self.reorder_window(window);
+        if adjacent.is_some() {
+            self.batch_tail = Some((id.clone(), index));
+        } else {
+            self.reorder_window(window);
+        }
         if !spec.background {
             self.activate(&id);
-            self.note_strip_detour(window, &profile, &id, link_opener, shown_before);
+            self.note_strip_detour(window, &profile, &id, spec.opener, shown_before);
         }
         self.out.tab = Some(id.clone());
         Ok(id)
@@ -354,15 +385,11 @@ impl Tx<'_> {
         if from != *window {
             self.settle_peeks(&HashSet::from([id.clone()]));
             let gone = HashSet::from([id.clone()]);
-            if let Some(split) = self.s.split_of(id.as_str()).cloned() {
-                let rest = split.without_panes(&gone);
-                let splits = self.splits_mut();
-                if rest.pane_count() >= 2 {
-                    splits.insert(split.id.clone(), Arc::new(rest))
-                } else {
-                    splits.shift_remove(&split.id)
-                };
+            let (mut carried, dissolved) = self.detach_from_splits(&gone);
+            if let Some(origin) = carried.shift_remove(id) {
+                self.restore_origin_pin(id, &origin);
             }
+            self.restore_dissolved_origins(dissolved);
             let left = groups::leave_groups(&self.s.groups, &gone);
             self.set_groups(left);
             let source = self.require_window(&from)?;
@@ -661,28 +688,23 @@ impl Tx<'_> {
     }
 
     pub(super) fn switch_keeps_openers(&self, from: &TabId, to: &TabId) -> bool {
-        let opener = |id: &TabId| self.s.tabs.get(id).and_then(|t| t.opener_id.clone());
+        let opener = |id: &TabId| self.s.tabs.get(id).and_then(|t| t.opener_id.as_ref());
         let (a, b) = (opener(from), opener(to));
-        a == b || b.as_ref() == Some(from) || a.as_ref() == Some(to)
+        a == b || b == Some(from) || a == Some(to)
     }
 
     pub(super) fn forget_openers(&mut self, window: &WindowId, profile: &ProfileId) {
-        let Some(w) = self.s.windows.get(window) else {
+        let Some(w) = self.s.windows.get(window).cloned() else {
             return;
         };
-        let ids: Vec<TabId> = w
-            .tab_ids
-            .iter()
-            .filter(|t| {
-                self.s
-                    .tabs
-                    .get(*t)
-                    .is_some_and(|t| t.opener_id.is_some() && &t.profile_id == profile)
-            })
-            .cloned()
-            .collect();
-        for id in ids {
-            if let Some(t) = self.tab_mut_as(&id, Topics::TABS, true) {
+        for id in &w.tab_ids {
+            if self
+                .s
+                .tabs
+                .get(id)
+                .is_some_and(|t| t.opener_id.is_some() && &t.profile_id == profile)
+                && let Some(t) = self.tab_mut_as(id, Topics::TABS, true)
+            {
                 t.opener_id = None;
             }
         }
@@ -989,6 +1011,7 @@ impl Tx<'_> {
         if let Some(t) = self.tab_mut(id) {
             t.pinned_url = Some(next.clone());
         }
+        self.update_pane_origin_url(id, &next);
         if moves {
             self.navigate(id, &next)?;
         }

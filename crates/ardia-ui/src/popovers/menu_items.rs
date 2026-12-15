@@ -14,6 +14,7 @@ use gpui::{Hsla, SharedString};
 use crate::keybindings::hint;
 use crate::msg::{Msg, RenameTarget};
 use crate::popovers::context_menu::{MenuEntry, MenuItem, sections};
+pub use crate::popovers::menu_symbols::with_symbols;
 use crate::popovers::tab_menu_extras::{
     TabExtras, container_entries, new_tab_container_entries, pip_entries, unread_entries,
 };
@@ -449,37 +450,6 @@ pub const SIDEBAR_SYMBOLS: &[(&str, &str)] = &[
     ("closeAll", "xmark"),
 ];
 
-fn symbol_for(key: &str, table: &[(&str, &'static str)]) -> Option<&'static str> {
-    table.iter().find(|(k, _)| *k == key).map(|(_, s)| *s)
-}
-
-fn item_with_symbol(mut item: MenuItem, table: &[(&str, &'static str)]) -> MenuItem {
-    if let Some(symbol) = symbol_for(&item.key, table) {
-        item.symbol = Some(SharedString::new_static(symbol));
-    }
-    item.alternate = item
-        .alternate
-        .map(|alternate| Box::new(item_with_symbol(*alternate, table)));
-    item
-}
-
-pub fn with_symbols(entries: Vec<MenuEntry>, table: &[(&str, &'static str)]) -> Vec<MenuEntry> {
-    entries
-        .into_iter()
-        .map(|entry| match entry {
-            MenuEntry::Item(item) => MenuEntry::Item(item_with_symbol(item, table)),
-            MenuEntry::Submenu(mut sub) => {
-                sub.children = with_symbols(std::mem::take(&mut sub.children), table);
-                match symbol_for(&sub.key, table) {
-                    Some(symbol) => MenuEntry::Submenu(sub).symbol(symbol),
-                    None => MenuEntry::Submenu(sub),
-                }
-            }
-            other => other,
-        })
-        .collect()
-}
-
 pub const SEND_TAB: &str = "syncSendTab:";
 pub const OPEN_SYNCED_TAB: &str = "syncOpenTab:";
 
@@ -779,11 +749,7 @@ fn grouping_items(
             None => MenuItem::new("newGroup", "New Group")
                 .icon(Icon::Folder)
                 .shortcut(hint_when(f.active, state, "newGroupWithTabs"))
-                .msg(store(Action::GroupTabs {
-                    tabs: vec![tab.id.clone()],
-                    name: "New Group".into(),
-                    pinned: true,
-                }))
+                .msg(Msg::NewGroupWithTabs(vec![tab.id.clone()]))
                 .entry(),
         });
     }
@@ -1100,6 +1066,10 @@ pub fn tab_menu_full(
     );
     quick.extend(split_items(state, tab, &f));
     quick.extend(mute_items(state, tab));
+    quick.extend(crate::media::speed::speed_entries(
+        tab,
+        extras.playback_rate,
+    ));
     quick.extend(pip_entries(tab, extras.pip_open));
     let mut places = pin_items(state, tab, &f);
     places.push(move_to(state, window, tab, &f));
@@ -1303,19 +1273,7 @@ pub fn multi_tab_menu(
                     .icon(Icon::Folder)
                     .enabled(!all_tiles)
                     .shortcut(hint_when(!all_tiles, state, "newGroupWithTabs")),
-                vec![store(Action::GroupTabs {
-                    tabs: ids
-                        .iter()
-                        .filter(|id| {
-                            state
-                                .tab(id.as_str())
-                                .is_some_and(|t| !t.pin.as_ref().is_some_and(TabPin::is_tile))
-                        })
-                        .cloned()
-                        .collect(),
-                    name: "New Group".into(),
-                    pinned: true,
-                })],
+                vec![Msg::NewGroupWithTabs(ids.clone())],
             ),
             move_to,
         ],

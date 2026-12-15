@@ -7,7 +7,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -26,8 +25,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -40,6 +42,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
+import com.ardia.design.Corners
 
 object Bar {
     val height = 64.dp
@@ -59,9 +62,25 @@ object Bar {
     val topAppBar = 64.dp
 }
 
+private val incognitoEyesLidded: ImageVector by lazy {
+    ImageVector.Builder(name = "ardia.eyes", defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)
+        .addPath(
+            pathData = addPathNodes(
+                "M2.8 12A4.2 6.2 0 1 1 11.2 12A4.2 6.2 0 1 1 2.8 12Z" +
+                    "M3.8 14Q7 18.6 10.2 14Q7 16.7 3.8 14Z" +
+                    "M12.8 12A4.2 6.2 0 1 1 21.2 12A4.2 6.2 0 1 1 12.8 12Z" +
+                    "M13.8 14Q17 18.6 20.2 14Q17 16.7 13.8 14Z",
+            ),
+            pathFillType = PathFillType.EvenOdd,
+            fill = SolidColor(Color.Black),
+        )
+        .build()
+}
+
 @Composable
 fun Symbol(vector: ImageVector, modifier: Modifier = Modifier, size: Dp = Bar.icon, tint: Color = LocalContentColor.current, flipped: Boolean = false) {
-    Icon(imageVector = vector, contentDescription = null, tint = tint, modifier = modifier.size(size).let { if (flipped) it.scale(-1f, 1f) else it })
+    val resolved = if (vector.name == "eyes") incognitoEyesLidded else MaterialSymbols.resolve(vector)
+    Icon(imageVector = resolved, contentDescription = null, tint = tint, modifier = modifier.size(size).let { if (flipped) it.scale(-1f, 1f) else it })
 }
 
 @Composable
@@ -93,7 +112,7 @@ object FaviconCache {
 
     fun cached(url: String): ImageBitmap? = memory.get(url)
 
-    suspend fun load(url: String): ImageBitmap? {
+    suspend fun load(url: String, longestSide: Int = 0): ImageBitmap? {
         memory.get(url)?.let { return it }
         if (synchronized(missing) { url in missing }) return null
         val loaded = withContext(Dispatchers.IO) {
@@ -102,12 +121,21 @@ object FaviconCache {
                     if (!response.isSuccessful) return@use null
                     val bytes = response.body?.bytes() ?: return@use null
                     if (bytes.size > MOST_BYTES) return@use null
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, sampledFor(bytes, longestSide))?.asImageBitmap()
                 }
             }.getOrNull()
         }
         if (loaded == null) synchronized(missing) { missing.add(url) } else memory.put(url, loaded)
         return loaded
+    }
+
+    private fun sampledFor(bytes: ByteArray, longestSide: Int): BitmapFactory.Options? {
+        if (longestSide <= 0) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= longestSide) sample *= 2
+        return BitmapFactory.Options().apply { inSampleSize = sample }
     }
 
     private const val MOST_BYTES = 512 * 1024
@@ -129,7 +157,7 @@ fun Favicon(iconUrl: String?, pageUrl: String?, size: Dp = 16.dp, live: ImageBit
     }
     val shown = live ?: image
     if (shown != null) {
-        Image(bitmap = shown, contentDescription = null, modifier = Modifier.size(size).clip(RoundedCornerShape(size / 5)))
+        Image(bitmap = shown, contentDescription = null, modifier = Modifier.size(size).clip(Corners.of(size / 5)))
     } else {
         Monogram(pageUrl, size)
     }

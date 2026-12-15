@@ -1,3 +1,6 @@
+mod session_tabs;
+mod tab_batch;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +18,8 @@ use crate::import_readers::chromium_search_engine::{EngineMatch, ImportedSearchE
 use crate::import_readers::dia_tabs::DiaTabsResult;
 use crate::import_readers::extensions::{self, ExtensionGroup, ImportedExtension};
 use crate::import_readers::{
-    Credential, HistoryEntry, ImportedFavicon, ImportedTab, PinNode, SpaceSuggestion,
+    Credential, HistoryEntry, ImportedFavicon, ImportedTab, ImportedTabGroup, PinNode,
+    SpaceSuggestion,
 };
 use ardia_ui::host_data::ImportBrowserProfile;
 
@@ -47,6 +51,7 @@ pub struct ReadProfile {
     pub cookies: Option<Result<Vec<Cookie>, String>>,
     pub cards: Option<Result<Vec<crate::import_readers::ImportedCard>, String>>,
     pub tabs: Option<Result<Vec<ImportedTab>, String>>,
+    pub tab_groups: Vec<ImportedTabGroup>,
     pub spaces: Option<Result<Vec<SpaceSuggestion>, String>>,
     pub favorites: Option<Result<Vec<ImportedTab>, String>>,
     pub extensions: Option<Vec<ImportedExtension>>,
@@ -518,8 +523,10 @@ fn read_chromium(
         read.tabs = if_present(
             || has("tabs"),
             || {
-                crate::import_readers::chromium_sessions::load(&path, tabs_key)
-                    .map(|session| session.tabs)
+                crate::import_readers::chromium_sessions::load(&path, tabs_key).map(|session| {
+                    read.tab_groups = session.groups;
+                    session.tabs
+                })
             },
         );
     }
@@ -1493,6 +1500,7 @@ impl AppCoordinator {
             let notice = (!same).then_some(EngineNotice {
                 name,
                 offered: true,
+                failure: None,
                 choice,
             });
             return (outcome, notice, false);
@@ -1514,6 +1522,7 @@ impl AppCoordinator {
         let notice = (!same).then_some(EngineNotice {
             name,
             offered: false,
+            failure: None,
             choice: EngineChoice::Known(id),
         });
         (outcome, notice, !same)
@@ -1527,20 +1536,16 @@ impl AppCoordinator {
             return Some(id.clone());
         };
         let settings = self.store.snapshot().settings.clone();
-        let patch =
-            ardia_ui::settings::subpages::engine_patch_for(&settings, None, name, keyword, url)
+        let offered =
+            ardia_ui::import::engine_offer::offered_custom_engine(&settings, name, keyword, url)
                 .ok()?;
-        self.dispatch_quietly(ardia_state::Action::UpdateSettings {
-            patch,
-            from_sync: false,
-        })?;
-        self.store
-            .snapshot()
-            .settings
-            .custom_search_engines
-            .iter()
-            .find(|e| &e.url == url && &e.keyword == keyword)
-            .map(|e| e.id.clone())
+        if let Some(patch) = offered.added {
+            self.dispatch_quietly(ardia_state::Action::UpdateSettings {
+                patch,
+                from_sync: false,
+            })?;
+        }
+        Some(offered.id)
     }
 
     fn infer_search_engine(&self, id: &str) {
@@ -1676,206 +1681,6 @@ impl AppCoordinator {
             ardia_telemetry::capture_for("password_import", props, consent.as_ref());
             (saved as usize, problems)
         }))
-    }
-
-    fn import_window(&self, profile: &ProfileId) -> Option<ardia_state::WindowId> {
-        let state = self.store.snapshot();
-        main_window_for(&state, profile).or_else(|| {
-            self.dispatch_quietly(ardia_state::Action::OpenWindow {
-                kind: ardia_state::windows::WindowKind::Main,
-                profile: Some(profile.clone()),
-                url: None,
-                frame: None,
-            })
-            .and_then(|outcome| outcome.window)
-        })
-    }
-
-    pub(crate) fn import_tab_list(
-        &self,
-        profile: &ProfileId,
-        tabs: &[IncomingTab],
-        group: Option<&str>,
-        pinned_group: bool,
-    ) -> Vec<ardia_state::TabId> {
-        self.import_tab_list_after(profile, tabs, group, pinned_group, None)
-    }
-
-    pub(crate) fn import_tab_list_after(
-        &self,
-        profile: &ProfileId,
-        tabs: &[IncomingTab],
-        group: Option<&str>,
-        pinned_group: bool,
-        after: Option<&ardia_state::TabId>,
-    ) -> Vec<ardia_state::TabId> {
-        let state = self.store.snapshot();
-        let page = |url: &str| url.split('#').next().unwrap_or(url).to_owned();
-        let mut pinned: HashSet<String> = HashSet::new();
-        let mut open: HashSet<String> = HashSet::new();
-        let pinned_groups: HashSet<&ardia_state::TabId> = state
-            .groups
-            .values()
-            .filter(|g| g.pinned)
-            .flat_map(|g| g.tab_ids.iter())
-            .collect();
-        for tab in state.tabs.values().filter(|t| &t.profile_id == profile) {
-            if tab.pin.is_some() || pinned_groups.contains(&tab.id) {
-                pinned.insert(page(&tab.url));
-            } else {
-                open.insert(page(&tab.url));
-            }
-        }
-        let mut usable: Vec<(&IncomingTab, bool)> = Vec::new();
-        let mut at = 0;
-        while at < tabs.len() {
-            let split = tabs[at].split_id.as_ref();
-            let mut end = at + 1;
-            while split.is_some() && end < tabs.len() && tabs[end].split_id.as_ref() == split {
-                end += 1;
-            }
-            let unit: Vec<&IncomingTab> = tabs[at..end]
-                .iter()
-                .filter(|t| crate::import_readers::is_web_url(&t.url))
-                .collect();
-            at = end;
-            if unit.len() < 2 {
-                for tab in unit {
-                    let seen = if tab.pin.is_some() || pinned_group {
-                        &mut pinned
-                    } else {
-                        &mut open
-                    };
-                    if seen.insert(page(&tab.url)) {
-                        usable.push((tab, false));
-                    }
-                }
-                continue;
-            }
-            let seen = if unit[0].pin.is_some() || pinned_group {
-                &mut pinned
-            } else {
-                &mut open
-            };
-            if unit.iter().all(|t| seen.contains(&page(&t.url))) {
-                continue;
-            }
-            for tab in &unit {
-                seen.insert(page(&tab.url));
-            }
-            usable.extend(unit.into_iter().map(|tab| (tab, true)));
-        }
-        if usable.is_empty() {
-            return Vec::new();
-        }
-        let Some(window) = self.import_window(profile) else {
-            return Vec::new();
-        };
-        let mut made = Vec::new();
-        let mut loose = Vec::new();
-        let mut panes: Vec<(String, Vec<ardia_state::TabId>)> = Vec::new();
-        let mut after_tab = after.cloned();
-        for (tab, in_split) in usable {
-            let Ok(snapshot) = serde_json::from_value::<ardia_state::tabs::TabSnapshot>(json!({
-                "url": tab.url,
-                "title": tab.title,
-                "customTitle": tab.custom_title,
-                "pinnedUrl": tab.pin.is_some().then_some(&tab.url),
-                "profileId": profile.as_str(),
-            })) else {
-                continue;
-            };
-            let mut new_tab = ardia_state::actions::NewTab::restoring(snapshot);
-            new_tab.background = true;
-            new_tab.pin = tab.pin.clone();
-            if tab.pin.is_none() {
-                new_tab.after = after_tab.clone();
-            } else if tab.pin == Some(ardia_state::model::TabPin::Row) {
-                if let Some(prev) = after_tab.as_ref() {
-                    new_tab.after = Some(prev.clone());
-                } else {
-                    let snap = self.store.snapshot();
-                    let pinned_members = ardia_state::groups::pinned_group_members(&snap.groups);
-                    new_tab.index = snap.windows.get(&window).map(|w| {
-                        w.tab_ids
-                            .iter()
-                            .rposition(|id| {
-                                snap.tabs
-                                    .get(id)
-                                    .is_some_and(|t| t.is_pinned() || pinned_members.contains(id))
-                            })
-                            .map_or(0, |i| i + 1)
-                    });
-                }
-            }
-            let Some(id) = self
-                .dispatch_quietly(ardia_state::Action::NewTab {
-                    window: window.clone(),
-                    tab: new_tab,
-                })
-                .and_then(|outcome| outcome.tab)
-            else {
-                continue;
-            };
-            if tab.pin.is_none() || tab.pin == Some(ardia_state::model::TabPin::Row) {
-                after_tab = Some(id.clone());
-            }
-            if tab.pin.is_none() {
-                loose.push(id.clone());
-            }
-            if let Some(split) = tab.split_id.as_ref().filter(|_| in_split) {
-                match panes.iter_mut().find(|(key, _)| key == split) {
-                    Some((_, ids)) => ids.push(id.clone()),
-                    None => panes.push((split.clone(), vec![id.clone()])),
-                }
-            }
-            made.push(id);
-        }
-        if !made.is_empty() {
-            let _ = self.dispatch_quietly(ardia_state::Action::SleepTabs { tabs: made.clone() });
-        }
-        if let Some(name) = group
-            && !loose.is_empty()
-        {
-            let _ = self.dispatch_quietly(ardia_state::Action::GroupTabs {
-                tabs: loose,
-                name: name.to_owned(),
-                pinned: pinned_group,
-            });
-        }
-        for (_, ids) in panes {
-            for chunk in ids.chunks(ardia_state::splits::MAX_SPLIT_PANES) {
-                if chunk.len() >= 2 {
-                    let _ = self.dispatch_quietly(ardia_state::Action::SplitTabs {
-                        tabs: chunk.to_vec(),
-                        orientation: ardia_state::model::Orientation::Horizontal,
-                    });
-                }
-            }
-        }
-        made
-    }
-
-    fn import_tabs(&self, profile: &ProfileId, tabs: &[ImportedTab]) -> usize {
-        let (pinned, open): (Vec<&ImportedTab>, Vec<&ImportedTab>) =
-            tabs.iter().partition(|t| t.pinned);
-        let incoming = |list: Vec<&ImportedTab>, pin: Option<ardia_state::model::TabPin>| {
-            list.into_iter()
-                .map(|t| IncomingTab::from_tab(t, pin.clone()))
-                .collect::<Vec<_>>()
-        };
-        let mut count = self
-            .import_tab_list(
-                profile,
-                &incoming(pinned, Some(ardia_state::model::TabPin::TILE)),
-                None,
-                false,
-            )
-            .len();
-        count += self
-            .import_tab_list(profile, &incoming(open, None), Some("Imported"), false)
-            .len();
-        count
     }
 
     pub(crate) fn import_space(
@@ -2551,6 +2356,10 @@ impl AppCoordinator {
             if let Some(tabs) = profile.tabs {
                 let tally = tallies.entry("tabs").or_default();
                 match tabs {
+                    Ok(tabs) if family(&plan) == Family::Chromium && !profile.dia.source => {
+                        tally.done +=
+                            self.import_chromium_windows(&destination, &tabs, &profile.tab_groups);
+                    }
                     Ok(tabs) => tally.done += self.import_tabs(&destination, &tabs),
                     Err(problem) => tally.problems.push(problem),
                 }
@@ -3150,6 +2959,144 @@ mod tests {
     }
 
     #[test]
+    fn chrome_import_skips_empty_windows_and_respects_tab_sharing() {
+        for shared in [false, true] {
+            let app = coordinator(|_| {});
+            app.dispatch_quietly(ardia_state::Action::UpdateSettings {
+                patch: ardia_state::settings::SettingsPatch::new()
+                    .set("shareTabsAcrossWindows", shared),
+                from_sync: false,
+            })
+            .unwrap();
+            let tabs = [
+                "chrome://newtab/",
+                "https://a.example/",
+                "file:///local",
+                "https://b.example/",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(window_index, url)| ImportedTab {
+                window_index,
+                url: url.to_owned(),
+                ..ImportedTab::default()
+            })
+            .collect();
+            apply(
+                &app,
+                chrome_plan(&["tabs"]),
+                vec![ReadProfile {
+                    tabs: Some(Ok(tabs)),
+                    ..ReadProfile::default()
+                }],
+            );
+            assert_eq!(
+                app.store().snapshot().window_order.len(),
+                if shared { 1 } else { 2 }
+            );
+            assert_eq!(
+                app.import_progress().unwrap().stage("tabs").unwrap().done,
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn chrome_selects_the_mirrored_pin_in_the_new_window() {
+        let app = coordinator(|_| {});
+        let tabs = (0..2)
+            .flat_map(|window_index| {
+                [
+                    ImportedTab {
+                        window_index,
+                        url: "https://pin.example/".into(),
+                        pinned: true,
+                        active: window_index == 1,
+                        ..ImportedTab::default()
+                    },
+                    ImportedTab {
+                        window_index,
+                        url: format!("https://example.com/{window_index}"),
+                        active: window_index == 0,
+                        ..ImportedTab::default()
+                    },
+                ]
+            })
+            .collect();
+        apply(
+            &app,
+            chrome_plan(&["tabs"]),
+            vec![ReadProfile {
+                tabs: Some(Ok(tabs)),
+                ..ReadProfile::default()
+            }],
+        );
+        let state = app.store().snapshot();
+        assert_eq!(state.window_order.len(), 2);
+        let window = &state.windows[&state.window_order[1]];
+        assert_eq!(window.tab_ids.len(), 2);
+        let active = &window.active_tab_ids[&window.profile_id];
+        assert_eq!(state.tabs[active].url, "https://pin.example/");
+        assert!(state.tabs[active].is_pinned());
+        assert_eq!(
+            app.import_progress().unwrap().stage("tabs").unwrap().done,
+            3
+        );
+    }
+
+    #[test]
+    fn chrome_import_keeps_a_hundred_tabs_in_five_windows() {
+        let app = coordinator(|_| {});
+        let original = main_window(&app);
+        let tabs = (0..5)
+            .flat_map(|window_index| {
+                (0..20).map(move |index| ImportedTab {
+                    url: if index == 0 {
+                        "https://shared.example/".into()
+                    } else {
+                        format!("https://example.com/{window_index}/{index}")
+                    },
+                    window_index,
+                    active: index == 7,
+                    ..ImportedTab::default()
+                })
+            })
+            .collect::<Vec<_>>();
+        for _ in 0..2 {
+            apply(
+                &app,
+                chrome_plan(&["tabs"]),
+                vec![ReadProfile {
+                    tabs: Some(Ok(tabs.clone())),
+                    ..ReadProfile::default()
+                }],
+            );
+            let state = app.store().snapshot();
+            assert_eq!(state.window_order.len(), 5);
+            assert_eq!(state.window_order[0], original);
+            for (index, id) in state.window_order.iter().enumerate() {
+                let window = &state.windows[id];
+                let urls = window
+                    .tab_ids
+                    .iter()
+                    .map(|id| state.tabs[id].url.as_str())
+                    .filter(|url| !url.is_empty())
+                    .collect::<Vec<_>>();
+                let expected = &tabs[index * 20..][..20];
+                assert_eq!(
+                    urls,
+                    expected.iter().map(|t| t.url.as_str()).collect::<Vec<_>>()
+                );
+                if index != 0 {
+                    assert_eq!(window.tab_ids.len(), 20);
+                    let active = &window.active_tab_ids[&window.profile_id];
+                    assert_eq!(state.tabs[active].url, expected[7].url);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn chromium_sessions_bring_open_tabs() {
         let plan = chrome_plan(&["tabs"]);
         let read = read_plan(&plan, None, &AtomicBool::new(false)).unwrap();
@@ -3164,7 +3111,110 @@ mod tests {
             .cloned()
             .unwrap();
         assert_eq!(stage.state, StageState::Done);
-        assert!(stage.done > 0);
+        assert_eq!(stage.done, 5);
+        let state = app.store().snapshot();
+        assert_eq!(state.window_order.len(), 2);
+        assert_eq!(state.groups.len(), 1);
+        let group = state.groups.values().next().unwrap();
+        assert_eq!(group.name, "Research");
+        assert_eq!(group.color, Some(ardia_state::groups::GroupColor::Green));
+        assert!(group.collapsed);
+        assert_eq!(group.window_id, state.window_order[0]);
+        assert_eq!(group.tab_ids.len(), 1);
+        assert_eq!(
+            state.tabs[&group.tab_ids[0]].url,
+            "https://docs.example.com/"
+        );
+    }
+
+    #[test]
+    fn chrome_reimport_extends_the_same_group_in_its_original_window() {
+        let app = coordinator(|_| {});
+        let read = |count| ReadProfile {
+            tabs: Some(Ok((0..count)
+                .map(|index| ImportedTab {
+                    url: format!("https://example.com/{index}"),
+                    group_id: Some(if index == 0 { "a" } else { "b" }.into()),
+                    window_index: if index == 0 { 0 } else { 1 },
+                    ..ImportedTab::default()
+                })
+                .collect())),
+            tab_groups: ["a", "b"]
+                .map(|id| ImportedTabGroup {
+                    id: id.into(),
+                    title: "Work".into(),
+                    color: "blue".into(),
+                    collapsed: false,
+                })
+                .into(),
+            ..ReadProfile::default()
+        };
+        apply(&app, chrome_plan(&["tabs"]), vec![read(2)]);
+        let before = app.store().snapshot();
+        let original = before
+            .groups
+            .values()
+            .find(|g| before.tabs[&g.tab_ids[0]].url.ends_with("/1"))
+            .unwrap();
+        for _ in 0..2 {
+            apply(&app, chrome_plan(&["tabs"]), vec![read(3)]);
+            let state = app.store().snapshot();
+            assert_eq!(state.groups.len(), 2);
+            assert_eq!(state.window_order.len(), 2);
+            let group = &state.groups[&original.id];
+            assert_eq!(group.window_id, original.window_id);
+            assert_eq!(group.tab_ids.len(), 2);
+            assert_eq!(group.tab_ids[0], original.tab_ids[0]);
+            assert_eq!(state.tabs[&group.tab_ids[1]].url, "https://example.com/2");
+        }
+    }
+
+    #[test]
+    fn chrome_groups_keep_loose_tabs_in_place_and_do_not_merge_by_name() {
+        let app = coordinator(|_| {});
+        let tabs = [None, Some("a"), Some("a"), None, Some("b"), None]
+            .into_iter()
+            .enumerate()
+            .map(|(index, group)| ImportedTab {
+                url: format!("https://example.com/{index}"),
+                group_id: group.map(str::to_owned),
+                ..ImportedTab::default()
+            })
+            .collect::<Vec<_>>();
+        let read = || ReadProfile {
+            tabs: Some(Ok(tabs.clone())),
+            tab_groups: ["a", "b"]
+                .map(|id| ImportedTabGroup {
+                    id: id.to_owned(),
+                    title: "Work".into(),
+                    color: "blue".into(),
+                    collapsed: false,
+                })
+                .into(),
+            ..ReadProfile::default()
+        };
+        for _ in 0..2 {
+            apply(&app, chrome_plan(&["tabs"]), vec![read()]);
+            let state = app.store().snapshot();
+            assert_eq!(state.window_order.len(), 1);
+            let window = &state.windows[&state.window_order[0]];
+            let ids = window
+                .tab_ids
+                .iter()
+                .filter(|id| !state.tabs[*id].url.is_empty())
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(ids.len(), tabs.len());
+            for (id, tab) in ids.iter().zip(&tabs) {
+                assert_eq!(state.tabs[id].url, tab.url);
+            }
+            assert_eq!(state.groups.len(), 2);
+            for members in [&ids[1..3], &ids[4..5]] {
+                assert!(state.groups.values().any(|group| group.name == "Work"
+                    && group.tab_ids == members
+                    && !group.collapsed));
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -3461,7 +3511,7 @@ mod tests {
             if app.held_confirmations() > 0 {
                 asked += app.held_confirmations();
                 while_asked(app);
-                app.answer_held_confirmations(false);
+                app.answer_held_confirmations(cfg!(target_os = "linux"));
                 app.hold_confirmations();
             }
             app.pump();
@@ -3717,6 +3767,63 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn watched_folder_import_delivers_once() {
+        use crate::plugins::v3::host::browser::{TabEvent, TabWatch};
+        use std::sync::atomic::AtomicUsize;
+
+        let app = coordinator(|_| {});
+        let store = app.store();
+        let state = store.snapshot();
+        let profile = state.last_active_profile();
+        let mut watch = TabWatch::default();
+        watch.prime(&state, false);
+        let watch = parking_lot::Mutex::new(watch);
+        let counts = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let observed = counts.clone();
+        let _subscription = store.subscribe(
+            ardia_state::Interest::Topics(ardia_state::Topics::ALL),
+            move |update| {
+                observed.0.fetch_add(1, Ordering::Relaxed);
+                let events = watch.lock().changes(&update.state, false);
+                observed.1.fetch_add(
+                    events
+                        .iter()
+                        .filter(|e| matches!(e, TabEvent::Opened(_)))
+                        .count(),
+                    Ordering::Relaxed,
+                );
+            },
+        );
+        let folder = PinNode {
+            title: "Root".into(),
+            children: (0..5)
+                .map(|i| PinNode {
+                    title: format!("Folder {i}"),
+                    children: (0..200)
+                        .map(|j| PinNode {
+                            title: format!("Link {j}"),
+                            url: Some(format!("https://example.org/{i}/{j}")),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let result = app.import_folder_tree(&profile, &folder, true, &mut 0);
+        assert_eq!(result, (1000, 6));
+        assert_eq!(counts.1.load(Ordering::Relaxed), 1000);
+        assert_eq!(counts.0.load(Ordering::Relaxed), 1);
+        let state = store.snapshot();
+        let root = state.groups.values().find(|g| g.name == "Root").unwrap();
+        assert_eq!(root.tab_ids.len(), 1000);
+        assert!(state.groups.values().all(|g| g.pinned
+            && g.collapsed
+            && (g.id == root.id || g.parent_id.as_ref() == Some(&root.id))));
     }
 
     #[test]

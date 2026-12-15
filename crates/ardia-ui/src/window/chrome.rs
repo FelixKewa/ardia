@@ -39,6 +39,7 @@ pub struct ChromeUi {
     pub a11y_active: bool,
     pub middle_tab: Option<TabId>,
     pub address_press: crate::sidebar::header::PressToDrag,
+    pub native_page: Option<crate::window::layout::Rect>,
 }
 
 impl ChromeUi {
@@ -49,8 +50,9 @@ impl ChromeUi {
 }
 
 pub struct Chrome<'a> {
-    pub state: &'a BrowserState,
-    pub window: &'a BrowserWindow,
+    pub(crate) drag_source: std::cell::OnceCell<std::rc::Rc<crate::window::panes::DragSource>>,
+    pub state: &'a Arc<BrowserState>,
+    pub window: &'a Arc<BrowserWindow>,
     pub look: &'a Look,
     pub p: &'a Palette,
     pub layout: &'a ChromeLayout,
@@ -59,7 +61,7 @@ pub struct Chrome<'a> {
     pub ui: &'a ChromeUi,
     pub active: Option<&'a Arc<Tab>>,
     pub rename_input: &'a Entity<TextInput>,
-    pub sections: &'a Sections,
+    pub sections: &'a std::rc::Rc<Sections>,
     pub toast_focus: Option<&'a [gpui::FocusHandle; 2]>,
 }
 
@@ -67,6 +69,7 @@ impl<'a> Chrome<'a> {
     pub fn ink(&self) -> Chrome<'a> {
         let look = self.look.ink();
         Chrome {
+            drag_source: self.drag_source.clone(),
             look,
             p: &look.p,
             ..*self
@@ -76,6 +79,7 @@ impl<'a> Chrome<'a> {
     pub fn surface(&self) -> Chrome<'a> {
         let look = self.look.surface();
         Chrome {
+            drag_source: Default::default(),
             look,
             p: &look.p,
             ..*self

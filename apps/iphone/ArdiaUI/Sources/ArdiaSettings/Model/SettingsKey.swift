@@ -13,10 +13,14 @@ nonisolated public enum SettingsKey: String, CaseIterable, Sendable {
   case nightShade = "browsing.nightShade"
   case swipeNavigation = "browsing.swipeNavigation"
   case appLinks = "browsing.appLinks"
+  case pageBorder = "browsing.pageBorder"
+  case pageCornerRadius = "browsing.pageCornerRadius"
   case searchSuggestions = "browsing.searchSuggestions"
   case searchEngine = "browsing.searchEngine"
   case collapseBottomBar = "settings.collapseBottomBar"
   case color = "settings.color"
+  case customTheme = "settings.customTheme"
+  case presetThemes = "settings.presetThemes"
   case barMatchesPage = "settings.barMatchesPage"
   case barTint = "settings.barTint"
   case tintNewTabMenu = "settings.tintNewTabMenu"
@@ -41,10 +45,13 @@ nonisolated public enum SettingsKey: String, CaseIterable, Sendable {
     case .nightShade: .text(NightShadeMode.disabled.rawValue)
     case .swipeNavigation: .text(SwipeNavigation.screenEdges.rawValue)
     case .appLinks: .text(AppLinks.app.rawValue)
+    case .pageBorder: .bool(true)
+    case .pageCornerRadius: .number(16)
     case .searchSuggestions: .bool(true)
     case .searchEngine: .text("google")
     case .collapseBottomBar: .bool(true)
-    case .color: .unset
+    case .color, .customTheme: .unset
+    case .presetThemes: .text("{}")
     case .barMatchesPage: .bool(true)
     case .barTint: .text(BarTint.none.rawValue)
     case .tintNewTabMenu: .bool(false)

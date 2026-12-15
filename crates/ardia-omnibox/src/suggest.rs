@@ -1,10 +1,15 @@
+mod actions;
+use actions::match_command_actions;
+pub use actions::{PreparedAction, match_actions};
 mod groups;
 pub use groups::matching_groups;
 mod history;
 mod incremental;
 pub use incremental::IncrementalIndex;
 mod matches;
-use matches::{MatchFilter, QueryFilter};
+use matches::{Planes, QueryFilter};
+use std::ops::Range;
+use std::sync::Arc;
 mod indexed_url;
 use indexed_url::{IndexedUrl, clip, words_of};
 use memchr::memmem::Finder;
@@ -254,14 +259,14 @@ fn log_visits(visits: u32) -> f64 {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Candidate {
-    url: String,
-    title: String,
-    favicon: Option<String>,
+    url: Arc<str>,
+    title: Arc<str>,
+    favicon: Option<Arc<str>>,
     visits: u32,
     visit_score: f64,
     last_visit: Millis,
     bookmarked: bool,
-    key: String,
+    key: Arc<str>,
     shown: IndexedUrl,
     title_lower: String,
     title_words: String,
@@ -274,6 +279,21 @@ struct Candidate {
 
 impl Candidate {
     fn new(url: &str, title: &str, favicon: Option<&str>) -> Self {
+        Self::from_saved(
+            &SavedRow {
+                url: Arc::from(url),
+                title: Arc::from(title),
+                favicon: favicon.map(Arc::from),
+                visits: 0,
+            },
+            0,
+            page_key(url).into(),
+        )
+    }
+
+    fn from_saved(row: &SavedRow, last_visit: Millis, key: Arc<str>) -> Self {
+        let url = row.url.as_ref();
+        let title = row.title.as_ref();
         let shown = IndexedUrl::new(url);
         let title_lower = clip(title, MAX_INDEXED_TITLE).to_lowercase();
         let host_lower = shown
@@ -292,14 +312,14 @@ impl Candidate {
                 url[..end].to_owned()
             });
         Candidate {
-            url: url.to_owned(),
-            title: title.to_owned(),
-            favicon: favicon.map(str::to_owned),
-            visits: 0,
-            visit_score: 0.0,
-            last_visit: 0,
+            url: row.url.clone(),
+            title: row.title.clone(),
+            favicon: row.favicon.clone(),
+            visits: row.visits,
+            visit_score: log_visits(row.visits),
+            last_visit,
             bookmarked: false,
-            key: page_key(url),
+            key,
             title_words: words_of(&title_lower),
             shown,
             title_lower,
@@ -311,11 +331,23 @@ impl Candidate {
         }
     }
 
+    fn merge_mark(&mut self, mark: &Candidate, slash: &str) {
+        self.bookmarked = true;
+        if !mark.title.is_empty()
+            && mark.title_lower != self.title_lower
+            && with_root_slash(&mark.url) == slash
+        {
+            self.title = mark.title.clone();
+            self.title_lower = format!("{}\n{}", mark.title_lower, self.title_lower);
+            self.title_words = words_of(&self.title_lower);
+        }
+    }
+
     fn row(&self, tab_id: Option<&TabId>) -> Suggestion {
         Suggestion::Page {
-            url: self.url.clone(),
-            title: self.title.clone(),
-            favicon: self.favicon.clone(),
+            url: self.url.to_string(),
+            title: self.title.to_string(),
+            favicon: self.favicon.as_deref().map(str::to_owned),
             tab_id: tab_id.cloned(),
             bookmarked: self.bookmarked,
             visited: self.visits > 0,
@@ -323,104 +355,31 @@ impl Candidate {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct SuggestionIndex {
     pages: Vec<Candidate>,
-    filters: Vec<MatchFilter>,
-    by_key: HashMap<String, usize>,
-    visits_at: HashMap<String, SavedRow>,
-    marks_at: HashMap<String, SavedRow>,
+    filters: Planes,
+    by_key: HashMap<Arc<str>, usize>,
+    visits_at: HashMap<Arc<str>, SavedRow>,
+    marks_at: HashMap<Arc<str>, SavedRow>,
+    hosts: HashMap<Arc<str>, usize>,
+    history: Vec<Range<usize>>,
+    vacant: Vec<usize>,
+    redirect_keys: HashSet<Arc<str>>,
+    suffix: Vec<Range<usize>>,
+    duplicate_marks: HashMap<Arc<str>, SavedRow>,
+    order: Option<Vec<incremental::Rank>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct SavedRow {
-    url: String,
-    title: String,
-    favicon: Option<String>,
+    url: Arc<str>,
+    title: Arc<str>,
+    favicon: Option<Arc<str>>,
     visits: u32,
 }
 
-impl SavedRow {
-    fn of(row: &PageRow<'_>) -> Self {
-        SavedRow {
-            url: row.url.to_owned(),
-            title: row.title.to_owned(),
-            favicon: row.favicon.map(str::to_owned),
-            visits: row.visits,
-        }
-    }
-}
-
-impl SuggestionIndex {
-    pub fn build<'a>(
-        history: impl IntoIterator<Item = PageRow<'a>>,
-        bookmarks: impl IntoIterator<Item = PageRow<'a>>,
-    ) -> Self {
-        let mut index = SuggestionIndex::default();
-        let marks: Vec<Candidate> = bookmarks
-            .into_iter()
-            .map(|b| {
-                index
-                    .marks_at
-                    .entry(with_root_slash(b.url))
-                    .or_insert_with(|| SavedRow::of(&b));
-                let mut c = Candidate::new(b.url, b.title, b.favicon);
-                c.bookmarked = true;
-                c
-            })
-            .collect();
-        let marked: HashMap<&str, &Candidate> = marks.iter().map(|c| (c.key.as_str(), c)).collect();
-        for h in history {
-            index
-                .visits_at
-                .entry(with_root_slash(h.url))
-                .or_insert_with(|| SavedRow::of(&h));
-            let mut c = Candidate::new(h.url, h.title, h.favicon);
-            if index.by_key.contains_key(&c.key) {
-                continue;
-            }
-            c.visits = h.visits;
-            c.visit_score = log_visits(h.visits);
-            c.last_visit = h.last_visit;
-            if let Some(mark) = marked.get(c.key.as_str()) {
-                c.bookmarked = true;
-                if !mark.title.is_empty()
-                    && mark.title_lower != c.title_lower
-                    && with_root_slash(&mark.url) == with_root_slash(&c.url)
-                {
-                    c.title = mark.title.clone();
-                    c.title_lower = format!("{}\n{}", mark.title_lower, c.title_lower);
-                    c.title_words = words_of(&c.title_lower);
-                }
-            }
-            index.by_key.insert(c.key.clone(), index.pages.len());
-            index.pages.push(c);
-        }
-        for c in marks {
-            if !index.by_key.contains_key(&c.key) {
-                index.by_key.insert(c.key.clone(), index.pages.len());
-                index.pages.push(c);
-            }
-        }
-        index.filters = index.pages.iter().map(MatchFilter::new).collect();
-        index
-    }
-
-    pub fn hosts(&self) -> impl Iterator<Item = &str> {
-        self.pages
-            .iter()
-            .map(|c| c.host_lower.as_str())
-            .filter(|h| !h.is_empty())
-    }
-
-    pub fn len(&self) -> usize {
-        self.pages.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.pages.is_empty()
-    }
-}
+mod index;
 
 #[derive(Clone, Copy)]
 pub struct SuggestOptions<'a> {
@@ -431,6 +390,7 @@ pub struct SuggestOptions<'a> {
     pub remote: &'a [String],
     pub remote_sites: &'a [(String, String)],
     pub actions: &'a [CommandAction],
+    pub prepared_actions: &'a [Arc<PreparedAction>],
     pub group_actions: &'a [CommandAction],
     pub current_tab: Option<&'a TabId>,
     pub current_url: Option<&'a str>,
@@ -452,6 +412,7 @@ impl<'a> SuggestOptions<'a> {
             remote: &[],
             remote_sites: &[],
             actions: &[],
+            prepared_actions: &[],
             group_actions: &[],
             current_tab: None,
             current_url: None,
@@ -644,9 +605,9 @@ fn inline_target(q: &str, c: &Candidate) -> (String, String) {
             if c.url.ends_with('/')
                 && typed_end(&c.shown.display, q).is_some_and(|at| at < c.shown.display.len()) =>
         {
-            (format!("{}/", c.shown.display), c.url.clone())
+            (format!("{}/", c.shown.display), c.url.to_string())
         }
-        _ => (c.shown.display.clone(), c.url.clone()),
+        _ => (c.shown.display.clone(), c.url.to_string()),
     }
 }
 
@@ -740,72 +701,9 @@ fn dedupe_remote<'r>(remote: &'r [String], query: &str) -> Vec<&'r str> {
         .collect()
 }
 
-fn fuzzy_score(q: &str, tokens: &[&str], text: &str) -> f64 {
-    let t = text.to_lowercase();
-    if t == q {
-        return 1000.0;
-    }
-    let words: Vec<&str> = t
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let mut score = if t.starts_with(q) { 200.0 } else { 0.0 };
-    let plain: String = t.chars().filter(char::is_ascii_alphanumeric).collect();
-    for token in tokens {
-        if let Some(i) = words.iter().position(|w| w.starts_with(token)) {
-            score += 60.0 + token.len() as f64 * 4.0 - i as f64 * 2.0;
-        } else if token.len() >= 3 && t.contains(token) {
-            score += 25.0 + token.len() as f64;
-        } else if token.len() >= 2 && is_subsequence(token, &plain) {
-            score += 8.0;
-        } else {
-            return 0.0;
-        }
-    }
-    score - words.len() as f64
-}
-
 fn is_subsequence(needle: &str, haystack: &str) -> bool {
     let mut rest = haystack.chars();
     needle.chars().all(|n| rest.any(|h| h == n))
-}
-
-pub fn match_actions<'a>(
-    query: &str,
-    actions: &'a [CommandAction],
-    limit: usize,
-) -> Vec<(&'a CommandAction, f64, bool)> {
-    let q = query
-        .trim()
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if q.chars().count() < 2 {
-        return Vec::new();
-    }
-    let tokens: Vec<&str> = q
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let mut hits: Vec<(&CommandAction, f64, bool)> = actions
-        .iter()
-        .filter_map(|action| {
-            let names = std::iter::once(&action.title).chain(&action.keywords);
-            let mut exact = false;
-            let score = names
-                .enumerate()
-                .map(|(i, name)| {
-                    exact |= name.to_lowercase() == q;
-                    fuzzy_score(&q, &tokens, name) - if i > 0 { 5.0 } else { 0.0 }
-                })
-                .fold(f64::NEG_INFINITY, f64::max);
-            (score > 0.0).then_some((action, score, exact))
-        })
-        .collect();
-    hits.sort_by(|a, b| b.1.total_cmp(&a.1));
-    hits.truncate(limit);
-    hits
 }
 
 fn action_row(action: &CommandAction) -> Suggestion {
@@ -892,19 +790,23 @@ pub fn build_suggestions(
     let completes = one_word && !no_inline;
     let current_key = options.current_url.map(page_key);
 
-    let mut tab_of: HashMap<String, &TabId> = HashMap::with_capacity(tabs.len());
+    let mut tab_of: HashMap<std::borrow::Cow<'_, str>, &TabId> = HashMap::with_capacity(tabs.len());
     let mut page_tabs: Vec<(usize, &TabId)> = Vec::new();
     let mut extra: Vec<Candidate> = Vec::new();
     for tab in tabs
         .iter()
         .filter(|t| !t.url.is_empty() && Some(t.id) != options.current_tab)
     {
-        let key = page_key(tab.url);
+        let key = if route_of(tab.url).is_empty() {
+            std::borrow::Cow::Borrowed(document_key(tab.url))
+        } else {
+            std::borrow::Cow::Owned(page_key(tab.url))
+        };
         let renamed = tab.custom_title.filter(|t| !t.is_empty());
         if tab_of.contains_key(&key) && renamed.is_none() {
             continue;
         }
-        let listed_at = index.by_key.get(&key).copied();
+        let listed_at = index.by_key.get(key.as_ref()).copied();
         tab_of.insert(key, tab.id);
         if let Some(at) = listed_at
             && renamed.is_none()
@@ -933,7 +835,7 @@ pub fn build_suggestions(
     let renamed_keys: HashSet<&str> = extra
         .iter()
         .filter(|c| c.renamed)
-        .map(|c| c.key.as_str())
+        .map(|c| c.key.as_ref())
         .collect();
 
     let keep = options.limit.saturating_add(1);
@@ -950,31 +852,31 @@ pub fn build_suggestions(
     let mut segments: HashMap<&str, Segment<'_>> = HashMap::new();
     let mut segment_counted_pages: HashSet<&str> = HashSet::new();
     let mut order = 0usize;
+    let mut score_floor = f64::NEG_INFINITY;
     let has_renamed = !renamed_keys.is_empty();
-    let mut page_tab_cursor = 0usize;
-    let page_tabs_len = page_tabs.len();
     let filter = QueryFilter::new(&parsed);
+    let hits = index
+        .ranges()
+        .flat_map(|range| index.filters.scores(&filter, &parsed, &index.pages, range));
     for (page_idx, listed, c, m) in index
-        .filters
-        .iter()
-        .enumerate()
-        .filter_map(|(i, bits)| {
-            let score = filter.score(bits, &parsed, &index.pages[i]);
-            (score > 0.0).then(|| (i, true, &index.pages[i], score))
-        })
+        .ordered(hits)
+        .map(|(i, score)| (i, true, &index.pages[i], score))
         .chain(
             extra
                 .iter()
                 .map(|c| (usize::MAX, false, c, parsed.score(c))),
         )
     {
-        if listed && has_renamed && renamed_keys.contains(c.key.as_str()) {
+        if listed && m + f64::from(index.filters.max_boost[page_idx]) < score_floor {
+            continue;
+        }
+        if listed && has_renamed && renamed_keys.contains(c.key.as_ref()) {
             continue;
         }
         if m <= 0.0 {
             continue;
         }
-        let current = current_key.as_deref() == Some(c.key.as_str());
+        let current = current_key.as_deref() == Some(c.key.as_ref());
         let derank = if current { CURRENT_PAGE_DERANK } else { 0.0 };
         let last = if c.fresh { options.now } else { c.last_visit };
         let age = if last > 0 {
@@ -983,14 +885,10 @@ pub fn build_suggestions(
             10.0
         };
         let tab_ref = if listed {
-            while page_tab_cursor < page_tabs_len && page_tabs[page_tab_cursor].0 < page_idx {
-                page_tab_cursor += 1;
-            }
-            if page_tab_cursor < page_tabs_len && page_tabs[page_tab_cursor].0 == page_idx {
-                Some(page_tabs[page_tab_cursor].1)
-            } else {
-                None
-            }
+            page_tabs
+                .binary_search_by_key(&page_idx, |(at, _)| *at)
+                .ok()
+                .map(|at| page_tabs[at].1)
         } else {
             c.tab_id.as_ref()
         };
@@ -1022,7 +920,7 @@ pub fn build_suggestions(
                         segment.folder = Some((s, c));
                     }
                     if c.visits > 0 {
-                        if !current && (!c.renamed || segment_counted_pages.insert(c.key.as_str()))
+                        if !current && (!c.renamed || segment_counted_pages.insert(c.key.as_ref()))
                         {
                             segment.visits += u64::from(c.visits);
                         }
@@ -1077,6 +975,19 @@ pub fn build_suggestions(
                         s,
                     },
                     order,
+                };
+            }
+            if !by_segment
+                && page_tabs.is_empty()
+                && ranked_heap.len() == keep
+                && let Some(worst) = ranked_heap.peek()
+            {
+                score_floor = if completes {
+                    inline
+                        .as_ref()
+                        .map_or(f64::NEG_INFINITY, |i| i.s.min(worst.ranked.s))
+                } else {
+                    worst.ranked.s
                 };
             }
         } else {
@@ -1141,20 +1052,25 @@ pub fn build_suggestions(
     };
     let calc = calculate(query);
     let action_limit = if query.chars().count() >= 4 { 4 } else { 2 };
-    let mut action_hits = match_actions(query, options.actions, action_limit)
-        .into_iter()
-        .filter(|(_, score, exact)| *exact || *score >= 50.0)
-        .peekable();
+    let mut action_hits = match_command_actions(
+        query,
+        options.actions,
+        options.prepared_actions,
+        action_limit,
+    )
+    .into_iter()
+    .filter(|(_, score, exact)| *exact || *score >= 50.0)
+    .peekable();
     let exact_action = action_hits.next_if(|(_, _, exact)| *exact);
     let target = inline.as_ref().map(|i| {
         let (text, url) = inline_target(&q, i.c);
         let saved = segment_cut
             .then(|| {
-                segment_folder.map(|c| c.url.clone()).or_else(|| {
+                segment_folder.map(|c| c.url.to_string()).or_else(|| {
                     let folder = url.strip_suffix('/')?;
                     let row = index.visits_at.get(folder);
                     row.or_else(|| index.marks_at.get(folder))
-                        .map(|saved| saved.url.clone())
+                        .map(|saved| saved.url.to_string())
                 })
             })
             .flatten();
@@ -1166,14 +1082,14 @@ pub fn build_suggestions(
     });
 
     let open_tab_at = |url: &str| -> Option<Suggestion> {
-        if !options.switch_to_open_tab {
+        if tabs.is_empty() || !options.switch_to_open_tab {
             return None;
         }
         let opened = with_root_slash(url);
         let key = page_key(&opened);
         let fragment = plain_fragment(&opened);
         let shown = if fragment.is_empty() {
-            let &tab = tab_of.get(&key)?;
+            let &tab = tab_of.get(key.as_str())?;
             tabs.iter().find(|t| *t.id == *tab)?
         } else {
             tabs.iter().find(|t| {
@@ -1196,19 +1112,22 @@ pub fn build_suggestions(
         })
     };
     let known = |url: &str| -> Option<(Suggestion, bool)> {
-        let c = &index.pages[*index.by_key.get(&page_key(url))?];
+        let c = &index.pages[*index.by_key.get(page_key(url).as_str())?];
         let opened = with_root_slash(url);
         if with_root_slash(&c.url) == opened {
             return Some((c.row(None), false));
         }
-        let visit = index.visits_at.get(&opened);
-        let mark = index.marks_at.get(&opened);
+        let visit = index.visits_at.get(opened.as_str());
+        let mark = index.marks_at.get(opened.as_str());
         let (title, favicon) = match visit.or(mark) {
-            Some(saved) => (saved.title.clone(), saved.favicon.clone()),
-            None => (c.title.clone(), c.favicon.clone()),
+            Some(saved) => (
+                saved.title.to_string(),
+                saved.favicon.as_deref().map(str::to_owned),
+            ),
+            None => (c.title.to_string(), c.favicon.as_deref().map(str::to_owned)),
         };
         let row = Suggestion::Page {
-            url: visit.map_or(opened, |v| v.url.clone()),
+            url: visit.map_or(opened, |v| v.url.to_string()),
             title,
             favicon,
             tab_id: None,
@@ -1256,8 +1175,11 @@ pub fn build_suggestions(
             } = &mut row
         {
             let at = with_root_slash(open.url);
-            *bookmarked = index.marks_at.contains_key(&at);
-            *visited = index.visits_at.get(&at).is_some_and(|v| v.visits > 0);
+            *bookmarked = index.marks_at.contains_key(at.as_str());
+            *visited = index
+                .visits_at
+                .get(at.as_str())
+                .is_some_and(|v| v.visits > 0);
             *url = open.url.to_owned();
             *title = open
                 .custom_title
@@ -1277,7 +1199,9 @@ pub fn build_suggestions(
             let row = Suggestion::Page {
                 url: url.clone(),
                 title: String::new(),
-                favicon: inline.as_ref().and_then(|i| i.c.favicon.clone()),
+                favicon: inline
+                    .as_ref()
+                    .and_then(|i| i.c.favicon.as_deref().map(str::to_owned)),
                 tab_id: None,
                 bookmarked: false,
                 visited: false,
@@ -1550,6 +1474,7 @@ fn scoped_suggestions(
         remote: &[],
         remote_sites: &[],
         actions: &[],
+        prepared_actions: &[],
         group_actions: &[],
         prevent_inline: true,
         limit: SCOPED_SEARCH_POOL,
@@ -1615,6 +1540,7 @@ fn bang_suggestions(
         remote: &[],
         remote_sites: &[],
         actions: &[],
+        prepared_actions: &[],
         group_actions: &[],
         ..*options
     };
@@ -2338,6 +2264,69 @@ mod tests {
     }
 
     #[test]
+    fn the_completed_site_leads_an_open_video_search_and_extension() {
+        let video = TabId::new("tab-video");
+        let tabs = [OpenTabRow {
+            id: &video,
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            title: "A YouTube video",
+            custom_title: None,
+            favicon: None,
+        }];
+        let history = [
+            PageRow {
+                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                title: "A YouTube video",
+                favicon: None,
+                visits: 3,
+                last_visit: NOW - 1000,
+            },
+            PageRow {
+                url: "https://www.youtube.com/",
+                title: "YouTube",
+                favicon: None,
+                visits: 40,
+                last_visit: NOW - 86_400_000,
+            },
+        ];
+        let extensions = [ExtensionCandidate {
+            id: "unhook".into(),
+            title: "Unhook - Remove YouTube Recommended Videos".into(),
+            icon: None,
+            action: false,
+            options: true,
+        }];
+        let index = SuggestionIndex::build(history, Vec::new());
+        let engines = built_in_engines();
+        let mut options = SuggestOptions::new(&engines[0], NOW);
+        options.extensions = &extensions;
+        let result = build_suggestions("yout", &index, &tabs, &options);
+        assert_eq!(result.completion, "ube.com");
+        assert!(
+            matches!(
+                &result.items[0],
+                Suggestion::Page { url, tab_id: None, .. } if url == "https://www.youtube.com/"
+            ),
+            "{:?}",
+            result.items
+        );
+        let search_at = result
+            .items
+            .iter()
+            .position(|row| matches!(row, Suggestion::Search { .. }));
+        let extension_at = result
+            .items
+            .iter()
+            .position(|row| matches!(row, Suggestion::Extension { .. }));
+        let video_at = result.items.iter().position(
+            |row| matches!(row, Suggestion::Page { tab_id: Some(id), .. } if *id == video),
+        );
+        assert!(search_at.is_some_and(|at| at > 0), "{:?}", result.items);
+        assert!(extension_at.is_some_and(|at| at > 0), "{:?}", result.items);
+        assert!(video_at.is_some_and(|at| at > 0), "{:?}", result.items);
+    }
+
+    #[test]
     fn renamed_tabs_match_their_new_name() {
         let tab = TabId::new("tab-2");
         let tabs = [OpenTabRow {
@@ -2545,6 +2534,23 @@ mod tests {
                 icon: None,
             },
         ];
+        let prepared: Vec<_> = actions.iter().cloned().map(PreparedAction::new).collect();
+        for query in [
+            "N",
+            "new tab",
+            "NEW    TAB",
+            "undo close",
+            "clos",
+            "nt",
+            "re cl",
+            "tab!",
+            "!!",
+        ] {
+            assert_eq!(
+                match_command_actions(query, &[], &prepared, 3),
+                match_actions(query, &actions, 3)
+            );
+        }
         let hits = match_actions("new tab", &actions, 3);
         assert_eq!(hits[0].0.id, "newTab");
         assert!(hits[0].2);

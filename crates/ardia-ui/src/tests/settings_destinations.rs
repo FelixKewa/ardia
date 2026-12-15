@@ -16,7 +16,7 @@ use crate::popovers::context_menu::{MenuEntry, MenuItem};
 use crate::popovers::extension_menus::{extension_entries, overflow_entries};
 use crate::popovers::toast::{ENGINE_VIDEO_SETTINGS_ACTION, open_settings_action};
 use crate::settings::data::SettingsQuery;
-use crate::settings::destination::EXTENSIONS_ROW;
+use crate::settings::destination::{ADDRESS_BAR_ACTION_ROW, EXTENSIONS_ROW};
 use crate::settings::rows::Pane;
 use crate::settings::subpages::Detail;
 use crate::settings::{SettingsDestination, SettingsWindowView};
@@ -102,9 +102,7 @@ fn clicking_site_settings_in_site_controls_opens_that_sites_page_on_its_profile(
         json!({"location": {"value": "ask", "isDefault": true}}),
     );
     send(&browser, cx, Msg::TogglePopover(Popover::SiteControls));
-    browser.click(cx, "site-more");
-    assert!(browser.bounds(cx, "site-settings").is_some());
-    browser.click(cx, "site-settings");
+    browser.pick_from_menu(cx, "site-more", Some("site-settings"));
     assert!(
         browser
             .host
@@ -136,8 +134,7 @@ fn clicking_site_settings_in_site_controls_opens_that_sites_page_on_its_profile(
         json!({"camera": {"value": "ask", "isDefault": true}}),
     );
     send(&browser, cx, Msg::TogglePopover(Popover::SiteControls));
-    browser.click(cx, "site-more");
-    browser.click(cx, "site-settings");
+    browser.pick_from_menu(cx, "site-more", Some("site-settings"));
     cx.run_until_parked();
     assert_eq!(
         settings
@@ -205,8 +202,7 @@ fn clicking_site_settings_from_incognito_opens_the_original_profiles_site_page(
         .clone();
     incognito.host.set_site_panel(tab, SitePanel::default());
     send(&incognito, cx, Msg::TogglePopover(Popover::SiteControls));
-    incognito.click(cx, "site-more");
-    incognito.click(cx, "site-settings");
+    incognito.pick_from_menu(cx, "site-more", Some("site-settings"));
     let settings = open_settings_for(&incognito.host, cx);
     assert_eq!(shown_profile(cx, settings), Some(work));
     assert_eq!(
@@ -246,6 +242,33 @@ fn clicking_manage_extensions_in_site_controls_reveals_that_profiles_extensions(
 }
 
 #[gpui::test]
+fn clicking_the_pencil_in_site_controls_reveals_the_address_bar_action_row(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let tab = browser.new_tab(cx, "https://docs.example/guide");
+    browser.host.set_site_panel(tab, SitePanel::default());
+    send(&browser, cx, Msg::TogglePopover(Popover::SiteControls));
+    assert!(browser.bounds(cx, "site-customize-address-bar").is_some());
+    browser.click(cx, "site-customize-address-bar");
+    let settings = open_settings_for(&browser.host, cx);
+    assert_eq!(
+        settings.read_with(cx, |v, _| v.pane()).expect("open"),
+        Pane::Appearance
+    );
+    assert_eq!(
+        settings
+            .read_with(cx, |v, _| v.detail().cloned())
+            .expect("open"),
+        None
+    );
+    assert_eq!(
+        settings.read_with(cx, |v, _| v.flashed()).expect("open"),
+        Some(ADDRESS_BAR_ACTION_ROW)
+    );
+}
+
+#[gpui::test]
 fn extension_menus_open_the_extension_detail_and_profile_extensions_section(
     cx: &mut TestAppContext,
 ) {
@@ -265,8 +288,9 @@ fn extension_menus_open_the_extension_detail_and_profile_extensions_section(
             let state = browser.state();
             let window = state.window(browser.window.as_str()).expect("window");
             let layout = view.layout.as_ref().expect("layout");
-            let sections = crate::sidebar::model::Sections::default();
+            let sections = std::rc::Rc::new(crate::sidebar::model::Sections::default());
             let c = Chrome {
+                drag_source: Default::default(),
                 state: &state,
                 window,
                 active: None,

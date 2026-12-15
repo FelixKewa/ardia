@@ -1,8 +1,9 @@
 use std::fs;
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{SETTLED_SHARES, STAGING_PREFIX};
+use super::{EXPO_SCHEMA_VERSION, SETTLED_SHARES, STAGING_PREFIX};
 use crate::error::{StoreError, StoreResult};
 
 pub(super) enum Entry {
@@ -91,4 +92,91 @@ pub(super) fn read_receipt(receipt: &Path) -> String {
 pub(super) fn write_settled_shares(scratch: &Path, ids: &[String]) -> StoreResult<()> {
     let json = serde_json::to_vec(ids).map_err(|_| StoreError::Invalid("settled shares"))?;
     write_durably(&scratch.join(SETTLED_SHARES), &json)
+}
+
+pub(super) fn read_settled_shares(scratch: &Path) -> Vec<String> {
+    let file = scratch.join(SETTLED_SHARES);
+    if !matches!(entry(&file), Ok(Entry::File)) {
+        return Vec::new();
+    }
+    fs::read(&file)
+        .ok()
+        .filter(|bytes| bytes.len() <= 1024 * 1024)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn since_epoch(time: SystemTime) -> Option<u128> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_nanos())
+}
+
+pub(super) fn modified_ms(path: &Path) -> Option<i64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let nanos = since_epoch(meta.modified().ok()?)?;
+    i64::try_from(nanos / 1_000_000).ok()
+}
+
+#[cfg(unix)]
+fn identity(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+#[cfg(not(unix))]
+fn identity(_meta: &fs::Metadata) -> u64 {
+    0
+}
+
+fn header_stamp(path: &Path, limit: usize) -> Option<u64> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut buffer = [0u8; 100];
+    let wanted = limit.min(buffer.len());
+    let mut total = 0;
+    while total < wanted {
+        let Some(slice) = buffer.get_mut(total..wanted) else {
+            break;
+        };
+        match file.read(slice) {
+            Ok(0) => break,
+            Ok(read) => total += read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in buffer.get(..total)? {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some(hash)
+}
+
+pub(super) fn family_stamp(source: &Path) -> Option<String> {
+    let mut parts = vec![
+        format!("v{EXPO_SCHEMA_VERSION}"),
+        source.to_string_lossy().into_owned(),
+    ];
+    for (suffix, header_bytes) in [("", 100usize), ("-wal", 32usize), ("-journal", 0usize)] {
+        let path = sibling(source, suffix);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let header = if header_bytes > 0 {
+                    format!(":{:016x}", header_stamp(&path, header_bytes)?)
+                } else {
+                    String::new()
+                };
+                parts.push(format!(
+                    "{suffix}:{}:{}:{}{header}",
+                    meta.len(),
+                    since_epoch(meta.modified().ok()?)?,
+                    identity(&meta)
+                ));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => parts.push(format!("{suffix}:-")),
+            Ok(_) | Err(_) => return None,
+        }
+    }
+    Some(parts.join("|"))
 }

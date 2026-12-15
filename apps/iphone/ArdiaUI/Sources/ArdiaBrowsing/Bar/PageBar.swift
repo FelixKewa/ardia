@@ -32,6 +32,7 @@ struct PageBar: View {
   let geometry: BarGeometry
   let page: PageState
   let presentation: BarPresentation
+  let pillShift: CGFloat
   let tabCount: Int
   let recentTabs: [RecentTab]
   let tint: RGBA?
@@ -39,11 +40,12 @@ struct PageBar: View {
   let hiddenAnchor: SearchAnchorID?
   let downloads: DownloadCenter
   let actions: BarActions
+  @Binding var pillWidth: CGFloat
 
   @Environment(\.searchMorphNamespace) private var morph
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-  @State private var pillWidth: CGFloat = 120
+  @Environment(\.glassClarity) private var clarity
   @State private var labelWidth: CGFloat = 100
   @State private var labelSlot: CGFloat = 200
 
@@ -74,13 +76,14 @@ struct PageBar: View {
     .accessibilityHidden(hidden)
     .animation(Motion.layout.animation(reduceMotion: reduceMotion), value: presentation)
     .animation(Motion.layout.animation(reduceMotion: reduceMotion), value: showsForward)
+    .animation(Motion.layout.animation(reduceMotion: reduceMotion), value: pillShift)
     .incognitoGlassScheme(incognito)
   }
 
   private var anchorTint: RGBA? { incognito ? nil : tint }
 
   private var glass: Glass {
-    GlassTokens.glass(interactive: true, tint: tint, incognito: incognito)
+    GlassTokens.glass(clarity: clarity, interactive: true, tint: tint, incognito: incognito)
   }
 
   private var row: some View {
@@ -91,12 +94,20 @@ struct PageBar: View {
     return ZStack {
       tabsButton
         .frame(width: geometry.control, height: geometry.control)
-        .materializedGlass(shown, glass, in: .circle)
+        .overlay { PullGhost(fold: fold) { bar in PullLeadingGhost(spaces: bar.spaces) } }
+        .materializedGlass(shown, glass, in: .circle, clarity: clarity)
         .position(x: geometry.tabsButton.midX + slide, y: geometry.tabsButton.midY)
       navButton
         .frame(width: nav.width, height: geometry.control)
+        .overlay(alignment: .trailing) {
+          PullGhost(fold: fold) { _ in
+            Image(systemName: "plus")
+              .font(.system(size: BarGlyph.deckGhost, weight: .medium))
+              .frame(width: geometry.control, height: geometry.control)
+          }
+        }
         .clipShape(.capsule)
-        .materializedGlass(shown, glass, in: .capsule)
+        .materializedGlass(shown, glass, in: .capsule, clarity: clarity)
         .position(x: nav.midX - slide, y: nav.midY)
     }
     .frame(width: geometry.screen.width, height: geometry.screen.height)
@@ -112,6 +123,7 @@ struct PageBar: View {
         .frame(width: geometry.control, height: geometry.control)
         .contentShape(.rect)
         .opacity(1 - fold)
+        .modifier(PullGlyphs())
     }
     .buttonStyle(.ardiaGlyphOnGlass)
     .roundMenuPreview()
@@ -176,7 +188,7 @@ struct PageBar: View {
   }
 
   private var addressShape: some View {
-    let pillFrame = geometry.pill(width: pillWidth)
+    let pillFrame = geometry.pill(width: pillWidth, shift: pillShift)
     let address = geometry.address(forward: showsForward)
     let frame = fold == 1 ? pillFrame : address
     let height = fold == 1 ? BarGeometry.pillHeight : geometry.control
@@ -184,21 +196,24 @@ struct PageBar: View {
       addressCapsule
         .frame(width: address.width, height: geometry.control)
         .opacity(1 - fold)
+        .modifier(PullGlyphs())
+        .overlay { PullGhost(fold: fold) { _ in PullSearchGhost() } }
         .allowsHitTesting(fold == 0)
         .accessibilityHidden(fold > 0)
       pillContent
         .opacity(fold)
+        .modifier(PullGlyphs())
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
     .frame(width: frame.width, height: height)
-    .overlay(alignment: .leading) { sharedLabel }
+    .overlay(alignment: .leading) { sharedLabel.modifier(PullGlyphs()) }
     .background { measuredLabel }
-    .overlay(alignment: .bottom) { loadingLine }
+    .overlay(alignment: .bottom) { loadingLine.modifier(PullGlyphs()) }
     .clipShape(.capsule)
     .presentationSource(.reader)
     .handedOff(hiddenAnchor == .address)
-    .materializedGlass(true, glass, in: .capsule, handedOff: hiddenAnchor == .address)
+    .materializedGlass(true, glass, in: .capsule, handedOff: hiddenAnchor == .address, clarity: clarity)
     .searchAnchor(.address, shape: .capsule, glyph: .host(page.barHost), tint: anchorTint)
     .modifier(MorphID(id: .address, namespace: morph))
     .contentShape(.contextMenuPreview, Capsule())
@@ -249,6 +264,7 @@ struct PageBar: View {
       }
     }
     .opacity(1 - fold)
+    .modifier(PullGlyphs())
   }
 
   private func navGlyph(_ symbol: String, label: String, enabled: Bool, action: @escaping () -> Void) -> some View {
@@ -279,7 +295,7 @@ struct PageBar: View {
     if page.shownSecurity.isNotSecure {
       Image(systemName: "lock.open.fill")
         .font(.system(size: lockSize))
-        .foregroundStyle(.red)
+        .foregroundStyle(ColorRoles.notSecure.style)
         .frame(width: lockSize + 4, height: size + 2)
         .padding(.trailing, BarLabel.spacing)
         .accessibilityHidden(true)
@@ -295,7 +311,7 @@ struct PageBar: View {
     HStack(spacing: 0) {
       if incognito {
         IncognitoEyes(size: IncognitoEyes.Size.bar)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(.primary)
           .frame(width: 28, height: 28)
           .padding(.trailing, BarLabel.spacing)
       }
@@ -335,8 +351,59 @@ struct PageBar: View {
   }
 }
 
+private struct PullGlyphs: ViewModifier {
+  @Environment(\.deckTransition) private var deckTransition
+
+  func body(content: Content) -> some View {
+    content.compositingGroup().opacity(Double(deckTransition?.bar?.glyphs ?? 1))
+  }
+}
+
+private struct PullGhost<Ghost: View>: View {
+  let fold: CGFloat
+  @ViewBuilder let ghost: (DeckPullBarState) -> Ghost
+  @Environment(\.deckTransition) private var deckTransition
+
+  var body: some View {
+    if let bar = deckTransition?.bar, bar.ghosts > 0 {
+      ghost(bar)
+        .foregroundStyle(.primary)
+        .opacity(bar.ghosts * (1 - fold))
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+  }
+}
+
+private struct PullLeadingGhost: View {
+  let spaces: Bool
+
+  var body: some View {
+    if spaces {
+      Image(systemName: "laptopcomputer").font(.system(size: BarGlyph.deckGhost, weight: .medium))
+    } else {
+      IncognitoEyes(isOpen: true, size: 20)
+    }
+  }
+}
+
+private struct PullSearchGhost: View {
+  var body: some View {
+    HStack(spacing: Spacing.tight) {
+      Image(systemName: "magnifyingglass")
+        .font(.system(size: BarGlyph.deckSearch, weight: .medium))
+        .foregroundStyle(.secondary)
+      Text(String(localized: "Search Tabs"))
+        .font(.callout)
+        .foregroundStyle(Color(uiColor: .placeholderText))
+    }
+    .padding(.horizontal, Spacing.page)
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
 private enum BarLabel {
-  static let pillLeading: CGFloat = 12
+  static let pillLeading: CGFloat = Spacing.small
   static let pillScale: CGFloat = 13.5 / 15
   static let spacing: CGFloat = 6
 }
@@ -346,6 +413,8 @@ private enum BarGlyph {
   static let nav: CGFloat = 19 * pointPerSide
   static let search: CGFloat = 17 * pointPerSide
   static let menu: CGFloat = 23.3 * pointPerSide
+  static let deckGhost: CGFloat = 18
+  static let deckSearch: CGFloat = 14
 }
 
 private struct MorphID: ViewModifier {

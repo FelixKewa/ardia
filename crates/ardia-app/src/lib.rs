@@ -86,6 +86,7 @@ pub mod instance;
 pub mod internal_pages;
 pub mod intro_music;
 pub mod ipc;
+mod last_tab_policy;
 pub mod last_window;
 pub mod launch_journey;
 pub mod launch_open;
@@ -116,12 +117,14 @@ pub mod menu_marks;
 pub mod menu_swatch;
 pub mod menu_test;
 pub mod menu_tracking;
+pub mod middle_click_autoscroll;
 pub mod mouse_gestures;
 pub mod mouse_shortcuts;
 #[cfg(windows)]
 pub mod mouse_watch;
 #[cfg(unix)]
 pub mod native_messaging;
+pub mod native_popover;
 pub mod native_ui;
 pub mod net;
 pub mod new_tab_links;
@@ -232,15 +235,18 @@ pub use boot::run;
 pub use coordinator::{
     AppCoordinator, CoordinatorConfig, HostedWindow, Presentation, PumpReport, ShellEffect,
 };
+pub(crate) mod desktop_update_worker;
 pub mod synthetic_input;
 pub mod update_cadence;
 #[cfg(target_os = "macos")]
 pub mod update_prewarm;
 pub mod updater;
+pub mod updater_progress;
 pub mod user_scripts;
 pub mod webui_import;
 pub mod window_corner;
 pub mod window_frames;
 pub mod window_occlusion;
+mod window_present;
 pub mod window_roles;
 pub mod windows_updates;

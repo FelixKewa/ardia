@@ -146,6 +146,46 @@ impl Folded {
     }
 }
 
+#[gpui::test]
+fn a_shown_group_panel_replaces_a_pending_custom_icon_without_another_hover(
+    cx: &mut TestAppContext,
+) {
+    use crate::primitives::favicon::{Favicon, cached_data_uri, start_data_uri_decoder};
+    use crate::sidebar::group_list::{group_panel_body, panel::GroupPanel};
+
+    let folded = Folded::open(cx);
+    let tab = folded.browser.state().groups[&folded.group].tab_ids[0].clone();
+    let uri = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><rect width='16' height='16' fill='blue'/></svg>";
+    folded.browser.act(
+        cx,
+        Action::SetTabIcon {
+            tab: tab.clone(),
+            icon: Some(uri.to_owned()),
+        },
+    );
+    let mut visual = folded.hover_header(cx);
+    let panel = group_panel_body(&folded.window(), &folded.key())
+        .unwrap()
+        .downcast::<GroupPanel>()
+        .unwrap();
+    visual.update(|_, cx| {
+        assert!(matches!(
+            panel.read(cx).favicon_of(&tab),
+            Some(Favicon::Letter(_))
+        ));
+        start_data_uri_decoder(cx, |_, _| {});
+        assert!(cached_data_uri(uri).is_none());
+    });
+    visual.run_until_parked();
+    let image = cached_data_uri(uri).expect("the background decoder finished");
+    visual.update(|_, cx| {
+        assert!(matches!(
+            panel.read(cx).favicon_of(&tab),
+            Some(Favicon::Image(shown)) if std::sync::Arc::ptr_eq(shown, &image)
+        ));
+    });
+}
+
 fn wait_for_panel(visual: &mut VisualTestContext) {
     let mut waited = 0;
     while visual.debug_bounds("group-panel").is_none() {
@@ -760,4 +800,73 @@ fn opening_the_group_under_its_panel_puts_the_panel_away(cx: &mut TestAppContext
     visual.simulate_input("ga");
     let_frames_pass(&mut visual);
     assert_eq!(folded.query(&mut visual), Some("ga".to_owned()));
+}
+
+#[gpui::test]
+fn leaving_the_panel_onto_the_page_dismisses_it_and_returns_focus(cx: &mut TestAppContext) {
+    let folded = Folded::with_focused_page(cx);
+    let header = folded.header(cx);
+    let page = folded
+        .browser
+        .bounds(cx, "page")
+        .expect("the page")
+        .center();
+    let mut visual = folded.hover_header(cx);
+    let panel = visual.debug_bounds("group-panel").expect("panel").center();
+    glide(&mut visual, header, panel);
+    let_frames_pass(&mut visual);
+    assert!(folded.shown(), "the panel stays up while hovered");
+    assert!(
+        folded.field_focused(&mut visual),
+        "the panel field has the keyboard while hovered"
+    );
+
+    glide(&mut visual, panel, page);
+    let_frames_pass(&mut visual);
+    assert!(
+        !folded.shown(),
+        "leaving the panel onto the page dismisses it"
+    );
+    assert!(
+        visual.debug_bounds("group-panel").is_none(),
+        "the panel fades away after the pointer leaves it"
+    );
+    assert!(
+        folded.page_focused(cx),
+        "the page gets the keyboard back once the pointer leaves the panel"
+    );
+}
+
+#[gpui::test]
+fn clicking_the_page_while_the_panel_is_open_dismisses_it_immediately(cx: &mut TestAppContext) {
+    let folded = Folded::with_focused_page(cx);
+    let page = folded
+        .browser
+        .bounds(cx, "page")
+        .expect("the page")
+        .center();
+    let mut visual = folded.hover_header(cx);
+    assert!(folded.shown(), "the panel is open");
+    assert!(
+        folded.field_focused(&mut visual),
+        "the panel field has the keyboard"
+    );
+
+    visual.simulate_mouse_move(page, None, Modifiers::none());
+    visual.simulate_mouse_down(page, gpui::MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_up(page, gpui::MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+    assert!(
+        !folded.shown(),
+        "clicking outside the panel dismisses it without waiting for the leave grace"
+    );
+    assert!(
+        folded.page_focused(cx),
+        "clicking the page returns the keyboard to the page right away"
+    );
+    let_frames_pass(&mut visual);
+    assert!(
+        visual.debug_bounds("group-panel").is_none(),
+        "the panel finishes leaving after an outside click"
+    );
 }

@@ -7,9 +7,9 @@ use gpui::{
 
 use crate::look::Look;
 use crate::primitives::a11y::{Accessible, Role};
-use crate::primitives::controls::shadow;
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::theme_bridge::hsla;
+use crate::primitives::{controls::shadow, hover_fill::pressed_scale};
 use crate::scale::px;
 
 pub const COLUMN: f32 = 432.0;
@@ -188,7 +188,7 @@ pub const STEP_TITLE_TRACKING: f32 = -0.4;
 
 pub fn step_title(title: &str, ink: &Ink) -> AnyElement {
     crate::primitives::tracked_text::tracked_text(
-        SharedString::from(title.to_owned()),
+        crate::settings::rows::shown_keys(title),
         26.,
         32.,
         STEP_TITLE_TRACKING,
@@ -273,7 +273,7 @@ pub fn circle_button(
             Some(click) => this
                 .cursor_pointer()
                 .hover(move |s| s.bg(ink.outlined_hover))
-                .active(|s| s.scale(CIRCLE_PRESS_SCALE))
+                .active(|s| pressed_scale(s, CIRCLE_PRESS_SCALE))
                 .on_click(click),
             None => this.opacity(DISABLED_OPACITY),
         })
@@ -298,7 +298,7 @@ pub fn primary_button(
         .when(!disabled, |this| {
             this.cursor_pointer()
                 .hover(move |s| s.bg(ink.primary_hover))
-                .active(|s| s.scale(PRESS_SCALE))
+                .active(|s| pressed_scale(s, PRESS_SCALE))
                 .on_click(on_click)
         })
         .font_weight(FontWeight::SEMIBOLD)
@@ -330,7 +330,7 @@ pub fn secondary_button(
     )
     .cursor_pointer()
     .hover(move |s| s.bg(hover))
-    .active(|s| s.scale(PRESS_SCALE))
+    .active(|s| pressed_scale(s, PRESS_SCALE))
     .on_click(on_click)
     .into_any_element()
 }
@@ -472,7 +472,7 @@ fn option_title(title: &str, ink: &Ink) -> gpui::Div {
         .text_size(px(crate::primitives::tokens::type_size::body()))
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink.title)
-        .child(SharedString::from(title.to_owned()))
+        .child(crate::settings::rows::shown_keys(title))
 }
 
 pub fn option_check(
@@ -490,7 +490,10 @@ pub fn option_check(
     let face = selector.clone();
     let card = option_panel(&ink)
         .id(id)
-        .a11y(Role::CheckBox, title.to_owned())
+        .a11y(
+            Role::CheckBox,
+            crate::settings::rows::shown_keys(title).to_string(),
+        )
         .a11y_toggled(selected)
         .aria_disabled(disabled)
         .debug_selector(move || face)
@@ -722,7 +725,10 @@ pub struct Segment {
     pub image: Option<std::sync::Arc<gpui::Image>>,
 }
 
-pub fn option_row(id: &str, title: &str, segments: Vec<Segment>, ink: &Ink) -> AnyElement {
+pub fn option_row(id: &str, title: &str, mut segments: Vec<Segment>, ink: &Ink) -> AnyElement {
+    for segment in &mut segments {
+        segment.title = crate::settings::rows::shown_keys(&segment.title).into();
+    }
     let ink = *ink;
     let card = id.to_owned();
     let heading = format!("{id}:title");

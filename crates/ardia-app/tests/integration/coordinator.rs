@@ -300,10 +300,12 @@ fn png(width: u32, height: u32, paint: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> 
 }
 
 fn data_url(bytes: &[u8]) -> String {
-    format!(
+    let uri = format!(
         "data:image/png;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
-    )
+    );
+    ardia_ui::primitives::favicon::prime_data_uri(&uri);
+    uri
 }
 
 fn hosted(background: bool) -> (Arc<MockBrowserEngine>, Arc<AppCoordinator>) {
@@ -3151,6 +3153,24 @@ fn popups_window_focus_and_extension_install_prompts() {
         });
     assert!(h.app.extension_install(&other).is_none());
 
+    h.emit_install_prompt(
+        None,
+        "install-otr",
+        "abcdefghijklmnopabcdefghijklmnop",
+        "Private Window Extension",
+        "2.0.0",
+        vec![],
+    );
+    assert_eq!(
+        h.app.extension_install(&other).map(|view| view.request_id),
+        Some("install-otr".into())
+    );
+    h.engine.emit(EngineEvent::ExtensionInstallDismissed {
+        request_id: "install-otr".into(),
+    });
+    h.pump();
+    assert!(h.app.extension_install(&other).is_none());
+
     for (req, close_kind) in [
         ("install3", "tab"),
         ("install4", "window"),
@@ -3184,6 +3204,71 @@ fn popups_window_focus_and_extension_install_prompts() {
         assert!(h.app.extension_install(&other).is_none());
         assert!(h.has_resolved_install(req, false), "{req}");
     }
+}
+
+#[test]
+fn resync_emits_extensions_signal_only_when_dropping_held_install_prompt() {
+    let h = Harness::new();
+    let window = h.window();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    let _sub = h.app.host_signal().expect("host signal").subscribe(
+        ardia_ui::host_data::HostTopics::EXTENSIONS,
+        move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+
+    h.engine.emit(EngineEvent::EventsDropped {
+        count: 40,
+        resync: true,
+    });
+    h.pump();
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    h.emit_install_prompt(
+        None,
+        "install-resync-tabless",
+        "abcdefghijklmnopabcdefghijklmnop",
+        "Private Window Extension",
+        "2.0.0",
+        vec![],
+    );
+    assert_eq!(
+        h.app.extension_install(&window).map(|view| view.request_id),
+        Some("install-resync-tabless".into())
+    );
+    hits.store(0, Ordering::SeqCst);
+
+    h.engine.emit(EngineEvent::EventsDropped {
+        count: 40,
+        resync: true,
+    });
+    h.pump();
+    assert_eq!(
+        h.app.extension_install(&window).map(|view| view.request_id),
+        Some("install-resync-tabless".into())
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    hits.store(0, Ordering::SeqCst);
+
+    h.engine.emit(EngineEvent::EventsDropped {
+        count: 40,
+        resync: true,
+    });
+    h.engine.emit(EngineEvent::ExtensionInstallDismissed {
+        request_id: "install-resync-tabless".into(),
+    });
+    h.pump();
+    assert!(h.app.extension_install(&window).is_none());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    h.engine.emit(EngineEvent::EventsDropped {
+        count: 40,
+        resync: true,
+    });
+    h.pump();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
 #[test]

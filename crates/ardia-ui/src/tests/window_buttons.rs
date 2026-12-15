@@ -1045,10 +1045,7 @@ fn linux_narrow_sidebar_keeps_update_and_downloads_inside_beside_three_left_butt
         add_download(&browser, cx);
         browser
             .host
-            .set_pending_update(Some(crate::host::PendingUpdate {
-                version: "0.2.51 Nightly 2".into(),
-                downloaded: true,
-            }));
+            .set_pending_update(Some(crate::host::PendingUpdate::ready("0.2.51 Nightly 2")));
         let _desktop = DesktopLayout::of(&[B::Close, B::Minimize, B::Maximize], &[]);
         browser.redraw(cx);
         let case = format!("160 pt {side} sidebar, close,minimize,maximize:");
@@ -1434,4 +1431,482 @@ fn linux_frame_keeps_the_split_seam_and_tiled_edges_flush(cx: &mut TestAppContex
             );
         })
         .expect("browser open");
+}
+
+const LIGHT_MARKS: [&str; 3] = [
+    "traffic-light-close-mark",
+    "traffic-light-minimize-mark",
+    "traffic-light-zoom-mark",
+];
+
+fn assert_centered_light_marks(
+    window: gpui::AnyWindowHandle,
+    cx: &mut TestAppContext,
+    expected_first: [f32; 2],
+    case: &str,
+) {
+    let scale = crate::scale::current();
+    let light_rim = crate::window::caption_buttons::LIGHT_RIM;
+    let inner = LIGHT - 2.0 * light_rim;
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.run_until_parked();
+    let circles: Vec<_> = LIGHTS
+        .iter()
+        .map(|selector| {
+            visual
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{case}: {selector} is drawn"))
+        })
+        .collect();
+    for (index, ((selector, mark_selector), circle)) in
+        LIGHTS.iter().zip(LIGHT_MARKS).zip(&circles).enumerate()
+    {
+        let want_x = expected_first[0] + index as f32 * LIGHT_PITCH;
+        let want_y = expected_first[1];
+        let got_x = f32::from(circle.center().x) / scale;
+        let got_y = f32::from(circle.center().y) / scale;
+        assert!(
+            (got_x - want_x).abs() <= 0.5 && (got_y - want_y).abs() <= 0.5,
+            "{case}: {selector} center ({got_x}, {got_y}) != ({want_x}, {want_y})"
+        );
+        assert!(
+            (f32::from(circle.size.width) / scale - LIGHT).abs() < 0.05
+                && (f32::from(circle.size.height) / scale - LIGHT).abs() < 0.05,
+            "{case}: {selector} size {circle:?}"
+        );
+        visual.simulate_mouse_move(circle.center(), None, gpui::Modifiers::none());
+        visual.run_until_parked();
+        let hovered_sprites: Vec<_> = visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let dpi = window.scale_factor();
+            let left = f32::from(circle.left()) * dpi - 0.5;
+            let right = f32::from(circle.right()) * dpi + 0.5;
+            let top = f32::from(circle.top()) * dpi - 0.5;
+            let bottom = f32::from(circle.bottom()) * dpi + 0.5;
+            let cx_px = f32::from(circle.center().x) * dpi;
+            let cy_px = f32::from(circle.center().y) * dpi;
+            window
+                .rendered_scene()
+                .monochrome_sprites
+                .iter()
+                .filter(|sprite| {
+                    let b = sprite.bounds;
+                    sprite.color.a > 0.5
+                        && b.center().x.0 >= left
+                        && b.center().x.0 <= right
+                        && b.center().y.0 >= top
+                        && b.center().y.0 <= bottom
+                })
+                .map(|sprite| {
+                    let b = sprite.bounds;
+                    (
+                        b.center().x.0 - cx_px,
+                        b.center().y.0 - cy_px,
+                        b.size.width.0,
+                        b.size.height.0,
+                    )
+                })
+                .collect()
+        });
+        assert_eq!(
+            hovered_sprites.len(),
+            1,
+            "{case}: hovering {selector} paints one visible mark sprite: {hovered_sprites:?}"
+        );
+        let (dx, dy, sw, sh) = hovered_sprites[0];
+        assert!(
+            dx.abs() <= 0.5 && dy.abs() <= 0.5 && (sw - sh).abs() <= 0.5,
+            "{case}: {selector} mark sprite offset=({dx}, {dy}) size=({sw}, {sh})"
+        );
+        let mark = visual
+            .debug_bounds(mark_selector)
+            .unwrap_or_else(|| panic!("{case}: {mark_selector} is drawn"));
+        let mark_w = f32::from(mark.size.width) / scale;
+        let mark_h = f32::from(mark.size.height) / scale;
+        assert!(
+            (mark_w - mark_h).abs() < 0.05 && mark_w <= inner + 0.01 && mark_w >= 6.0,
+            "{case}: {mark_selector} size ({mark_w}, {mark_h}) fits inside {inner}"
+        );
+        assert!(
+            (f32::from(mark.center().x - circle.center().x)).abs() < 0.05
+                && (f32::from(mark.center().y - circle.center().y)).abs() < 0.05,
+            "{case}: {mark_selector} {mark:?} not centered in {selector} {circle:?}"
+        );
+    }
+    visual.simulate_mouse_move(
+        gpui::point(gpui::px(500.0), gpui::px(500.0)),
+        None,
+        gpui::Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let unhovered_visible: usize = visual.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        let dpi = window.scale_factor();
+        circles
+            .iter()
+            .map(|circle| {
+                let left = f32::from(circle.left()) * dpi - 0.5;
+                let right = f32::from(circle.right()) * dpi + 0.5;
+                let top = f32::from(circle.top()) * dpi - 0.5;
+                let bottom = f32::from(circle.bottom()) * dpi + 0.5;
+                window
+                    .rendered_scene()
+                    .monochrome_sprites
+                    .iter()
+                    .filter(|sprite| {
+                        let b = sprite.bounds;
+                        sprite.color.a > 0.01
+                            && b.center().x.0 >= left
+                            && b.center().x.0 <= right
+                            && b.center().y.0 >= top
+                            && b.center().y.0 <= bottom
+                    })
+                    .count()
+            })
+            .sum()
+    });
+    assert_eq!(
+        unhovered_visible, 0,
+        "{case}: unhovered traffic lights hide their marks"
+    );
+}
+
+#[gpui::test]
+fn linux_traffic_lights_and_hover_marks_center_across_layouts(cx: &mut TestAppContext) {
+    use ardia_theme::layout::{CARD_INSET, lights};
+
+    let _linux = DrawnAsLinux::on();
+    let browser = Browser::open(cx);
+    browser.new_tab(cx, "https://example.com/");
+    set(&browser, cx, "windowButtons", "trafficLights");
+
+    for (appearance, minimalism, compact, scale) in [
+        ("light", false, false, 1.0),
+        ("dark", true, false, 1.0),
+        ("dark", false, true, 1.25),
+    ] {
+        browser.act(
+            cx,
+            Action::UpdateSettings {
+                patch: SettingsPatch::new()
+                    .set("appearance", appearance)
+                    .set("minimalismMode", minimalism)
+                    .set("compactToolbar", compact)
+                    .set("interfaceScale", scale),
+                from_sync: false,
+            },
+        );
+        browser.redraw(cx);
+
+        let sidebar_toolbar_center = if minimalism {
+            lights::ARC_CENTER
+        } else {
+            lights::center(CARD_INSET, compact)
+        };
+        for (tab_layout, address_bar, expected) in [
+            ("sidebar", "toolbar", sidebar_toolbar_center),
+            ("sidebar", "sidebar", lights::ARC_CENTER),
+            ("top", "toolbar", lights::TOP_STRIP_CENTER),
+        ] {
+            set(&browser, cx, "tabLayout", tab_layout);
+            set(&browser, cx, "addressBar", address_bar);
+            let case = format!(
+                "docked {tab_layout}/{address_bar} {appearance} min={minimalism} compact={compact} scale={scale}"
+            );
+            assert_centered_light_marks(browser.handle.into(), cx, expected, &case);
+        }
+    }
+
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("appearance", "dark")
+                .set("minimalismMode", false)
+                .set("compactToolbar", false)
+                .set("interfaceScale", 1.0),
+            from_sync: false,
+        },
+    );
+    set(&browser, cx, "tabLayout", "sidebar");
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.handle(crate::msg::Msg::command("toggleSidebar"), window, cx);
+            view.dock.snap(0.0);
+            view.peek.snap(1.0);
+        })
+        .expect("the window is open");
+    browser.redraw(cx);
+
+    for (address_bar, local_expected) in [
+        ("toolbar", lights::center(CARD_INSET, false)),
+        ("sidebar", lights::ARC_CENTER),
+    ] {
+        set(&browser, cx, "addressBar", address_bar);
+        let peek = browser.bounds(cx, "peek-sidebar").expect("peek sidebar");
+        let scale = crate::scale::current();
+        let expected = [
+            f32::from(peek.left()) / scale + local_expected[0],
+            f32::from(peek.top()) / scale + local_expected[1],
+        ];
+        assert_centered_light_marks(
+            browser.handle.into(),
+            cx,
+            expected,
+            &format!("floating sidebar/{address_bar}"),
+        );
+    }
+}
+
+#[gpui::test]
+fn linux_traffic_light_marks_center_in_settings_and_little_ardia(cx: &mut TestAppContext) {
+    use ardia_state::windows::WindowKind;
+    use ardia_theme::layout::lights;
+    use std::sync::Arc;
+
+    let _linux = DrawnAsLinux::on();
+    let browser = Browser::open(cx);
+    set(&browser, cx, "windowButtons", "trafficLights");
+    let shared: Arc<dyn UiHost> = browser.host.clone();
+    let settings = cx
+        .update(|cx| crate::open_settings_window(Arc::clone(&shared), cx))
+        .expect("settings open");
+    let id = browser
+        .host
+        .open_window(WindowKind::LittleArdia, Some("https://news.example/story"))
+        .expect("little ardia");
+    let little = cx
+        .update(|cx| {
+            crate::open_little_ardia_window(
+                shared,
+                crate::OpenWindowTarget {
+                    window_id: id,
+                    ..crate::OpenWindowTarget::default()
+                },
+                cx,
+            )
+        })
+        .expect("little ardia opens");
+    cx.run_until_parked();
+    assert_centered_light_marks(settings, cx, lights::SETTINGS_CENTER, "Settings");
+    assert_centered_light_marks(little, cx, lights::LITTLE_ARDIA_CENTER, "Little Ardia");
+}
+
+#[gpui::test]
+fn settings_search_rises_into_the_toolbar_row_only_where_no_window_buttons_sit(
+    cx: &mut TestAppContext,
+) {
+    let sharing = super::usage_sharing::sharing_on("settings-search-row");
+    let _linux = DrawnAsLinux::on();
+    let (_host, settings) = super::support::open_settings(cx);
+    let window: gpui::AnyWindowHandle = settings.into();
+    let place = |cx: &mut TestAppContext| {
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.run_until_parked();
+        let search = visual.debug_bounds("settings-search").expect("search");
+        let back = visual.debug_bounds("settings-back").expect("back");
+        (search, back)
+    };
+    let (search, _) = place(cx);
+    assert_eq!(caption_buttons_in(window, cx), 3);
+    assert!(search.top() >= gpui::px(crate::settings::TITLEBAR));
+
+    titled_by_desktop(window, cx, true);
+    assert_eq!(caption_buttons_in(window, cx), 0);
+    let (search, back) = place(cx);
+    assert_eq!(search.center().y, back.center().y);
+    let _ = sharing.taken();
+    let mut visual = VisualTestContext::from_window(window, cx);
+    visual.simulate_click(search.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    assert!(!sharing.taken().contains_key("window_drags_native"));
+    assert!(
+        settings
+            .update(cx, |view, window, cx| view
+                .search
+                .read(cx)
+                .is_focused(window))
+            .expect("settings stays open")
+    );
+
+    draw_as(Some(Platform::Mac));
+    settings
+        .update(cx, |_, window, _| window.refresh())
+        .expect("settings stays open");
+    let (search, _) = place(cx);
+    assert!(search.top() >= gpui::px(crate::settings::TITLEBAR));
+}
+
+fn check_mac_header(
+    row: &Row<'_>,
+    cx: &mut TestAppContext,
+    arc: bool,
+    right: bool,
+    width: i32,
+    scale: f32,
+    show_sidebar_button: bool,
+) {
+    use ardia_theme::layout::{lights, sidebar};
+    use gpui::{point, px};
+
+    let header = row.at(cx, "sidebar-header");
+    let origin = row.browser.view(cx, |v| v.backdrop().lights()).unwrap();
+    let in_toolbar = !arc && right;
+    let base = if in_toolbar {
+        point(px(0.), px(0.))
+    } else {
+        header.origin
+    };
+    let [x, y] = if arc {
+        lights::ARC_CENTER
+    } else {
+        lights::CENTER
+    };
+    let close = origin + point(px(LIGHT / 2.), px(LIGHT / 2.));
+    assert!(
+        (close.x - base.x - px(x * scale)).abs() < px(1.),
+        "{} {close:?} {base:?}",
+        row.case
+    );
+    assert!(
+        (close.y - base.y - px(y * scale)).abs() < px(1.),
+        "{}",
+        row.case
+    );
+    let end = origin.x + px(2. * LIGHT_PITCH + LIGHT);
+    if arc {
+        assert!(
+            (header.size.height - px(sidebar::HEADER * scale)).abs() < px(1.),
+            "{}: header grew past single row: {header:?}",
+            row.case
+        );
+        let address = row.at(cx, "arc-address");
+        assert!(
+            (address.top() - header.bottom()).abs() < px(1.),
+            "{}: address bar dropped below single header row: {address:?} {header:?}",
+            row.case
+        );
+        if show_sidebar_button {
+            row.at(cx, "arc-sidebar-toggle");
+        } else {
+            row.absent(cx, &["arc-sidebar-toggle"]);
+        }
+        let controls = [
+            "arc-sidebar-toggle",
+            "arc-back",
+            "arc-forward",
+            "arc-reload",
+        ];
+        let shown: Vec<&'static str> = controls
+            .into_iter()
+            .filter(|selector| row.browser.bounds(cx, selector).is_some())
+            .collect();
+        assert!(!shown.is_empty(), "{}: expected header controls", row.case);
+        if !show_sidebar_button || scale >= 1.0 {
+            assert!(
+                shown.contains(&"arc-reload"),
+                "{}: reload missing: {shown:?}",
+                row.case
+            );
+        }
+        if width == 220 && (scale - 1.0).abs() < 0.01 {
+            for selector in NAV {
+                assert!(
+                    shown.contains(&selector),
+                    "{}: {selector} missing at 220pt 1.0x: {shown:?}",
+                    row.case
+                );
+            }
+        }
+        let row_y = row.left_to_right(cx, &shown);
+        assert!(
+            (row_y - close.y).abs() < px(1.),
+            "{}: nav row {row_y:?} misaligned with traffic lights {close:?}",
+            row.case
+        );
+        for selector in &shown {
+            let bounds = row.at(cx, selector);
+            assert!(
+                bounds.left() >= end + px(3.),
+                "{}: {selector} {bounds:?} overlaps traffic lights end {end:?}",
+                row.case
+            );
+            assert!(
+                bounds.right() <= header.right(),
+                "{}: {selector} {bounds:?} overflows {header:?}",
+                row.case
+            );
+        }
+    } else if in_toolbar {
+        assert!(header.size.height < px(12.), "{}", row.case);
+        if show_sidebar_button {
+            assert!(
+                row.at(cx, "toolbar-sidebar").left() >= end + px(3.),
+                "{}",
+                row.case
+            );
+        } else {
+            row.absent(cx, &["toolbar-sidebar"]);
+        }
+        assert!(
+            row.at(cx, "toolbar-back").left() >= end + px(3.),
+            "{}",
+            row.case
+        );
+    }
+}
+
+#[gpui::test]
+fn mac_window_buttons_clear_navigation_at_each_sidebar_width_and_scale(cx: &mut TestAppContext) {
+    use super::support::{apply_settings_and_redraw, float_the_sidebar};
+
+    draw_as(Some(Platform::Mac));
+    let browser = Browser::open(cx);
+    browser.new_tab(cx, "https://example.com/");
+    for floating in [false, true] {
+        if floating {
+            float_the_sidebar(&browser, cx);
+        }
+        for (side, address) in [
+            ("right", "toolbar"),
+            ("right", "sidebar"),
+            ("left", "sidebar"),
+            ("left", "toolbar"),
+        ] {
+            for show_sidebar_button in [true, false] {
+                for width in [160, 190, 220, 224, 240, 400] {
+                    for scale in [1.0, 0.9, 1.1, 0.8] {
+                        let patch = SettingsPatch::new()
+                            .set("sidebarSide", side)
+                            .set("addressBar", address)
+                            .set("sidebarWidth", width)
+                            .set("interfaceScale", scale)
+                            .set("showSidebarButton", show_sidebar_button);
+                        apply_settings_and_redraw(&browser, cx, patch);
+                        let row = Row {
+                            browser: &browser,
+                            case: format!(
+                                "{side} {address} {width} {scale} floating={floating} toggle={show_sidebar_button}"
+                            ),
+                        };
+                        assert_eq!(browser.state().settings.interface_scale, scale);
+                        check_mac_header(
+                            &row,
+                            cx,
+                            address == "sidebar",
+                            side == "right",
+                            width,
+                            scale as f32,
+                            show_sidebar_button,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    draw_as(None);
+    crate::scale::set(1.0);
 }

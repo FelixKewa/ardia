@@ -9,6 +9,8 @@ use crate::error::{EngineError, EngineResult};
 use crate::reply::Reply;
 use crate::types::{DevicePickerAction, EngineTabId};
 
+mod history;
+
 pub const MAX_SERVICE_NAME: usize = 96;
 pub const SECRET_SERVICES: &[&str] = &[
     "ac_autofill_card_number",
@@ -333,35 +335,6 @@ impl<E: BrowserEngine + ?Sized> Bookmarks<'_, E> {
     }
 }
 
-impl<E: BrowserEngine + ?Sized> History<'_, E> {
-    pub fn query(&self, max_urls: u32, max_visits: u32) -> Reply<Value> {
-        self.0.call(
-            "ac_history_query",
-            json!({ "maxUrls": max_urls, "maxVisits": max_visits }),
-        )
-    }
-
-    pub fn add(&self, pages: Value, tolerance_ms: f64) -> Reply<Value> {
-        self.0.call(
-            "ac_history_add",
-            json!({ "pages": pages, "toleranceMs": tolerance_ms }),
-        )
-    }
-
-    pub fn import(&self, rows: Value) -> Reply<Value> {
-        self.0.call("ac_history_import", json!({ "rows": rows }))
-    }
-
-    pub fn delete_urls(&self, urls: &[String]) -> Reply<Value> {
-        self.0
-            .call("ac_history_delete_urls", json!({ "urls": urls }))
-    }
-
-    pub fn watch(&self) -> Reply<Value> {
-        self.0.call("ac_history_watch", json!({}))
-    }
-}
-
 impl<E: BrowserEngine + ?Sized> Passwords<'_, E> {
     pub fn list(&self) -> Reply<Value> {
         self.0.call("ac_passwords_list", json!({}))
@@ -506,59 +479,7 @@ impl DownloadCommand {
     }
 }
 
-impl<E: BrowserEngine + ?Sized> Extensions<'_, E> {
-    pub fn list(&self) -> Reply<Value> {
-        self.0.call("ac_extensions_list", json!({}))
-    }
-
-    pub fn active_grants(&self, ids: &[String]) -> Reply<Value> {
-        self.0
-            .call("ac_extension_grants_get", json!({ "ids": ids }))
-    }
-
-    pub fn install(&self, path: &str) -> Reply<Value> {
-        self.0
-            .call("ac_extensions_install", json!({ "path": path }))
-    }
-
-    pub fn install_crx(&self, path: &str, tab_id: Option<i32>) -> Reply<Value> {
-        let args = match tab_id {
-            Some(tab_id) => json!({ "path": path, "tabId": tab_id }),
-            None => json!({ "path": path }),
-        };
-        self.0.call("ac_extensions_install_crx", args)
-    }
-
-    pub fn set_enabled(&self, id: &str, enabled: bool) -> Reply<Value> {
-        self.0.call(
-            "ac_extensions_set_enabled",
-            json!({ "id": id, "enabled": enabled }),
-        )
-    }
-
-    pub fn uninstall(&self, id: &str) -> Reply<Value> {
-        self.0.call("ac_extensions_uninstall", json!({ "id": id }))
-    }
-
-    pub fn reload(&self, id: &str) -> Reply<Value> {
-        self.0.call("ac_extensions_reload", json!({ "id": id }))
-    }
-
-    pub fn configure(&self, id: &str, options: Value) -> Reply<Value> {
-        self.0.call(
-            "ac_extensions_configure",
-            json!({ "id": id, "options": options }),
-        )
-    }
-
-    pub fn watch_actions(&self) -> Reply<Value> {
-        self.0.call("ac_extensions_watch_actions", json!({}))
-    }
-
-    pub fn load_health(&self) -> Reply<Value> {
-        self.0.call("ac_extensions_load_health", json!({}))
-    }
-}
+mod extensions;
 
 impl<E: BrowserEngine + ?Sized> Search<'_, E> {
     pub fn engines(&self) -> Reply<Value> {

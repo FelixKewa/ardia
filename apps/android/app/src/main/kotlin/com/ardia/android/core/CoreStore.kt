@@ -6,12 +6,18 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.ardia.mobile.Bookmarks
+import com.ardia.mobile.ArchiveCursor
+import com.ardia.mobile.CancelToken
 import com.ardia.mobile.Core
 import com.ardia.mobile.CoreConfig
 import com.ardia.mobile.CoreEvent
@@ -20,12 +26,15 @@ import com.ardia.mobile.Downloads
 import com.ardia.mobile.History
 import com.ardia.mobile.LogLevel
 import com.ardia.mobile.Omnibox
+import com.ardia.mobile.ReadingList
 import com.ardia.mobile.SearchConfig
 import com.ardia.mobile.SettingKey
 import com.ardia.mobile.SettingValue
 import com.ardia.mobile.Settings
 import com.ardia.mobile.Space
 import com.ardia.mobile.StorageCode
+import com.ardia.mobile.SuggestOptions
+import com.ardia.mobile.SuggestResult
 import com.ardia.mobile.TabAction
 import com.ardia.mobile.Tabs
 import com.ardia.mobile.TabsChange
@@ -38,6 +47,7 @@ import java.io.File
 class CoreStore private constructor(
     val core: Core,
     private val scope: CoroutineScope,
+    val expoUpgrade: ExpoUpgradeReport,
 ) {
     val tabs: Tabs = core.tabs()
     val history: History = core.history()
@@ -45,11 +55,15 @@ class CoreStore private constructor(
     val downloads: Downloads = core.downloads()
     val settings: Settings = core.settings()
     val omnibox: Omnibox = core.omnibox()
+    val readingList: ReadingList = core.readingList()
     val version: String = coreVersion()
 
-    private val snapshotState = MutableStateFlow(tabs.snapshot())
+    private val tabsCache = TabsSnapshotCache(tabs)
+    private val snapshotState = MutableStateFlow(tabsCache.current())
     val snapshot: StateFlow<TabsSnapshot> = snapshotState.asStateFlow()
 
+    private val explicitState = MutableStateFlow<Set<SettingKey>>(emptySet())
+    val explicitSettings: StateFlow<Set<SettingKey>> = explicitState.asStateFlow()
     private val settingState = MutableStateFlow(readSettings())
     val settingValues: StateFlow<Map<SettingKey, SettingValue>> = settingState.asStateFlow()
 
@@ -64,6 +78,13 @@ class CoreStore private constructor(
 
     private val downloadState = MutableStateFlow(0L)
     val downloadRevision: StateFlow<Long> = downloadState.asStateFlow()
+
+    private val readingState = MutableStateFlow(0L)
+    val readingRevision: StateFlow<Long> = readingState.asStateFlow()
+
+    fun noteReadingListChanged() {
+        readingState.value += 1
+    }
 
     private val problemState = MutableStateFlow<StorageCode?>(null)
     val storageProblem: StateFlow<StorageCode?> = problemState.asStateFlow()
@@ -95,28 +116,45 @@ class CoreStore private constructor(
         }
     }
 
+    fun currentTabsSnapshot(): TabsSnapshot = tabsCache.current()
+
     fun refreshTabs() {
-        val next = tabs.snapshot()
-        if (next.revision != snapshotState.value.revision || next != snapshotState.value) snapshotState.value = next
+        publishSnapshot(tabsCache.current())
         spaceState.value = tabs.spaces()
     }
 
     private fun refreshAll() {
+        tabsCache.invalidate()
         refreshTabs()
         settingState.value = readSettings()
         historyState.value += 1
         bookmarkState.value += 1
         downloadState.value += 1
+        readingState.value += 1
     }
 
     fun apply(action: TabAction): TabsChange? = try {
-        tabs.apply(action, System.currentTimeMillis()).also { refreshTabs() }
+        val (change, next) = tabsCache.apply(action, System.currentTimeMillis())
+        publishSnapshot(next)
+        change
     } catch (error: CoreException) {
         Log.w(TAG, "tabs.apply failed: $error")
         null
     }
 
-    private fun readSettings(): Map<SettingKey, SettingValue> = settings.all().associate { it.key to it.value }
+    private fun publishSnapshot(next: TabsSnapshot) {
+        snapshotState.update { current ->
+            if (next.revision < current.revision || next == current) current else next
+        }
+    }
+
+    private fun readSettings(): Map<SettingKey, SettingValue> {
+        val all = settings.all()
+        explicitState.value = all.filter { it.isExplicit }.map { it.key }.toSet()
+        return all.associate { it.key to it.value }
+    }
+
+    fun isExplicit(key: SettingKey): Boolean = key in explicitState.value
 
     fun setting(key: SettingKey): SettingValue = settingState.value[key] ?: settings.get(key)
 
@@ -153,6 +191,14 @@ class CoreStore private constructor(
         }
     }
 
+    suspend fun suggest(query: String, options: SuggestOptions, cancel: CancelToken? = null): SuggestResult {
+        currentCoroutineContext().ensureActive()
+        if (cancel?.isCancelled() != true) {
+            omnibox.suggestWarm(query, options)?.let { return it }
+        }
+        return omnibox.suggest(query, options, cancel)
+    }
+
     suspend fun maintain() {
         runCatching { core.prune() }
         runCatching { core.checkpoint() }
@@ -165,10 +211,12 @@ class CoreStore private constructor(
             setLogger(LogcatCoreLogger(), LogLevel.INFO)
             val dataDir = File(context.filesDir, "core").apply { mkdirs() }
             val groupDir = File(context.filesDir, "group").apply { mkdirs() }
+            val expo = ExpoFiles.of(context)
+            val olderAppPending = expo.olderAppPending()
             val config = CoreConfig(
                 dataDir = dataDir.absolutePath,
                 appGroupDir = groupDir.absolutePath,
-                legacyExpoDb = null,
+                legacyExpoDb = if (olderAppPending) null else expo.importSource()?.absolutePath,
                 workerThreads = 2u,
                 checkIntegrity = false,
             )
@@ -177,7 +225,54 @@ class CoreStore private constructor(
             } catch (error: CoreException.Storage) {
                 if (error.code == StorageCode.CORRUPT) Core.setAsideAndReopen(config) else throw error
             }
-            CoreStore(core, scope)
+            val upgrade = try {
+                upgradeFromExpo(context, core, expo, olderAppPending, dataDir)
+            } catch (error: Throwable) {
+                withContext(NonCancellable) { runCatching { core.shutdown() } }
+                runCatching { core.close() }
+                throw error
+            }
+            CoreStore(core, scope, upgrade)
         }
+
+        private suspend fun upgradeFromExpo(context: Context, core: Core, expo: ExpoFiles, olderAppPending: Boolean, dataDir: File): ExpoUpgradeReport {
+            val app = context.applicationContext ?: context
+            val report = ExpoUpgrades.run(
+                olderAppPending = olderAppPending,
+                importLegacy = { core.importLegacy() },
+                carryBlocking = {
+                    val local = SharedExpoBlockingPreferences(app.getSharedPreferences(EXPO_BLOCKING_PREFERENCES, Context.MODE_PRIVATE))
+                    ExpoBlockingCarry(core.settings(), local, File(dataDir, ExpoBlockingCarry.RECEIPT)).run()
+                },
+                carryPictures = {
+                    val receipt = File(dataDir, ExpoPictureCarry.RECEIPT)
+                    val tabs = core.tabs()
+                    val files = tabs.snapshot().open.mapNotNullTo(mutableListOf()) { it.snapshotFile }
+                    var cursor: ArchiveCursor? = null
+                    do {
+                        val page = tabs.archivePage(cursor, "", null, 100u)
+                        page.mapNotNullTo(files) { it.snapshotFile }
+                        cursor = page.lastOrNull()?.let { ArchiveCursor(it.archivedAtMs ?: 0L, it.id) }
+                    } while (page.size == 100)
+                    ExpoPictureCarry(expo.pictureFolder, File(app.filesDir, TAB_PICTURES), receipt).run(files)
+                },
+            )
+            Log.i(TAG, "expo upgrade ${describe(report)}")
+            return report
+        }
+
+        private fun describe(report: ExpoUpgradeReport): String {
+            val database = when (val outcome = report.database) {
+                is ExpoDatabase.Imported -> with(outcome.counts) { "imported tabs=$tabs archived=$archived states=$states visits=$visits settings=$settings skipped=$skipped" }
+                ExpoDatabase.AlreadyImported -> "alreadyImported"
+                ExpoDatabase.NoExpoData -> "nothing"
+                ExpoDatabase.Unreadable -> "unreadable"
+                ExpoDatabase.OlderAppPending -> "olderAppPending"
+            }
+            return "$database blocking=${report.blockingCarried} pictures=${report.picturesCarried}"
+        }
+
+        private const val EXPO_BLOCKING_PREFERENCES = "ardia-blocking"
+        private const val TAB_PICTURES = "pictures"
     }
 }

@@ -388,7 +388,10 @@
     };
     const poll = () => {
       observe();
-      if (!cleared) schedule(poll, INHERITED_ACTIVATION_POLL_MS);
+      if (!cleared) {
+        const age = now() - embedStartedAt;
+        schedule(poll, Math.max(INHERITED_ACTIVATION_POLL_MS, Math.min(INHERITED_ACTIVATION_WINDOW_MS, INHERITED_ACTIVATION_WINDOW_MS - age)));
+      }
     };
     poll();
     return () => observe() && (cleared || inputInEmbed());
@@ -545,10 +548,12 @@
   const watchRemoval = (m) => {
     if (watched.has(m)) return;
     watched.add(m);
-    m.addEventListener("pause", () => {
+    const onRemoved = (e) => {
       if (m.isConnected || tracked.has(m)) return;
-      reportNowPlaying();
-    });
+      onMediaEvent(e);
+    };
+    m.addEventListener("pause", onRemoved);
+    m.addEventListener("emptied", onRemoved);
   };
   const mediaEvents = ["play", "playing", "pause", "ended", "volumechange", "emptied", "seeked", "ratechange", "loadedmetadata"];
   for (const e of mediaEvents) document.addEventListener(e, onMediaEvent, true);
@@ -727,6 +732,15 @@
         if (el && typeof seconds === "number" && isFinite(seconds) && seconds >= 0 && seconds <= 1) {
           el.volume = seconds;
           if (seconds > 0 && el.muted) el.muted = false;
+        }
+        break;
+      case "rate":
+        if (el && typeof seconds === "number" && isFinite(seconds) && seconds >= 0.0625 && seconds <= 16) {
+          el.playbackRate = seconds;
+          if (timeline && mediaAdvanceOf(el, timeline) == null) {
+            restartTimelineClock(clockPosition(timeline.playbackRate, timeline.clock, performance.now()));
+            timeline.playbackRate = el.playbackRate;
+          }
         }
         break;
     }

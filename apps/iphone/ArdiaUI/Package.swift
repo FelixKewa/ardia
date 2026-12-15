@@ -13,6 +13,7 @@ let strict: [SwiftSetting] = [
 
 let features = [
   "ArdiaBrowsing",
+  "ArdiaDuo",
   "ArdiaWeb",
   "ArdiaSearch",
   "ArdiaStart",
@@ -27,6 +28,7 @@ let phonon: Target.Dependency = .product(name: "ptts", package: "xn-ptts")
 
 let featureDependencies: [String: [Target.Dependency]] = [
   "ArdiaBrowsing": ["ArdiaWeb"],
+  "ArdiaDuo": ["ArdiaWeb"],
   "ArdiaWeb": ["ArdiaSystem", phonon],
 ]
 
@@ -35,7 +37,7 @@ let packageProducts: [Product] = (["ArdiaDesign", "ArdiaShell", "ArdiaSystem", "
 let coreTargets: [Target] = [
   .target(name: "ArdiaDesign", swiftSettings: strict),
   .target(name: "ArdiaShell", dependencies: ["ArdiaDesign"], swiftSettings: strict),
-  .target(name: "ArdiaSystem", swiftSettings: strict),
+  .target(name: "ArdiaSystem", dependencies: ["ArdiaDesign"], swiftSettings: strict),
   .target(name: "ArdiaIntegration", dependencies: ["ArdiaDesign", "ArdiaShell", "ArdiaSystem"], swiftSettings: strict),
 ]
 
@@ -55,6 +57,7 @@ let testTargets: [Target] = [
   .testTarget(name: "ArdiaOnboardingTests", dependencies: ["ArdiaOnboarding", "ArdiaShell"], swiftSettings: strict),
   .testTarget(name: "ArdiaSystemTests", dependencies: ["ArdiaSystem", "ArdiaIntegration", "ArdiaShell"], swiftSettings: strict),
   .testTarget(name: "ArdiaWebTests", dependencies: ["ArdiaWeb", "ArdiaShell"], swiftSettings: strict),
+  .testTarget(name: "ArdiaDuoTests", dependencies: ["ArdiaDuo", "ArdiaShell", "ArdiaDesign"], swiftSettings: strict),
   .testTarget(name: "ArdiaBrowsingTests", dependencies: ["ArdiaBrowsing", "ArdiaWeb", "ArdiaDesign"], swiftSettings: strict),
 ]
 

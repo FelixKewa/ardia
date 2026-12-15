@@ -48,12 +48,13 @@ struct DeckSearchField: View {
 
   @State private var text = ""
   @FocusState private var focused: Bool
+  @Environment(\.glassClarity) private var clarity
 
   var body: some View {
     HStack(spacing: Spacing.tight) {
       Image(systemName: "magnifyingglass")
         .font(.system(size: 14, weight: .medium))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(.primary)
         .accessibilityHidden(true)
       TextField(DeckCopy.searchTabs, text: $text)
         .font(.callout)
@@ -67,18 +68,18 @@ struct DeckSearchField: View {
           text = ""
         } label: {
           Image(systemName: "xmark.circle.fill")
-            .foregroundStyle(.secondary)
+            .foregroundStyle(.primary)
             .frame(width: HitTarget.minimum, height: HitTarget.minimum)
             .contentShape(.rect)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.ardiaGlyphOnGlass)
         .accessibilityLabel("Clear Text")
       }
     }
     .padding(.leading, Spacing.page)
     .padding(.trailing, text.isEmpty ? Spacing.page : 2)
     .frame(maxWidth: .infinity, minHeight: BarInsets.control, maxHeight: BarInsets.control)
-    .glassEffect(.regular.interactive(), in: .capsule)
+    .clarityGlass(clarity.glass.interactive(), clarity: clarity, in: .capsule)
     .onChange(of: text) { _, query in deck.setQuery(query) }
     .onChange(of: deck.side) { _, _ in text = "" }
   }
@@ -91,6 +92,7 @@ struct DeckPlusButton: View {
   @Environment(AppModel.self) private var app
   @Environment(\.searchMorphNamespace) private var morph
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.glassClarity) private var clarity
 
   private var incognito: Bool { deck.side.isIncognito }
 
@@ -108,9 +110,10 @@ struct DeckPlusButton: View {
     .buttonStyle(.ardiaGlyphOnGlass)
     .materializedGlass(
       true,
-      GlassTokens.glass(interactive: true, tint: SpaceInk.glassTint(for: app.spaceLook, incognito: incognito), incognito: incognito),
+      GlassTokens.glass(clarity: clarity, interactive: true, tint: SpaceInk.glassTint(for: app.spaceLook, incognito: incognito), incognito: incognito),
       in: .circle,
-      handedOff: app.shell.search?.anchor == .deckPlus
+      handedOff: app.shell.search?.anchor == .deckPlus,
+      clarity: clarity
     )
     .modifier(MorphID(id: SearchAnchorID.deckPlus.rawValue, namespace: morph))
     .searchAnchor(.deckPlus, shape: .circle, glyph: .symbol("plus"), tint: SpaceInk.glassTint(for: app.spaceLook, incognito: incognito))
@@ -148,9 +151,29 @@ struct DeckPlusButton: View {
       Button("New Incognito Tab", systemImage: "eyes") { onNewTab(true) }
     }
     if deck.snapshot.canReopen {
-      Button("Reopen Closed Tab", systemImage: "arrow.uturn.backward") { deck.undoClose(refocus: nil) }
+      Button("Reopen Last Closed Tab", systemImage: "arrow.uturn.backward") { deck.undoClose(refocus: nil) }
+    }
+    if !incognito, !deck.recentlyClosed.isEmpty {
+      Menu {
+        ForEach(deck.recentlyClosed) { tab in
+          Button {
+            withAnimation(Motion.layout.animation(reduceMotion: reduceMotion)) { deck.reopenClosed(tab) }
+          } label: {
+            Text(tab.displayTitle)
+            if !tab.host.isEmpty, tab.host != tab.displayTitle { Text(tab.host) }
+          }
+          .accessibilityHint("Reopens this tab.")
+        }
+      } label: {
+        Label("Recently Closed Tabs", systemImage: "clock.arrow.circlepath")
+      }
     }
     Divider()
+    if !incognito, deck.duplicateCount > 0 {
+      Button(TabCleanupCopy.closeDuplicates(deck.duplicateCount), systemImage: "square.on.square") {
+        withAnimation(Motion.layout.animation(reduceMotion: reduceMotion)) { deck.closeDuplicates() }
+      }
+    }
     if incognito {
       if deck.hasIncognitoTabs {
         Button("Close Incognito Tabs", systemImage: "xmark", role: .destructive) { deck.requestCloseIncognito() }

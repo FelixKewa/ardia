@@ -1257,6 +1257,21 @@
   "synced": true
  },
  {
+  "key": "addressBarAction",
+  "schema": {
+   "type": "string",
+   "enum": [
+    "copyLink",
+    "bookmark",
+    "share",
+    "findOnPage"
+   ]
+  },
+  "default": "copyLink",
+  "writable": true,
+  "synced": true
+ },
+ {
   "key": "pageFrame",
   "schema": {
    "type": "integer",
@@ -1492,6 +1507,15 @@
  },
  {
   "key": "mouseGestures",
+  "schema": {
+   "type": "boolean"
+  },
+  "default": false,
+  "writable": true,
+  "synced": true
+ },
+ {
+  "key": "middleClickAutoscroll",
   "schema": {
    "type": "boolean"
   },
