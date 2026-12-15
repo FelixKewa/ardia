@@ -205,14 +205,6 @@ export const sessionVersion = file => {
 export const olderBuildSession = (previousKind, previousVersion, candidateVersion) =>
   previousKind === "gpui" && previousVersion > 0 && candidateVersion > previousVersion ? `session-older-build-v${previousVersion}.json` : null;
 
-export function pythonTiming() {
-  const found = spawnSync("/bin/bash", ["-c", "command -v python3"], { encoding: "utf8" }).stdout.trim() || "none";
-  const started = process.hrtime.bigint();
-  const probe = spawnSync("python3", ["-c", "import http.server"], { encoding: "utf8", timeout: 120_000 });
-  const seconds = Number(process.hrtime.bigint() - started) / 1e9;
-  return `INFO python3 is ${found}; import http.server took ${seconds.toFixed(2)} s (${probe.error ? probe.error.code ?? probe.error.message : `exit ${probe.status}`})`;
-}
-
 export const until = async (name, test, timeout = 30_000, interval = 150) => {
   let last;
   for (const end = Date.now() + timeout; Date.now() < end; await sleep(interval)) {
@@ -395,42 +387,6 @@ export const driverFor = (copy, options) => (copy.kind === "gpui" ? new GpuiDriv
 const ABORT_CODES = new Set(["ECONNRESET", "ECONNABORTED", "EPIPE", "ERR_STREAM_PREMATURE_CLOSE"]);
 
 export const clientAborted = (request, error) => (request.destroyed && !request.complete) || ABORT_CODES.has(error?.code) || error?.message === "aborted";
-
-const TIMEOUT_SHIM = `
-const { spawn } = require("node:child_process");
-const { constants } = require("node:os");
-const [limit, command, ...args] = process.argv.slice(2);
-const seconds = Number(limit);
-if (!(seconds >= 0) || !command) {
-  console.error("usage: timeout SECONDS COMMAND [ARGUMENT]...");
-  process.exit(125);
-}
-const child = spawn(command, args, { stdio: "inherit", detached: true });
-const stop = name => {
-  try { process.kill(-child.pid, name); } catch { child.kill(name); }
-};
-let expired = false;
-const timer = setTimeout(() => {
-  expired = true;
-  stop("SIGTERM");
-  setTimeout(() => stop("SIGKILL"), 5000).unref();
-}, seconds * 1000);
-child.on("error", error => {
-  console.error("timeout: " + command + ": " + (error.code === "ENOENT" ? "No such file or directory" : error.message));
-  process.exit(error.code === "ENOENT" ? 127 : 126);
-});
-child.on("exit", (code, signal) => {
-  clearTimeout(timer);
-  process.exit(expired ? 124 : code ?? 128 + (constants.signals[signal] ?? 0));
-});
-for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => stop(name));
-`;
-
-export function installTimeoutShim(directory) {
-  mkdirSync(directory, { recursive: true });
-  writeFileSync(join(directory, "timeout"), `#!${process.execPath}\n${TIMEOUT_SHIM}`, { mode: 0o755 });
-  return directory;
-}
 
 export function fixtureServer(handler) {
   const failures = [];

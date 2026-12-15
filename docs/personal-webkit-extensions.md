@@ -129,9 +129,10 @@ background errors. No account sign-in was attempted.
 
 ## Verification
 
-`scripts/personal/webkit-smoke.mjs` launches only a hidden, isolated Debug build and closes it afterward. It
-uses a synthetic extension and a loopback page; it never records or captures the screen. HTTP loopback grants
-are available only in test instances. The test exercises inspected-byte approval, private-profile refusal,
+The React Native preview's smoke, `scripts/personal/webkit-smoke.mjs` (retired; it stays at tag `personal-1006`),
+launched only a hidden, isolated Debug build and closed it afterward. It used a synthetic extension and a loopback
+page and never recorded or captured the screen. HTTP loopback grants are available only in test instances. The
+test exercised inspected-byte approval, private-profile refusal,
 profile separation, document-start injection, background startup with approved storage access, messaging,
 active-tab queries, script execution, disable/re-enable, restart persistence and approved package updates.
 It also checks that invalid update grants preserve the previous working extension, and that extension icons
@@ -153,11 +154,7 @@ Escape dismissal, a dirty prior card, text-only retry and stale rejection isolat
 recording, protected media or account data were used. The reported live-tab crash still needs console evidence
 to identify its exact cause; these checks do not establish real authenticated card saving or media mining.
 
-```bash
-METRO_PORT=8097 node scripts/personal/webkit-smoke.mjs /absolute/path/to/Debug/Ardia.app
-```
-
-The debug JavaScript server must serve this checkout on the chosen port. The package boundary tests live in
+The package boundary tests live in
 `packages/ardiacore/tests/webkit-extension-package.test.mjs`; settings race tests live beside the extension
 state. The page reload and background lifetime tests live in `webkit-extension-lifetime.test.mjs`; they run in
 the full ardiacore suite but not in the nightly gate, because the hosted macOS 26 runner's WebKit leaves their
@@ -170,25 +167,9 @@ successful popup actions, popup action failures, page reloads and keep-awake sta
 
 ## Building and updates
 
-After Xcode's first setup, Node 24+, pnpm and CocoaPods are installed:
-
-```bash
-bash scripts/personal/build-preview.sh /tmp/ardia-personal-preview
-```
-
-The script builds a standalone arm64 Release archive with its JavaScript bundle, verifies its ad-hoc signature,
-and creates a zip plus build provenance. The zip includes a manual launcher, which opens a separate temporary
-preview profile. Agents must not run that launcher; automated checks use hidden instances instead. The preview
-uses test credential storage, so it is unsuitable for saving passwords or everyday use. Its temporary profile
-can be removed by macOS. It fetches the pinned prebuilt engine; it does not rebuild Chromium.
-This preview retains upstream app identity and update settings. Use a separate scratch `ARDIA_DATA_DIR` and
-do not replace or normally launch it against the installed browser's profile.
-
-The preview is not yet the everyday personal browser with automatic updates. That still requires a stable
-personal identity, separate secret/configuration namespaces, a suitable signing setup, and a separately signed
-update feed pointing at the fork. App replacement can preserve profile data when those identifiers remain
-stable. Upstream source updates must first be merged and tested on the personal branch; an upstream release
-must not overwrite this fork's WebKit support.
+The React Native preview's build script, `scripts/personal/build-preview.sh`, and its manual launcher are retired;
+they stay at tag `personal-1006`. The personal app is built as described in [Personal Mac builds](personal-build.md)
+and updated through the signed feed in [Ardia Personal](personal-browser.md).
 
 ## GPUI app
 

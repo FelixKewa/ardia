@@ -1,6 +1,6 @@
 # Ardia Personal
 
-This is Felix's macOS fork. It replaces `/Applications/Ardia.app` using the existing `com.ardia.browser` identity and Dock shortcut. The installed browser's profiles and credentials remain in their existing locations. The working WebKit preview was imported as an additional profile, preserving its approved Kimchi package, settings and WebKit storage. See [preview migration](personal-preview-migration.md) for that transfer and its recovery procedure.
+This is Felix's macOS fork. It replaces `/Applications/Ardia.app` using the existing `com.ardia.browser` identity and Dock shortcut. The installed browser's profiles and credentials remain in their existing locations. The working WebKit preview was imported as an additional profile, preserving its approved Kimchi package, settings and WebKit storage. That transfer and its recovery procedure, `docs/personal-preview-migration.md` and `scripts/personal/migrate-preview.mjs`, stay at tag `personal-1006`.
 
 The browser is upstream's GPUI Mac app (`crates/`) with the [personal changes](personal-gpui-kimchi-port.md). Its first start on an earlier personal profile backs up the React Native documents to `Backups/react-native-<milliseconds>/` and uses everything else in place. It finds the imported profile's WebKit stores through `Chromium/WebKit Imported Stores.json`, reads `Ardia Safe Storage` once per launch, and keeps WebKit's key in `Chromium/WebCrypto Master Key`.
 
@@ -39,7 +39,7 @@ Sparkle never installs an older build. To go back from the GPUI app, quit Ardia 
 
 Between two GPUI builds, going back works because each build keeps its own session. When the candidate's session format is newer than the previous build's (build 1008 moved the session from v11 to v12), the previous build leaves the candidate's `session.json` untouched, restores its own last session from the migration backup the candidate made before its first run, and keeps its work in `session-older-build-v<N>.json`. So the older build opens the tabs it had before the newer build first ran, not the newer build's later tabs, while cookies and site data are shared and stay readable, also across a Chromium downgrade (158 reading what 159 wrote). `gpui-carryover-smoke.mjs` asserts exactly that when the formats differ, and the full "candidate's writes included" check when they match.
 
-If the preview import itself must be rolled back, quit Ardia first. Restore the original application together with the matching pre-import profile metadata; do not run the official app against a partly completed import. The migration receipt and backup journal identify the original data. `migrate-preview.mjs --recover --backup ...` verifies its inputs before undoing an interrupted transfer. It does not overwrite browser data changed after the transfer.
+If the preview import itself must be rolled back, quit Ardia first. Restore the original application together with the matching pre-import profile metadata; do not run the official app against a partly completed import. The migration receipt and backup journal identify the original data. `migrate-preview.mjs --recover --backup ...` from tag `personal-1006` verifies its inputs before undoing an interrupted transfer. It does not overwrite browser data changed after the transfer.
 
 ## Validation record
 

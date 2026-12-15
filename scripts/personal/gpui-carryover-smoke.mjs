@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import {
-  GpuiApp, GpuiDriver, buildOf, checks, driverFor, fixtureServer, forgetCopy, gpuiSession, hash, importedProfile, installTimeoutShim, kindOf, lsregister,
-  olderBuildSession, pidsOf, pythonTiming, readBody, releaseIdentity, repo, scratchRoot, seedGpuiData, sessionVersion, shortData, sleep, storeIdentifier, testBundleId, testCopy, until, usage, webkitCookiesOnDisk,
+  GpuiApp, GpuiDriver, buildOf, checks, driverFor, fixtureServer, forgetCopy, gpuiSession, hash, importedProfile, kindOf,
+  olderBuildSession, pidsOf, readBody, releaseIdentity, scratchRoot, seedGpuiData, sessionVersion, shortData, sleep, storeIdentifier, testBundleId, testCopy, until, usage, webkitCookiesOnDisk,
 } from "./gpui-smoke-lib.mjs";
 
 const { apps: [previousSource, candidateSource], release } = usage(`Usage: node scripts/personal/gpui-carryover-smoke.mjs <previous Ardia.app> <candidate Ardia.app> [--release]
@@ -16,14 +16,12 @@ Proves the GPUI candidate carries over what the previous app (React Native, or G
 Info.plist says ArdiaMacApp=gpui) left behind, and that the previous app reads it all back:
 windows, tabs and profiles, cookies and localStorage in Chromium and WebKit pages per profile,
 data the candidate writes, the copy of React Native documents, and a candidate start that
-must hand off while the previous app holds the folder. With a React Native previous app it
-also runs .claude/skills/release/scripts/carryover.sh --gpui and handoff-race.sh. Last, a
-synthetic imported profile (ARDIA_TEST=importedStores=scratch) must find its website data and
+must hand off while the previous app holds the folder. Last, a synthetic imported profile
+(ARDIA_TEST=importedStores=scratch) must find its website data and
 extension storage under the imported store id.`, 2);
 
-const allParts = ["generic", "upstream", "imported"];
+const allParts = ["generic", "imported"];
 const parts = (process.env.ARDIA_CARRYOVER_PARTS ?? allParts.join(",")).split(",").map(part => part.trim()).filter(Boolean);
-console.log(pythonTiming());
 const chromiumOf = app => {
   const versions = join(app, "Contents/Frameworks/Chromium Framework.framework/Versions");
   return existsSync(versions) ? readdirSync(versions).filter(name => /^\d+\./.test(name)).sort().join(" ") || "unknown" : "unknown";
@@ -242,76 +240,6 @@ async function generic(previousKind, base, cover) {
   });
 }
 
-function runUpstream(script, args, label) {
-  return new Promise(done => {
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("ARDIA_")));
-    env.PATH = `${installTimeoutShim(join(root, "shim"))}:${process.env.PATH}`;
-    const temp = tmpdir();
-    const prefix = label === "carryover.sh" ? "ac-carryover." : "ac-handoff-race.";
-    const seen = new Set(readdirSync(temp).filter(name => name.startsWith(prefix)));
-    const work = new Set();
-    const watcher = setInterval(() => {
-      for (const name of readdirSync(temp)) if (name.startsWith(prefix) && !seen.has(name)) work.add(join(temp, name));
-    }, 500);
-    const child = spawn("bash", [script === "handoff-race.sh" ? join(repo, "scripts/personal", script) : join(repo, ".claude/skills/release/scripts", script), ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
-    const deadline = setTimeout(() => child.kill("SIGTERM"), 1_500_000);
-    let passes = 0;
-    let failures = 0;
-    let buffer = "";
-    const tail = [];
-    const line = text => {
-      const found = /^(PASS|FAIL)\s+(.*)$/.exec(text.trim());
-      if (!found) {
-        if (text.trim()) tail.push(text.trim());
-        if (tail.length > 20) tail.shift();
-        if (/^INFO/.test(text.trim())) console.log(`${label}: ${text.trim()}`);
-        return;
-      }
-      if (found[1] === "PASS") {
-        passes++;
-        console.log(`PASS ${label}: ${found[2]}`);
-      } else {
-        failures++;
-        report.fail(`${label}: ${found[2]}`, "reported by the upstream proof");
-      }
-    };
-    const feed = chunk => {
-      buffer += chunk;
-      const lines = buffer.split("\n");
-      buffer = lines.pop();
-      lines.forEach(line);
-    };
-    child.stdout.setEncoding("utf8").on("data", feed);
-    child.stderr.setEncoding("utf8").on("data", feed);
-    child.on("close", code => {
-      clearTimeout(deadline);
-      clearInterval(watcher);
-      if (buffer) line(buffer);
-      for (const dir of work) for (const sub of ["old", "new", "react-native", "gpui"]) spawnSync(lsregister, ["-u", join(dir, sub, "Ardia.app")], { timeout: 60_000, stdio: "ignore" });
-      if (code !== 0 && failures === 0) report.fail(`${label} finished`, `exit ${code}; ${tail.slice(-5).join(" | ")}`);
-      else if (passes === 0) report.fail(`${label} finished`, `no check passed; ${tail.slice(-5).join(" | ")}`);
-      else if (code === 0) console.log(`PASS ${label} finished with ${passes} checks`);
-      done();
-    });
-  });
-}
-
-async function upstream() {
-  const library = join(homedir(), "Library");
-  const handoffId = "com.ardia.browser.handoffrace";
-  const handoffPaths = [join(library, "WebKit", handoffId), join(library, "Caches", handoffId), join(library, "HTTPStorages", handoffId),
-    join(library, "HTTPStorages", `${handoffId}.binarycookies`), join(library, "Preferences", `${handoffId}.plist`),
-    join(library, "Saved Application State", `${handoffId}.savedState`)];
-  const existing = new Set(handoffPaths.filter(existsSync));
-  const previous = testCopy(previousSource, join(root, "up"), { kind: "react-native", label: "upprev", data: join(root, "unused"), environment: false });
-  const candidate = testCopy(candidateSource, join(root, "uc"), { kind: "gpui", label: "upcand", data: join(root, "unused"), environment: false });
-  copies.push(previous, candidate);
-  await runUpstream("carryover.sh", [previous.app, candidate.app, "--gpui"], "carryover.sh");
-  await runUpstream("handoff-race.sh", [previous.app, candidate.app], "handoff-race.sh");
-  spawnSync("defaults", ["delete", handoffId], { stdio: "ignore", timeout: 20_000 });
-  for (const path of handoffPaths) if (!existing.has(path)) rmSync(path, { recursive: true, force: true });
-}
-
 async function imported(base) {
   const preview = shortData(join(root, "p"));
   const destination = shortData(join(root, "i"));
@@ -430,19 +358,13 @@ try {
   const base = `http://127.0.0.1:${port}`;
   const cover = `http://localhost:${port}`;
   if (parts.includes("generic")) await generic(previousKind, base, cover);
-  if (parts.includes("upstream")) {
-    if (previousKind === "react-native") await upstream();
-    else await report.check("the upstream React Native proofs are replaced by the GPUI-to-GPUI carryover and hand-off checks above", () => {
-      assert(parts.includes("generic"), "the GPUI-to-GPUI checks did not run");
-    });
-  }
   if (parts.includes("imported")) await imported(base);
   for (const driver of drivers) {
     await driver.quit().catch(() => {});
     await driver.kill();
   }
   await report.check("no crash report from any test copy", () => {
-    const found = crashReports([...copies.map(copy => copy.bundleId), ...copies.map(copy => copy.app), "com.ardia.browser.gpuicarryover", "com.ardia.browser.handoffrace"]);
+    const found = crashReports([...copies.map(copy => copy.bundleId), ...copies.map(copy => copy.app)]);
     assert.deepEqual(found, []);
   });
   const skipped = allParts.filter(part => !parts.includes(part));
