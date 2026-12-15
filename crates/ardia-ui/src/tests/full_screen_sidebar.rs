@@ -140,10 +140,9 @@ fn an_update_that_arrives_in_full_screen_joins_downloads_without_moving_the_tile
     let _mac = DrawnAsMac::new();
     let (browser, tile) = pinned_browser(cx);
     toggle_window_full_screen(&browser, cx);
-    browser.host.set_pending_update(Some(PendingUpdate {
-        version: "0.2.51 Nightly 2".into(),
-        downloaded: true,
-    }));
+    browser
+        .host
+        .set_pending_update(Some(PendingUpdate::ready("0.2.51 Nightly 2")));
     rest(&browser, cx);
     assert_eq!(shown(&browser, cx, tile).origin.y, px(FULL_SCREEN_TILE_TOP));
     assert_in_the_footer(&browser, cx, "update-button");
