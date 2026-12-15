@@ -28,6 +28,9 @@ Compiling on Felix's Mac (2026-12-15): recompiling heats his Mac, so Rust work t
   no `--all-targets`, clippy, `--release` or app builds there; CI runs those.
 - Reuse the target folder that is already warm. A fresh `CARGO_TARGET_DIR` or a new worktree's `target/` recompiles every
   crate, because sccache keys on the path.
+- After merging upstream into `codex/gpui-kimchi` by hand, run `bash scripts/personal/check-merge.sh` once before the
+  push: it type-checks the nightly gate's test targets. `cargo check -p ardia-app` compiles no test code, and a personal
+  test that no longer compiled after a merge stopped nightly 1009 at the gate.
 
 This overrides every line in this file or its guides that asks for parallel builds, per-agent target folders, or local
 clippy and test passes.
