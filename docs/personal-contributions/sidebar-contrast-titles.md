@@ -20,4 +20,4 @@
 | Personal delivery | Integrated in source; not yet published or installed. |
 | Accepted upstream change | not applicable yet |
 | Reconciliation | not applicable yet |
-| Last checked | 2026-12-01: closed. A GPUI run on `main` 4d24365e9 with higher contrast on, switching light and dark both ways, left no title in the other mode's colour. The React Native fix stays on `codex/webkit-kimchi` only. |
+| Last checked | 2026-12-15: the fork branch `fix/sidebar-contrast-titles` was deleted with Felix's OK; its tip 0397de548e7a is kept on his Mac at `refs/archive/fork-branches/fix/sidebar-contrast-titles`. 2026-12-01: closed. A GPUI run on `main` 4d24365e9 with higher contrast on, switching light and dark both ways, left no title in the other mode's colour. The React Native fix stays on `codex/webkit-kimchi` only. |

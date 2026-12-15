@@ -14,10 +14,10 @@
 | Contribution branch | FelixKewa/ardia `fix/harness-process-lookup` on upstream `main` 621679fe803b. |
 | Fix and revisions | 8168203428ea Test harness: a failed process lookup isn't an exit. |
 | Personal integration | `codex/webkit-kimchi`: bbf17fd2d6de already holds the same lookup change, written there first together with the failure report, so nothing was cherry-picked. Its two lookup tests are in `scripts/lib/instance-failure.test.mjs`; if upstream accepts this branch, remove the duplicates there. |
-| Issue and PR | queued: waiting for a free PR slot |
+| Issue and PR | dropped from the queue on 2026-12-15 |
 | Evidence | Kept outside Git, nothing uploaded. Test output before the change SHA-256 f3cd6323b848c03aeeabf1c55b9bd15cc99e5156428969646c3de3b42f09a6c0; after it cfa0aa20a33cb698abf3a486664459ffb7b4453b21c009de4754c49e444fc93f. |
 | Review and CI | No independent review. No hosted CI yet. Not run on Linux, where upstream's repository tests run. |
 | Personal delivery | Integrated in source; not yet published or installed. |
 | Accepted upstream change | not applicable yet |
 | Reconciliation | not applicable yet |
-| Last checked | 2026-11-29: branch pushed to the fork. Next: Head Developer decides whether to submit it as it is or widen it to `quit()`; either way the issue and PR wait for a free slot. |
+| Last checked | 2026-12-15: the fork branch `fix/harness-process-lookup` was deleted with Felix's OK; its tip 8168203428ea is kept on his Mac at `refs/archive/fork-branches/fix/harness-process-lookup`. Dropped from the upstream queue: the personal smokes that called `Instance.alive` are gone. 2026-11-29: branch pushed to the fork. Next: Head Developer decides whether to submit it as it is or widen it to `quit()`; either way the issue and PR wait for a free slot. |

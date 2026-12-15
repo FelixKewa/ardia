@@ -31,7 +31,7 @@ Expected repository roles, to verify rather than infer from a default remote:
 | --- | --- |
 | Original project and PR base | `ardia-browser/ardia`, current `main` |
 | Felix's fork | `FelixKewa/ardia`, normally remote `fork` |
-| Personal browser source | `codex/webkit-kimchi` |
+| Personal browser source | `codex/gpui-kimchi` (`codex/webkit-kimchi` holds the retired React Native builds) |
 | Trusted personal update controller | Fork `main` |
 | Signed update feed | `personal-updates` |
 

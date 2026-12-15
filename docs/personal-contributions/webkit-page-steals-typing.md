@@ -20,4 +20,4 @@
 | Personal delivery | Integrated in source; not yet published or installed. |
 | Accepted upstream change | not applicable yet |
 | Reconciliation | not applicable yet |
-| Last checked | 2026-12-01: dropped from the upstream queue. A GPUI run confirmed it for WebKit: the bar kept the keyboard while the page called `focus()` about 26 times. The React Native fix stays on `codex/webkit-kimchi` only. |
+| Last checked | 2026-12-15: the fork branch `fix/webkit-page-steals-typing` was deleted with Felix's OK; its tip 36fd23ab0d11 is kept on his Mac at `refs/archive/fork-branches/fix/webkit-page-steals-typing`. 2026-12-01: dropped from the upstream queue. A GPUI run confirmed it for WebKit: the bar kept the keyboard while the page called `focus()` about 26 times. The React Native fix stays on `codex/webkit-kimchi` only. |
