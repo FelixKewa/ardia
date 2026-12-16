@@ -4,22 +4,22 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Ardia</title>
         <item>
-            <title>0.2.51-nightly.1008</title>
-            <pubDate>Mon, 14 Dec 2026 14:39:30 +0000</pubDate>
+            <title>0.2.52-nightly.1009</title>
+            <pubDate>Wed, 16 Dec 2026 17:06:13 +0000</pubDate>
             <link>https://github.com/FelixKewa/ardia</link>
             <sparkle:channel>nightly</sparkle:channel>
-            <sparkle:version>1008</sparkle:version>
-            <sparkle:shortVersionString>0.2.51-nightly.1008</sparkle:shortVersionString>
+            <sparkle:version>1009</sparkle:version>
+            <sparkle:shortVersionString>0.2.52-nightly.1009</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="plain-text"><![CDATA[Ardia Personal 1008
+            <description sparkle:format="plain-text"><![CDATA[Ardia Personal 1009
 
 The new Ardia Mac app with upstream improvements, personal WebKit extension support and Kimchi compatibility tooling.
 ]]></description>
-            <enclosure url="https://github.com/FelixKewa/ardia/releases/download/personal-1008/Ardia-Personal-1008-arm64.zip" length="218759535" type="application/octet-stream" sparkle:edSignature="niUKreq/Pkc6+ml2qdxHsLSDXuvkMacrCZxXu0a27YythybWMTteUxcj0nu2osdBecSSeNATGKd7RTtq4lIODw=="></enclosure>
+            <enclosure url="https://github.com/FelixKewa/ardia/releases/download/personal-1009/Ardia-Personal-1009-arm64.zip" length="218383884" type="application/octet-stream" sparkle:edSignature="vdrkN8k7B0hVki1QEC9vo8R8dw6L3xE29kNZn16WZfiAPdTDZnkaqP5T3kr0fZ13+RzH1IlAgDHQN2iaod3mAQ=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: jdsWWd/V3TAK4w1Rw+CtuHPyfa8PPwF/f3uc1bCN0wnWSkbje7Cti43He4LFgAWeTHFKvyQU6Z7V9lYEp1jODw==
+edSignature: 1Zd0WvNFQ4X5EaumEBrx0an/dnCImOJm/X4C8eqsEmxRoFkK0Q5+ZJZaMnV1hRautHa5/9fqYLFzLBonRrXBAw==
 length: 1500
 -->
