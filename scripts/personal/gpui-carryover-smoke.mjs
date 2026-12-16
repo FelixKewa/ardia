@@ -73,7 +73,10 @@ const pageReport = async (path, phase, accept = () => true, timeout = 120_000) =
     }, timeout, 250);
   } catch (error) {
     const seen = [...new Set(reports.filter(entry => entry.served === phase).map(entry => entry.path))];
-    throw new Error(`${error.message} (pages that reported while ${phase} was served: ${seen.length ? seen.join(", ") : "none"})`);
+    const own = reports.filter(entry => entry.path === path && entry.served === phase);
+    const last = own.at(-1);
+    const detail = last ? `; ${new Set(own.map(entry => entry.load)).size} load(s), last ${JSON.stringify({ vendor: last.vendor, ready: last.ready, cookie: last.cookie, storage: last.storage, reply: last.reply })}` : "";
+    throw new Error(`${error.message} (pages that reported while ${phase} was served: ${seen.length ? seen.join(", ") : "none"}${detail})`);
   }
 };
 const has = (page, tag) => page.cookie.split("; ").includes(`${tag}_persist=${token}`) && page.storage[`${tag}_ls`] === token;
@@ -273,10 +276,12 @@ async function imported(base) {
     seedGpuiData(preview, gpuiSession({ tabs: [{ id: "import", url: `${base}/k/imp`, engine: "webkit" }], settings: { websiteEngines: { [base]: "webkit" } } }));
     served = "import-set";
     await previewApp.start();
+    const first = await pageReport("/k/imp", "import-set", () => true, 60_000);
+    assert.equal(first.vendor, "Apple Computer, Inc.", "the preview's page must be a WebKit page");
     const inspection = await previewApp.extensions("inspect", { path: extension });
     await previewApp.extensions("load", { profile: "default", path: extension, fingerprint: inspection.fingerprint, permissions: ["storage"], origins: ["http://127.0.0.1/*"] });
-    await previewApp.call("tabs.navigate", { tab: "import", url: `${base}/k/imp` });
-    await pageReport("/k/imp", "import-set", seen => has(seen, "imp") && seen.reply?.token === token);
+    await previewApp.call("tabs.navigate", { tab: "import", url: `${base}/k/imp?extension` });
+    await pageReport("/k/imp", "import-set", seen => seen.load !== first.load && has(seen, "imp") && seen.reply?.token === token);
     await sleep(2000);
     assert.equal((await previewApp.quit()).how, "quit");
     assert(existsSync(join(preview, records, "extensions.json")), `no extension records at <preview>/${records}`);
