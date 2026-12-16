@@ -19,7 +19,32 @@ if command -v zypper >/dev/null; then
   family=zypper
   cp /tls/ca.pem /etc/pki/trust/anchors/ardia-rpm-test.pem
   update-ca-certificates >/dev/null 2>&1 || fail "update-ca-certificates"
-  install() { local try; for try in 1 2 3; do zypper -q -n install "$@" && return 0; [ "$try" = 3 ] || sleep 10; done; return 1; }
+  if [ -f /etc/zypp/zypp.conf ]; then
+    sed -i '/download\.max_concurrent_connections/d' /etc/zypp/zypp.conf
+    if grep -q '^\[main\]' /etc/zypp/zypp.conf; then
+      sed -i '/^\[main\]/a download.max_concurrent_connections = 10' /etc/zypp/zypp.conf
+    else
+      printf '\n[main]\ndownload.max_concurrent_connections = 10\n' >> /etc/zypp/zypp.conf
+    fi
+  fi
+  use_opensuse_cdn() {
+    sed -i -E 's|https?://download\.opensuse\.org/|https://downloadcontent.opensuse.org/|g' /etc/zypp/repos.d/*.repo
+  }
+  install() {
+    local try
+    for try in 1 2 3; do
+      if [ "$try" = 2 ]; then
+        use_opensuse_cdn
+        zypper -q -n --gpg-auto-import-keys refresh --force >/tmp/zypper-install.log 2>&1 || true
+      fi
+      if zypper -q -n install "$@" >/tmp/zypper-install.log 2>&1; then
+        return 0
+      fi
+      [ "$try" = 3 ] || sleep 10
+    done
+    tail -30 /tmp/zypper-install.log
+    return 1
+  }
   install_file() { zypper -q -n install "$@"; }
   install_from_repository() { zypper -n refresh -f ardia || true; zypper -n install ardia; }
   remove() { zypper -q -n remove "$@"; }
@@ -27,14 +52,15 @@ if command -v zypper >/dev/null; then
   refreshed() {
     local try
     for try in 1 2 3 4 5; do
-      [ "$try" != 3 ] || sed -i "s|http://download.opensuse.org/|https://downloadcontent.opensuse.org/|" /etc/zypp/repos.d/*.repo
-      zypper -q -n --gpg-auto-import-keys refresh --force >/dev/null && return 0
-      [ "$try" = 5 ] || sleep 30
+      [ "$try" != 2 ] || use_opensuse_cdn
+      zypper -q -n --gpg-auto-import-keys refresh --force >/tmp/zypper-refresh.log 2>&1 && return 0
+      [ "$try" = 5 ] || sleep 10
     done
+    tail -30 /tmp/zypper-refresh.log
     return 1
   }
   refreshed || fail "zypper could not refresh its repositories in 5 tries"
-  install findutils diffutils desktop-file-utils which apparmor-parser apparmor-abstractions >/dev/null 2>&1
+  install findutils diffutils desktop-file-utils which apparmor-parser apparmor-abstractions || fail "zypper could not install base test tools"
   add_repo_file() { zypper -q -n addrepo "$1"; }
   drop_repo_file() { zypper -q -n removerepo ardia >/dev/null 2>&1 || true; rm -f /etc/zypp/repos.d/ardia.repo.rpmnew /etc/zypp/repos.d/ardia.repo.rpmsave; }
   pruned=(-o -path /etc/zypp)
@@ -43,16 +69,17 @@ else
   family=dnf
   cp /tls/ca.pem /etc/pki/ca-trust/source/anchors/ardia-rpm-test.pem
   update-ca-trust || fail "update-ca-trust"
-  echo "retries=5" >> /etc/dnf/dnf.conf
+  printf '%s\n' "retries=5" "max_parallel_downloads=10" "fastestmirror=True" >> /etc/dnf/dnf.conf
   install() { dnf install -y -q "$@"; }
   install_file() { dnf install -y -q "$@"; }
-  install_from_repository() { dnf -y --refresh install ardia; }
+  install_from_repository() { dnf -y --refresh --disablerepo='*' --enablerepo=ardia install ardia; }
   remove() { dnf remove -y -q "$@"; }
-  upgrade() { dnf -y --refresh upgrade ardia; }
+  upgrade() { dnf -y --refresh --disablerepo='*' --enablerepo=ardia upgrade ardia; }
   if command -v dnf5 >/dev/null; then
     install findutils diffutils desktop-file-utils which dnf5-plugins >/dev/null 2>&1
     add_repo_file() { dnf -q config-manager addrepo --from-repofile="$1"; }
   else
+    echo "deltarpm=False" >> /etc/dnf/dnf.conf
     install findutils diffutils desktop-file-utils which dnf-plugins-core >/dev/null 2>&1
     add_repo_file() { dnf -q config-manager --add-repo "$1"; }
   fi
@@ -95,16 +122,18 @@ if [ "$family" = zypper ]; then
   done
 fi
 install "${requires[@]}" >/tmp/deps.log 2>&1 || { cat /tmp/deps.log; fail "the dependencies do not resolve on $family"; }
-for rec in "${recommends[@]}"; do
-  if ! install "$rec" >/tmp/deps.log 2>&1; then
-    if [ "$family" = dnf ] && [ "$(uname -m)" = aarch64 ] && [ "$rec" = "(libvulkan_lvp or mesa-vulkan-drivers)" ]; then
-      echo "note $rec is unavailable on this aarch64 distro; continuing without optional Vulkan ICD"
-      continue
+if [ ${#recommends[@]} -gt 0 ] && ! install "${recommends[@]}" >/tmp/deps.log 2>&1; then
+  for rec in "${recommends[@]}"; do
+    if ! install "$rec" >/tmp/deps.log 2>&1; then
+      if [ "$family" = dnf ] && [ "$(uname -m)" = aarch64 ] && [ "$rec" = "(libvulkan_lvp or mesa-vulkan-drivers)" ]; then
+        echo "note $rec is unavailable on this aarch64 distro; continuing without optional Vulkan ICD"
+        continue
+      fi
+      cat /tmp/deps.log
+      fail "the recommended dependency $rec does not resolve on $family"
     fi
-    cat /tmp/deps.log
-    fail "the recommended dependency $rec does not resolve on $family"
-  fi
-done
+  done
+fi
 echo "ok   dependencies resolve ($family)"
 
 install_from_added_repository() {

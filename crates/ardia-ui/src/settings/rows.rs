@@ -2,7 +2,7 @@ use crate::host::ProfileFlagKind as Flag;
 use crate::host::UtilityWindowKind;
 use crate::primitives::icons::Icon;
 use ardia_state::settings::{OnLaunch, Settings};
-use ardia_state::shortcuts::{Platform, key_text};
+
 #[cfg(test)]
 use std::collections::HashSet;
 
@@ -253,6 +253,7 @@ pub enum When {
     NoOfficialCli,
     OfficialAi,
     GlobalShortcut,
+    Haptics,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -269,7 +270,7 @@ pub struct System {
     pub official_cli: bool,
     pub official_cli_installed: bool,
     pub official_ai: bool,
-    pub global_shortcut: bool,
+    pub input: InputCapabilities,
     pub top_tabs: Option<bool>,
 }
 
@@ -334,7 +335,8 @@ impl Row {
             When::OfficialCli => system.official_cli,
             When::NoOfficialCli => !system.official_cli_installed,
             When::OfficialAi => system.official_ai,
-            When::GlobalShortcut => system.global_shortcut,
+            When::GlobalShortcut => system.input.global_shortcut,
+            When::Haptics => system.input.haptics,
             When::Always
             | When::Sidebar
             | When::TopTabs
@@ -385,7 +387,8 @@ impl Row {
             | When::OfficialCli
             | When::NoOfficialCli
             | When::OfficialAi
-            | When::GlobalShortcut => true,
+            | When::GlobalShortcut
+            | When::Haptics => true,
             When::Sidebar => !top,
             When::TopTabs => top,
             When::Glass => settings.interface_style == InterfaceStyle::Glass,
@@ -417,7 +420,9 @@ impl Row {
 }
 
 use super::platform_rows::{ADDRESS_BAR_ACTION, AUTO_UPDATE_EXPLAINS, MIDDLE_CLICK_AUTOSCROLL};
-pub use super::platform_rows::{APP_ICON_PLACES, AUTO_UPDATE_TITLE};
+pub use super::platform_rows::{
+    APP_ICON_PLACES, AUTO_UPDATE_TITLE, InputCapabilities, keys_for, shown_keys,
+};
 
 const fn row(
     id: &'static str,
@@ -674,17 +679,17 @@ pub const MEMORY_SAVER: &[(&str, &str, &str)] = &[
     (
         "moderate",
         "Moderate",
-        "Sleeps tabs slowly. Profiles load on open.",
+        "Sleeps tabs slowly and unloads idle profiles after 1h.",
     ),
     (
         "balanced",
         "Balanced (recommended)",
-        "Sleeps idle tabs automatically. Profiles load on open.",
+        "Sleeps idle tabs automatically and unloads idle profiles after 15m.",
     ),
     (
         "maximum",
         "Maximum",
-        "Sleeps tabs aggressively and unloads idle profiles after 15m.",
+        "Sleeps tabs aggressively and unloads idle profiles after 5m.",
     ),
 ];
 pub const BATTERY_SAVER: &[(&str, &str, &str)] = &[
@@ -806,8 +811,8 @@ pub const ROWS: &[Row] = &[
     row("profiles.siteSettings", Profiles, "This profile", "Site settings", Link(Act::Command(crate::settings::subpages::OPEN_SITES)))
         .says("Permissions, autoplay, notifications and zoom.")
         .keys("camera microphone location popups cookies javascript clear site data website settings site permissions autoplay notifications zoom levels permissions"),
-    row("profiles.themeColor", Profiles, "This profile", "Colour", Control::Custom(C::ProfileColour))
-        .says("Pick a theme colour and edit it: colours, intensity, blur, noise and direction.")
+    row("profiles.themeColor", Profiles, "This profile", "Color", Control::Custom(C::ProfileColour))
+        .says("Pick a theme color and edit it: colors, intensity, blur, noise and direction.")
         .keys("theme theme colour theme color color gradient custom theme custom colour edit theme reset theme intensity pass-through blur noise grain direction tint"),
     row("profiles.containers", Profiles, "Containers", "Containers", Control::Custom(C::Containers))
         .explains("Containers keep site data separate within this profile. Tabs in a container share its cookies and sign-ins.")
@@ -929,7 +934,8 @@ pub const ROWS: &[Row] = &[
         .keys("hold hover long hover rest drag drop group tab group make a group split split view side by side"),
     row("tabs.tabReorderHaptics", Tabs, "Tabs and Top Apps", "Haptic feedback when reordering tabs", Toggle("tabReorderHaptics"))
         .says("The trackpad ticks as a dragged tab moves to a new place or over another window.")
-        .keys("haptic haptics trackpad force touch tick vibration feedback drag reorder move tabs"),
+        .keys("haptic haptics trackpad force touch tick vibration feedback drag reorder move tabs")
+        .when(When::Haptics, ""),
     row("tabs.swipeBetweenTabs", Tabs, "Tabs and Top Apps", "Swipe between tabs", Toggle("swipeBetweenTabs"))
         .says("Swipe with two fingers on the address bar to change tabs.")
         .keys("swipe gesture trackpad two fingers next tab previous tab toolbar address bar scroll left right"),
@@ -976,6 +982,8 @@ pub const ROWS: &[Row] = &[
     row("tabs.tabSwitcherView", Tabs, "Switching tabs", "Tab switcher shows", CardChoice("tabSwitcherView", SWITCHER_VIEWS))
         .says("Page previews, a compact list of titles, or nothing at all while you switch.")
         .keys("tab switcher switcher compact list list thumbnails previews page previews pictures overlay hud none ctrl tab control tab"),
+    row("tabs.slidingTabHighlight", Tabs, "Switching tabs", "Slide the selected tab highlight", Toggle("slidingTabHighlight"))
+        .keys("sliding tab indicator selected active tab animation motion glide move highlight"),
     row("tabs.afterClosingTab", Tabs, "Switching tabs", "After closing a tab", Control::Custom(C::AfterClosing))
         .says("Go back to the previously active tab, or to the tab above or below (to the left or right across the top).")
         .keys("close tab closing closing tab closing a tab tab closing tab close after closing after close close behavior close behaviour cmd w next tab previous tab tab above tab to the left tab below tab to the right neighbour neighbor adjacent adjacent tab last used previously active focus select activate mru arc chrome firefox"),
@@ -1092,6 +1100,10 @@ pub const ROWS: &[Row] = &[
         .says("Keep the frame, or remove it.")
         .keys("fullscreen full screen borderless edge to edge zero none frame inset margin zero in full screen auto hide autohide sidebar tabs hidden")
         .when(When::Framed, "Set Frame around the page above 0"),
+    row("appearance.dragWindowFromAnySite", Appearance, "Page frame", "Drag the window from the top of any site", Toggle("dragWindowFromAnySite"))
+        .explains("Drag a blank part of a site's own toolbar to move the window. Links, buttons and text work as usual.")
+        .keys("drag window move window website header site toolbar top of page title bar reposition")
+        .when(if cfg!(target_os = "macos") { When::Always } else { When::Unavailable }, ""),
     row("appearance.tabCornerRadius", Appearance, "Page frame", "Tab corners", Control::Custom(C::TabCorners))
         .says("How round tab corners are. 10 pt is Dia's.")
         .keys("corner corners radius rounded round square tab shape tab corners rounded tabs pill"),
@@ -1305,21 +1317,6 @@ pub fn custom_new_tab_url(typed: &str) -> Option<String> {
     ardia_state::new_tab_home::home_address(typed)
 }
 
-pub fn keys_for(text: &str, platform: Platform) -> String {
-    if platform.is_mac() {
-        return text.to_owned();
-    }
-    let text = text
-        .replace("⌃Tab", "Ctrl+Tab")
-        .replace("⌃1–⌃9", "⌥1–⌥9")
-        .replace("⌘Q", "Ctrl+Shift+Q");
-    key_text(&text, platform).into_owned()
-}
-
-pub fn shown_keys(text: &str) -> gpui::SharedString {
-    keys_for(crate::i18n::tr(text), Platform::current()).into()
-}
-
 pub fn rows_for(pane: Pane) -> impl Iterator<Item = &'static Row> {
     ROWS.iter().filter(move |row| row.pane == pane)
 }
@@ -1374,14 +1371,18 @@ fn shown_forms(english: &'static str) -> [&'static str; 2] {
     [english, crate::i18n::t(english)]
 }
 
-fn row_fields(row: &Row) -> [[&'static str; 2]; 5] {
+fn row_texts(row: &Row) -> [&'static str; 5] {
     [
-        shown_forms(row.title),
-        shown_forms(row.section),
-        shown_forms(row.pane.title()),
-        shown_forms(row.keywords),
-        shown_forms(row.description),
+        row.title,
+        row.section,
+        row.pane.title(),
+        row.keywords,
+        row.description,
     ]
+}
+
+fn row_fields(row: &Row) -> [[&'static str; 2]; 5] {
+    row_texts(row).map(shown_forms)
 }
 
 pub fn tier(row: &Row, query: &str) -> Option<u8> {
@@ -1497,14 +1498,7 @@ type RowWords = [Vec<String>; 5];
 fn row_words_in(locale: crate::i18n::Locale) -> Vec<RowWords> {
     ROWS.iter()
         .map(|row| {
-            [
-                row.title,
-                row.section,
-                row.pane.title(),
-                row.keywords,
-                row.description,
-            ]
-            .map(|field| {
+            row_texts(row).map(|field| {
                 let mut found: Vec<String> = words(field).collect();
                 if let Some(local) = crate::i18n::lookup(locale, field) {
                     found.extend(words(local));
@@ -1755,7 +1749,10 @@ mod tests {
             official_cli: true,
             official_cli_installed: false,
             official_ai: true,
-            global_shortcut: true,
+            input: InputCapabilities {
+                global_shortcut: true,
+                haptics: true,
+            },
             top_tabs: None,
         }
     }
@@ -1915,6 +1912,7 @@ mod tests {
             "general.defaultBrowser",
             "general.openAtLogin",
             "tabs.littleArdiaShortcutFromAnyApp",
+            "tabs.tabReorderHaptics",
             "automations.calendarAccess",
             "automations.meetingAlert",
             "automations.countdown",

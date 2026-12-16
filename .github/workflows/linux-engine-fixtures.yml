@@ -120,7 +120,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github
       - id: vouch
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
         with:
           retries: 3
           script: |
@@ -185,10 +185,45 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 1
       - uses: ./.github/actions/tune-runner
+      - id: shard-needs
+        name: Determine shard toolchain needs
+        env:
+          ONLY: ${{ needs.scope.outputs.only }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ONLY" ]; then
+            tasks=$(scripts/engine/linux-fixtures.sh --list --only "$ONLY")
+          else
+            tasks=$(scripts/engine/linux-fixtures.sh --list --shard "$SHARD/$SHARDS")
+          fi
+          need_node=false
+          need_core_rs=false
+          case "$tasks" in *test_sync*) need_node=true; need_core_rs=true ;; esac
+          case "$tasks" in *test_live*) need_core_rs=true ;; esac
+          {
+            echo "need_node=$need_node"
+            echo "need_core_rs=$need_core_rs"
+          } >> "$GITHUB_OUTPUT"
       - id: linux-setup
         uses: ./.github/actions/linux-setup
+        with:
+          install_node: ${{ steps.shard-needs.outputs.need_node }}
+      - id: core-rs-cache
+        if: steps.shard-needs.outputs.need_core_rs == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            packages/core-rs/target
+          key: linux-fixtures-core-rs-v1-${{ hashFiles('packages/core-rs/rust-toolchain.toml', 'packages/core-rs/Cargo.lock') }}
+          restore-keys: linux-fixtures-core-rs-v1-
       - name: The Rust sync core the host tests link
+        if: steps.shard-needs.outputs.need_core_rs == 'true'
         run: |
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           cd packages/core-rs
@@ -220,3 +255,11 @@ jobs:
         with:
           path: ~/.cache/ardia-apt
           key: ${{ steps.linux-setup.outputs.apt-cache-key }}
+      - if: ${{ success() && steps.shard-needs.outputs.need_core_rs == 'true' && steps.shard-needs.outputs.need_node == 'true' && steps.core-rs-cache.outputs.cache-hit != 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            packages/core-rs/target
+          key: linux-fixtures-core-rs-v1-${{ hashFiles('packages/core-rs/rust-toolchain.toml', 'packages/core-rs/Cargo.lock') }}

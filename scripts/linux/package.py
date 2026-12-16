@@ -206,7 +206,7 @@ def carries_hand_off(engine):
     return False
 
 
-def stage_runtime(output, app_lib, root, content_blocker=None, version=None, cli=None, update_verify=None, cpu=runtime_files.TARGET_CPU):
+def stage_runtime(output, app_lib, root, content_blocker=None, version=None, cli=None, update_verify=None, cpu=runtime_files.TARGET_CPU, allow_host_glibc=False):
     cpu = runtime_files.check_cpu(cpu)
     if version is not None:
         check_version(version)
@@ -224,7 +224,8 @@ def stage_runtime(output, app_lib, root, content_blocker=None, version=None, cli
         raise ValueError(f'refusing to package retired {LEGACY_UI_DIR} from {output}')
     if not app_lib.is_file() or app_lib.stat().st_size == 0:
         raise ValueError(f'no GPUI app library at {app_lib}')
-    glibc_baseline.check(app_lib)
+    if not allow_host_glibc:
+        glibc_baseline.check(app_lib)
     for path in (app_lib, output / ENGINE_BROWSER_NAME):
         machine = runtime_files.elf_machine(path)
         if machine is not None and machine != runtime_files.ELF_MACHINES[cpu]:
@@ -293,7 +294,7 @@ def stage_runtime(output, app_lib, root, content_blocker=None, version=None, cli
     return root
 
 
-def pack_staged(root, destination, version=None, deb=None, appimage=None, rpm=None, flatpak=None, xz_level=None, fast=False, flatpak_repo=None, cpu=runtime_files.TARGET_CPU):
+def pack_staged(root, destination=None, version=None, deb=None, appimage=None, rpm=None, flatpak=None, xz_level=None, fast=False, flatpak_repo=None, cpu=runtime_files.TARGET_CPU):
     cpu = runtime_files.check_cpu(cpu)
     for binary in (root / 'lib/ardia' / BROWSER_NAME, root / 'lib/ardia' / APP_LIBRARY_NAME):
         if binary.is_file():
@@ -320,13 +321,19 @@ def pack_staged(root, destination, version=None, deb=None, appimage=None, rpm=No
         if version is None:
             raise ValueError('a package with a Flatpak needs --version')
         linux_formats.rpm_version(version)
-    for path in (destination, deb, appimage, rpm, flatpak, flatpak_repo):
-        if path is not None and path.exists():
+    outputs = [path for path in (destination, deb, appimage, rpm, flatpak, flatpak_repo) if path is not None]
+    if not outputs:
+        raise ValueError('at least one output format is required')
+    for path in outputs:
+        if path.exists():
             raise ValueError(f'refusing to overwrite {path}')
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    for path in outputs:
+        path.parent.mkdir(parents=True, exist_ok=True)
     if xz_level is None:
         xz_level = FAST_XZ_LEVEL if fast else XZ_LEVEL
-    tasks = [('tar.xz', write_archive, (root, destination, xz_level))]
+    tasks = []
+    if destination is not None:
+        tasks.append(('tar.xz', write_archive, (root, destination, xz_level)))
     if deb is not None:
         tasks.append(('deb', linux_formats.build_deb, (root, deb, version, fast, cpu)))
     if appimage is not None:
@@ -344,12 +351,12 @@ def pack_staged(root, destination, version=None, deb=None, appimage=None, rpm=No
             futures = [pool.submit(timed, *task) for task in tasks]
             for future in futures:
                 future.result()
-    return destination
+    return destination or outputs[0]
 
 
-def package(output, app_lib, destination, content_blocker=None, version=None, cli=None, deb=None, appimage=None, update_verify=None, rpm=None, flatpak=None, xz_level=None, fast=False, flatpak_repo=None, cpu=runtime_files.TARGET_CPU):
+def package(output, app_lib, destination=None, content_blocker=None, version=None, cli=None, deb=None, appimage=None, update_verify=None, rpm=None, flatpak=None, xz_level=None, fast=False, flatpak_repo=None, cpu=runtime_files.TARGET_CPU, allow_host_glibc=False):
     with tempfile.TemporaryDirectory(prefix='ardia-package-') as scratch:
-        root = stage_runtime(output, app_lib, pathlib.Path(scratch) / 'ardia', content_blocker, version, cli, update_verify, cpu=cpu)
+        root = stage_runtime(output, app_lib, pathlib.Path(scratch) / 'ardia', content_blocker, version, cli, update_verify, cpu=cpu, allow_host_glibc=allow_host_glibc)
         return pack_staged(root, destination, version, deb, appimage, rpm, flatpak, xz_level, fast, flatpak_repo, cpu=cpu)
 
 
@@ -403,19 +410,25 @@ def main():
     parser.add_argument('--flatpak', type=pathlib.Path, help='also build a Flatpak bundle at this path (flatpak-builder; needs --version)')
     parser.add_argument('--flatpak-repo', type=pathlib.Path, help='also build the Flatpak into an OSTree repository at this path, without the single-file bundle\'s '
                                                                    'slow LZMA compression, for CI install tests (flatpak-builder; needs --version); release.sh never passes it')
+    parser.add_argument('--allow-host-glibc', action='store_true', help=f'skip the check that --app-lib needs no glibc newer than {glibc_baseline.GLIBC_BASELINE[0]}.{glibc_baseline.GLIBC_BASELINE[1]}, '
+                                                                        'for FAST_CI=1 native builds that CI packages, tests on the build host and throws away; '
+                                                                        'release.sh and full CI builds never pass it')
     args = parser.parse_args()
     if args.stage_only and args.from_stage:
         parser.error('--stage-only and --from-stage cannot be combined')
     if not args.from_stage and (args.out is None or args.app_lib is None):
         parser.error('--out and --app-lib are required unless --from-stage is set')
-    if not args.stage_only and args.destination is None:
-        parser.error('--destination is required unless --stage-only is set')
+    if not args.stage_only and not any((args.destination, args.deb, args.appimage, args.rpm, args.flatpak, args.flatpak_repo)):
+        parser.error('at least one output (--destination, --deb, --appimage, --rpm, --flatpak, --flatpak-repo) is required unless --stage-only is set')
     if args.cli is not None and args.version is None:
         parser.error('--cli needs --version')
+    if args.allow_host_glibc and args.from_stage:
+        parser.error('--allow-host-glibc has no effect with --from-stage, which never reads --app-lib')
     for flag in ('deb', 'rpm', 'flatpak', 'flatpak_repo'):
         if getattr(args, flag) is not None and args.version is None:
             parser.error(f'--{flag.replace("_", "-")} needs --version')
     try:
+        destination = args.destination.resolve() if args.destination else None
         blocker = args.content_blocker.resolve() if args.content_blocker else None
         cli = args.cli.resolve() if args.cli else None
         deb = args.deb.resolve() if args.deb else None
@@ -427,13 +440,14 @@ def main():
         flatpak = args.flatpak.resolve() if args.flatpak else None
         flatpak_repo = args.flatpak_repo.resolve() if args.flatpak_repo else None
         if args.stage_only:
-            print(stage_runtime(args.out.resolve(), args.app_lib.resolve(), args.stage_only.resolve(), blocker, args.version, cli, update_verify, cpu=args.cpu))
+            print(stage_runtime(args.out.resolve(), args.app_lib.resolve(), args.stage_only.resolve(), blocker, args.version, cli, update_verify, cpu=args.cpu,
+                                allow_host_glibc=args.allow_host_glibc))
         elif args.from_stage:
-            print(pack_staged(args.from_stage.resolve(), args.destination.resolve(), args.version, deb, appimage, rpm, flatpak, args.xz_level, args.fast, flatpak_repo, cpu=args.cpu))
+            print(pack_staged(args.from_stage.resolve(), destination, args.version, deb, appimage, rpm, flatpak, args.xz_level, args.fast, flatpak_repo, cpu=args.cpu))
         else:
-            print(package(args.out.resolve(), args.app_lib.resolve(), args.destination.resolve(), blocker, args.version, cli, deb, appimage,
+            print(package(args.out.resolve(), args.app_lib.resolve(), destination, blocker, args.version, cli, deb, appimage,
                           update_verify=update_verify, rpm=rpm, flatpak=flatpak, xz_level=args.xz_level, fast=args.fast,
-                          flatpak_repo=flatpak_repo, cpu=args.cpu))
+                          flatpak_repo=flatpak_repo, cpu=args.cpu, allow_host_glibc=args.allow_host_glibc))
     except (ValueError, OSError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

@@ -372,6 +372,7 @@ impl LittleArdiaWindowView {
         }
         self.removed = true;
         crate::omnibox::motion::forget_window(self.window_id.as_str());
+        crate::sidebar::strip_drag::note_window_floating(&self.window_id, false);
         self.natives.release_all(self.gpui_window, cx);
         self.host.unregister_gpui_window(self.window_id.clone());
     }
@@ -433,14 +434,10 @@ impl LittleArdiaWindowView {
         if !self.panel.take_page_url_copied() {
             return;
         }
-        let state = self.host.store().snapshot();
-        if let Some(hint) =
-            crate::popovers::toast::copy_url_hint(&state, crate::sidebar::motion_clock::now_ms())
-        {
-            ardia_telemetry::counts::count("copy_url_shortcut_hints");
+        if let Some(toast) = crate::popovers::copy_url_feedback::after_copy(&*self.host) {
             self.host.dispatch(Action::PushToast {
                 window: self.window_id.clone(),
-                toast: hint,
+                toast,
             });
         }
     }
@@ -460,7 +457,7 @@ impl LittleArdiaWindowView {
                 if let Some(profile) = self
                     .state
                     .window(self.window_id.as_str())
-                    .map(|w| w.profile_id.clone())
+                    .map(|w| w.profile_id.suggestion_source())
                 {
                     self.host.dispatch(Action::RemoveHistory { profile, url });
                     let next_state = self.host.store().snapshot();
@@ -490,12 +487,16 @@ impl LittleArdiaWindowView {
                         }
                     }
                     ardia_state::omnibox::providers::ExtensionOpen::Options => {
-                        let options = self
+                        if let Some(destination) =
+                            crate::settings::SettingsDestination::extension_options(&id)
+                        {
+                            self.handle(Msg::SettingsTo(destination), window, cx);
+                        } else if let Some(url) = self
                             .host
                             .extensions(&self.window_id)
                             .find(&id)
-                            .and_then(|x| x.options_url.clone());
-                        if let Some(url) = options {
+                            .and_then(|x| x.options_url.clone())
+                        {
                             self.go_to(url, window, cx);
                         }
                     }
@@ -1786,8 +1787,8 @@ fn little_bar(
     let height = LITTLE_ARDIA_BAR_HEIGHT;
     let button_top = (height - SMALL_BAR_BUTTON) / 2.0;
     let has_url = tab.is_some_and(|t| !t.url.is_empty());
-    let link = crate::keybindings::hint(c.state, "copyUrl").or_else(|| Some("⇧⌘C".to_owned()));
-    let open = crate::keybindings::hint(c.state, "openFile").or_else(|| Some("⌘O".to_owned()));
+    let link = crate::keybindings::hint(c.state, "copyUrl");
+    let open = crate::keybindings::hint(c.state, "openFile");
     let buttons = vec![
         SmallButton {
             id: "little-copy".into(),

@@ -89,13 +89,13 @@ fn edge_hover(browser: &Browser, cx: &mut TestAppContext, over: bool) {
 }
 
 fn reveal(browser: &Browser, cx: &mut TestAppContext) {
-    for over in [true, false, true] {
-        edge_hover(browser, cx, over);
-    }
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
     visual.simulate_mouse_move(gpui::point(px(400.0), px(300.0)), None, Modifiers::none());
     visual.simulate_mouse_move(gpui::point(px(400.0), px(1.0)), None, Modifiers::none());
     visual.run_until_parked();
+    for over in [true, false, true] {
+        edge_hover(browser, cx, over);
+    }
     browser.redraw(cx);
 }
 
@@ -169,6 +169,40 @@ fn check(browser: &Browser, cx: &mut TestAppContext, label: &str) {
             "{label}: the Update button {button:?} covers downloads {downloads:?}"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn right_clicking_update_in_the_footer_keeps_the_new_tab_menu(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    settings(
+        &browser,
+        cx,
+        SettingsPatch::new().set("addressBar", "sidebar"),
+    );
+    browser.host.set_pending_update(ready());
+    browser.redraw(cx);
+    let at = browser.bounds(cx, "update-button").expect("shown").center();
+    assert!(browser.bounds(cx, "sidebar-footer").unwrap().contains(&at));
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(visual.take_window_menu(), None);
+    let menu = browser.view(cx, |view| view.ui.menu.clone());
+    assert_eq!(menu, Some((crate::msg::MenuTarget::NewTab, at)));
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn right_clicking_update_does_not_open_the_window_menu(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    browser.host.set_pending_update(ready());
+    browser.redraw(cx);
+    let at = browser.bounds(cx, "update-button").expect("shown").center();
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(visual.take_window_menu(), None);
 }
 
 #[gpui::test]

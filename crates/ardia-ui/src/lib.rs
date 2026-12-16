@@ -45,6 +45,7 @@ pub mod sync_api;
 pub mod theme_editor;
 pub mod updater_types;
 pub mod window;
+pub mod winter_icon;
 
 #[cfg(test)]
 mod tests;
@@ -55,6 +56,7 @@ use anyhow::Context as _;
 use ardia_state::windows::WindowKind;
 use gpui::{AnyWindowHandle, App, AppContext, px, size};
 
+pub use alert::prompt_text;
 pub use host::{
     AboutInfo, AppIconChoice, ArcThemeChoice, ClearBrowsingData, Confirmation, DevToolsPanel,
     DevToolsTool, DownloadSettings, HostCommand, HostTabView, LoginItemState, NativeMenuItem,
@@ -106,13 +108,21 @@ pub fn open_browser_window(
     options.window_decorations = Some(window::client_frame::wanted_decorations(
         state.settings.window_buttons,
     ));
+    if window::saved_frame::APP_SAVES_FRAMES {
+        window::saved_frame::restore(&mut options, browser, cx);
+    }
     let id = target.window_id.clone();
     let view_host = Arc::clone(&host);
     let handle = cx.open_window(options, move |window, cx| {
         profiled::watch_window(ardia_profile::FrameSlot::Main, window, cx);
         launch_frames::watch_first_window(window, Arc::downgrade(&view_host));
         launch_frames::watch_journey_frames(window);
-        cx.new(|cx| BrowserWindowView::new(view_host, id, window, cx))
+        cx.new(|cx| {
+            if window::saved_frame::APP_SAVES_FRAMES {
+                window::saved_frame::watch(Arc::clone(&view_host), id.clone(), window, cx);
+            }
+            BrowserWindowView::new(view_host, id, window, cx)
+        })
     })?;
     window::WindowRegistry::insert(target.window_id.clone(), handle, cx);
     host.register_gpui_window(target.window_id, handle.into());
@@ -335,7 +345,7 @@ fn open_import(
 
 pub fn open_intro_window(host: Arc<dyn UiHost>, cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
     if cx.reduce_motion() {
-        return open_onboarding_picker(host, cx);
+        return open_onboarding_picker(host, true, cx);
     }
     onboarding::intro_window::open(host, cx)
 }
@@ -344,19 +354,21 @@ pub fn open_onboarding_window(
     host: Arc<dyn UiHost>,
     cx: &mut App,
 ) -> anyhow::Result<AnyWindowHandle> {
-    open_setup(host, false, cx)
+    open_setup(host, false, true, cx)
 }
 
 pub fn open_onboarding_picker(
     host: Arc<dyn UiHost>,
+    focus: bool,
     cx: &mut App,
 ) -> anyhow::Result<AnyWindowHandle> {
-    open_setup(host, true, cx)
+    open_setup(host, true, focus, cx)
 }
 
 fn open_setup(
     host: Arc<dyn UiHost>,
     picker: bool,
+    focus: bool,
     cx: &mut App,
 ) -> anyhow::Result<AnyWindowHandle> {
     let mut options = utility_options(
@@ -367,6 +379,7 @@ fn open_setup(
         true,
         cx,
     );
+    options.focus = focus;
     if let Some(browser) = onboarding::intro_window::browser_frame(host.as_ref(), cx) {
         options.window_bounds = Some(gpui::WindowBounds::Windowed(browser.bounds));
         options.display_id = Some(browser.display);

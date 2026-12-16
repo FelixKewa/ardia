@@ -58,7 +58,7 @@ For each fix:
      it. All of it must pass, as for stable. To test CI's own build instead of a local one, see "Smoke-testing CI's
      build" in step 5.
    - Quick perf gate: commit and push the bump and notes, dispatch a dry run
-     (`gh workflow run release.yml -R ardia-browser/ardia -f version=<version>`, "Smoke-testing CI's build" below), and
+     (`gh workflow run release.yml -R ardia-browser/ardia -f version=<version> -f windows=true -f linux=true`, "Smoke-testing CI's build" below), and
      as soon as its `release-dmg` artifact exists start, with `run_in_background`:
      ```bash
      .claude/skills/release/scripts/nightly-gate.sh <version> <dry-run id>    # about 15 min on mini
@@ -71,9 +71,14 @@ For each fix:
      and the per-round deltas, and find the cause like any regression; 2 is an invalid round: run it again. Publish
      over a FAIL only when the owner says so in the thread ("publish over the gate"), and say in the report which rows
      failed and that the owner overrode them.
-   - Publish: only after the quick gate passed (or the owner overrode it),
-     `gh workflow run release.yml -R ardia-browser/ardia -f version=<version> -f dry_run=false` and
-     watch it (`gh run watch <id> --exit-status`, in pieces under 10 minutes). It builds, tags, and runs
+   - Publish: only after the quick gate passed (or the owner overrode it), promote that exact dry run rather than
+     building again:
+     ```bash
+     gh workflow run release.yml -R ardia-browser/ardia --ref main -f version=<version> -f dry_run=false -f windows=true -f linux=true -f from_run=<dry-run id>
+     ```
+     and watch it (`gh run watch <id> --exit-status`, in pieces under 10 minutes). Pass the same `linux`, `windows`
+     and `gpui_ref` the dry run had. It skips every build, sign and smoke job, downloads the gated candidate's
+     artifacts from the dry run ("Promoting a dry run" in step 5), tags the commit the dry run built, and runs
      `.claude/skills/release/scripts/publish.sh <version>` (a prerelease with the DMG, zip, appcast and CLI
      tarball, plus the Linux and Windows files when their jobs passed; the merged feed onto the latest stable release;
      `Ardia-Nightly.dmg` behind https://ardia.dev/nightly; it checks all of them), then refreshes the Windows update
@@ -382,15 +387,15 @@ node scripts/benchmarks/desktop/xbench.mjs clean --out $X/out --apps $X/apps --b
 ## 5. Publish
 
 Both channels publish with `publish.sh` (`.agents/guides/releasing-reference.md` › Cutting a release, step 4). From CI, after the smoke test
-and, for a stable, the perf gate passed:
+and, for a stable, the perf gate passed, promote the dry run that passed them ("Promoting a dry run" below):
 
 ```bash
-gh workflow run release.yml -R ardia-browser/ardia -f version=<version> -f dry_run=false
+gh workflow run release.yml -R ardia-browser/ardia --ref main -f version=<version> -f dry_run=false -f windows=true -f linux=true -f from_run=<dry-run id>
 gh run list -R ardia-browser/ardia -w release.yml -L 1        # its id; then gh run watch <id> --exit-status, in pieces
 .claude/skills/release/scripts/feed.sh <version>           # with a local dist/<version>/export, or curl ardia.dev/appcast.xml
 ```
 
-The `publish` job pushes `v<version>` and runs `publish.sh`, which merges the appcast
+The `publish` job pushes `v<version>` (on the dry run's commit when promoting) and runs `publish.sh`, which merges the appcast
 onto the published feed, creates the release as latest with the DMG, zip and appcast (the `ardia` command is released from ardia-browser/plugins, `spec/cli.md`), checks
 `releases/latest/download/appcast.xml` and `https://ardia.dev/appcast.xml` list the version, and updates the tap when it has `HOMEBREW_TAP_TOKEN` (else run `update-tap.sh <version>`). Locally:
 `git tag v<version> && git push origin main v<version>`, then `.claude/skills/release/scripts/publish.sh <version>`.
@@ -424,7 +429,18 @@ gh run download <id> -R ardia-browser/ardia -n release-dmg -D dist/<version>-rc
 scripts/benchmarks/desktop/stable-gate.sh dist/<version>-rc/Ardia-<version>.dmg      # a stable only (step 4b)
 ```
 
-To promote the verified artifacts, dispatch the same commit with `dry_run=false` and `from_run=<id>`.
+**Promoting a dry run.** Once a dry run passed its smoke jobs and the perf gate, publish its exact artifacts with
+`-f dry_run=false -f from_run=<dry-run id>` (and the same `linux`, `windows` and `gpui_ref`) instead of building again.
+Leave `from_run` empty only to rebuild from scratch. Preflight (`scripts/release/promote-source.sh`) refuses unless
+`from_run` is the numeric ID of a completed, successful `release.yml` dry run in this repository whose `publish` job
+passed, built on the dispatched commit or one before it, whose `version.env` there is `<version>`, and whose
+`release`, `release-zip` and `release-dmg` artifacts haven't expired (14 days). With `linux=true` it also needs
+`linux` and `linux-update` and a passed `linux-sign`; with `windows=true`, the three `windows-release-*` artifacts,
+`windows-update` and a passed `windows-sign`. Intel ships when the dry run has `intel-release` and a passed
+`intel-launch`. Every build, sign and smoke job is skipped; `publish` checks the downloaded provenance names
+`<version>`, the dry run's commit and the port, that the notes say it was notarized and carry the committed release
+notes, and that the zip matches the appcast. Then it tags `v<version>` on the dry run's commit, not the newer one
+dispatched, and `arch` and `aur` take the Linux files from the dry run too.
 
 **iPhone TestFlight.** Add `-f iphone=true` to both desktop runs only when the owner asks for TestFlight as part of the
 release. Both use the iPhone version pinned in `ios-release.yml`, and the real run uploads to Internal. Use the
@@ -647,7 +663,15 @@ first.
 
 ### 6b. The before-and-after film (every release, nightlies included)
 
-Each release gets a Remotion film of its fixes: the same clicks on the previous release and on this one, side by side
+Start every nightly and stable film from the approved launch style in [the video design guide](../../../apps/videos/DESIGN.md#approved-launch-style).
+Review the [nightly.6 reference](../../../apps/site/public/release-videos/fixes-0251n6.mp4) before planning the shot.
+Keep one real browser window in the default plum glass theme against a painted landscape. Move continuously
+between wide and detail views. Deliver a 4K60 master. Extend the shared system for new treatments and run
+`pnpm -C apps/videos typecheck`. Show the same action on the previous release and then the current one at matching
+framing. For every visual UI change show matched PNG crops side by side with prominent Before and After labels.
+Never pair videos. Use `stillAt` for the PNG capture time and `showAction` to keep an interaction before the pair.
+Use soft glow or clear glass for the cursor and active control, and show recorded shortcuts at keydown. For the painted version follow the
+Painted nightly section of `apps/videos/README.md`. For Remotion use the paired recording workflow
 (composition `fixes-<id>`, like `fixes-0245n3`; footage in `apps/videos/public/footage/fixes-<id>`, filmed in hidden
 instances, captured by pid). A film is data, never a copied folder. In `apps/videos/scripts/fixes`:
 
@@ -656,13 +680,13 @@ instances, captured by pid). A film is data, never a copied folder. In `apps/vid
 2. `fixes-<id>.json` lists the segments (scene, title, body, cam, lead, tail; `dropEvents` for recorded event kinds the
    film shouldn't draw). Scenes are `scenes/<name>.mjs`; `gpui-run.mjs <scene>…` films them on both GPUI builds
    (`BEFORE_APP`, `AFTER_APP`, the DMGs' apps) with the frame tap, and `film-<id>.sh` runs the whole film
-   (`film-0251n5.sh` is the model; `apps/videos/README.md` › Release films has the runner's traps).
-3. `python3 gen.py fixes-<id>` writes `src/videos/fixes-<id>/segments.json`. A film that needs more than the shared
+   (`film-0251n5.sh` is the model; `apps/videos/README.md` › Archived paired recordings).
+3. `python3 gen.py fixes-<id>` writes `src/videos/fixes-<id>/segments.ts`. Run `pnpm -C apps/videos typecheck` after generation. A film that needs more than the shared
    overlays adds `hooks/fixes-<id>.py` with `clip(seg, side, clip, video_id)`.
-4. `src/videos/fixes-<id>/index.tsx` is six lines: `fixesFilm({ id, release, before, channel, segments })` from
-   `src/lib/fixes-film/Film.tsx`, which draws the intro, cards, panels, pointer, keycaps, dialogs, notes, banners,
-   menus, overlays and outro from the segment data (`fixes-0245n3/index.tsx` is the model). New drawing goes in
-   `src/lib/fixes-film`, driven by a segment field, so every film can use it.
+4. `src/videos/fixes-<id>/index.tsx` calls `productChangelog({ id, release, before, channel, segments })` from
+   `src/templates/ProductChangelog.tsx`, following `apps/videos/DESIGN.md` (continuous product demo changelog flow,
+   Allo + Martian Mono, winter stages, zero slide cards, zero eyebrows/kickers/overlines). New shared drawing goes in
+   `src/components/` or `src/templates/`, driven by segment data.
 
 Once the release is published:
 

@@ -74,7 +74,7 @@ if command -v apt-get >/dev/null; then
   apt-get update -qq >/dev/null
   apt-get install -y -qq flatpak dbus procps xvfb >/dev/null 2>&1
 else
-  echo "retries=5" >> /etc/dnf/dnf.conf
+  printf "%s\n" "retries=5" "max_parallel_downloads=10" "fastestmirror=True" >> /etc/dnf/dnf.conf
   dnf install -y -q flatpak dbus-daemon procps-ng util-linux shadow-utils xorg-x11-server-Xvfb >/dev/null 2>&1
 fi
 mkdir -p /run/dbus /tmp/.X11-unix
@@ -93,13 +93,19 @@ exports=$HOME/.local/share/flatpak/exports/share
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 if [ -d /pkg/ardia-repo ]; then
   flatpak remote-add --user --no-gpg-verify --if-not-exists ardia-repo file:///pkg/ardia-repo
-  install=(flatpak install --user -y --noninteractive ardia-repo "$app//stable")
+  install_args=(ardia-repo "$app//stable")
 else
-  install=(flatpak install --user -y --noninteractive --bundle /pkg/ardia.flatpak)
+  install_args=(--bundle /pkg/ardia.flatpak)
 fi
 for try in 1 2 3; do
-  "${install[@]}" >/tmp/install.log 2>&1 && break
-  [ "$try" = 3 ] && { cat /tmp/install.log; fail "${install[*]}"; }
+  if [ "$try" = 1 ] && [ -d /pkg/flathub-sideload ]; then
+    flatpak remote-modify --user --collection-id=org.flathub.Stable flathub
+    flatpak install --user -y --noninteractive --sideload-repo=/pkg/flathub-sideload "${install_args[@]}" >/tmp/install.log 2>&1 && break
+  else
+    flatpak remote-modify --user --collection-id= flathub >/dev/null 2>&1 || true
+    flatpak install --user -y --noninteractive "${install_args[@]}" >/tmp/install.log 2>&1 && break
+  fi
+  [ "$try" = 3 ] && { cat /tmp/install.log; fail "flatpak install ${install_args[*]}"; }
   sleep 10
 done
 info=$(flatpak info --user "$app")
@@ -431,6 +437,40 @@ pull() {
   return 1
 }
 
+cleanup_dirs=()
+trap '[ "${#cleanup_dirs[@]}" -eq 0 ] || rm -rf "${cleanup_dirs[@]}"' EXIT
+
+sideload_repo=${ARDIA_FLATPAK_SIDELOAD_REPO:-$HOME/.local/share/flatpak/repo}
+[ ! -d "$sideload_repo/.ostree/repo" ] || sideload_repo="$sideload_repo/.ostree/repo"
+sideload_mounts=()
+if [ -d "$sideload_repo" ] && [ -f "$sideload_repo/config" ] && [ -d "$sideload_repo/objects" ]; then
+  sideload_repo=$(realpath "$sideload_repo")
+  if [ -f "$sideload_repo/summary" ] && [ -d "$sideload_repo/refs/mirrors/org.flathub.Stable" ]; then
+    sideload_mounts+=(-v "$sideload_repo:/pkg/flathub-sideload:ro")
+  elif command -v ostree >/dev/null 2>&1; then
+    runtime_refs=""
+    if [ -d "$sideload_repo/refs/mirrors/org.flathub.Stable/runtime" ]; then
+      runtime_refs="$sideload_repo/refs/mirrors/org.flathub.Stable/runtime"
+    elif [ -d "$sideload_repo/refs/remotes/flathub/runtime" ]; then
+      runtime_refs="$sideload_repo/refs/remotes/flathub/runtime"
+    fi
+    if [ -n "$runtime_refs" ]; then
+      sideload_stage=$(mktemp -d)
+      cleanup_dirs+=("$sideload_stage")
+      mkdir -p "$sideload_stage/refs/mirrors/org.flathub.Stable/runtime" "$sideload_stage/refs/heads" "$sideload_stage/refs/remotes" "$sideload_stage/tmp"
+      cp "$sideload_repo/config" "$sideload_stage/config"
+      cp -a "$runtime_refs/." "$sideload_stage/refs/mirrors/org.flathub.Stable/runtime/"
+      ln -s "$sideload_repo/objects" "$sideload_stage/objects"
+      if ostree --repo="$sideload_stage" summary -u >/dev/null 2>&1 && [ -f "$sideload_stage/summary" ]; then
+        rm -f "$sideload_stage/objects"
+        mkdir -p "$sideload_stage/objects"
+        chmod -R a+rX "$sideload_stage"
+        sideload_mounts+=(-v "$sideload_stage:/pkg/flathub-sideload:ro" -v "$sideload_repo/objects:/pkg/flathub-sideload/objects:ro")
+      fi
+    fi
+  fi
+fi
+
 run_image() {
   local image="$1" with_drm="$2"
   echo "== $image${with_drm:+ (with Widevine)}"
@@ -439,7 +479,8 @@ run_image() {
     return 1
   fi
   local extra=()
-  [ -z "$with_drm" ] || extra=(-e DRM=1 -v "$page:/pkg/widevine-check.html:ro")
+  [ -z "$with_drm" ] || extra+=(-e DRM=1 -v "$page:/pkg/widevine-check.html:ro")
+  [ "${#sideload_mounts[@]}" -eq 0 ] || extra+=("${sideload_mounts[@]}")
   if ! "$engine" run --rm --privileged -e arch="$arch" -e cpu="$cpu" -e CHECK="$check" ${extra[@]+"${extra[@]}"} -v "$package_mount" "$image" bash -c "$setup"; then
     echo "FAIL $image"
     return 1
@@ -452,7 +493,7 @@ if [ "${#images[@]}" -le 1 ]; then
 fi
 
 logs=$(mktemp -d)
-trap 'rm -rf "$logs"' EXIT
+cleanup_dirs+=("$logs")
 pids=()
 idx=0
 for image in "${images[@]}"; do

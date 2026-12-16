@@ -388,7 +388,7 @@ fn custom_site_searches_add_edit_delete_without_changing_default_engines(cx: &mu
         .expect("open");
     assert_eq!(
         color_err.as_deref(),
-        Some("Enter a hex colour like #D97757.")
+        Some("Enter a hex color like #D97757.")
     );
 
     cx.update(|cx| fields[3].update(cx, |input, cx| input.set_text("#6366f1", false, cx)));
@@ -977,6 +977,41 @@ fn saving_an_edit_updates_the_opening_profiles_password(cx: &mut TestAppContext)
         })
         .collect();
     assert_eq!(updated, vec![opener]);
+}
+
+#[gpui::test]
+fn bundled_content_blocker_detail_options_open_filter_lists(cx: &mut TestAppContext) {
+    let (host, handle) = settings(cx);
+    let first = profile(&host);
+    let blocker = crate::settings::destination::BUNDLED_CONTENT_BLOCKER_ID;
+    host.set_settings_value(
+        SettingsQuery::Extensions(first.clone()),
+        json!({"extensions": [{
+            "id": blocker,
+            "name": "uBlock Origin",
+            "version": "1.77.4.43",
+            "enabled": true,
+            "location": "HELIUM_COMPONENT",
+            "optionsUrl": format!("chrome-extension://{blocker}/dashboard.html"),
+            "mayModify": true
+        }]}),
+    );
+    click(cx, handle.into(), "settings-pane:Profiles");
+    send(cx, handle, &format!("settings:profile:{first}"));
+    send(
+        cx,
+        handle,
+        &format!("settings:sub:open:extension:{blocker}"),
+    );
+    let tabs_before = host.store().snapshot().tabs.len();
+    click(cx, handle.into(), "ext-options-open");
+    cx.run_until_parked();
+    assert_eq!(host.store().snapshot().tabs.len(), tabs_before);
+    assert_eq!(
+        handle.read_with(cx, |v, _| v.pane()).expect("open"),
+        Pane::General
+    );
+    assert_eq!(detail(cx, handle), Some(Detail::FilterLists));
 }
 
 #[gpui::test]

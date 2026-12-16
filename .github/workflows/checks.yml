@@ -15,6 +15,7 @@ on:
       - "apps/android/scripts/android-version.ts"
       - "apps/cli/**"
       - "apps/docs/**"
+      - "apps/vault/**"
       - "packages/**"
       - "engine/**"
       - "scripts/**"
@@ -25,6 +26,7 @@ on:
       - "apps/site/src/content/release-notes/**"
       - "infra/site/**"
       - "infra/docs/**"
+      - "infra/vault/**"
       - "infra/hexclave-cli/**"
       - ".agents/**"
       - ".claude/**"
@@ -68,9 +70,10 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
+          filter: blob:none
           sparse-checkout: .github
       - id: vouch
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
         with:
           retries: 3
           script: |
@@ -92,11 +95,15 @@ jobs:
       phone: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.phone == 'true' }}
       docs: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.docs == 'true' }}
       pin: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.pin == 'true' }}
+      vault: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.vault == 'true' }}
+      translate: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.translate == 'true' }}
+      repo_shards: ${{ steps.shard-plan.outcome == 'success' && steps.shard-plan.outputs.repo_shards == '[1]' && '[1]' || '[1, 2]' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: github.event_name == 'push'
         with:
           persist-credentials: false
+          filter: blob:none
           sparse-checkout: .github
       - id: filter
         if: github.event_name != 'pull_request' || github.event.pull_request.changed_files < 3000
@@ -181,6 +188,33 @@ jobs:
               - "apps/browser/official-plugins.json"
               - "scripts/release/official-plugins.py"
               - ".github/workflows/checks.yml"
+            vault:
+              - "apps/vault/**"
+              - "extras/plugins/cloud-vault/**"
+              - "infra/vault/**"
+              - ".github/workflows/checks.yml"
+            translate:
+              - "crates/ardia-app/src/translate/**"
+              - ".github/workflows/checks.yml"
+      - id: shard-checkout
+        if: github.event_name == 'pull_request' && github.event.pull_request.changed_files < 3000 && !contains(github.event.pull_request.labels.*.name, 'full-ci') && (steps.filter.outcome != 'success' || steps.filter.outputs.repo == 'true')
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          filter: blob:none
+          fetch-depth: 2
+          sparse-checkout: |
+            package.json
+            scripts/ci/select-root-tests.mjs
+          sparse-checkout-cone-mode: false
+      - id: shard-plan
+        if: steps.shard-checkout.outcome == 'success'
+        continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FULL_CI: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: node scripts/ci/select-root-tests.mjs --plan
 
   check:
     name: typecheck and tests
@@ -197,14 +231,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 1
       - uses: ./.github/actions/tune-runner
         with:
           eatmydata: "true"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
           cache: pnpm
+      - id: turbo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .turbo
+          key: checks-turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'turbo.json', 'packages/*/package.json') }}-${{ github.sha }}
+          restore-keys: |
+            checks-turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'turbo.json', 'packages/*/package.json') }}-
+            checks-turbo-${{ runner.os }}-
       - run: pnpm install --frozen-lockfile
       - name: Typecheck
         run: pnpm typecheck
@@ -214,9 +257,14 @@ jobs:
       - name: The packages' portable tests
         if: ${{ !cancelled() }}
         run: pnpm run test:portable:mac
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.turbo-cache.outputs.cache-hit != 'true' }}
+        with:
+          path: .turbo
+          key: checks-turbo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'turbo.json', 'packages/*/package.json') }}-${{ github.sha }}
 
   repo:
-    name: repository, vouch and stale tests (${{ matrix.shard }}/3)
+    name: repository, vouch and stale tests (${{ matrix.shard }}/${{ strategy.job-total }})
     needs: [gate, changes]
     if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) && (needs.changes.result != 'success' || needs.changes.outputs.repo == 'true') }}
     concurrency:
@@ -227,34 +275,43 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: ${{ fromJSON(needs.changes.outputs.repo_shards || '[1, 2]') }}
     steps:
       - name: Parallel checkout
         run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
       - uses: ./.github/actions/tune-runner
         with:
           eatmydata: "true"
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - id: root-deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: node_modules
+          key: checks-root-nm-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml', 'package.json') }}
+      - if: steps.root-deps.outputs.cache-hit != 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - if: steps.root-deps.outputs.cache-hit != 'true'
+        run: pnpm install --frozen-lockfile --ignore-scripts --filter .
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.root-deps.outputs.cache-hit != 'true' }}
+        with:
+          path: node_modules
+          key: checks-root-nm-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml', 'package.json') }}
       - name: Repository tests
         env:
-          SHARD: ${{ matrix.shard }}/3
-        run: |
-          node -e '
-            const fs = require("fs");
-            const { spawnSync } = require("child_process");
-            const tokens = JSON.parse(fs.readFileSync("package.json", "utf8")).scripts["test:root"].trim().split(/\s+/);
-            const globs = tokens.slice(tokens.indexOf("--test") + 1).filter((t) => !t.startsWith("-")).map((t) => t.replace(/^"|"$/g, ""));
-            const result = spawnSync(process.execPath, ["--no-warnings", "--test", "--test-concurrency=4", `--test-shard=${process.env.SHARD}`, ...globs], { stdio: "inherit" });
-            process.exit(result.status ?? 1);
-          '
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+          EVENT_NAME: ${{ github.event_name }}
+          FULL_CI: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          RUN_DOCS: ${{ needs.changes.result != 'success' || needs.changes.outputs.docs == 'true' }}
+          RUN_PIN: ${{ needs.changes.result != 'success' || needs.changes.outputs.pin == 'true' }}
+        run: node scripts/ci/select-root-tests.mjs --run
       - name: Verify the Hexclave docs upload
         if: ${{ !cancelled() && matrix.shard == 1 && (needs.changes.result != 'success' || needs.changes.outputs.docs == 'true') }}
         run: |
@@ -275,7 +332,7 @@ jobs:
           "$RUNNER_TEMP/ardiacore-prerender-posts-test"
       - name: Vouch and stale tests
         if: ${{ !cancelled() && matrix.shard == 1 }}
-        run: node --test .github/vouch/vouch.test.cjs .github/vouch/engine.test.cjs .github/stale/stale.test.cjs .github/cla/cla.test.cjs .github/land/gate.test.cjs .github/land/ui-surface.test.cjs .github/land/json-merge.test.cjs .github/land/merge-main.test.cjs .github/land/shepherd.test.cjs .github/land/nudge.test.cjs
+        run: node --test --test-concurrency="$(nproc)" .github/vouch/vouch.test.cjs .github/vouch/engine.test.cjs .github/stale/stale.test.cjs .github/cla/cla.test.cjs .github/land/gate.test.cjs .github/land/ui-surface.test.cjs .github/land/json-merge.test.cjs .github/land/merge-main.test.cjs .github/land/shepherd.test.cjs .github/land/nudge.test.cjs
 
   phone:
     name: phone typecheck and node tests
@@ -296,11 +353,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 1
       - uses: ./.github/actions/tune-runner
         with:
           eatmydata: "true"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
           cache: pnpm
@@ -311,3 +369,83 @@ jobs:
       - name: Node tests
         if: ${{ !cancelled() }}
         run: pnpm test
+
+  vault:
+    name: Cloud Vault plugin and service
+    needs: [gate, changes]
+    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) && (needs.changes.result != 'success' || needs.changes.outputs.vault == 'true') }}
+    concurrency:
+      group: checks-vault-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Parallel checkout
+        run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout: |
+            .github/actions/tune-runner
+            apps/vault
+            extras/plugins/cloud-vault
+            infra/vault
+            scripts/ci
+      - uses: ./.github/actions/tune-runner
+        with:
+          eatmydata: "true"
+      - id: vault-deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: apps/vault/node_modules
+          key: checks-vault-nm-${{ runner.os }}-node24-${{ hashFiles('apps/vault/pnpm-lock.yaml') }}
+      - if: steps.vault-deps.outputs.cache-hit != 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - name: Plugin crypto, TOTP, matching, sync, autofill and controller
+        run: node --test --test-concurrency="$(nproc)" extras/plugins/cloud-vault/test/*.test.ts
+      - name: Service dependencies
+        if: steps.vault-deps.outputs.cache-hit != 'true'
+        run: pnpm -C apps/vault install --frozen-lockfile --ignore-workspace
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.vault-deps.outputs.cache-hit != 'true' }}
+        with:
+          path: apps/vault/node_modules
+          key: checks-vault-nm-${{ runner.os }}-node24-${{ hashFiles('apps/vault/pnpm-lock.yaml') }}
+      - name: Service routes, auth, schema and the plugin end to end on PGlite
+        working-directory: apps/vault
+        run: node --no-warnings --test --test-concurrency="$(nproc)" "test/*.test.ts"
+      - name: Hexclave deploy config passes the service's config check
+        run: node --test --test-concurrency="$(nproc)" infra/vault/test/*.test.mjs
+
+  translate:
+    name: Page translator tests
+    needs: [gate, changes]
+    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) && (needs.changes.result != 'success' || needs.changes.outputs.translate == 'true') }}
+    concurrency:
+      group: checks-translate-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Parallel checkout
+        run: sudo git config --system checkout.workers 0 2>/dev/null || git config --global checkout.workers 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout: |
+            .github/actions/tune-runner
+            crates/ardia-app/src/translate
+            scripts/ci
+      - uses: ./.github/actions/tune-runner
+        with:
+          eatmydata: "true"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - name: Page translator tests
+        run: node --test --test-concurrency="$(nproc)" crates/ardia-app/src/translate/pageTranslator.test.mjs

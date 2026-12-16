@@ -272,3 +272,45 @@ test("the Caches workflow prunes at least every half hour, since a cache over th
   const gaps = minutes.map((value, index) => (index ? value - minutes[index - 1] : value + 60 - minutes.at(-1)));
   assert.ok(Math.max(...gaps) <= 30, `the longest gap between prunes is ${Math.max(...gaps)} minutes`);
 });
+
+test("the Caches workflow drops Blacksmith-only mobile-core prefixes and keeps only the newest release and GitHub-hosted caches", () => {
+  const options = cachesOptions();
+  const droppedPrefixes = [
+    "mobile-core-linux-v1-",
+    "mobile-core-android-v1-",
+    "mobile-core-gradle-v1-",
+    "core-rs-exports-v1-",
+  ];
+  const newestOnlyPrefixes = [
+    "gpui-release-target-arm64-v3-",
+    "gpui-release-target-x86_64-v2-",
+    "xcode-cas-iphone-native-release-",
+    "react-native-artifacts-v1-",
+    "core-rs-xcframework-v1-",
+    "core-rs-Linux-",
+    "core-rs-macOS-",
+    "core-rs-exports-v2-Linux-",
+    "rust-toolchain-v1-",
+    "gradle-phone-test-",
+    "root-node-modules-",
+  ];
+  for (const prefix of droppedPrefixes) {
+    assert.ok(options.dropPrefixes.includes(prefix), `${prefix} is under --drop-prefix`);
+  }
+  for (const prefix of newestOnlyPrefixes) {
+    assert.ok(options.newestOnly.includes(prefix), `${prefix} is under --newest-only`);
+    const older = cache(1, `${prefix}old`, MAIN, "2026-12-10T00:00:00Z");
+    const newer = cache(2, `${prefix}new`, MAIN, "2026-12-11T00:00:00Z");
+    const doomed = plan({ caches: [older, newer], openPulls: [], newestOnly: options.newestOnly, mainOnly: options.mainOnly, dropPrefixes: options.dropPrefixes });
+    assert.deepEqual(doomed.map((item) => item.id), [1], `${prefix} prunes only the older cache`);
+  }
+  const isolatedPairs = [
+    ["core-rs-v2-Linux-aaa", "core-rs-exports-v2-Linux-bbb"],
+    ["linux-appimage-v1-x64-aaa", "linux-appimage-v1-arm64-bbb"],
+  ];
+  for (const [first, second] of isolatedPairs) {
+    const kept = [cache(1, first, MAIN, "2026-12-10T00:00:00Z"), cache(2, second, MAIN, "2026-12-11T00:00:00Z")];
+    const doomed = plan({ caches: kept, openPulls: [], newestOnly: options.newestOnly, mainOnly: options.mainOnly, dropPrefixes: options.dropPrefixes });
+    assert.deepEqual(doomed, [], `${first} and ${second} keep separate newest-only slots`);
+  }
+});

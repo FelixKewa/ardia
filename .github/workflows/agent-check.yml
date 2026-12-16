@@ -144,7 +144,7 @@ jobs:
           if [ "$(uname -s)" = Darwin ]; then .agent-check-tools/scripts/ci/metal-toolchain.sh; fi
           if [ "$CARGO_PROFILE_TEST_OPT_LEVEL" = 0 ]; then
             mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
-            printf '[profile.test.package.%s]\nopt-level = 1\n' gpui ardia-ui >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+            printf '[profile.test.package.%s]\nopt-level = 1\n' gpui >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
           fi
           if [ "$(uname -s)" = Linux ] && command -v ld.lld >/dev/null; then
             echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:+$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
@@ -168,7 +168,7 @@ jobs:
           fi
           rustc -vV
       - if: runner.os == 'Windows'
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
       - name: Reuse Cargo artifacts for unchanged sources
@@ -176,7 +176,7 @@ jobs:
           python_cmd=python3
           if [ "$RUNNER_OS" = Windows ]; then python_cmd=python; fi
           "$python_cmd" -I .agent-check-tools/scripts/ci/gpui-cache-times.py restore "$AGENT_SHA" target/gpui-source-times.json
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
       - name: ast-grep for the lint step

@@ -838,10 +838,7 @@ fn open_external(url: &str, background: bool) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn open_external(url: &str, background: bool) {
-    let _ = (url, background);
-    log::info!("external links open only on macOS here");
-}
+use crate::native_ui::shell::open_link as open_external;
 
 pub fn arrange_in_front(cx: &mut gpui::App) {
     #[cfg(target_os = "macos")]
@@ -875,8 +872,7 @@ pub mod native {
     use objc2::runtime::AnyObject;
     use objc2_foundation::{NSAttributedString, NSMutableAttributedString, NSString};
 
-    pub const NORMAL_LEVEL: isize = 0;
-    pub const FLOATING_LEVEL: isize = 3;
+    pub use crate::window_roles::{FLOATING_LEVEL, NORMAL_LEVEL};
 
     fn ns_window_of(window: &mut gpui::Window) -> Option<Retained<AnyObject>> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
