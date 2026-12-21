@@ -108,7 +108,8 @@ impl AppCoordinator {
             !opener.is_incognito() && state.engine_profile(&opener.profile_id) == request.profile
         })?;
         let (window, profile) = (opener.window_id.clone(), opener.profile_id.clone());
-        let (held, web) = crate::webkit::page::hold_worker_window(&request.profile, &request.url)?;
+        let (held, web) = crate::webkit::page::hold_worker_window(&request.profile)?;
+        crate::webkit::page::load_worker_window(&web, request.url.clone(), |_| {});
         let offered = held.clone();
         self.post(move |c| {
             c.adopt_held_tab(

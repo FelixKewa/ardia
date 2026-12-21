@@ -93,7 +93,7 @@ mod tests {
             titled_by_desktop: false,
             page_full_screen: false,
             has_sidebar: true,
-            field_hidden: false,
+            address: crate::window::layout::AddressChrome::Field,
             window_radius: WINDOW_CORNER_RADIUS,
             window_edge_radius: WINDOW_CORNER_RADIUS,
         }

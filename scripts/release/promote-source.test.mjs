@@ -118,10 +118,12 @@ test("a passing dry run on an earlier commit of the same version is promoted and
     source_has_symbols: "true",
     source_has_intel: "false",
     source_has_intel_zip: "false",
+    source_has_intel_dmg: "false",
     source_has_intel_symbols: "false",
     source_has_linux: "false",
     source_has_linux_rpm: "false",
     source_has_linux_arm64: "false",
+    source_has_linux_arm64_flatpak: "false",
     source_has_windows: "false",
   });
   assert.match(result.calls, new RegExp(`compare/${SOURCE}\\.\\.\\.${HEAD}`));
@@ -170,21 +172,24 @@ test("the macOS candidate and a passed dry-run publish job are required", () => 
 });
 
 test("Intel ships only when its artifacts are there and its launch check passed", () => {
-  const intel = promote({ artifacts: [...macArtifacts, "intel-release", "intel-release-zip", "intel-release-symbols"], jobsPassed: [...passedJobs, "intel-launch"] });
+  const intel = promote({ artifacts: [...macArtifacts, "intel-release", "intel-release-zip", "intel-release-dmg", "intel-release-symbols"], jobsPassed: [...passedJobs, "intel-launch"] });
   assert.equal(intel.status, 0, intel.stdout);
   assert.equal(intel.values.source_has_intel, "true");
   assert.equal(intel.values.source_has_intel_zip, "true");
+  assert.equal(intel.values.source_has_intel_dmg, "true");
   assert.equal(intel.values.source_has_intel_symbols, "true");
   refused({ artifacts: [...macArtifacts, "intel-release"], jobsFailed: ["intel-launch"] }, /intel-launch job didn't pass/);
 });
 
 test("requested Linux and Windows packages must come from the source run, signed", () => {
-  const linuxArtifacts = [...macArtifacts, "linux", "linux-update", "linux-rpm", "linux-arm64-signed"];
+  const linuxArtifacts = [...macArtifacts, "linux", "linux-update", "linux-rpm", "linux-arm64-signed", "linux-arm64-flatpak"];
   const linux = promote({ linux: "true", artifacts: linuxArtifacts, jobsPassed: [...passedJobs, "linux-sign"] });
   assert.equal(linux.status, 0, linux.stdout);
   assert.equal(linux.values.source_has_linux, "true");
   assert.equal(linux.values.source_has_linux_rpm, "true");
   assert.equal(linux.values.source_has_linux_arm64, "true");
+  assert.equal(linux.values.source_has_linux_arm64_flatpak, "true");
+  refused({ linux: "true", artifacts: linuxArtifacts.filter((a) => a !== "linux-arm64-flatpak"), jobsPassed: [...passedJobs, "linux-sign", "linux-arm64-flatpak"] }, /lacks an unexpired linux-arm64-flatpak artifact/);
   assert.equal(promote({ artifacts: linuxArtifacts, jobsPassed: [...passedJobs, "linux-sign"] }).values.source_has_linux, "false");
   refused({ linux: "true", artifacts: [...macArtifacts, "linux"], jobsPassed: [...passedJobs, "linux-sign"] }, /lacks an unexpired linux-update artifact/);
   refused({ linux: "true", artifacts: linuxArtifacts, jobsFailed: ["linux-sign"] }, /linux-sign job didn't pass/);
@@ -218,15 +223,16 @@ const evaluate = (name, context) => {
     .replace(/!cancelled\(\)/g, "true");
   return Boolean(new Function("contains", `return (${js});`)((haystack, needle) => String(haystack).includes(needle)));
 };
-const simulate = (inputs, preflightOutputs) => {
+const simulate = (inputs, preflightOutputs, engine = "true") => {
   const pending = new Set(Object.keys(jobs));
   const results = {};
-  const outputs = { preflight: preflightOutputs };
+  const outputs = { preflight: preflightOutputs, "intel-build": { engine }, "intel-sign-package": { engine } };
   while (pending.size) {
     const ready = [...pending].find((name) => [jobs[name].needs ?? []].flat().every((need) => need in results));
     assert.ok(ready, "release.yml's needs graph has a cycle");
     pending.delete(ready);
     results[ready] = evaluate(ready, { inputs, results, outputs }) ? "success" : "skipped";
+    if (ready === "publish") outputs.publish = { primary_outcome: results.publish };
   }
   return results;
 };
@@ -238,6 +244,7 @@ const promotedOutputs = {
   source_has_intel: "true",
   source_has_linux: "true",
   source_has_linux_arm64: "true",
+  source_has_linux_arm64_flatpak: "true",
   source_has_windows: "true",
 };
 const promotedInputs = { version: "0.2.52", dry_run: false, linux: true, windows: true, iphone: true, from_run: "4242" };
@@ -249,28 +256,64 @@ test("release.yml takes an optional from_run string", () => {
   assert.equal(workflow.on.workflow_dispatch.inputs.dry_run.default, true);
 });
 
-test("promoting skips every build, sign and smoke job and still runs publish, arch, aur and iphone", () => {
+test("promoting skips every build, sign and smoke job and still runs publish, arch, aur, iphone and site-downloads", () => {
   const results = simulate(promotedInputs, promotedOutputs);
   const ran = Object.keys(results).filter((name) => results[name] === "success").sort();
-  assert.deepEqual(ran, ["arch", "aur", "iphone", "preflight", "publish"]);
-  for (const name of ["checks", "checks-macos", "build", "gpui-smoke", "gpui-update-smoke", "intel-build", "intel-launch", "linux", "linux-arm64", "linux-arm64-sign", "linux-sign", "linux-rpm-sign", "windows", "windows-sign"]) {
+  assert.deepEqual(ran, ["arch", "aur", "iphone", "preflight", "publish", "site-downloads"]);
+  for (const name of ["checks", "checks-macos", "build", "sign-package", "appcast-deltas", "gpui-invariants", "gpui-smoke", "gpui-update-smoke", "intel-build", "intel-sign-package", "intel-appcast-deltas", "intel-launch", "linux", "linux-arm64", "linux-arm64-flatpak", "linux-arm64-sign", "linux-sign", "linux-rpm-sign", "windows", "windows-sign"]) {
     assert.equal(results[name], "skipped", name);
   }
   const nightly = simulate({ ...promotedInputs, version: "0.2.52-nightly.4" }, promotedOutputs);
   assert.equal(nightly.aur, "skipped");
   assert.equal(nightly.arch, "success");
+  assert.equal(nightly["site-downloads"], "success");
   const noLinux = simulate({ ...promotedInputs, linux: false }, { ...promotedOutputs, source_has_linux: "false" });
   assert.equal(noLinux.arch, "skipped");
   assert.equal(noLinux.aur, "skipped");
+  assert.equal(noLinux["site-downloads"], "success");
+  const noWindows = simulate({ ...promotedInputs, windows: false }, { ...promotedOutputs, source_has_windows: "false" });
+  assert.equal(noWindows["site-downloads"], "success");
+  const macOnly = simulate(
+    { ...promotedInputs, linux: false, windows: false },
+    { ...promotedOutputs, source_has_linux: "false", source_has_windows: "false" },
+  );
+  assert.equal(macOnly.publish, "success");
+  assert.equal(macOnly["site-downloads"], "skipped");
+});
+
+test("site downloads follow the primary publication even if Intel later fails", () => {
+  const site = jobs["site-downloads"];
+  assert.equal(jobs.publish.outputs?.primary_outcome, "${{ steps.publish-arm64.outcome }}");
+  assert.match(site.if, /!cancelled\(\)/);
+  for (const os of ["windows", "linux"]) {
+    assert.ok(site.if.includes(`needs.${os}.result == 'success'`));
+    assert.ok(site.if.includes(`needs.preflight.outputs.source_has_${os} == 'true'`));
+  }
+  assert.equal(site.steps[0].run, "gh workflow run deploy.yml --ref main -f service=site");
+  const refresh = (primary_outcome) => evaluate("site-downloads", {
+    inputs: promotedInputs,
+    results: { publish: "failure", linux: "skipped", windows: "skipped" },
+    outputs: { preflight: promotedOutputs, publish: { primary_outcome } },
+  });
+  assert.equal(refresh("success"), true);
+  assert.equal(refresh("failure"), false);
+  assert.equal(refresh("skipped"), false);
 });
 
 test("without from_run every build, sign and smoke job runs and publish waits for them", () => {
   const plain = { promoted: "false", source_run_id: "", tag_sha: HEAD };
   const results = simulate({ ...promotedInputs, from_run: "" }, plain);
-  for (const name of ["checks", "checks-macos", "build", "gpui-smoke", "gpui-update-smoke", "intel-build", "linux", "linux-sign", "windows", "windows-sign", "publish", "arch", "aur"]) {
+  for (const name of ["checks", "checks-macos", "build", "sign-package", "appcast-deltas", "gpui-invariants", "gpui-smoke", "gpui-update-smoke", "intel-build", "intel-sign-package", "intel-appcast-deltas", "intel-launch", "linux", "linux-arm64-flatpak", "linux-sign", "windows", "windows-sign", "publish", "arch", "aur"]) {
     assert.equal(results[name], "success", name);
   }
   const dry = simulate({ ...promotedInputs, from_run: "", dry_run: true }, plain);
+  assert.equal(results["site-downloads"], "success");
+  assert.equal(dry["site-downloads"], "skipped");
+  const armOnly = simulate({ ...promotedInputs, from_run: "" }, plain, "false");
+  assert.equal(armOnly["intel-sign-package"], "skipped");
+  assert.equal(armOnly["intel-appcast-deltas"], "skipped");
+  assert.equal(armOnly["intel-launch"], "skipped");
+  assert.equal(armOnly.publish, "success");
   assert.equal(dry.publish, "success");
   assert.equal(dry.arch, "skipped");
 });
@@ -305,7 +348,7 @@ test("publish downloads the promoted run's artifacts and tags the commit the dry
   assert.equal(verify.env.TAG_SHA, "${{ needs.preflight.outputs.tag_sha }}");
   assert.match(verify.run, /grep -Fxq "commit \$TAG_SHA" "\$dist\/provenance\.txt"/);
   assert.match(verify.run, /notarized by Apple/);
-  const intel = publish.steps.find((step) => step.name === "Check Intel release artifacts");
+  const intel = publish.steps.find((step) => step.id === "linux-assets");
   assert.equal(intel.env.TAG_SHA, "${{ needs.preflight.outputs.tag_sha }}");
   assert.match(intel.run, /grep -Fxq "commit \$TAG_SHA"/);
   const tag = publish.steps.find((step) => step.name === "Tag");

@@ -63,12 +63,23 @@ pub const LONGEST_TAB_STATE: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StoreEvent {
-    TabsChanged { revision: u64 },
-    HistoryChanged { change: history::HistoryChange },
+    TabsChanged {
+        revision: u64,
+        change: Option<Box<TabsOutcome>>,
+    },
+    HistoryChanged {
+        change: history::HistoryChange,
+    },
     BookmarksChanged,
-    DownloadsChanged { change: downloads::DownloadsChange },
-    SettingsChanged { keys: Vec<SettingKey> },
-    Problem { error: StoreError },
+    DownloadsChanged {
+        change: downloads::DownloadsChange,
+    },
+    SettingsChanged {
+        keys: Vec<SettingKey>,
+    },
+    Problem {
+        error: StoreError,
+    },
 }
 
 pub type Listener = Arc<dyn Fn(StoreEvent) + Send + Sync>;
@@ -132,6 +143,7 @@ pub struct TabsOutcome {
     pub selected_id: Option<String>,
     pub archived_count: u64,
     pub can_reopen: bool,
+    pub spaces: Option<TabSpaces>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -202,7 +214,7 @@ impl Store {
                 rows::archived_count(conn)?,
                 rows::received_receipts(conn)?,
                 history::max_id(conn)?,
-                settings::Settings::load(conn)?,
+                settings::load(conn)?,
             ))
         })?;
         let now = now_ms();

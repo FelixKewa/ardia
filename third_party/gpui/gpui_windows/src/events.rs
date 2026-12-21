@@ -56,6 +56,10 @@ impl DrawCoordinator {
         }
     }
 
+    pub(crate) fn is_drawing(&self) -> bool {
+        self.drawing.get()
+    }
+
     fn try_begin_draw(&self) -> Option<DrawWindowGuard<'_>> {
         // This only covers the `draw_window` span (which extends past the GPUI
         // draw, through presentation and IME updates). Requests that arrive
@@ -121,7 +125,7 @@ impl WindowsWindowInner {
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
-            WM_SIZE => self.handle_size_msg(wparam, lparam),
+            WM_SIZE => self.handle_size_msg(handle, wparam, lparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
@@ -243,7 +247,12 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_size_msg(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+    fn handle_size_msg(
+        self: &Rc<Self>,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
         // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
@@ -251,9 +260,17 @@ impl WindowsWindowInner {
         // Don't resize the renderer when the window is minimized, but record that it was minimized so
         // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
         if wparam.0 == SIZE_MINIMIZED as usize {
-            self.state
+            let saved = self
+                .state
                 .restore_from_minimized
-                .set(self.state.callbacks.request_frame.take());
+                .take()
+                .or_else(|| self.state.callbacks.request_frame.take());
+            self.state.restore_from_minimized.set(saved);
+            if !self.state.draw_coordinator.is_drawing()
+                && let Ok(mut renderer) = self.state.renderer.try_borrow_mut()
+            {
+                renderer.trim_for_minimize();
+            }
             return Some(0);
         }
 
@@ -262,17 +279,21 @@ impl WindowsWindowInner {
         let new_size = size(DevicePixels(width), DevicePixels(height));
 
         let scale_factor = self.state.scale_factor.get();
-        let mut should_resize_renderer = false;
-        if let Some(restore_from_minimized) = self.state.restore_from_minimized.take() {
-            self.state
-                .callbacks
-                .request_frame
-                .set(Some(restore_from_minimized));
-        } else {
-            should_resize_renderer = true;
-        }
+        let restored =
+            if let Some(restore_from_minimized) = self.state.restore_from_minimized.take() {
+                self.state
+                    .callbacks
+                    .request_frame
+                    .set(Some(restore_from_minimized));
+                true
+            } else {
+                false
+            };
 
-        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+        self.handle_size_change(new_size, scale_factor, true);
+        if restored {
+            self.draw_window(handle, true);
+        }
         Some(0)
     }
 
@@ -309,6 +330,7 @@ impl WindowsWindowInner {
                 );
             }
         }
+        gpui::main_loop::modal_loop_entered();
         None
     }
 
@@ -316,6 +338,7 @@ impl WindowsWindowInner {
         unsafe {
             KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
         }
+        gpui::main_loop::modal_loop_exited();
         None
     }
 
@@ -352,6 +375,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+        release_a11y(&self.state.a11y, handle);
         self.state.window_icon.forget_taskbar(handle);
         self.native_views.detach_all(handle);
         crate::fast::teardown::on_destroy(&self.state.fast_teardown, handle);
@@ -918,12 +942,13 @@ impl WindowsWindowInner {
             return None;
         }
 
-        let top_inset = if self.state.is_maximized() {
-            get_frame_thicknessx(unsafe { GetDpiForWindow(handle) })
-        } else {
-            0
-        };
-        Some(crate::window_frame::keep_client_top(handle, wparam, lparam, top_inset).0)
+        if self.state.is_maximized() {
+            let top_inset = get_frame_thicknessx(unsafe { GetDpiForWindow(handle) });
+            return Some(
+                crate::window_frame::fit_maximized_client(handle, wparam, lparam, top_inset).0,
+            );
+        }
+        Some(crate::window_frame::keep_client_top(handle, wparam, lparam, 0).0)
     }
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
@@ -1032,6 +1057,8 @@ impl WindowsWindowInner {
                 let work_area = monitor_info.rcWork;
                 let width = work_area.right - work_area.left;
                 let height = work_area.bottom - work_area.top;
+                let overhang_x = get_frame_thicknessx(u32::from(wparam.loword()));
+                let overhang_y = get_frame_thicknessy(u32::from(wparam.loword()));
 
                 // Update the window size to match the new monitor work area
                 // This will trigger WM_SIZE which will handle the size change
@@ -1039,10 +1066,10 @@ impl WindowsWindowInner {
                     SetWindowPos(
                         handle,
                         None,
-                        work_area.left,
-                        work_area.top,
-                        width,
-                        height,
+                        work_area.left - overhang_x,
+                        work_area.top - overhang_y,
+                        width + 2 * overhang_x,
+                        height + 2 * overhang_y,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     )
                     .context("unable to set maximized window position after dpi has changed")
@@ -1051,6 +1078,12 @@ impl WindowsWindowInner {
 
                 // SetWindowPos may not send WM_SIZE for maximized windows in some cases,
                 // so we manually update the size to ensure proper rendering
+                let mut client = RECT::default();
+                let (width, height) = if unsafe { GetClientRect(handle, &mut client) }.is_ok() {
+                    (client.right - client.left, client.bottom - client.top)
+                } else {
+                    (width, height)
+                };
                 let device_size = size(DevicePixels(width), DevicePixels(height));
                 self.handle_size_change(device_size, new_scale_factor, true);
             }
@@ -1508,6 +1541,9 @@ impl WindowsWindowInner {
 
     #[inline]
     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
+        if unsafe { IsIconic(handle) }.as_bool() {
+            return None;
+        }
         let Some(_guard) = self.state.draw_coordinator.try_begin_draw() else {
             log::debug!("deferring re-entrant draw of window {handle:?}");
             if force_render {
@@ -1545,14 +1581,21 @@ impl WindowsWindowInner {
             |(at, source)| (Some(at), source),
         );
         request_frame(RequestFrameOptions {
-            require_presentation: false,
+            require_presentation: force_render,
             force_render,
             signal_at,
             signal_source,
             target_presented_at: None,
         });
 
-        self.state.callbacks.request_frame.set(Some(request_frame));
+        if unsafe { IsIconic(handle) }.as_bool() {
+            self.state.restore_from_minimized.set(Some(request_frame));
+            if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
+                renderer.trim_for_minimize();
+            }
+        } else {
+            self.state.callbacks.request_frame.set(Some(request_frame));
+        }
         self.update_ime_enabled(handle);
         #[cfg(test)]
         crate::fast::native_tests::paint_done(handle);

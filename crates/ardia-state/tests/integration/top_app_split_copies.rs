@@ -3,15 +3,11 @@ use ardia_state::TabId;
 use ardia_state::WindowId;
 use ardia_state::actions::{Action, PageUpdate};
 use ardia_state::model::TabPin;
-use ardia_state::settings::SettingsPatch;
 use ardia_state::splits::SplitSide;
 
 fn top_app(w: &mut World, window: &WindowId, url: &str) -> TabId {
     let tab = w.open_tab(window, url);
-    w.act(Action::SetPin {
-        tab: tab.clone(),
-        pin: Some(TabPin::TILE),
-    });
+    w.set_pin(&tab, Some(TabPin::TILE));
     tab
 }
 
@@ -34,6 +30,39 @@ fn copy_beside(w: &World, anchor: &TabId, original: &TabId) -> TabId {
         .into_iter()
         .find(|p| p != anchor)
         .expect("a second pane")
+}
+
+#[test]
+fn a_split_tile_updates_the_home_icon_of_its_sleeping_copy_without_sharing_the_page() {
+    let mut w = World::new();
+    let first = w.open();
+    let mail = top_app(&mut w, &first, "https://mail.test/");
+    let chat = top_app(&mut w, &first, "https://chat.test/");
+    let second = w.open();
+    w.act(Action::SplitTabs {
+        tabs: vec![mail.clone(), chat],
+        orientation: ardia_state::model::Orientation::Horizontal,
+    });
+    let copy = w
+        .order(&second)
+        .into_iter()
+        .find(|id| w.state.tabs[id].pin_key() == mail.as_str())
+        .unwrap();
+    assert!(w.state.tabs[&copy].page.is_asleep());
+    assert!(w.state.split_of(mail.as_str()).is_some());
+    w.act(Action::UpdatePage {
+        tab: mail.clone(),
+        update: PageUpdate {
+            favicon: Some(Some("https://cdn.test/mail.ico".into())),
+            ..Default::default()
+        },
+    });
+    let home = w.state.tabs[&mail].pinned_favicon.as_ref().unwrap();
+    assert_eq!(w.state.tabs[&copy].pinned_favicon.as_ref(), Some(home));
+    assert!(w.state.tabs[&copy].page.is_asleep());
+    assert!(w.state.tabs[&copy].favicon.is_none());
+    assert!(ardia_state::pin_share::holder_of(&w.state, &copy).is_none());
+    check_invariants(&w.state);
 }
 
 #[test]
@@ -203,10 +232,7 @@ fn a_regular_tab_dropped_into_split_view_still_moves_itself() {
 }
 
 fn pin_row(w: &mut World, tab: &TabId) {
-    w.act(Action::SetPin {
-        tab: tab.clone(),
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(tab, Some(TabPin::Row));
 }
 
 fn visit(w: &mut World, tab: &TabId, url: &str) {
@@ -220,10 +246,7 @@ fn visit(w: &mut World, tab: &TabId, url: &str) {
 }
 
 fn reopen_at_pinned_url(w: &mut World, on: bool) {
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("pinnedTabsReopenAtPinnedUrl", on),
-        from_sync: false,
-    });
+    w.set_setting("pinnedTabsReopenAtPinnedUrl", on);
 }
 
 #[test]

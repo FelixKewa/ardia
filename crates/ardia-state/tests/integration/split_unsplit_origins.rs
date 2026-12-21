@@ -79,10 +79,7 @@ fn unsplitting_sole_tab_pinned_folder_onto_unpinned_tab_preserves_folder_and_loc
     let sole = open_bg(&mut w, &win, "https://docs.test/");
     let tail_pin = open_bg(&mut w, &win, "https://p2.test/");
     let loose = open_bg(&mut w, &win, "https://loose.test/");
-    w.act(Action::SetPin {
-        tab: lead_pin,
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(&lead_pin, Some(TabPin::Row));
     let folder = make_folder(
         &mut w,
         &[&sole],
@@ -91,10 +88,7 @@ fn unsplitting_sole_tab_pinned_folder_onto_unpinned_tab_preserves_folder_and_loc
         Some(GroupColor::Blue),
         Some("book"),
     );
-    w.act(Action::SetPin {
-        tab: tail_pin,
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(&tail_pin, Some(TabPin::Row));
     let order_before = w.order(&win);
     let pin_key_before = w.state.groups[&folder].pin_key().to_owned();
     let home_before = w.state.tabs[&sole].pinned_url.clone();
@@ -309,10 +303,7 @@ fn unsplitting_pinned_row_and_unpinned_tab_restores_pin_states() {
     let win = window_at(&mut w, "https://home.test/");
     let row = open_bg(&mut w, &win, "https://row.test/");
     let loose = open_bg(&mut w, &win, "https://loose.test/");
-    w.act(Action::SetPin {
-        tab: row.clone(),
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(&row, Some(TabPin::Row));
     let order_before = w.order(&win);
 
     w.act(Action::DropIntoSplit {
@@ -345,6 +336,29 @@ fn unsplitting_pinned_row_and_unpinned_tab_restores_pin_states() {
     );
     assert_eq!(w.state.tabs[&loose].pin, None);
     assert_eq!(w.order(&win), order_before);
+}
+
+#[test]
+fn moving_a_group_to_another_window_does_not_restore_the_old_row_pin() {
+    let mut w = World::new();
+    let source = w.open();
+    let lead = open_bg(&mut w, &source, "https://lead.test/");
+    let row = open_bg(&mut w, &source, "https://row.test/");
+    w.set_pin(&row, Some(TabPin::Row));
+    let group = make_folder(&mut w, &[&lead], "Docs", false, None, None);
+    w.act(Action::SplitTabs {
+        tabs: vec![lead.clone(), row.clone()],
+        orientation: Orientation::Horizontal,
+    });
+    check_invariants(&w.state);
+    let target = w.open();
+    w.act(Action::MoveGroupToWindow {
+        group: group.clone(),
+        window: target.clone(),
+    });
+    check_invariants(&w.state);
+    assert_eq!(w.state.groups[&group].window_id, target);
+    assert_eq!(w.state.groups[&group].tab_ids, [lead, row]);
 }
 
 #[test]
@@ -397,10 +411,7 @@ fn unpinning_a_group_only_pane_preserves_its_original_folder_and_home() {
     let split = split_id_of(&w, &b);
     assert_eq!(group_id_of(&w, &b), group_id_of(&w, &a));
     assert_eq!(w.state.tabs[&b].pin, None);
-    w.act(Action::SetPin {
-        tab: b.clone(),
-        pin: None,
-    });
+    w.set_pin(&b, None);
     w.act(Action::Unsplit { split });
     assert_eq!(group_id_of(&w, &b), Some(reading));
     assert_eq!(
@@ -416,10 +427,7 @@ fn explicit_unpin_while_split_overrides_saved_origin() {
     let win = window_at(&mut w, "https://home.test/");
     let row = open_bg(&mut w, &win, "https://row.test/");
     let loose = open_bg(&mut w, &win, "https://loose.test/");
-    w.act(Action::SetPin {
-        tab: row.clone(),
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(&row, Some(TabPin::Row));
 
     w.act(Action::DropIntoSplit {
         tab: loose.clone(),
@@ -558,10 +566,7 @@ fn tile_anchored_join_preserves_carried_folder_origin() {
     let mut w = World::new();
     let win = window_at(&mut w, "https://home.test/");
     let tile = open_bg(&mut w, &win, "https://tile.test/");
-    w.act(Action::SetPin {
-        tab: tile.clone(),
-        pin: Some(TabPin::TILE),
-    });
+    w.set_pin(&tile, Some(TabPin::TILE));
     let loose = open_bg(&mut w, &win, "https://loose.test/");
     let sole = open_bg(&mut w, &win, "https://sole.test/");
     let folder = make_folder(&mut w, &[&sole], "Docs", true, None, None);
@@ -592,10 +597,7 @@ fn moving_split_pane_to_another_window_restores_saved_pin_metadata() {
     w.act(Action::FocusWindow { window: w1.clone() });
     let a = open_bg(&mut w, &w1, "https://a.test/");
     let b = open_bg(&mut w, &w1, "https://b.test/");
-    w.act(Action::SetPin {
-        tab: b.clone(),
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(&b, Some(TabPin::Row));
     let saved_url = w.state.tabs[&b].pinned_url.clone();
 
     w.act(Action::SplitTabs {
@@ -647,10 +649,7 @@ fn mirrored_split_flip_in_other_window_preserves_local_origins() {
     let mut w = World::new();
     let w1 = window_at(&mut w, "https://home.test/");
     let a = open_bg(&mut w, &w1, "https://a.test/");
-    w.act(Action::SetPin {
-        tab: a.clone(),
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(&a, Some(TabPin::Row));
     let b = open_bg(&mut w, &w1, "https://b.test/");
     let w2 = window_at(&mut w, "https://other.test/");
     w.act(Action::FocusWindow { window: w1.clone() });

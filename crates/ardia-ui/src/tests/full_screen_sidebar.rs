@@ -35,6 +35,7 @@ fn finished_download() -> Download {
         state: DownloadState::Finished,
         paused: false,
         dangerous: None,
+        failure_reason: None,
         received: 10.0,
         total: 10.0,
         speed: 0.0,

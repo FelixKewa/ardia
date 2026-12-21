@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::host::Confirmation;
 use crate::msg::Msg;
-use crate::primitives::controls::{ButtonKind, Checkbox, PushButton, text_field_box};
+use crate::primitives::controls::{ButtonKind, Checkbox, PushButton, text_field};
 use crate::primitives::list::Row;
 use crate::primitives::text_input::{InputEvent, TextInput, text_field_style};
 use crate::primitives::tokens::{line_height, type_size};
@@ -780,15 +780,9 @@ fn review_parts(view: &SettingsWindowView, review: &Review) -> Vec<AnyElement> {
                             .items_center()
                             .gap(px(8.))
                             .child(
-                                text_field_box(&p, state.host_error)
+                                text_field(state.host_input.as_ref(), &p, state.host_error)
                                     .debug_selector(|| "webkit-host".into())
-                                    .w(px(HOST_FIELD_WIDTH))
-                                    .children(
-                                        state
-                                            .host_input
-                                            .clone()
-                                            .map(|input| div().flex_1().min_w_0().child(input)),
-                                    ),
+                                    .w(px(HOST_FIELD_WIDTH)),
                             )
                             .child(tagged(
                                 "webkit-add-host".to_owned(),

@@ -404,6 +404,53 @@ fn live_only_changes_never_touch_the_disk() {
 }
 
 #[test]
+fn a_save_that_leaves_session_json_byte_for_byte_the_same_skips_the_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = BrowserStore::open(DataDir::new(dir.path()), LoadOptions::default()).unwrap();
+    let window = open_window(&store);
+    new_tab(&store, &window, "a.com");
+    assert!(store.flush(Duration::from_secs(5)));
+    let (saves, writes) = (store.saves(), store.session_writes());
+    let saved = std::fs::read(dir.path().join(SESSION)).unwrap();
+    std::fs::write(dir.path().join(SESSION), b"left alone").unwrap();
+    let private = store
+        .dispatch(Action::OpenWindow {
+            kind: WindowKind::Incognito,
+            profile: None,
+            url: None,
+            frame: None,
+        })
+        .unwrap()
+        .window
+        .unwrap();
+    new_tab(&store, &private, "private.example");
+    store
+        .dispatch(Action::FocusWindow {
+            window: window.clone(),
+        })
+        .unwrap();
+    assert!(store.flush(Duration::from_secs(5)));
+    assert!(
+        store.saves() > saves,
+        "the private window still asked for a save"
+    );
+    assert_eq!(
+        store.session_writes(),
+        writes,
+        "a private window and a focus change leave session.json as it was, so nothing is written"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join(SESSION)).unwrap(),
+        b"left alone"
+    );
+    new_tab(&store, &window, "b.com");
+    assert!(store.flush(Duration::from_secs(5)));
+    assert_eq!(store.session_writes(), writes + 1);
+    let written = std::fs::read_to_string(dir.path().join(SESSION)).unwrap();
+    assert!(written.contains("b.com") && written.len() > saved.len());
+}
+
+#[test]
 fn a_folder_that_cannot_be_written_reports_instead_of_crashing() {
     let dir = tempfile::tempdir().unwrap();
     let blocked = dir.path().join("not-a-folder");
@@ -577,10 +624,11 @@ fn a_stale_base_is_refused_so_a_dispatch_in_between_is_never_lost() {
         let done = Arc::clone(&done);
         std::thread::spawn(move || {
             start.wait();
-            for i in 0..tabs {
-                new_tab(&store, &window, &format!("https://n{i}.test/"));
-            }
+            let opened: Vec<_> = (0..tabs)
+                .map(|i| new_tab(&store, &window, &format!("https://n{i}.test/")))
+                .collect();
             done.store(true, Ordering::SeqCst);
+            opened
         })
     };
     start.wait();
@@ -606,18 +654,15 @@ fn a_stale_base_is_refused_so_a_dispatch_in_between_is_never_lost() {
             Err(Mismatch) => refused += 1,
         }
     }
-    writer.join().unwrap();
+    let opened = writer.join().unwrap();
     let state = store.snapshot();
-    let opened = (0..tabs)
-        .filter(|i| {
-            let url = format!("https://n{i}.test/");
-            state.tabs.values().any(|t| t.url == url)
-        })
-        .count();
-    assert_eq!(
-        opened, tabs,
-        "every dispatched tab survives ({installed} installed, {refused} refused)"
-    );
+    for (i, id) in opened.iter().enumerate() {
+        assert_eq!(
+            state.tabs[id].url,
+            format!("https://n{i}.test/"),
+            "dispatched tab {id} survives ({installed} installed, {refused} refused)"
+        );
+    }
     assert_eq!(
         state.profiles[&ardia_state::ProfileId::default_profile()].name,
         format!("P{}", installed - 1)

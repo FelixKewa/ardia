@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::common::Opened;
+use crate::common::{Opened, primary_keys};
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, model::TabLayout, settings::SettingsPatch};
 use ardia_ui::chrome_slots::{self, Composition, Contribution, SlotId};
@@ -14,9 +14,10 @@ fn open(cx: &mut TestAppContext) -> Opened {
 
 #[gpui::test]
 fn toolbar_slots_follow_their_tab_and_restore_native_layout(cx: &mut TestAppContext) {
+    let _clock = crate::common::SteppedClock::start();
     let browser = open(cx);
     browser.settle(cx);
-    let original = browser.bounds(cx, "url-field").expect("native address");
+    let original = browser.drawn(cx, "url-field");
     let calls = Rc::new(RefCell::new(Vec::new()));
     let slots = [
         SlotId::ToolbarRoot,
@@ -53,7 +54,7 @@ fn toolbar_slots_follow_their_tab_and_restore_native_layout(cx: &mut TestAppCont
             "{slot:?}"
         );
     }
-    let custom = browser.bounds(cx, "url-field").expect("wrapped address");
+    let custom = browser.drawn(cx, "url-field");
     assert!(custom.size.width < original.size.width);
     cx.update(|cx| {
         for handle in handles {
@@ -99,12 +100,9 @@ fn plugin_result_replacement_keeps_the_native_popup_and_input(cx: &mut TestAppCo
         )
     });
     browser.settle(cx);
-    let keys = if cfg!(target_os = "macos") {
-        "cmd-l"
-    } else {
-        "ctrl-l"
-    };
-    browser.visual(cx).simulate_keystrokes(keys);
+    browser
+        .visual(cx)
+        .simulate_keystrokes(primary_keys::FOCUS_URL);
     cx.run_until_parked();
     browser.visual(cx).simulate_input("ardia");
     for _ in 0..20 {
@@ -150,15 +148,15 @@ fn leading_action(
 fn inline_leading_button_reserves_space_only_for_the_selected_tab(cx: &mut TestAppContext) {
     let browser = open(cx);
     browser.settle(cx);
-    let original = browser.bounds(cx, "url-field").expect("native address");
+    let original = browser.drawn(cx, "url-field");
     let other = leading_action("other-tab".to_owned(), Composition::Append, cx);
     browser.settle(cx);
     assert_eq!(browser.bounds(cx, "url-field"), Some(original));
     assert!(browser.bounds(cx, "extra-action").is_none());
     let own = leading_action(browser.active().to_string(), Composition::Append, cx);
     browser.settle(cx);
-    let action = browser.bounds(cx, "extra-action").expect("plugin button");
-    let address = browser.bounds(cx, "url-field").expect("native address");
+    let action = browser.drawn(cx, "extra-action");
+    let address = browser.drawn(cx, "url-field");
     assert!(address.origin.x > original.origin.x);
     assert!(action.right() <= address.origin.x);
     assert_eq!(address.right(), original.right());
@@ -223,11 +221,7 @@ fn a_custom_field_without_a_native_slot_still_accepts_typing_and_escape(cx: &mut
     browser.settle(cx);
     browser
         .visual(cx)
-        .simulate_keystrokes(if cfg!(target_os = "macos") {
-            "cmd-l"
-        } else {
-            "ctrl-l"
-        });
+        .simulate_keystrokes(primary_keys::FOCUS_URL);
     browser.settle(cx);
     assert!(browser.bounds(cx, "custom-input").is_some());
     browser.visual(cx).simulate_input("ardia");
@@ -268,6 +262,7 @@ fn set_toolbar(browser: &Opened, cx: &mut TestAppContext, layout: TabLayout, com
 
 #[gpui::test]
 fn split_leading_control_leaves_the_address_and_pane_buttons_clear(cx: &mut TestAppContext) {
+    let _clock = crate::common::SteppedClock::start();
     let browser = open(cx);
     let first = browser.active();
     let second = browser.new_tab(cx, "https://example.org/");
@@ -341,6 +336,7 @@ fn swipe(browser: &Opened, cx: &mut TestAppContext, at: gpui::Point<gpui::Pixels
 fn crowded_trailing_actions_scroll_without_swiping_tabs_or_covering_leading_controls(
     cx: &mut TestAppContext,
 ) {
+    let _clock = crate::common::SteppedClock::start();
     let browser = open(cx);
     browser.new_tab(cx, "https://example.org/");
     let order = ardia_ui::sidebar::model::sections(&browser.state(), browser.window.as_str())
@@ -442,11 +438,7 @@ fn a_closing_panel_draws_plugin_results_without_accepting_clicks(cx: &mut TestAp
     browser.settle(cx);
     browser
         .visual(cx)
-        .simulate_keystrokes(if cfg!(target_os = "macos") {
-            "cmd-l"
-        } else {
-            "ctrl-l"
-        });
+        .simulate_keystrokes(primary_keys::FOCUS_URL);
     browser.visual(cx).simulate_input("ardia");
     let frame = |cx: &mut TestAppContext| {
         let step = Duration::from_millis(16);
@@ -458,7 +450,7 @@ fn a_closing_panel_draws_plugin_results_without_accepting_clicks(cx: &mut TestAp
         frame(cx);
     }
     let click = |cx: &mut TestAppContext| {
-        let action = browser.bounds(cx, "result-action").expect("visible result");
+        let action = browser.drawn(cx, "result-action");
         browser
             .visual(cx)
             .simulate_click(action.center(), gpui::Modifiers::none());

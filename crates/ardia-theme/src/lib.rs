@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 pub mod color;
+pub mod dev_tokens;
 pub mod favicon_lift;
+pub mod fit;
 pub mod grain;
 pub mod icon_theme;
 pub mod json;
@@ -11,8 +13,10 @@ pub mod plugin_overlay;
 pub mod plugin_style;
 pub mod profile_theme;
 pub mod theme_file;
+mod theme_hue;
 pub mod theme_look;
 pub mod tokens;
+mod window_treatment;
 pub mod winter_icon;
 
 pub use color::{ColorSpace, Hsl, Oklab, RgbaColor};

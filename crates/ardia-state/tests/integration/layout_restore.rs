@@ -384,14 +384,8 @@ fn pins_already_in_the_window_are_reused_instead_of_doubled() {
     let tile = w.open_tab(&win, "a.example");
     let row = w.open_tab(&win, "b.example");
     let plain = w.open_tab(&win, "c.example");
-    w.act(Action::SetPin {
-        tab: tile,
-        pin: Some(TabPin::TILE),
-    });
-    w.act(Action::SetPin {
-        tab: row,
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(&tile, Some(TabPin::TILE));
+    w.set_pin(&row, Some(TabPin::Row));
     let saved = SavedLayout::of(&w.state, &win, None).expect("saved");
     let before = pins(&w, &win);
     restore(&mut w, &win, saved.clone(), true);
@@ -423,10 +417,7 @@ fn a_layout_saved_in_one_window_reuses_the_pins_mirrored_into_another() {
     let mut w = World::new();
     let first = w.open();
     let tile = w.open_tab(&first, "a.example");
-    w.act(Action::SetPin {
-        tab: tile,
-        pin: Some(TabPin::TILE),
-    });
+    w.set_pin(&tile, Some(TabPin::TILE));
     w.open_tab(&first, "b.example");
     let second = w.open();
     let mirrored = pins(&w, &second);
@@ -443,10 +434,7 @@ fn a_pin_in_a_pinned_group_is_reused_only_by_a_grouped_entry() {
     let mut w = World::new();
     let first = w.open();
     let member = w.open_tab(&first, "a.example");
-    w.act(Action::SetPin {
-        tab: member.clone(),
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(&member, Some(TabPin::Row));
     w.act(Action::CreateGroup {
         tabs: vec![member.clone()],
         name: "Pinned".into(),
@@ -530,14 +518,7 @@ fn private_windows_take_plain_tabs_but_no_pins() {
 fn closing_others_leaves_the_window_s_other_profiles_alone() {
     let mut w = World::new();
     let win = w.open();
-    let other = w
-        .act(Action::CreateProfile {
-            name: "Other".into(),
-            color: None,
-            icon: None,
-        })
-        .profile
-        .expect("a profile");
+    let other = w.create_profile("Other");
     let elsewhere = w
         .act(Action::NewTab {
             window: win.clone(),
@@ -582,10 +563,7 @@ fn restoring_a_folder_s_old_name_renames_the_whole_folder() {
     let win = w.open();
     let tile = |w: &mut World, site: &str| {
         let tab = w.open_tab(&win, site);
-        w.act(Action::SetPin {
-            tab: tab.clone(),
-            pin: Some(TabPin::TILE),
-        });
+        w.set_pin(&tab, Some(TabPin::TILE));
         tab
     };
     let tiles = [tile(&mut w, "a.example"), tile(&mut w, "b.example")];
@@ -643,10 +621,7 @@ fn a_restored_pinned_group_keeps_its_identity_in_every_window() {
     let mut w = World::new();
     let first = w.open();
     let member = w.open_tab(&first, "a.example");
-    w.act(Action::SetPin {
-        tab: member.clone(),
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(&member, Some(TabPin::Row));
     w.act(Action::CreateGroup {
         tabs: vec![member],
         name: "Pinned".into(),
@@ -683,16 +658,10 @@ fn restoring_the_same_layout_twice_reuses_the_pin_it_recreated() {
     let mut w = World::new();
     let win = w.open();
     let tile = w.open_tab(&win, "a.example");
-    w.act(Action::SetPin {
-        tab: tile.clone(),
-        pin: Some(TabPin::TILE),
-    });
+    w.set_pin(&tile, Some(TabPin::TILE));
     w.open_tab(&win, "b.example");
     let saved = SavedLayout::of(&w.state, &win, None).expect("saved");
-    w.act(Action::SetPin {
-        tab: tile.clone(),
-        pin: None,
-    });
+    w.set_pin(&tile, None);
     w.close(&[&tile]);
     assert_eq!(pin_count(&w, &win), 0);
     restore(&mut w, &win, saved.clone(), true);
@@ -711,10 +680,7 @@ fn a_reused_pin_without_a_named_home_takes_the_layout_url() {
     let mut w = World::new();
     let win = w.open();
     let tile = w.open_tab(&win, "a.example");
-    w.act(Action::SetPin {
-        tab: tile.clone(),
-        pin: Some(TabPin::TILE),
-    });
+    w.set_pin(&tile, Some(TabPin::TILE));
     w.act(Action::Navigate {
         tab: tile.clone(),
         input: "https://elsewhere.example/".into(),
@@ -745,10 +711,7 @@ fn a_reused_sleeping_pin_drops_its_saved_page_when_its_address_changes() {
     let wake_for = |w: &mut World, url: &str| {
         let win = w.open();
         let tile = w.open_tab(&win, "https://a.example/");
-        w.act(Action::SetPin {
-            tab: tile.clone(),
-            pin: Some(TabPin::TILE),
-        });
+        w.set_pin(&tile, Some(TabPin::TILE));
         w.open_tab(&win, "https://b.example/");
         w.act(Action::SleepTabs {
             tabs: vec![tile.clone()],
@@ -798,10 +761,7 @@ fn a_reused_sleeping_pin_drops_its_saved_page_when_its_address_changes() {
 fn a_restored_blank_front_tab_stays_the_only_tab_after_closing_others() {
     let mut w = World::new();
     let win = w.open();
-    w.act(Action::UpdateSettings {
-        patch: ardia_state::settings::SettingsPatch::new().set("newTabOpens", "commandBar"),
-        from_sync: false,
-    });
+    w.set_setting("newTabOpens", "commandBar");
     w.open_tab(&win, "https://a.example/");
     let made = restore(
         &mut w,
@@ -825,10 +785,7 @@ fn a_pinned_group_restored_into_another_window_keeps_that_window_s_mirror() {
     let mut w = World::new();
     let first = w.open();
     let member = w.open_tab(&first, "a.example");
-    w.act(Action::SetPin {
-        tab: member.clone(),
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(&member, Some(TabPin::Row));
     w.act(Action::CreateGroup {
         tabs: vec![member],
         name: "Pinned".into(),
@@ -892,10 +849,7 @@ fn a_tab_s_container_and_custom_title_come_back() {
 fn reusing_one_pin_of_an_automatic_pinned_group_is_refused_and_changes_nothing() {
     let mut w = World::new();
     let win = w.open();
-    w.act(Action::UpdateSettings {
-        patch: ardia_state::settings::SettingsPatch::new().set("cmdClickCreatesTabGroup", true),
-        from_sync: false,
-    });
+    w.set_setting("cmdClickCreatesTabGroup", true);
     let opener = w.open_tab(&win, "https://a.example/");
     let child = w.open_child(&win, &opener, "https://b.example/", true);
     let group = w
@@ -944,10 +898,7 @@ fn a_restored_pin_answers_with_the_tab_that_holds_its_page_here() {
     let mut w = World::new();
     let first = w.open();
     let tile = w.open_tab(&first, "https://a.example/");
-    w.act(Action::SetPin {
-        tab: tile.clone(),
-        pin: Some(TabPin::TILE),
-    });
+    w.set_pin(&tile, Some(TabPin::TILE));
     w.act(Action::ActivateTab { tab: tile.clone() });
     let second = w.open();
     w.open_tab(&second, "https://b.example/");
@@ -980,10 +931,7 @@ fn a_loaded_pin_in_another_container_is_refused() {
     let mut w = World::new();
     let win = w.open();
     let tile = w.open_tab(&win, "https://a.example/");
-    w.act(Action::SetPin {
-        tab: tile.clone(),
-        pin: Some(TabPin::TILE),
-    });
+    w.set_pin(&tile, Some(TabPin::TILE));
     w.act(Action::ActivateTab { tab: tile.clone() });
     assert!(w.state.tabs[&tile].page.has_page());
     let profile = w.default_profile();
@@ -1021,10 +969,7 @@ fn a_folder_id_from_another_profile_is_not_reused() {
         .iter()
         .map(|url| {
             let tab = w.open_tab(&win, url);
-            w.act(Action::SetPin {
-                tab: tab.clone(),
-                pin: Some(TabPin::TILE),
-            });
+            w.set_pin(&tab, Some(TabPin::TILE));
             tab
         })
         .collect();
@@ -1089,10 +1034,7 @@ fn a_named_group_keeps_its_id_ahead_of_a_membership_match() {
     let mut w = World::new();
     let win = w.open();
     let member = w.open_tab(&win, "https://a.example/");
-    w.act(Action::SetPin {
-        tab: member.clone(),
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(&member, Some(TabPin::Row));
     w.act(Action::CreateGroup {
         tabs: vec![member.clone()],
         name: "Pinned".into(),
@@ -1209,4 +1151,174 @@ fn state_refusals_name_the_entry() {
         },
     );
     assert_eq!(shared_pane, "splits[1]: a tab sits in one split at most");
+}
+
+#[test]
+fn a_split_of_a_loose_tab_and_a_tab_from_the_middle_of_a_group_keeps_the_group_whole() {
+    for (tabs, nested, pairs, whole_groups) in [
+        (
+            vec![
+                ("a", None),
+                ("b", None),
+                ("x", Some(0)),
+                ("c", Some(0)),
+                ("s", Some(0)),
+            ],
+            true,
+            vec![(0, 3)],
+            vec![vec![2, 3, 4]],
+        ),
+        (
+            vec![
+                ("a", None),
+                ("b", None),
+                ("z", Some(0)),
+                ("c", Some(1)),
+                ("d", Some(1)),
+            ],
+            true,
+            vec![(0, 3)],
+            vec![vec![2, 3, 4], vec![3, 4]],
+        ),
+        (
+            vec![
+                ("a", None),
+                ("b", None),
+                ("g1", Some(0)),
+                ("c", Some(0)),
+                ("g3", Some(0)),
+            ],
+            true,
+            vec![(0, 2), (1, 3)],
+            vec![vec![2, 3, 4]],
+        ),
+        (
+            vec![("a", None), ("b", None), ("c", Some(1)), ("s", Some(0))],
+            true,
+            vec![(0, 2)],
+            vec![vec![2, 3]],
+        ),
+        (
+            vec![
+                ("a", None),
+                ("b", None),
+                ("c", Some(1)),
+                ("d", Some(1)),
+                ("o", Some(0)),
+            ],
+            true,
+            vec![(0, 2), (1, 3)],
+            vec![vec![2, 3]],
+        ),
+    ] {
+        let mut w = World::new();
+        let win = w.open();
+        let mut groups = vec![LayoutGroup::default()];
+        if tabs.iter().any(|&(_, group)| group == Some(1)) {
+            groups.push(LayoutGroup {
+                parent: nested.then_some(0),
+                ..LayoutGroup::default()
+            });
+        }
+        let tabs: Vec<LayoutTab> = tabs
+            .into_iter()
+            .map(|(name, group)| {
+                let site = format!("{name}.example");
+                group.map_or_else(|| page(&site), |group| grouped(&site, group))
+            })
+            .collect();
+        let layout = SavedLayout {
+            tabs,
+            groups,
+            splits: pairs
+                .iter()
+                .map(|&(a, b)| LayoutSplit {
+                    id: None,
+                    orientation: Orientation::Horizontal,
+                    slots: vec![
+                        LayoutSlot::Pane { size: 0.5, tab: a },
+                        LayoutSlot::Pane { size: 0.5, tab: b },
+                    ],
+                })
+                .collect(),
+            ..SavedLayout::default()
+        };
+        let made = restore(&mut w, &win, layout, false)
+            .layout
+            .expect("restored");
+        check_invariants(&w.state);
+        let order = w.order(&win);
+        let position = |i: usize| {
+            order
+                .iter()
+                .position(|id| id == &made.tabs[i])
+                .expect("tab")
+        };
+        for (a, b) in pairs {
+            assert_eq!(position(a).abs_diff(position(b)), 1);
+        }
+        for group in whole_groups {
+            let mut spots: Vec<_> = group.into_iter().map(position).collect();
+            spots.sort_unstable();
+            assert!(
+                spots.windows(2).all(|pair| pair[1] == pair[0] + 1),
+                "{spots:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reordering_again_leaves_splits_on_two_groups_where_they_are() {
+    let mut w = World::new();
+    let win = w.open();
+    let mut tabs = vec![pinned("pin.example", LayoutPin::Row)];
+    for (name, group) in [
+        ("p", Some(0)),
+        ("q", Some(0)),
+        ("r", Some(1)),
+        ("s", Some(1)),
+        ("t", Some(1)),
+        ("a", None),
+        ("b", None),
+    ] {
+        let site = format!("{name}.example");
+        tabs.push(group.map_or_else(|| page(&site), |group| grouped(&site, group)));
+    }
+    let layout = SavedLayout {
+        tabs,
+        groups: vec![LayoutGroup::default(), LayoutGroup::default()],
+        splits: [(1, 3), (2, 6), (4, 7)]
+            .iter()
+            .map(|&(a, b)| LayoutSplit {
+                id: None,
+                orientation: Orientation::Horizontal,
+                slots: vec![
+                    LayoutSlot::Pane { size: 0.5, tab: a },
+                    LayoutSlot::Pane { size: 0.5, tab: b },
+                ],
+            })
+            .collect(),
+        ..SavedLayout::default()
+    };
+    let made = restore(&mut w, &win, layout, true)
+        .layout
+        .expect("restored");
+    w.act(Action::ArrangeTabs {
+        window: win.clone(),
+        tabs: [3, 1, 2, 6, 5, 4, 7]
+            .iter()
+            .map(|&i| made.tabs[i].clone())
+            .collect(),
+        moved: Vec::new(),
+    });
+    let arranged = w.order(&win);
+    for _ in 0..3 {
+        w.act(Action::SetPin {
+            tab: made.tabs[0].clone(),
+            pin: Some(TabPin::Row),
+        });
+        check_invariants(&w.state);
+        assert_eq!(w.order(&win), arranged);
+    }
 }

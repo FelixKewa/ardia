@@ -43,6 +43,7 @@
 #include "components/prefs/pref_service.h"
 #include "components/version_info/version_info.h"
 #include "content/public/browser/browser_thread.h"
+#include "crypto/apple/keychain_v2.h"
 #include "ardia/core/ac_browser.h"
 #include "ardia/core/ac_browser_window.h"
 #include "ardia/core/ac_cast_dialog.h"
@@ -218,6 +219,7 @@ void OnEngineShuttingDown() {
   NotifyShutdownWillBegin(NO);
   CloseAllExtensionViews();
   WindowHost::CloseBrowserlessWindows();
+  WindowHost::ReleaseAllProfileKeepAlives();
   [g_delegate engineWillShutDown];
 }
 
@@ -261,6 +263,7 @@ extern "C" __attribute__((visibility("default"))) int ArdiaCoreMain(
   AppShortcutManager::SuppressShortcutsForTesting();
 
   WarmICloudKeychainAnswerForPrefDefaults();
+  crypto::apple::KeychainV2::WarmTokenWatcher();
   int rv = ChromeMain(argc, argv);
   g_delegate = nil;
   return rv;
@@ -416,6 +419,7 @@ extern "C" __attribute__((visibility("default"))) int ArdiaCoreMain(
     return;
   }
   ardiacore::NoteProfileDeleting(chrome_profile);
+  ardiacore::WindowHost::ReleaseProfileKeepAlives(chrome_profile);
   base::WeakPtr<Profile> weak = chrome_profile->GetWeakPtr();
   const base::FilePath path = chrome_profile->GetPath();
   manager->GetDeleteProfileHelper().MaybeScheduleProfileForDeletion(
