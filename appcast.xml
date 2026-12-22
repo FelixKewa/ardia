@@ -4,22 +4,22 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Ardia</title>
         <item>
-            <title>0.2.52-nightly.1009</title>
-            <pubDate>Wed, 16 Dec 2026 17:06:13 +0000</pubDate>
+            <title>0.2.53-nightly.1010</title>
+            <pubDate>Tue, 22 Dec 2026 14:14:40 +0000</pubDate>
             <link>https://github.com/FelixKewa/ardia</link>
             <sparkle:channel>nightly</sparkle:channel>
-            <sparkle:version>1009</sparkle:version>
-            <sparkle:shortVersionString>0.2.52-nightly.1009</sparkle:shortVersionString>
+            <sparkle:version>1010</sparkle:version>
+            <sparkle:shortVersionString>0.2.53-nightly.1010</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="plain-text"><![CDATA[Ardia Personal 1009
+            <description sparkle:format="plain-text"><![CDATA[Ardia Personal 1010
 
 The new Ardia Mac app with upstream improvements, personal WebKit extension support and Kimchi compatibility tooling.
 ]]></description>
-            <enclosure url="https://github.com/FelixKewa/ardia/releases/download/personal-1009/Ardia-Personal-1009-arm64.zip" length="218383884" type="application/octet-stream" sparkle:edSignature="vdrkN8k7B0hVki1QEC9vo8R8dw6L3xE29kNZn16WZfiAPdTDZnkaqP5T3kr0fZ13+RzH1IlAgDHQN2iaod3mAQ=="></enclosure>
+            <enclosure url="https://github.com/FelixKewa/ardia/releases/download/personal-1010/Ardia-Personal-1010-arm64.zip" length="206608653" type="application/octet-stream" sparkle:edSignature="kDGEfJT2wnIHw6+wAehXKJpRK5Nor7Wr7/qsHX9oI6u1QCm5HmkzaCSTeVspV8JsafBpi9o+2lWesnBESTIzDw=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: 1Zd0WvNFQ4X5EaumEBrx0an/dnCImOJm/X4C8eqsEmxRoFkK0Q5+ZJZaMnV1hRautHa5/9fqYLFzLBonRrXBAw==
+edSignature: iRuEEN9pA6qogurYnoim7ULsHkZbBkKvwaLnCO4iHRVKoGgAa6dmaqyWrPo9ANRc7Q+5dWSQo3Znc+2CTjlsAQ==
 length: 1500
 -->
